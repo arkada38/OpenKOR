@@ -1,0 +1,44 @@
+# @title: 10. Горячее сохранение/загрузка (.pl1) в рабочем состоянии
+# @desc: Собирает тягач + полуприцеп + активный груз + нанятый водитель + ночь/дождь, сохраняет в .pl1, горячо перезагружает и проверяет сохранённое состояние мира.
+
+section "1. Подготовка богатого состояния мира"
+start_new_game
+wait_world 1800
+set_god_mode 0
+set_ignore_police 1
+set_money 250000
+set_vehicle tractor 0
+wait_frames 10
+attach_trailer cargo 0
+assert has_trailer
+tp_town 0 5
+wait_frames 15
+take_cargo
+assert has_cargo
+grant_licenses 5
+hire_driver
+assert drivers_gt 0
+set_time 22.0
+set_weather 85 2
+wait_frames 20
+snapshot pre_hot_save
+
+section "2. Сохранение и горячая перезагрузка .pl1"
+save_game scn_hot
+wait_frames 15
+reload_save scn_hot
+wait_world 1800
+wait_frames 25
+
+section "3. Проверка восстановленного состояния"
+assert world_active
+assert has_trailer
+assert has_cargo
+assert drivers_gt 0
+assert money_gt 100000
+snapshot post_hot_load
+
+section "4. Уборка"
+cleanup
+wait_frames 10
+log "HOT SAVE/LOAD ROUNDTRIP PASSED"

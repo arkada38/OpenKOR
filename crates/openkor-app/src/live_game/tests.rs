@@ -1,0 +1,6385 @@
+use crate::event::{AppEvent, AppTouchPhase, KeyCode, MouseButton, TouchEvent};
+use crate::gamepad::{GamepadManager, POV_CENTERED};
+use openkor_audio::{DEFAULT_SAMPLE_RATE, WorldAudioPresenter};
+use openkor_formats::cfbf::OpenMode;
+use openkor_formats::ini::IniDocument;
+use openkor_formats::wire::truck::{KeyBindings376, NamedStreamHdr256};
+use openkor_math::{Mat3x4, Vec3};
+use openkor_net::records::{END_GAME_PHASE_EXIT_TO_MENU, END_GAME_PHASE_HOST_LEFT};
+use openkor_net::session::SessionRole;
+use openkor_net::transport::SessionTransport;
+use openkor_render::{
+    CabDashboardParts, ChasePanelParts, GpuVertex, ReadbackFormat, ReadbackSource, RenderEngine,
+    TerrainRenderer, TextureId, VehicleCarParts, VehicleVisuals, WeatherLiveParams, WeatherVisuals,
+    build_perspective_proj, rgb_to_hsl_mod,
+};
+use openkor_scene::{
+    ClusterId, NodeId, PortalViewState, SceneLightType, ScopedLightInstance, VisibilityCamera,
+    build_d3d_camera_matrices, collect_visible, compile_scene_light,
+};
+use openkor_ui::{
+    CbTargetSnapshot, CbVehicleOrderSnapshot, ContextPanelSnapshot, EconomyDialog, EndGameMode,
+    ExchangeDriverRow, ExchangeScreenSnapshot, GasStationSnapshot, MpPopupKind,
+    MultiplayerStartOptions, RadioPagerState, ReplayCommand, SinglePlayerStartOptions, UiAction,
+    UiController, UiInputEvent, UiKey, UiMovieMode, UiOptions, UiScreen,
+};
+use openkor_vfs::Vfs;
+use openkor_world::decals::SurfaceRecord;
+use openkor_world::ids::TruckCarId;
+use openkor_world::mp_sync::{MultiplayerRaceType, MultiplayerStartConfig};
+use openkor_world::native_host::{
+    BulletVisualEvent, CrashBurstVisualEvent, DebrisBurstVisualEvent, NativeWorldHost,
+    SkidFxVisualEvent, TrailFollowVisualEvent, TreeSwingVisualEvent, UiEndGameKind, UiMovieKind,
+    WheelSprayVisualEvent, WorldLoadPhase,
+};
+use openkor_world::native_scene::NativeSceneAdapter;
+use openkor_world::pl1_save::{
+    PL1_STREAM_DEV_000, PL1_STREAM_DEV_001, Pl1DeviceBindings, Pl1Profile, THUMB_HEIGHT,
+    THUMB_WIDTH,
+};
+use openkor_world::tr_replay::{TrReplay, TrReplayFrame, TrReplayHeader};
+use openkor_world::weather::{SunFlareInput, sun_flare_pre_apply};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use super::config::*;
+use super::input_ffb::*;
+use super::interp::*;
+use super::renderer::fx::*;
+use super::renderer::*;
+use super::session::audio_sync::*;
+use super::session::loading::*;
+use super::session::*;
+use std::path::PathBuf;
+
+use openkor_render::RenderConfig;
+use openkor_vfs::HostFs;
+
+use super::*;
+
+fn game_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("game")
+}
+
+#[test]
+fn extract_camera_yaw_matches_mat3x4_rotation_z_convention() {
+    for &yaw in &[0.0f32, 0.5, -0.75, 1.57, -2.4] {
+        let rot = Mat3x4::rotation_z(yaw);
+        let fwd = Vec3::new(rot.m[3], rot.m[4], rot.m[5]);
+        let recovered = extract_camera_yaw(fwd);
+        assert!(
+            (recovered - yaw).abs() < 1e-4,
+            "yaw={yaw}, recovered={recovered}, fwd={fwd:?}"
+        );
+    }
+}
+
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn live_render_preserves_bit_exact_oracle_snapshots_on_retail_world() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let cfg = RenderConfig {
+        width: 320,
+        height: 240,
+        ..RenderConfig::default()
+    };
+    let mut engine = match RenderEngine::new_offscreen(cfg) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut baseline = NativeWorldHost::new(Arc::clone(&vfs));
+    baseline.start_new_game("OracleCheck").unwrap();
+
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            driver_name: "OracleCheck".to_owned(),
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: true,
+            start_chase_camera: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Step 12 frames with gas pressed on both sessions; session B renders offscreen EVERY frame.
+    let up_vk = 0x26usize;
+    baseline.env.input.set_key(up_vk, true);
+    live.host.env.input.set_key(up_vk, true);
+
+    let mut now_ms = 0.0;
+    let step_ms = FIXED_SIM_DT_SECS * 1000.0;
+    let mut total_batches = 0usize;
+    for f in 0..12u64 {
+        now_ms += step_ms;
+        let _ = baseline.step_frame(now_ms);
+        live.step_one_fixed_frame();
+
+        let batches = live.render(&mut engine, 0.0).expect("live render frame");
+        total_batches += batches;
+
+        let snap_a = baseline.oracle_frame_snapshot(f, false);
+        let snap_b = live.host.oracle_frame_snapshot(f, false);
+        assert_eq!(
+            snap_a, snap_b,
+            "Oracle snapshot diverged on frame {f} after live render"
+        );
+    }
+    assert!(total_batches > 0, "live renderer should submit batches");
+    assert_eq!(
+        live.renderer.sky_root,
+        live.host.env.scene.graph.find_by_name("sky_env"),
+        "sky_root must target sky_env so sky dome and clouds render"
+    );
+    assert_eq!(
+        live.renderer.foreground_root,
+        live.host.env.scene.graph.find_by_name("Foreground_object"),
+        "foreground_root must target Foreground_object so sun_g1 lens flares render"
+    );
+    assert!(
+        live.host.env.scene.graph.find_by_name("ZilCab").is_some(),
+        "3D interior cabin ZilCab must be mounted"
+    );
+    assert!(
+        live.audio.active_oneshot_slots() <= 2,
+        "asphalt driving must not spam WheelScrape one-shots (got {})",
+        live.audio.active_oneshot_slots()
+    );
+
+    // Verify suspend/resume lifecycle hooks do not fail or panic.
+    live.on_suspended(Some(&mut engine));
+    assert!(live.audio.engine().is_paused());
+    live.on_resumed();
+    assert!(!live.audio.engine().is_paused());
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn sun_moon_and_lens_flare_track_observer_in_real_common_b3d() {
+    let dir = game_dir();
+    if !dir.join("COMMON").join("COMMON.B3D").is_file() || !dir.join("ENV").join("ap.b3d").is_file()
+    {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "SunMoonCheck".to_owned(),
+            silent_audio: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live session");
+    // Tick 0 initializes queue_tick; Tick 1 populates `last_weather`.
+    for _ in 0..2 {
+        live.step_sim(1.0 / 60.0);
+    }
+
+    let graph = &mut live.host.env.scene.graph;
+    let sky_root = graph
+        .find_by_name("sky_env")
+        .expect("sky_env in COMMON.B3D");
+    let sky_key = graph.find_by_name("SkyDomeKey").expect("SkyDomeKey");
+    let fg_root = graph
+        .find_by_name("Foreground_object")
+        .expect("Foreground_object in COMMON.B3D");
+    let observer = graph
+        .find_by_name("Observer")
+        .expect("Observer in COMMON.B3D");
+    let initial_observer = graph.node_local_matrix(observer);
+    let sun_g0 = graph.find_by_name("sun_g0").expect("sun_g0 in COMMON.B3D");
+    let moon_g0 = graph
+        .find_by_name("moon_g0")
+        .expect("moon_g0 in COMMON.B3D");
+    let sun_g1 = graph.find_by_name("sun_g1").expect("sun_g1 in COMMON.B3D");
+
+    // Place camera far from world origin so an un-updated `Observer` at `(0,0,0)` would fail.
+    let cam_pos = Vec3::new(3500.0, -2400.0, 120.0);
+    let proj_mat = build_perspective_proj(2.0, 1.5, false, Some(16.0 / 9.0));
+    let fov_h = 2.0 / proj_mat.m[0].abs().max(1e-4);
+    let fov_w = 2.0 / proj_mat.m[8].abs().max(1e-4);
+
+    let make_cam_aimed_at = |dir: Vec3| -> (Mat3x4, VisibilityCamera) {
+        let yaw = (-dir.x).atan2(dir.y);
+        let horiz = f64::from(dir.x).hypot(f64::from(dir.y)) as f32;
+        let pitch = dir.z.atan2(horiz.max(1e-4));
+        let view_mat = Mat3x4::translation(-cam_pos)
+            .mul_mat(&Mat3x4::rotation_z(-yaw))
+            .mul_mat(&Mat3x4::rotation_x(-pitch));
+        let cam_world = view_mat.inverse();
+        let cam = VisibilityCamera {
+            view_mat,
+            proj_mat,
+            viewport_width: 1280,
+            viewport_height: 720,
+            near_z: 1.0,
+            far_z: 30_000.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        (cam_world, cam)
+    };
+
+    let mut assets = openkor_render::SceneAssetBank::new();
+
+    // 1. Daytime clear sky vs cloudy (`sun_obj_hide_128 = true`):
+    //    `sun_g0` must be visible in BOTH; `Foreground_object` (`sun_g1` lens0..7) ONLY when clear.
+    let day_az = -1.1_f64;
+    let day_el = 0.45_f64;
+    let sun_dir = Vec3::new(
+        (-day_az.sin() * day_el.cos()) as f32,
+        (day_az.cos() * day_el.cos()) as f32,
+        day_el.sin() as f32,
+    );
+    let (day_cam_world, day_cam) = make_cam_aimed_at(sun_dir);
+    for cloudy in [false, true] {
+        let flare_out = sun_flare_pre_apply(&SunFlareInput {
+            azimuth: day_az,
+            elevation: day_el,
+            cam_yaw: f64::from((-sun_dir.x).atan2(sun_dir.y)),
+            cam_pitch: day_el,
+            viewer_world: day_cam_world,
+            fov_h,
+            fov_w,
+            flags: if cloudy { 8 | 128 } else { 8 },
+            ring_count: 8,
+            game_time: 1.0,
+        });
+        let params = WeatherLiveParams {
+            observer_world_mat: Some(day_cam_world),
+            sun_flare_hide_all: false,
+            sun_flare_mat: Some(flare_out.flare0_mat),
+            sun_flare_glow1_hidden: flare_out.glow1_hidden,
+            sun_flare_ring_offsets: flare_out.ring_offsets,
+            sun_flare_ring_count: flare_out.ring_offset_count,
+            is_night: false,
+            ..WeatherLiveParams::default()
+        };
+        let (_, backup) = WeatherVisuals::apply_live(graph, &mut assets, &params);
+        let prev_key = graph.selected_switch(sky_key);
+        let _ = graph.select_switch(sky_key, 1);
+
+        let sky_vis = collect_visible(graph, sky_root, &day_cam);
+        let has_sun_g0 = sky_vis
+            .packets
+            .iter()
+            .any(|p| p.active_vertex_group == Some(sun_g0));
+        assert!(
+            has_sun_g0,
+            "sun_g0 must be visible in sky pass (cloudy={cloudy})"
+        );
+
+        let fg_vis = collect_visible(graph, fg_root, &day_cam);
+        if cloudy {
+            assert!(
+                fg_vis.packets.is_empty(),
+                "sun_g1 lens flare must stay hidden when sun_obj_hide_128 is set"
+            );
+        } else {
+            assert_eq!(
+                fg_vis.packets.len(),
+                8,
+                "clear daytime looking at sun must emit all 8 lens0..lens7 flare packets"
+            );
+        }
+
+        let _ = graph.restore_switch_slot(sky_key, prev_key);
+        backup.restore(graph);
+    }
+
+    // 2. Nighttime: sun below horizon (`day_el < 0`), antipode moon above horizon (`-sun_dir`).
+    let night_az = 0.7_f64;
+    let night_el = -0.35_f64;
+    let moon_dir = Vec3::new(
+        (night_az.sin() * night_el.cos()) as f32,
+        (-night_az.cos() * night_el.cos()) as f32,
+        (-night_el.sin()) as f32,
+    );
+    let (night_cam_world, night_cam) = make_cam_aimed_at(moon_dir);
+    let night_flare = sun_flare_pre_apply(&SunFlareInput {
+        azimuth: night_az,
+        elevation: night_el,
+        cam_yaw: f64::from((-moon_dir.x).atan2(moon_dir.y)),
+        cam_pitch: -night_el,
+        viewer_world: night_cam_world,
+        fov_h,
+        fov_w,
+        flags: 8 | 128,
+        ring_count: 8,
+        game_time: 2.0,
+    });
+    let night_params = WeatherLiveParams {
+        observer_world_mat: Some(night_cam_world),
+        sun_flare_hide_all: false,
+        sun_flare_mat: Some(night_flare.flare0_mat),
+        sun_flare_glow1_hidden: night_flare.glow1_hidden,
+        sun_flare_ring_offsets: night_flare.ring_offsets,
+        sun_flare_ring_count: night_flare.ring_offset_count,
+        is_night: true,
+        ..WeatherLiveParams::default()
+    };
+    let (_, night_backup) = WeatherVisuals::apply_live(graph, &mut assets, &night_params);
+    let prev_key = graph.selected_switch(sky_key);
+    let _ = graph.select_switch(sky_key, 1);
+
+    let night_sky_vis = collect_visible(graph, sky_root, &night_cam);
+    let has_moon_g0 = night_sky_vis
+        .packets
+        .iter()
+        .any(|p| p.active_vertex_group == Some(moon_g0));
+    assert!(
+        has_moon_g0,
+        "moon_g0 must be visible at night at antipode of sun"
+    );
+
+    let _ = graph.restore_switch_slot(sky_key, prev_key);
+    night_backup.restore(graph);
+
+    assert_eq!(graph.node_local_matrix(observer), initial_observer);
+    assert!(!graph.is_node_hidden(sun_g0));
+    assert!(!graph.is_node_hidden(sun_g1));
+}
+
+#[test]
+fn build_live_weather_params_aligns_directional_light_with_sun_s0_day_and_night() {
+    let mut w_state = openkor_world::weather::WeatherState::default();
+    let mut w_mix = openkor_world::weather::WeatherMix::default();
+    let mut w = w_state.step_frame(
+        &openkor_world::weather::WeatherSettings::default(),
+        &mut w_mix,
+        0.0,
+        0.0,
+        0,
+        true,
+    );
+    // Daytime: azimuth = -1.1 rad, elevation = +0.45 rad.
+    // Retail `sun_dir` stores `(cos(az)*cos(el), sin(az)*cos(el), sin(el))`, while `sun_s0`
+    // places the visible sun at `(-sin(az)*cos(el), cos(az)*cos(el), sin(el))`.
+    let az = -1.1_f64;
+    let el = 0.45_f64;
+    w.sky.sun_obj_azimuth = az;
+    w.sky.sun_obj_elevation = el;
+    w.sky.sun_dir = [
+        (az.cos() * el.cos()) as f32,
+        (az.sin() * el.cos()) as f32,
+        el.sin() as f32,
+    ];
+    w.sky.sun_light_bright = 1;
+    let day_params = build_live_weather_params(&w, 13.0, 0.1, 0, 1.0);
+    let expected_day_light = Vec3::new(
+        (az.sin() * el.cos()) as f32,
+        (-az.cos() * el.cos()) as f32,
+        (-el.sin()) as f32,
+    )
+    .normalized();
+    assert!(
+        (day_params.sun_dir - expected_day_light).length() < 1e-4,
+        "day light_dir {:?} must shine from visual sun {:?}",
+        day_params.sun_dir,
+        expected_day_light
+    );
+
+    // Nighttime: sun below horizon (`el = -0.35`), antipode moon above horizon -> light shines
+    // downward along `+sun_s0_dir`.
+    let night_el = -0.35_f64;
+    w.sky.sun_obj_elevation = night_el;
+    w.sky.sun_dir = [
+        (az.cos() * night_el.cos()) as f32,
+        (az.sin() * night_el.cos()) as f32,
+        night_el.sin() as f32,
+    ];
+    w.sky.sun_light_bright = 0;
+    w.sky.amb_light_bright = 1;
+    let night_params = build_live_weather_params(&w, 2.0, 0.1, 0, 2.0);
+    let expected_night_light = Vec3::new(
+        (-az.sin() * night_el.cos()) as f32,
+        (az.cos() * night_el.cos()) as f32,
+        night_el.sin() as f32,
+    )
+    .normalized();
+    assert!(
+        (night_params.sun_dir - expected_night_light).length() < 1e-4,
+        "night light_dir {:?} must shine from antipode moon {:?}",
+        night_params.sun_dir,
+        expected_night_light
+    );
+}
+
+#[test]
+fn live_render_submits_foreground_lens_flare_and_restores_observer() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("COMMON").join("COMMON.B3D").is_file() || !dir.join("ENV").join("ap.b3d").is_file()
+    {
+        return;
+    }
+    let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+        width: 320,
+        height: 180,
+        ..RenderConfig::default()
+    }) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "FlarePassCheck".to_owned(),
+            silent_audio: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live session");
+    // Tick 0 initializes queue_tick; Tick 1 populates `last_weather`.
+    for _ in 0..2 {
+        live.step_sim(1.0 / 60.0);
+    }
+
+    let observer = live
+        .host
+        .env
+        .scene
+        .graph
+        .find_by_name("Observer")
+        .expect("Observer");
+    let sun_s0 = live
+        .host
+        .env
+        .scene
+        .graph
+        .find_by_name("sun_s0")
+        .expect("sun_s0");
+    let initial_obs = live.host.env.scene.graph.node_local_matrix(observer);
+    let initial_s0 = live.host.env.scene.graph.node_local_matrix(sun_s0);
+
+    let az = -1.0_f64;
+    let el = 0.4_f64;
+    let w_out = live
+        .host
+        .env
+        .last_weather
+        .as_mut()
+        .expect("last_weather populated after 2 ticks");
+    w_out.sky.sun_obj_azimuth = az;
+    w_out.sky.sun_obj_elevation = el;
+    w_out.sky.sun_dir = [
+        (az.cos() * el.cos()) as f32,
+        (az.sin() * el.cos()) as f32,
+        el.sin() as f32,
+    ];
+    w_out.sky.sun_obj_hide_128 = false;
+    let sun_dir = Vec3::new(
+        (-az.sin() * el.cos()) as f32,
+        (az.cos() * el.cos()) as f32,
+        el.sin() as f32,
+    );
+    live.free_cam = FreeCamState {
+        active: true,
+        pos: Vec3::new(3500.0, -2400.0, 120.0),
+        yaw: extract_camera_yaw(sun_dir),
+        pitch: el as f32,
+        speed: 40.0,
+    };
+
+    let clear_batches = live.render(&mut engine, 1.0).expect("clear flare render");
+    assert_eq!(
+        live.host.env.scene.graph.node_local_matrix(observer),
+        initial_obs
+    );
+    assert_eq!(
+        live.host.env.scene.graph.node_local_matrix(sun_s0),
+        initial_s0
+    );
+
+    live.host
+        .env
+        .last_weather
+        .as_mut()
+        .expect("last_weather")
+        .sky
+        .sun_obj_hide_128 = true;
+    let cloudy_batches = live.render(&mut engine, 1.0).expect("cloudy render");
+    assert!(
+        clear_batches > cloudy_batches,
+        "Pass 5.26 Foreground_object lens flare should add batches when clear ({clear_batches} vs {cloudy_batches})"
+    );
+    assert_eq!(
+        live.host.env.scene.graph.node_local_matrix(observer),
+        initial_obs
+    );
+    assert_eq!(
+        live.host.env.scene.graph.node_local_matrix(sun_s0),
+        initial_s0
+    );
+
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn live_controls_handle_headlights_unhitch_rapid_v_and_analog_clear() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "ControlCheck".to_owned(),
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: false,
+            start_chase_camera: false,
+            quicksave_profile: "__nonexistent_profile__.pl1".to_owned(),
+            ..LiveGameConfig::default()
+        },
+    )
+    .unwrap();
+    // Prime queue_tick so player_frame runs on subsequent steps.
+    live.step_one_fixed_frame();
+    live.step_one_fixed_frame();
+
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+
+    let key_ev = |code: KeyCode, vk: u32, pressed: bool| AppEvent::Key {
+        code,
+        vk,
+        pressed,
+        repeat: false,
+        cp1251_char: 0,
+        modifiers: crate::Modifiers::default(),
+    };
+
+    // 1. `H` toggles retail `sync.flags_20920` (headlights), not brake flag `sync_light_20856`.
+    let before_hl = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .unwrap()
+        .sync
+        .flags_20920;
+    // 1. `L` (retail action 23) cycles headlights `0 -> 1 -> 2 -> 0` (`H` is Horn, action 21).
+    live.handle_event(&key_ev(KeyCode::L, 0x4C, true));
+    let after_hl = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .unwrap()
+        .sync
+        .flags_20920;
+    assert_eq!(after_hl, (before_hl + 1) % 3);
+
+    // 1b. `W` (retail action 38) toggles windshield wipers once per keypress.
+    assert_eq!(live.windscreen.wipers_off, 1);
+    live.handle_event(&key_ev(KeyCode::W, 0x57, true));
+    live.handle_event(&key_ev(KeyCode::W, 0x57, false));
+    assert_eq!(live.windscreen.wipers_off, 0);
+
+    // 2. `T` requests unhitch (`hitch.state_21892 = 1`) when `hitch_partner` is set.
+    live.host
+        .world
+        .core
+        .vehicles
+        .get_mut(pcar)
+        .unwrap()
+        .hitch_partner = Some(pcar);
+    live.handle_event(&key_ev(KeyCode::T, 0x54, true));
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .vehicles
+            .get(pcar)
+            .unwrap()
+            .hitch
+            .state_21892,
+        1
+    );
+    live.host
+        .world
+        .core
+        .vehicles
+        .get_mut(pcar)
+        .unwrap()
+        .hitch_partner = None;
+    live.host
+        .world
+        .core
+        .vehicles
+        .get_mut(pcar)
+        .unwrap()
+        .hitch
+        .state_21892 = 0;
+
+    // 3. Rapid `V` key-down + key-up before next sim tick still toggles camera mode.
+    let cam_before = live.host.world.core.player_view.camera_mode_1400;
+    let v_vk = u32::from(live.host.env.input.resolve_vk_for_action(20).unwrap());
+    live.handle_event(&key_ev(KeyCode::V, v_vk, true));
+    live.handle_event(&key_ev(KeyCode::V, v_vk, false));
+    live.step_one_fixed_frame();
+    assert_ne!(
+        live.host.world.core.player_view.camera_mode_1400, cam_before,
+        "rapid V press+release before tick must toggle cab/chase camera"
+    );
+
+    // 4. Bare `Shift+F2` opens retail F2 panel (not Free Cam), while `Ctrl+Shift+F2` Free Cam
+    //    and `FocusChanged(false)` clear analog axes.
+    let shift_f2 = AppEvent::Key {
+        code: KeyCode::F2,
+        vk: 0x71,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        pressed: true,
+        repeat: false,
+    };
+    live.handle_event(&shift_f2);
+    assert!(
+        !live.free_cam.active,
+        "bare Shift+F2 must not trigger Free Cam"
+    );
+    assert!(
+        live.ui.hud.show_f2_cars,
+        "bare Shift+F2 must still toggle F2 panel while boosting"
+    );
+    live.handle_event(&shift_f2);
+    assert!(!live.ui.hud.show_f2_cars);
+
+    let ctrl_shift_f2 = AppEvent::Key {
+        code: KeyCode::F2,
+        vk: 0x71,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        },
+        pressed: true,
+        repeat: false,
+    };
+    live.host.env.input.set_analog_axes(0.6, 0.8, 0.0, false);
+    live.handle_event(&ctrl_shift_f2);
+    assert!(live.free_cam.active);
+    assert_eq!(live.host.env.input.steer_axis, 0.0);
+    assert_eq!(live.host.env.input.gas_axis, 0.0);
+    live.handle_event(&ctrl_shift_f2);
+    assert!(!live.free_cam.active);
+
+    live.host.env.input.set_analog_axes(-0.5, -0.7, 0.0, false);
+    live.handle_event(&AppEvent::FocusChanged(false));
+    assert_eq!(live.host.env.input.steer_axis, 0.0);
+    assert_eq!(live.host.env.input.gas_axis, 0.0);
+
+    // 5. `F9` quickload uses retail `mess[103]` (`"Б.СОХР"`), stays in-game when no quickload
+    //    slot exists (`Save_FindRecord103`), and falls back cleanly to `QSAVE` / `quicksave`.
+    assert_eq!(live.config.quicksave_name, "Б.СОХР");
+    live.handle_event(&key_ev(KeyCode::F9, 0x78, true));
+    assert!(live.host.env.world_loaded);
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    assert!(live.pending_load.is_none());
+    assert_eq!(
+        live.resolve_quickload_slot("DRIVER.pl1").as_deref(),
+        Some("Б.СОХР")
+    );
+    live.shutdown(None);
+}
+
+#[test]
+fn retail_yuzhny_base_car_parts_and_helicopter_model() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "RegCheck".to_owned(),
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: false,
+            start_chase_camera: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .unwrap();
+    live.step_one_fixed_frame();
+
+    // 1. Yuzhny Base (`store_ap`) must be visible from `room_ap_048` (no local-origin culling).
+    let cam_rid = NativeSceneAdapter::decode_node(live.host.env.scene.camera_room).unwrap();
+    let store_id = live.host.env.scene.graph.find_by_name("store_ap").unwrap();
+    let look_cam = VisibilityCamera {
+        view_mat: Mat3x4::translation(Vec3::new(3000.0, 4670.0, -24.0)),
+        proj_mat: build_perspective_proj(1.5, 1.125, false, Some(16.0 / 9.0)),
+        viewport_width: 960,
+        viewport_height: 540,
+        near_z: 1.0,
+        far_z: 2200.0,
+        has_d3d_device: true,
+        ..VisibilityCamera::default()
+    };
+    let vis = openkor_scene::collect_visible(&live.host.env.scene.graph, cam_rid, &look_cam);
+    let store_pkts = vis
+        .packets
+        .iter()
+        .filter(|pkt| {
+            let mut cur = Some(pkt.node);
+            while let Some(c) = cur {
+                if c == store_id {
+                    return true;
+                }
+                cur = live.host.env.scene.graph.node(c).and_then(|n| n.parent);
+            }
+            false
+        })
+        .count();
+    assert!(
+        store_pkts >= 20,
+        "Yuzhny Base store_ap must render from room_ap_048, got {store_pkts} packets"
+    );
+
+    // 2. ZIL car parts must resolve brake/reverse/headlight switches & wheels.
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .unwrap();
+    let ptype = live
+        .host
+        .world
+        .vehicle_draw_snapshot(pcar, 1.0 / 60.0)
+        .unwrap()
+        .car_type;
+    let rec = live
+        .host
+        .world
+        .core
+        .catalog
+        .types
+        .get(ptype as usize)
+        .unwrap();
+    let body_node = live.host.env.car_body_node(ptype).unwrap();
+    let parts = VehicleVisuals::resolve_car_parts(
+        &live.host.env.scene.graph,
+        &rec.type_name,
+        &rec.name_698166,
+        body_node,
+    );
+    assert!(!parts.wheel_nodes.is_empty());
+    assert!(!parts.stop_l.is_empty() && !parts.stop_r.is_empty());
+    assert!(!parts.back_l.is_empty() && !parts.back_r.is_empty());
+    assert!(parts.headlight_key.is_some());
+
+    live.shutdown(None);
+}
+
+#[test]
+fn radar_detector_slots_and_ai_launch_no_teleport() {
+    // 1. Latched radar detector cycle: starts ON immediately on frame 1 (50% ON / 50% OFF),
+    //    never thrashes when distance changes mid-cycle, and resets cleanly when signal clears.
+    let mut rd = RadarDetectorState::default();
+    assert_eq!(rd.step(false, 0.9, 100.0), (0, 0, false));
+    assert_eq!(rd.step(true, 0.0, 100.0), (1, 0, false));
+    assert_eq!(rd.step(true, 0.1, 100.0), (1, 1, true));
+    rd.reset();
+    assert_eq!(rd.step(true, 0.5, 100.0), (1, 2, true));
+    // Static speed camera (`x = 0.5`, full period = `1 / 4.5 = 0.222s`): OFF after 0.12s, ON again at 0.23s.
+    assert_eq!(rd.step(true, 0.5, 100.12), (1, 0, false));
+    assert_eq!(rd.step(true, 0.5, 100.23), (1, 2, true));
+    rd.reset();
+    assert_eq!(rd.step(true, 0.9, 100.0), (1, 3, true));
+    // Half-period later (`x = 0.9` -> full period = `1 / 6.5 = 0.1538s`, half = `0.077s`), OFF at 0.09s.
+    assert_eq!(rd.step(true, 0.9, 100.09), (1, 0, false));
+
+    // 2. Retail AI traffic rail->live launch (`car_set_in_mode(1)`) must NOT teleport cars backwards.
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "AiLaunchCheck".to_owned(),
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: false,
+            start_chase_camera: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .unwrap();
+
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles);
+    let mut prev_pos: std::collections::BTreeMap<(u32, u32), Vec3> =
+        std::collections::BTreeMap::new();
+    let mut saw_live_launch = false;
+
+    for _ in 0..760 {
+        live.step_one_fixed_frame();
+        let mut cur_pos = std::collections::BTreeMap::new();
+        for cid in live.host.world.core.vehicles.iter_active() {
+            if Some(cid) == pcar {
+                continue;
+            }
+            let Some(v) = live.host.world.core.vehicles.get(cid) else {
+                continue;
+            };
+            let Some(b) = live.host.world.core.fleet.get(v.body) else {
+                continue;
+            };
+            let m = b.item.mat692.mul_mat(&b.item.mat500);
+            let pos = Vec3::new(m.m[9], m.m[10], m.m[11]);
+            let key = (cid.index(), cid.generation());
+            if let Some(&prev) = prev_pos.get(&key) {
+                let jump = (pos - prev).length();
+                assert!(
+                    jump < 15.0,
+                    "AI car {key:?} teleported {jump:.1}m in one frame (mode={})",
+                    v.in_mode_10924
+                );
+            }
+            if v.in_mode_10924 == 1
+                && v.cab
+                    .and_then(|c| live.host.world.core.cabs.get(c))
+                    .is_some_and(|c| c.substep.mode_9784 == 3)
+            {
+                saw_live_launch = true;
+            }
+            cur_pos.insert(key, pos);
+        }
+        prev_pos = cur_pos;
+    }
+    assert!(
+        saw_live_launch,
+        "expected at least one AI traffic vehicle to launch into live physics (mode 3)"
+    );
+    live.shutdown(None);
+}
+
+#[test]
+fn live_wheel_shadow_plane_rejects_stale_remote_contacts() {
+    let car_pos = Vec3::new(100.0, 200.0, 10.0);
+    let stale = openkor_world::cab::CabWheelContactState {
+        touching: 1,
+        point: Vec3::new(100.0, 500.0, 120.0), // 300m away (stale rail contact)
+        normal: Vec3::new(0.0, 0.3, 0.95),
+        ..Default::default()
+    };
+    assert!(
+        compute_live_wheel_shadow_plane(car_pos, &[stale]).is_none(),
+        "stale distant wheel contacts must not produce a shadow plane"
+    );
+
+    let local = openkor_world::cab::CabWheelContactState {
+        touching: 1,
+        point: Vec3::new(101.0, 200.5, 9.2),
+        normal: Vec3::new(0.0, 0.0, 1.0),
+        ..Default::default()
+    };
+    let plane = compute_live_wheel_shadow_plane(car_pos, &[stale, local])
+        .expect("local wheel contact should yield a ground plane");
+    assert!((plane.0.z - 9.2).abs() < 1e-4);
+    assert!((plane.1.z - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn free_cam_streams_remote_map_modules_and_restores_on_exit() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "FreeCamStream".into(),
+            silent_audio: true,
+            music_enabled: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open");
+
+    let sim_mod = live.host.env.scene.camera_module.clone();
+    // Find a road node belonging to a different map module far from Yuzhny (`ap`).
+    let remote = live
+        .host
+        .world
+        .ai
+        .road_net
+        .nodes
+        .iter()
+        .find_map(|n| {
+            let m = n.module_name.as_deref()?;
+            if !m.eq_ignore_ascii_case(&sim_mod) && live.host.env.scene.map_cluster_id(m).is_none()
+            {
+                Some((
+                    m.to_ascii_lowercase(),
+                    Vec3::new(n.pos.x as f32, n.pos.y as f32, n.pos.z as f32 + 25.0),
+                ))
+            } else {
+                None
+            }
+        })
+        .expect("remote map module exists in road_net");
+
+    live.free_cam.active = true;
+    live.free_cam.pos = remote.1;
+    live.sync_free_cam_streaming();
+    assert!(
+        live.host.env.scene.map_cluster_id(&remote.0).is_some(),
+        "Free Cam must mount remote module {} at {:?}",
+        remote.0,
+        remote.1
+    );
+    assert_eq!(
+        live.host.env.scene.camera_module, sim_mod,
+        "simulation camera_module must remain untouched by Free Cam streaming"
+    );
+    let proj = build_perspective_proj(1.5, 1.125, false, Some(4.0 / 3.0));
+    let mvp = live.free_cam.view_matrix().mul_mat(&proj);
+    let roots = select_live_roots(&live.host, remote.1, true, &mvp, 1.0, 2200.0);
+    assert!(
+        !roots.is_empty(),
+        "Free Cam must resolve visible rooms in newly streamed module {}",
+        remote.0
+    );
+
+    live.host.env.scene.clear_free_cam_modules();
+    assert!(
+        live.host.env.scene.map_cluster_id(&remote.0).is_none(),
+        "exiting Free Cam must cleanly unmount overlay module {}",
+        remote.0
+    );
+    assert!(
+        live.host.env.scene.map_cluster_id(&sim_mod).is_some(),
+        "simulation map cluster must remain mounted after Free Cam exit"
+    );
+    live.shutdown(None);
+}
+
+#[test]
+fn cab_look_yaw_slews_smoothly_and_matches_eye_frame_inverse() {
+    let mut yaw = 0.0f32;
+    let target = discrete_cab_look_yaw(2); // +pi/2
+    assert!((target - core::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    // After 1 frame (16.7ms), yaw must advance partially (not snap instantaneously).
+    yaw = slew_cab_look_yaw(yaw, target, 1.0 / 60.0);
+    assert!(
+        yaw > 0.02 && yaw < target * 0.25,
+        "unexpected 1-frame yaw={yaw}"
+    );
+    // After 30 frames (0.5s), yaw must settle cleanly onto exact target.
+    for _ in 0..30 {
+        yaw = slew_cab_look_yaw(yaw, target, 1.0 / 60.0);
+    }
+    assert!((yaw - target).abs() < 1e-4, "yaw={yaw} target={target}");
+
+    // Verify algebraic equivalence: `(Rz(delta) * eye_frame).inverse() == eye_frame.inverse() * Rz(-delta)`.
+    let eye_frame =
+        Mat3x4::rotation_z(target).mul_mat(&Mat3x4::translation(Vec3::new(0.0, 0.0, 2.2)));
+    let delta = 0.45 - target;
+    let lhs = Mat3x4::rotation_z(delta).mul_mat(&eye_frame).inverse();
+    let rhs = eye_frame.inverse().mul_mat(&Mat3x4::rotation_z(-delta));
+    for i in 0..12 {
+        assert!(
+            (lhs.m[i] - rhs.m[i]).abs() < 1e-4,
+            "mismatch at m[{i}]: lhs={} rhs={}",
+            lhs.m[i],
+            rhs.m[i]
+        );
+    }
+}
+
+#[test]
+fn almazny_mine_exit_streams_cleanly_and_hides_inactive_hazards() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("da.b3d").is_file() || !dir.join("ENV").join("aa.b3d").is_file() {
+        return;
+    }
+    let cfg = RenderConfig {
+        width: 640,
+        height: 480,
+        ..RenderConfig::default()
+    };
+    let mut engine = match RenderEngine::new_offscreen(cfg) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "AlmaznyCheck".into(),
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open");
+
+    // Position Free Cam inside Almazny mine tunnel (`room_da_190`) looking east (`+X`) out into `aa`.
+    live.free_cam.active = true;
+    live.free_cam.pos = Vec3::new(2025.0, -3750.0, 453.0);
+    live.free_cam.yaw = -core::f32::consts::FRAC_PI_2;
+    live.free_cam.pitch = -0.05;
+    live.sync_free_cam_streaming();
+
+    assert!(
+        live.host.env.scene.map_cluster_id("da").is_some(),
+        "Free Cam near mine exit must mount da"
+    );
+    assert!(
+        live.host.env.scene.map_cluster_id("aa").is_some(),
+        "Free Cam near mine exit must mount aa"
+    );
+
+    // Verify all inactive static mines (`anmobj0001*`) & spikes (`anmobj0002*`) in Free Cam clusters are hidden.
+    for &(ref mname, cid) in &live.host.env.scene.mounted_map_clusters() {
+        for n in live.host.env.scene.graph.nodes() {
+            if !n.alive || n.cluster != cid {
+                continue;
+            }
+            if matches!(n.kind, openkor_scene::SceneNodeKind::Instance { .. }) {
+                let b = n.name.as_bytes();
+                if b.len() >= 13 && b[..6].eq_ignore_ascii_case(b"anmobj") {
+                    let kind = (b[6] - b'0') * 10 + (b[7] - b'0');
+                    let sub = (b[8] - b'0') * 10 + (b[9] - b'0');
+                    if kind == 0 && (sub == 1 || sub == 2) {
+                        assert!(
+                            n.is_hidden(),
+                            "static hazard '{}' in module '{}' must be hidden at game start",
+                            n.name,
+                            mname
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let batches = live.render(&mut engine, 0.0).expect("render mine exit");
+    assert!(
+        batches > 0,
+        "expected rendered batches at Almazny mine exit"
+    );
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn cab_view_hides_hood_when_front_center_damage_reaches_max_step() {
+    let dir = game_dir();
+    if !dir.join("COMMON").join("CABINES.B3D").is_file()
+        || !dir.join("COMMON").join("TRUCKS.B3D").is_file()
+    {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "HoodDamage".into(),
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open");
+    live.step_sim(1.0 / 30.0);
+    live.step_sim(1.0 / 30.0);
+    let zil_cab = live
+        .host
+        .env
+        .scene
+        .graph
+        .find_by_name("ZilCab")
+        .expect("ZilCab");
+    let zil_capot = live
+        .host
+        .env
+        .scene
+        .graph
+        .find_by_name("ZilCapot")
+        .expect("ZilCapot");
+    let dmg_fc = live
+        .host
+        .env
+        .scene
+        .graph
+        .find_by_name("DamageFCKey")
+        .expect("DamageFCKey");
+    let _ = live.host.env.scene.graph.set_node_hidden(zil_cab, false);
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+    let pbody = live.host.world.core.vehicles.get(pcar).unwrap().body;
+    let cab_cam = VisibilityCamera {
+        view_mat: live
+            .host
+            .world
+            .core
+            .player_view
+            .eye_frame_mat_1568
+            .inverse(),
+        proj_mat: build_perspective_proj(1.5, 1.125, false, Some(16.0 / 9.0)),
+        viewport_width: 960,
+        viewport_height: 540,
+        near_z: 0.05,
+        far_z: 50.0,
+        has_d3d_device: true,
+        ..VisibilityCamera::default()
+    };
+    let has_hood_mesh = |g: &openkor_scene::SceneGraph| -> bool {
+        let vis = openkor_scene::collect_visible(g, zil_cab, &cab_cam);
+        vis.packets.iter().any(|p| {
+            let mut cur = Some(p.node);
+            while let Some(id) = cur {
+                if id == zil_capot {
+                    return true;
+                }
+                cur = g.node(id).and_then(|n| n.parent);
+            }
+            false
+        })
+    };
+
+    // Step 0: hood is intact and visible inside ZilCab.
+    assert!(live.host.env.scene.graph.select_switch(dmg_fc, 0));
+    assert!(
+        has_hood_mesh(&live.host.env.scene.graph),
+        "intact ZilCapot must be visible in cab view at DamageFCKey slot 0"
+    );
+
+    // Max step (`step == max_step == 3`): raw `select_switch(dmg_fc, 3)` is rejected because
+    // `DamageFCKey` has 3 slots (`0..=2`), whereas mapped slot `2` hides `ZilCapot` cleanly.
+    let slot1 = live
+        .host
+        .world
+        .core
+        .fleet
+        .get_mut(pbody)
+        .unwrap()
+        .damage_slots
+        .get_mut(1)
+        .expect("DamageFCKey slot");
+    slot1.progress.step = slot1.progress.max_step;
+    assert_eq!(slot1.progress.step, 3);
+    assert!(
+        !live.host.env.scene.graph.select_switch(dmg_fc, 3),
+        "DamageFCKey has 3 slots so raw step 3 is rejected"
+    );
+    let mapped = if slot1.progress.step == slot1.progress.max_step {
+        2
+    } else {
+        slot1.progress.step
+    };
+    assert!(live.host.env.scene.graph.select_switch(dmg_fc, mapped));
+    assert!(
+        !has_hood_mesh(&live.host.env.scene.graph),
+        "torn-off ZilCapot must be hidden in cab view at DamageFCKey slot 2"
+    );
+    live.shutdown(None);
+}
+
+#[test]
+fn main_menu_to_ingame_pause_dev_menu_and_touch_flow() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open in MainMenu");
+    assert!(!live.world_loaded);
+    assert!(live.ui.is_front_end());
+    assert_eq!(live.step_sim(1.0 / 30.0), (0, 1.0));
+
+    let key = |code: KeyCode, vk: u32| AppEvent::Key {
+        code,
+        vk,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    };
+
+    // MainMenu (ring 4 = SinglePlayer) -> Enter -> SinglePlayer -> Enter -> Loading -> step_sim boots world
+    live.handle_event(&key(KeyCode::Enter, 0x0D));
+    assert!(matches!(live.ui.screen, UiScreen::SinglePlayer { .. }));
+    live.handle_event(&key(KeyCode::Enter, 0x0D));
+    assert!(live.ui.screen.is_loading());
+    // Headless step_sim executes deferred pending_load immediately when no renderer is attached.
+    let _ = live.step_sim(1.0 / 60.0);
+    assert!(live.world_loaded);
+    assert!(!live.ui.is_front_end());
+
+    // Step simulation, verify retail `M` (mirror) vs `Tab` (map), `P` (pager, not pause) vs
+    // `Pause`, `L`/`Ctrl+L` (low/high beam), F1 singleplayer pause + Esc dismiss, then EscMenu.
+    let (steps, _) = live.step_sim(1.0 / 30.0);
+    assert!(steps >= 1);
+    let prev_mirror = live.ui.options.show_mirror;
+    live.handle_event(&key(KeyCode::M, 0x4D));
+    assert_eq!(live.ui.options.show_mirror, !prev_mirror);
+    assert_eq!(live.ui.hud.map_mode, openkor_ui::MapMode::Off);
+    live.handle_event(&key(KeyCode::Tab, 0x09));
+    assert_eq!(live.ui.hud.map_mode, openkor_ui::MapMode::Full);
+
+    // `P` cycles pager (does NOT pause); `Pause` toggles pause.
+    live.handle_event(&key(KeyCode::P, 0x50));
+    assert!(!live.paused, "P is Pager, not Pause");
+    live.handle_event(&key(KeyCode::Pause, 0x13));
+    assert!(live.paused);
+    live.handle_event(&key(KeyCode::Pause, 0x13));
+    assert!(!live.paused);
+
+    // `L` toggles Off <-> Low (`0 <-> 1`), `Ctrl+L` toggles High <-> Low (`0/1 -> 2 -> 1`).
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+    live.host
+        .world
+        .core
+        .vehicles
+        .get_mut(pcar)
+        .unwrap()
+        .sync
+        .flags_20920 = 0;
+    live.handle_event(&key(KeyCode::L, 0x4C));
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .vehicles
+            .get(pcar)
+            .unwrap()
+            .sync
+            .flags_20920,
+        1
+    );
+    live.handle_event(&key(KeyCode::L, 0x4C));
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .vehicles
+            .get(pcar)
+            .unwrap()
+            .sync
+            .flags_20920,
+        0
+    );
+    let ctrl_l = AppEvent::Key {
+        code: KeyCode::L,
+        vk: 0x4C,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers {
+            ctrl: true,
+            ..crate::event::Modifiers::default()
+        },
+        pressed: true,
+        repeat: false,
+    };
+    live.handle_event(&ctrl_l);
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .vehicles
+            .get(pcar)
+            .unwrap()
+            .sync
+            .flags_20920,
+        2
+    );
+    live.handle_event(&ctrl_l);
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .vehicles
+            .get(pcar)
+            .unwrap()
+            .sync
+            .flags_20920,
+        1
+    );
+
+    // F1 freezes simulation without setting manual pause (`m16\pause.msk`)
+    live.handle_event(&key(KeyCode::F1, 0x70));
+    assert!(live.ui.hud.show_f1_keys);
+    assert!(!live.paused);
+    assert!(live.ui.freezes_world_with_backdrop());
+    assert_eq!(live.step_sim(1.0 / 30.0).0, 0);
+    // First Esc closes F1 and resumes gameplay without opening EscMenu
+    live.handle_event(&key(KeyCode::Escape, 0x1B));
+    assert!(!live.ui.hud.any_side_panel_open());
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    assert!(live.step_sim(1.0 / 30.0).0 >= 1);
+
+    // Second Esc opens EscMenu and freezes simulation
+    live.handle_event(&key(KeyCode::Escape, 0x1B));
+    assert!(live.ui.screen.is_esc_modal());
+    assert_eq!(live.step_sim(1.0 / 30.0).0, 0);
+    live.handle_event(&key(KeyCode::Escape, 0x1B));
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+
+    // Touch driving routes through retail keyboard actions (normal gas 85%, boosted GAS+/BRK+
+    // with Ctrl action 4, and non-inverted Left/Right steering without enabling analog mode).
+    let (steer_r, brk_r, gas_r) = openkor_ui::touch_control_rects(1280.0, 720.0);
+    let (brk_boost_r, gas_boost_r) = openkor_ui::touch_boost_rects(1280.0, 720.0);
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Started,
+        x: gas_r.x + gas_r.w * 0.5,
+        y: gas_r.y + gas_r.h * 0.5,
+    });
+    assert!(live.ui.touch_drive.gas > 0.5);
+    assert_eq!(live.ui.touch_drive.brake, 0.0);
+    assert!(!live.ui.touch_drive.boost);
+    assert!(!live.host.world.core.player_view.engine_key_auto_6d205c);
+    assert_eq!(live.host.env.input.action_pressed(0), 1);
+    assert_eq!(live.host.env.input.action_pressed(4), 0);
+
+    // Slide onto GAS+ -> enables Ctrl boost (action 4) alongside gas (action 0)
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Moved,
+        x: gas_boost_r.x + gas_boost_r.w * 0.5,
+        y: gas_boost_r.y + gas_boost_r.h * 0.5,
+    });
+    assert!(live.ui.touch_drive.boost);
+    assert_eq!(live.host.env.input.action_pressed(0), 1);
+    assert_eq!(live.host.env.input.action_pressed(4), 1);
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Ended,
+        x: 0.0,
+        y: 0.0,
+    });
+    assert_eq!(live.host.env.input.action_pressed(0), 0);
+    assert_eq!(live.host.env.input.action_pressed(4), 0);
+
+    // Steer left (<) sets action 1 (left), steer right (>) sets action 2 (right)
+    live.handle_touch(TouchEvent {
+        id: 10,
+        phase: AppTouchPhase::Started,
+        x: steer_r.x + steer_r.w * 0.25,
+        y: steer_r.y + steer_r.h * 0.5,
+    });
+    assert_eq!(live.host.env.input.action_pressed(1), 1);
+    assert_eq!(live.host.env.input.action_pressed(2), 0);
+    live.handle_touch(TouchEvent {
+        id: 10,
+        phase: AppTouchPhase::Moved,
+        x: steer_r.x + steer_r.w * 0.75,
+        y: steer_r.y + steer_r.h * 0.5,
+    });
+    assert_eq!(live.host.env.input.action_pressed(1), 0);
+    assert_eq!(live.host.env.input.action_pressed(2), 1);
+    live.handle_touch(TouchEvent {
+        id: 10,
+        phase: AppTouchPhase::Ended,
+        x: 0.0,
+        y: 0.0,
+    });
+
+    // BRK sets action 3 without boost; BRK+ sets action 3 + boost (action 4)
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Started,
+        x: brk_r.x + brk_r.w * 0.5,
+        y: brk_r.y + brk_r.h * 0.5,
+    });
+    assert!(live.ui.touch_drive.brake > 0.5);
+    assert_eq!(live.ui.touch_drive.gas, 0.0);
+    assert_eq!(live.host.env.input.action_pressed(3), 1);
+    assert_eq!(live.host.env.input.action_pressed(4), 0);
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Moved,
+        x: brk_boost_r.x + brk_boost_r.w * 0.5,
+        y: brk_boost_r.y + brk_boost_r.h * 0.5,
+    });
+    assert_eq!(live.host.env.input.action_pressed(3), 1);
+    assert_eq!(live.host.env.input.action_pressed(4), 1);
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Ended,
+        x: 0.0,
+        y: 0.0,
+    });
+    assert!(!live.ui.touch_drive.active);
+    assert_eq!(live.host.env.input.action_pressed(3), 0);
+    assert_eq!(live.host.env.input.action_pressed(4), 0);
+
+    // Regression: holding GAS while pressing Escape (Android Back) to open EscMenu must clear
+    // touch_driving immediately so gas never sticks when the finger lifts inside the modal.
+    live.handle_touch(TouchEvent {
+        id: 20,
+        phase: AppTouchPhase::Started,
+        x: gas_r.x + gas_r.w * 0.5,
+        y: gas_r.y + gas_r.h * 0.5,
+    });
+    assert_eq!(live.host.env.input.action_pressed(0), 1);
+    live.handle_event(&key(KeyCode::Escape, 0x1B));
+    assert!(live.ui.screen.is_esc_modal());
+    assert_eq!(live.host.env.input.action_pressed(0), 0);
+    live.handle_touch(TouchEvent {
+        id: 20,
+        phase: AppTouchPhase::Ended,
+        x: gas_r.x + gas_r.w * 0.5,
+        y: gas_r.y + gas_r.h * 0.5,
+    });
+    live.handle_event(&key(KeyCode::Escape, 0x1B));
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    assert_eq!(live.host.env.input.action_pressed(0), 0);
+
+    // ApplyOptions mute stays muted when toggling unrelated HUD option
+    let mut opts = live.ui.options.clone();
+    let orig_auto_gb = opts.auto_gearbox;
+    opts.muted = true;
+    live.execute_ui_actions(vec![UiAction::ApplyOptions(opts.clone())]);
+    assert!(live.audio.is_muted());
+    opts.show_hud = false;
+    live.execute_ui_actions(vec![UiAction::ApplyOptions(opts.clone())]);
+    assert!(live.audio.is_muted());
+
+    // ApplyOptions updates the active player cab's automatic gearbox immediately (`RaceStart_ApplyCar`)
+    let pcab = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .and_then(|v| v.cab)
+        .expect("player cab");
+    opts.auto_gearbox = false;
+    live.execute_ui_actions(vec![UiAction::ApplyOptions(opts.clone())]);
+    assert_eq!(live.host.env.input.auto_gearbox, 0);
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .cabs
+            .get(pcab)
+            .unwrap()
+            .drivetrain
+            .auto_gearbox_7188,
+        0
+    );
+    opts.auto_gearbox = orig_auto_gb;
+    live.execute_ui_actions(vec![UiAction::ApplyOptions(opts)]);
+    assert_eq!(live.host.env.input.auto_gearbox, i32::from(orig_auto_gb));
+    assert_eq!(
+        live.host
+            .world
+            .core
+            .cabs
+            .get(pcab)
+            .unwrap()
+            .drivetrain
+            .auto_gearbox_7188,
+        i32::from(orig_auto_gb)
+    );
+
+    // DevMenu toggle (`F11`) & close
+    live.handle_event(&key(KeyCode::F11, 0x7A));
+    assert!(live.ui.dev_menu.open);
+    live.handle_event(&key(KeyCode::F11, 0x7A));
+    assert!(!live.ui.dev_menu.open);
+
+    live.shutdown(None);
+}
+
+#[test]
+fn cab_gauges_and_retail_hud_preserve_oracle_invariance() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let Ok(mut engine) =
+        openkor_render::RenderEngine::new_offscreen(openkor_render::RenderConfig {
+            width: 1280,
+            height: 720,
+            force_fallback_adapter: false,
+            vsync: false,
+            msaa_samples: 1,
+        })
+    else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            show_mirror: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open retail game");
+    assert_eq!(live.ui.mess.len(), 310);
+
+    // Press gas briefly so speed/RPM/cab gauge angles are nonzero
+    if let Some(vk) = live.host.env.input.resolve_vk_for_action(0) {
+        live.host.env.input.set_key(usize::from(vk), true);
+    }
+    for _ in 0..30 {
+        live.step_one_fixed_frame();
+    }
+    // Queue a Russian radio message into pager for visual verification
+    live.pager_state = RadioPagerState {
+        current_text: live.ui.mess.get_utf8(73).to_owned(),
+        scroll_chars: 12,
+        visible: true,
+    };
+
+    let snap_before = live.host.oracle_frame_snapshot(30, false);
+    let tacho_node = live.host.env.scene.graph.find_by_name("ZilTachoSpace");
+    let speed_node = live.host.env.scene.graph.find_by_name("ZilSpeedSpace");
+    let fuel_node = live.host.env.scene.graph.find_by_name("ZilFuelArrowSpace");
+    let tacho_before = tacho_node.and_then(|n| live.host.env.scene.graph.node_local_matrix(n));
+    let speed_before = speed_node.and_then(|n| live.host.env.scene.graph.node_local_matrix(n));
+    let fuel_before = fuel_node.and_then(|n| live.host.env.scene.graph.node_local_matrix(n));
+
+    let dump_dir = std::env::var_os("HT2_DUMP_HUD_DIR").map(PathBuf::from);
+    let dump_frame = |eng: &mut openkor_render::RenderEngine, name: &str| {
+        if let Some(ref d) = dump_dir {
+            let _ = std::fs::create_dir_all(d);
+            eng.flush();
+            let mut rgba = vec![0u8; 1280 * 720 * 4];
+            if eng
+                .readback(
+                    openkor_render::ReadbackSource::Scene,
+                    None,
+                    &mut rgba,
+                    1280,
+                    720,
+                    1280 * 4,
+                    openkor_render::ReadbackFormat::Rgba8,
+                )
+                .is_ok()
+            {
+                let mut ppm = Vec::with_capacity(32 + 1280 * 720 * 3);
+                ppm.extend_from_slice(b"P6\n1280 720\n255\n");
+                for px in rgba.as_chunks::<4>().0 {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+                let _ = std::fs::write(d.join(name), ppm);
+            }
+        }
+    };
+
+    // 1. Default Cab + retail top bar + mirror + pager
+    live.render(&mut engine, 0.0).expect("render cab+hud");
+    dump_frame(&mut engine, "cab_hud.ppm");
+
+    // 2. F1 Help
+    live.ui.hud.toggle_f1();
+    live.render(&mut engine, 0.0).expect("render f1");
+    dump_frame(&mut engine, "f1_help.ppm");
+
+    // 3. F2 Rating
+    live.ui.hud.toggle_f2();
+    live.render(&mut engine, 0.0).expect("render f2");
+    dump_frame(&mut engine, "f2_rating.ppm");
+
+    // 4. F3 Status + upgrade schematic
+    live.ui.hud.toggle_f3();
+    live.render(&mut engine, 0.0).expect("render f3");
+    dump_frame(&mut engine, "f3_status.ppm");
+    live.ui.hud.toggle_f3();
+
+    // 5. Full Map
+    live.ui.hud.cycle_map();
+    live.render(&mut engine, 0.0).expect("render full_map");
+    dump_frame(&mut engine, "full_map.ppm");
+
+    // 6. Minimap
+    live.ui.hud.cycle_map();
+    live.render(&mut engine, 0.0).expect("render minimap");
+    dump_frame(&mut engine, "minimap.ppm");
+
+    // Unconditional restore check for all 3D cab gauge needles + Oracle snapshot bit-exactness
+    assert_eq!(
+        tacho_node.and_then(|n| live.host.env.scene.graph.node_local_matrix(n)),
+        tacho_before
+    );
+    assert_eq!(
+        speed_node.and_then(|n| live.host.env.scene.graph.node_local_matrix(n)),
+        speed_before
+    );
+    assert_eq!(
+        fuel_node.and_then(|n| live.host.env.scene.graph.node_local_matrix(n)),
+        fuel_before
+    );
+    let snap_after = live.host.oracle_frame_snapshot(30, false);
+    assert_eq!(
+        snap_after, snap_before,
+        "3D cab gauges + retail HUD/map rendering must leave Oracle snapshot bit-identical"
+    );
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn retail_menus_loading_esc_and_f1_pause_render_and_capture_thumbnail() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("LOAD.RES").is_file() || !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let Ok(mut engine) =
+        openkor_render::RenderEngine::new_offscreen(openkor_render::RenderConfig {
+            width: 1280,
+            height: 720,
+            force_fallback_adapter: false,
+            vsync: false,
+            msaa_samples: 1,
+        })
+    else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: true,
+            show_mirror: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open retail menu session");
+
+    let dump_dir = std::env::var_os("HT2_DUMP_MENU_DIR").map(PathBuf::from);
+    let dump_frame = |eng: &mut openkor_render::RenderEngine, name: &str| {
+        eng.flush();
+        let mut rgba = vec![0u8; 1280 * 720 * 4];
+        eng.readback(
+            ReadbackSource::Scene,
+            None,
+            &mut rgba,
+            1280,
+            720,
+            1280 * 4,
+            ReadbackFormat::Rgba8,
+        )
+        .expect("readback");
+        if let Some(ref d) = dump_dir {
+            let _ = std::fs::create_dir_all(d);
+            let mut ppm = Vec::with_capacity(32 + 1280 * 720 * 3);
+            ppm.extend_from_slice(b"P6\n1280 720\n255\n");
+            for px in rgba.as_chunks::<4>().0 {
+                ppm.extend_from_slice(&px[..3]);
+            }
+            let _ = std::fs::write(d.join(name), ppm);
+        }
+        // Verify center 4:3 region has visible non-black pixels
+        (180..540)
+            .flat_map(|y| (320..960).map(move |x| (x, y)))
+            .any(|(x, y)| {
+                let o = (y * 1280 + x) * 4;
+                rgba[o] > 15 || rgba[o + 1] > 15 || rgba[o + 2] > 15
+            })
+    };
+
+    // 1. All 7 Front-End screens + tooltip + popup + Loading
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "01_main_menu.ppm"));
+
+    // Hover over SinglePlayer ring button (102) for > 500 ms to render retail black-font tooltip
+    live.ui.menu_ptr.pos = (650.0, 140.0);
+    live.ui.tooltip.set_hovered(Some(102));
+    live.ui.tick(650.0);
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "01b_main_menu_tooltip.ppm"));
+    live.ui.tooltip.set_hovered(None);
+
+    // Multiplayer 64-bit notice popup (`p\MenuPopupA2.msk` + `p\2ok` at `(350, 345)`)
+    live.ui.screen = UiScreen::MainMenu {
+        selected_ring: 5,
+        notice: Some("Сетевая игра (DirectPlay 4) недоступна в 64-разрядной версии.".to_owned()),
+    };
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "01c_main_menu_popup.ppm"));
+    live.ui.screen = UiScreen::MainMenu {
+        selected_ring: 4,
+        notice: None,
+    };
+
+    let prof = live.ui.default_profile.clone();
+    let drv = live.ui.active_driver.clone();
+    live.ui.screen = UiScreen::open_single_player(vfs.as_ref(), &drv, &prof, &live.ui.options);
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "02_single_player.ppm"));
+
+    live.ui.screen = UiScreen::open_driver_choice(vfs.as_ref(), &drv, &live.ui.options);
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "03_driver_choice.ppm"));
+
+    live.ui.screen = UiScreen::GraphicsOptions {
+        saved_res: live.ui.options.gfx_res_flag,
+        saved_quality: live.ui.options.gfx_quality,
+        saved_detail: live.ui.options.gfx_detail,
+        selected: 0,
+    };
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "04_graphics_options.ppm"));
+
+    live.ui.screen = UiScreen::open_controls(live.ui.active_keys, live.ui.active_alt_keys);
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "05_controls.ppm"));
+
+    live.ui.screen = UiScreen::open_records(vfs.as_ref(), &live.ui.mess, &live.ui.options);
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "06_records.ppm"));
+
+    live.ui.screen = UiScreen::ExitConfirm { selected: 0 };
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "07_exit_confirm.ppm"));
+
+    // 2. Loading screen -> dynamic weighted CPU + GPU load advancing progress across frames
+    live.execute_ui_actions(vec![UiAction::StartNewGame {
+        driver_name: drv.clone(),
+        options: SinglePlayerStartOptions::default(),
+    }]);
+    assert!(live.ui.screen.is_loading());
+    let mut seen_progress: Vec<f32> = Vec::new();
+    for _ in 0..256 {
+        live.render(&mut engine, 0.0).unwrap();
+        if let UiScreen::Loading { progress, .. } = live.ui.screen {
+            seen_progress.push(progress);
+        }
+        if seen_progress.len() == 1 {
+            assert!(dump_frame(&mut engine, "08_loading.ppm"));
+        }
+        let _ = live.step_sim(1.0 / 60.0);
+        if live.ui.screen == UiScreen::InGame {
+            break;
+        }
+    }
+    let distinct_increases = seen_progress
+        .windows(2)
+        .filter(|w| w[1] > w[0] + 1e-4)
+        .count();
+    assert!(
+        seen_progress.len() >= 4
+            && seen_progress.windows(2).all(|w| w[1] >= w[0])
+            && distinct_increases >= 4
+            && (*seen_progress.last().unwrap_or(&0.0) - 1.0).abs() < 1e-4,
+        "loading progress bar must advance monotonically across >=4 checkpoints to 1.0, got {seen_progress:?}"
+    );
+    assert!(live.world_loaded);
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    for _ in 0..10 {
+        live.step_one_fixed_frame();
+    }
+
+    // 3. F1 paused overlay over GrabbedScene (without manual pause banner)
+    live.ui.hud.toggle_f1();
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(engine.has_grabbed_scene());
+    assert!(dump_frame(&mut engine, "09_f1_paused.ppm"));
+    live.ui.hud.close_side_panels();
+
+    // 4. ESC Main / Save / Sound / Controls over GrabbedScene + quantized 72×54 thumbnail
+    live.ui.screen = UiScreen::EscMenu { selected: 0 };
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(
+        live.cached_esc_thumbnail
+            .as_ref()
+            .is_some_and(|p| p.len() == THUMB_WIDTH * THUMB_HEIGHT),
+        "ESC open must capture 72×54 quantized thumbnail"
+    );
+    assert!(dump_frame(&mut engine, "10_esc_main.ppm"));
+
+    live.ui.screen = UiScreen::open_esc_save(vfs.as_ref(), &prof, 0, &live.ui.mess);
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "11_esc_save.ppm"));
+
+    live.ui.screen = UiScreen::EscSound {
+        saved_sfx: live.ui.options.sfx_vol,
+        saved_music: live.ui.options.music_vol,
+        saved_engine: live.ui.options.engine_vol,
+        saved_skid: live.ui.options.skid_vol,
+        selected: 0,
+    };
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "12_esc_sound.ppm"));
+
+    live.ui.screen = UiScreen::EscControls {
+        saved_sens: live.ui.options.steer_sens,
+        saved_center: live.ui.options.steer_center,
+        saved_force: live.ui.options.ffb_force,
+        saved_autgb: live.ui.options.auto_gearbox,
+        selected: 0,
+    };
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "13_esc_controls.ppm"));
+
+    // 5. Switch to external chase camera + inspect front 3/4 view to verify blue ZIL skin
+    live.ui.screen = UiScreen::InGame;
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+    let psub = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .expect("player vehicle")
+        .sub_model_20396;
+    assert_eq!(psub, 1, "starting ZIL must have sub_model=1 (blue paint)");
+    live.execute_ui_actions(vec![UiAction::ToggleCameraMode]);
+    for _ in 0..4 {
+        live.step_one_fixed_frame();
+    }
+    // Position FreeCam in front-left of player ZIL to visually verify blue cab + hood
+    if let Some(body) = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .and_then(|v| live.host.world.core.fleet.get(v.body))
+    {
+        let m = body.item.mat692.mul_mat(&body.item.mat500);
+        let pos = Vec3::new(m.m[9], m.m[10], m.m[11]);
+        let fwd = Vec3::new(m.m[3], m.m[4], m.m[5]);
+        let right = Vec3::new(m.m[0], m.m[1], m.m[2]);
+        let cam_p = pos + fwd * 9.5 - right * 4.5 + Vec3::new(0.0, 0.0, 2.2);
+        let look = (pos + Vec3::new(0.0, 0.0, 1.3) - cam_p).normalized();
+        live.free_cam.active = true;
+        live.free_cam.pos = cam_p;
+        live.free_cam.yaw = (-look.x).atan2(look.y);
+        live.free_cam.pitch = look.z.asin();
+    }
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(dump_frame(&mut engine, "14_chase_blue_zil.ppm"));
+    live.free_cam.active = false;
+
+    // 6. Verify 911 recovery emits retail pager message (`mess[9]`) and starts pager scrolling
+    live.execute_ui_actions(vec![UiAction::Call911Recovery]);
+    assert!(
+        !live.pager_queue.is_empty(),
+        "911 recovery must enqueue retail fee message onto pager"
+    );
+    live.tick_radio_pager(0.05);
+    assert!(live.pager_state.visible);
+    assert!(
+        live.pager_state.current_text.contains("$1000")
+            || live.pager_state.current_text.contains("1000"),
+        "911 pager message should contain fee: {:?}",
+        live.pager_state.current_text
+    );
+
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn truck_ini_roundtrip_and_utc_thumb_date_math() {
+    let vfs = openkor_vfs::MemoryVfs::new();
+    let opts = UiOptions {
+        driver_logo: 5,
+        driver_photo: 22,
+        sp: SinglePlayerStartOptions {
+            arcade: true,
+            start_car: true,
+            traffic: 80,
+            day_length: 25,
+            weather: 90,
+        },
+        gfx_res_flag: 64,
+        gfx_quality: 70,
+        gfx_detail: 85,
+        sfx_vol: 42,
+        music_vol: 33,
+        engine_vol: 55,
+        skid_vol: 66,
+        steer_sens: 48,
+        steer_center: 61,
+        ffb_force: 19,
+        auto_gearbox: false,
+        ..UiOptions::default()
+    };
+
+    save_truck_ini_options(&vfs, &opts, "Alex");
+
+    let mut loaded = UiOptions::default();
+    let mut drv = String::from("Default");
+    load_truck_ini_options(&vfs, &mut loaded, &mut drv);
+    assert_eq!(drv, "Alex");
+    assert_eq!(loaded.driver_logo, 5);
+    assert_eq!(loaded.driver_photo, 22);
+    assert_eq!(loaded.sp, opts.sp);
+    assert_eq!(loaded.gfx_res_flag, 64);
+    assert_eq!(loaded.gfx_quality, 70);
+    assert_eq!(loaded.gfx_detail, 85);
+    assert_eq!(loaded.sfx_vol, 42);
+    assert_eq!(loaded.music_vol, 33);
+    assert_eq!(loaded.engine_vol, 55);
+    assert_eq!(loaded.skid_vol, 66);
+    assert_eq!(loaded.steer_sens, 48);
+    assert_eq!(loaded.steer_center, 61);
+    assert_eq!(loaded.ffb_force, 19);
+    assert!(!loaded.auto_gearbox);
+
+    // Leap day: 2024-02-29 23:59:58 UTC = 1709251198
+    let leap = thumb_hdr_from_unix_secs(1_709_251_198);
+    assert_eq!(leap.width, THUMB_WIDTH as u8);
+    assert_eq!(leap.height, THUMB_HEIGHT as u8);
+    assert_eq!(leap.year_mod100, 24);
+    assert_eq!(leap.month, 2);
+    assert_eq!(leap.day, 29);
+    assert_eq!(leap.hour, 23);
+    assert_eq!(leap.minute, 59);
+    assert_eq!(leap.second, 58);
+
+    // Epoch: 1970-01-01 00:00:00 UTC
+    let epoch = thumb_hdr_from_unix_secs(0);
+    assert_eq!((epoch.year_mod100, epoch.month, epoch.day), (70, 1, 1));
+
+    // Quickload slot resolution: primary (`mess[103]`) > `QSAVE` > legacy `quicksave` > None.
+    let qvfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let dummy_streams = openkor_world::pl1_save::Pl1SaveStreams {
+        xai_bytes: Vec::new(),
+        env: openkor_formats::wire::truck::Pl1TimeStream::default(),
+        stat: openkor_world::pl1_save::Pl1GameState::default(),
+        resources: openkor_world::resource_table::WorldResourceTable::default(),
+        thumbnail: None,
+    };
+    assert_eq!(
+        resolve_quickload_slot_in_vfs(&qvfs, "missing.pl1", "Б.СОХР"),
+        None
+    );
+    let p = Pl1Profile::create(Arc::clone(&qvfs), "Test.pl1").unwrap();
+    assert_eq!(
+        resolve_quickload_slot_in_vfs(&qvfs, "Test.pl1", "Б.СОХР"),
+        None
+    );
+    p.write_save("quicksave", &dummy_streams).unwrap();
+    assert_eq!(
+        resolve_quickload_slot_in_vfs(&qvfs, "Test.pl1", "Б.СОХР").as_deref(),
+        Some("quicksave")
+    );
+    p.write_save("QSAVE", &dummy_streams).unwrap();
+    assert_eq!(
+        resolve_quickload_slot_in_vfs(&qvfs, "Test.pl1", "Б.СОХР").as_deref(),
+        Some("QSAVE")
+    );
+    p.write_save("Б.СОХР", &dummy_streams).unwrap();
+    assert_eq!(
+        resolve_quickload_slot_in_vfs(&qvfs, "Test.pl1", "Б.СОХР").as_deref(),
+        Some("Б.СОХР")
+    );
+}
+
+#[test]
+fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    // Pre-seed TRUCK.INI with DriverA
+    let init_opts = UiOptions {
+        sfx_vol: 60,
+        ..UiOptions::default()
+    };
+    save_truck_ini_options(vfs.as_ref(), &init_opts, "DriverA");
+
+    // Give DriverA a custom $dev_000 binding ('J' for steer left)
+    let prof_a = Pl1Profile::create(Arc::clone(&vfs), "DriverA.pl1").unwrap();
+    let mut kb_a = KeyBindings376::default();
+    kb_a.primary_keys[1] = i32::from(b'J');
+    prof_a
+        .write_device_bindings(
+            PL1_STREAM_DEV_000,
+            &Pl1DeviceBindings {
+                raw_header: NamedStreamHdr256::default(),
+                bindings: kb_a,
+            },
+        )
+        .unwrap();
+
+    let mut host = NativeWorldHost::new(Arc::clone(&vfs));
+    let mut active_driver = "Driver".to_owned();
+    let mut ui = UiController::new(true, "Driver.pl1");
+    load_truck_ini_options(vfs.as_ref(), &mut ui.options, &mut active_driver);
+    ui.active_driver = active_driver.clone();
+    ui.default_profile = format!("{active_driver}.pl1");
+    let _ = host.load_profile_bindings(&ui.default_profile);
+    sync_ui_keybindings(
+        &host.env.input.bindings,
+        &mut ui.active_keys,
+        &mut ui.active_alt_keys,
+    );
+    let cfg = LiveGameConfig {
+        driver_name: active_driver,
+        quicksave_profile: ui.default_profile.clone(),
+        start_in_menu: true,
+        silent_audio: true,
+        music_enabled: false,
+        ..LiveGameConfig::default()
+    };
+    let mut live = LiveGameSession {
+        host,
+        renderer: LiveWorldRenderer::new(false),
+        ui,
+        ui_renderer: None,
+        audio: WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true),
+        gamepads: GamepadManager::new(true),
+        free_cam: FreeCamState::default(),
+        config: cfg,
+        sim_accum: 0.0,
+        sim_now_ms: 0.0,
+        sim_frame_count: 0,
+        world_loaded: false,
+        paused: false,
+        should_quit: false,
+        windscreen: WindscreenRainState::new(),
+        last_fps: 0.0,
+        viewport_size: (1280, 720),
+        needs_scene_grab: false,
+        was_frozen_backdrop: false,
+        cached_esc_thumbnail: None,
+        pending_load: None,
+        loading_frame_presented: false,
+        gpu_step_armed: false,
+        cached_map_roads: Arc::from([]),
+        cached_map_towns: Arc::from([]),
+        cached_map_services: Arc::from([]),
+        cached_map_bounds: [-1000.0, -1000.0, 1000.0, 1000.0],
+        cached_scenarios: Arc::from([]),
+        recent_hud_messages: VecDeque::new(),
+        pager_queue: VecDeque::new(),
+        pager_state: RadioPagerState {
+            current_text: String::new(),
+            scroll_chars: 1,
+            visible: false,
+        },
+        pager_tick_accum: 0.0,
+        prev_pad_buttons: 0,
+        prev_pad_pov: -1,
+        held_keys: BTreeSet::new(),
+        pending_one_frame_vks: Vec::new(),
+        gamepad_analog_active: false,
+        audio_baseline_ready: false,
+        prev_gear_shift_flag: 0,
+        prev_air_brake_on: false,
+        last_air_brake_idle_time: -10.0,
+        last_starter_time: -10.0,
+        engine_shutoff_frames: 0,
+        prev_puncture_flag: 0,
+        prev_breakdown_flag: 0,
+        prev_player_effect_state: 0,
+        trailer_hud_state: 0,
+        trailer_detached_at_secs: -10.0,
+        last_wreck_pop_time: -10.0,
+        wreck_pop_seq: 0,
+        sea_ambient_fade: 0.0,
+        water_splash_ema: 0.0,
+        hit_slot_last_time: [-10.0; 11],
+        radar_state: RadarDetectorState::default(),
+        right_mouse_down: false,
+        last_mouse: None,
+        last_status_note: None,
+        cached_context_panel: None,
+        cached_exchange: ExchangeScreenSnapshot::default(),
+        cached_cb_targets: [None, None, None, None, None],
+        cached_cb_order: None,
+        active_notice_card: None,
+        active_screen_notice: None,
+        cached_dm_vehicles: Arc::from([]),
+        cached_dm_trailers: Arc::from([]),
+        dev_sim_paused: false,
+        dev_step_once: false,
+        dev_god_mode: false,
+        dev_inf_fuel: false,
+        dev_ignore_police: false,
+        dev_freeze_time: false,
+        dev_locked_hour: 12.0,
+        dev_freeze_weather: false,
+        dev_locked_weather: 0.0,
+        dev_base_day_len: None,
+        dev_scenario_runner: None,
+        dev_scenario_error: false,
+        dev_scenario_status: String::new(),
+        pending_window_config: None,
+        last_applied_video_flag: 32,
+        last_applied_fullscreen: false,
+        persisted_fullscreen: false,
+        pending_screenshot: false,
+        controller_profile: ControllerProfile::default(),
+        prev_drive_pad_buttons: 0,
+        prev_drive_pad_pov: POV_CENTERED,
+        ffb_state: RetailFfbState::default(),
+        record_replay_enabled: false,
+        record_replay_name: "film_001".to_owned(),
+        recording_replay: None,
+        playing_replay: None,
+        pending_replay_edges: 0,
+        cab_fov_dirty: false,
+        pacing: PresentationPacing::default(),
+        pending_pacing_update: None,
+        pending_msaa_update: None,
+        msaa_synced_from_engine: false,
+        last_render_alpha: 1.0,
+        in_step_sim: false,
+        install_movie_dir: None,
+        active_movie: None,
+        deferred_new_game: None,
+        stale_movie_textures: Vec::new(),
+        pending_stale_cluster_unload: false,
+        mp: MpLiveRuntime::default(),
+    };
+    assert_eq!(live.config.quicksave_profile, "DriverA.pl1");
+    assert_eq!(live.ui.active_keys[1], b'J');
+
+    // Switching from DriverChoice -> Controls to brand-new DriverB must refresh Controls
+    // to retail defaults rather than keeping DriverA's 'J'.
+    live.ui.screen = UiScreen::open_controls(live.ui.active_keys, live.ui.active_alt_keys);
+    live.execute_ui_actions(vec![UiAction::SaveDriverProfile {
+        driver_name: "DriverB".to_owned(),
+        logo_idx: 0,
+        photo_idx: 0,
+    }]);
+    assert_eq!(live.config.quicksave_profile, "DriverB.pl1");
+    let defaults = openkor_world::native_host::KeyInputState::retail_default_bindings();
+    let default_left = defaults.primary_keys[1] as u8;
+    assert_eq!(default_left, 0x25);
+    assert_eq!(live.ui.active_keys[1], default_left);
+    assert_eq!(live.ui.active_keys[5], b'A');
+    assert_eq!(live.ui.active_keys[6], b'Z');
+    if let UiScreen::Controls { keys, .. } = &live.ui.screen {
+        assert_eq!(
+            keys[1], default_left,
+            "Controls screen must refresh on DriverChoice switch"
+        );
+    } else {
+        panic!("expected Controls screen");
+    }
+
+    // Failed SaveGame with after_save=2 must NOT quit or unload world
+    live.world_loaded = true;
+    live.ui.screen = UiScreen::open_esc_save(vfs.as_ref(), "DriverB.pl1", 2, &live.ui.mess);
+    // Empty save_name triggers CFBF/save error
+    live.execute_ui_actions(vec![UiAction::SaveGame {
+        profile_path: "".to_owned(),
+        save_name: "".to_owned(),
+        after_save: 2,
+    }]);
+    assert!(!live.should_quit, "failed Save & Exit must never quit");
+    assert!(
+        live.world_loaded,
+        "failed Save & Exit must never unload world"
+    );
+    assert!(matches!(live.ui.screen, UiScreen::EscSave { .. }));
+
+    // Opening EscMenu while manually paused must clear manual pause
+    live.paused = true;
+    live.host.env.paused = true;
+    live.ui.screen = UiScreen::EscMenu { selected: 0 };
+    live.execute_ui_actions(vec![UiAction::SetPaused(true)]);
+    assert!(
+        !live.paused,
+        "entering EscMenu must clear manual pause banner"
+    );
+    assert!(!live.host.env.paused);
+
+    live.shutdown(None);
+}
+
+#[test]
+fn windscreen_rain_drops_and_wipers_sweep_and_clear() {
+    let mut ws = WindscreenRainState::new();
+    assert_eq!(ws.wipers_off, 1);
+    assert!(!ws.show_glass());
+    assert_eq!(ws.wet_pixel_count(), 0);
+
+    // Step 2 seconds of rain (`wave = 0.9`) at 30 Hz without wipers -> glass activates & gets wet.
+    for _ in 0..60 {
+        let played = ws.step(1.0 / 30.0, 0.9, false, 10.0, 5.0, true);
+        assert!(!played, "wipers are OFF so wipersSound must not play");
+    }
+    assert!(ws.show_glass(), "GlassKey must be enabled while raining");
+    let wet_before = ws.wet_pixel_count();
+    assert!(
+        wet_before > 100,
+        "expected visible raindrops on 256x256 windshield, got {wet_before}"
+    );
+
+    // Toggle wipers ON (`W`), step half a sweep -> wiper rotates and clears raindrops + plays sound.
+    ws.toggle_wipers();
+    assert_eq!(ws.wipers_off, 0);
+    let mut sound_triggered = false;
+    let mut min_rot = 0.0_f32;
+    for _ in 0..30 {
+        if ws.step(1.0 / 30.0, 0.9, false, 10.0, 0.0, true) {
+            sound_triggered = true;
+        }
+        min_rot = min_rot.min(ws.wiper_rot_y());
+    }
+    assert!(
+        sound_triggered,
+        "wipers stroke must trigger wipersSound in cab view"
+    );
+    assert!(
+        min_rot < -1.0,
+        "wipers must sweep through negative Y rotation, got min_rot={min_rot}"
+    );
+
+    // Stop rain and keep sweeping -> windshield wipes and dries cleanly.
+    for _ in 0..550 {
+        let _ = ws.step(1.0 / 30.0, 0.2, false, 10.0, 0.0, true);
+    }
+    assert!(
+        !ws.show_glass(),
+        "windshield must dry and hide GlassKey after rain stops"
+    );
+}
+
+#[test]
+fn retail_rain_splashes_windshield_and_wipers_render_cleanly() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("COMMON").join("CABINES.B3D").is_file() {
+        return;
+    }
+    let Ok(mut engine) =
+        openkor_render::RenderEngine::new_offscreen(openkor_render::RenderConfig {
+            width: 1024,
+            height: 576,
+            force_fallback_adapter: false,
+            vsync: false,
+            msaa_samples: 1,
+        })
+    else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            driver_name: "Driver".to_owned(),
+            start_in_menu: false,
+            silent_audio: true,
+            music_enabled: false,
+            show_mirror: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open retail game");
+    // `wave_scale = 0.0` yields `wave_value(0.0) == 1.0` (heavy retail rain) during daytime.
+    live.host.world.core.weather.state.wave_scale = 0.0;
+    for _ in 0..45 {
+        live.step_one_fixed_frame();
+    }
+    assert!(live.windscreen.show_glass());
+    assert!(live.windscreen.wet_pixel_count() > 80);
+
+    for _ in 0..10 {
+        live.step_one_fixed_frame();
+        let _ = live.render(&mut engine, 0.0).unwrap();
+    }
+    let dump_dir = std::env::var("HT2_RAIN_SMOKE_DIR").ok();
+    let dump_ppm = |eng: &mut RenderEngine, name: &str| {
+        if let Some(ref out_dir) = dump_dir {
+            let (w, h) = eng.scene_size();
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            if eng
+                .readback(
+                    ReadbackSource::Scene,
+                    None,
+                    &mut rgba,
+                    w,
+                    h,
+                    (w * 4) as usize,
+                    ReadbackFormat::Rgba8,
+                )
+                .is_ok()
+            {
+                let mut out = Vec::with_capacity(32 + (w * h * 3) as usize);
+                out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                for px in rgba.as_chunks::<4>().0 {
+                    out.extend_from_slice(&px[0..3]);
+                }
+                let _ = std::fs::create_dir_all(out_dir);
+                let _ = std::fs::write(std::path::Path::new(out_dir).join(name), out);
+            }
+        }
+    };
+    dump_ppm(&mut engine, "01_rain_wet_glass.ppm");
+
+    // Press `W` to start wipers, advance mid-stroke, and capture sweeping wiper blade.
+    let mk_key = |code, vk, pressed| AppEvent::Key {
+        code,
+        vk,
+        pressed,
+        repeat: false,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+    };
+    live.handle_event(&mk_key(KeyCode::W, 0x57, true));
+    live.handle_event(&mk_key(KeyCode::W, 0x57, false));
+    for _ in 0..14 {
+        live.step_one_fixed_frame();
+        let _ = live.render(&mut engine, 0.0).unwrap();
+    }
+    assert!(
+        live.windscreen.wiper_rot_y() < -0.5,
+        "wiper must be actively sweeping across windshield"
+    );
+    dump_ppm(&mut engine, "02_rain_wipers_midstroke.ppm");
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn windscreen_glass_env_capture_throttles_to_30hz_and_recaptures_on_transitions() {
+    let mut ws = WindscreenRainState::new();
+    let tex_a = TextureId::from_parts(1, 1);
+    let tex_b = TextureId::from_parts(1, 2);
+
+    // Dry windshield never captures.
+    assert!(!ws.show_glass());
+    assert!(!ws.should_capture_glass_env(tex_a));
+
+    // Wetting triggers immediate capture on frame 0.
+    ws.flags = 8;
+    assert!(ws.should_capture_glass_env(tex_a));
+    // If capture fails (last_env_capture not recorded), next render retries immediately.
+    assert!(ws.should_capture_glass_env(tex_a));
+
+    // Record successful capture at frame_counter = 10 -> skips on same tick (120 FPS second
+    // render) and after 1 sim tick (11), then recaptures at +2 sim ticks (12 -> 30 Hz).
+    ws.frame_counter = 10;
+    ws.last_env_capture = Some((tex_a, 10));
+    assert!(!ws.should_capture_glass_env(tex_a));
+    ws.frame_counter = 11;
+    assert!(!ws.should_capture_glass_env(tex_a));
+    ws.frame_counter = 12;
+    assert!(ws.should_capture_glass_env(tex_a));
+
+    // Generational TextureId swap (cab change / clear_gpu_assets) recaptures immediately.
+    ws.last_env_capture = Some((tex_a, 12));
+    assert!(!ws.should_capture_glass_env(tex_a));
+    assert!(ws.should_capture_glass_env(tex_b));
+
+    // Wrapping u32 frame_counter still paces at >= 2 ticks.
+    ws.frame_counter = u32::MAX;
+    ws.last_env_capture = Some((tex_a, u32::MAX));
+    ws.frame_counter = 0;
+    assert!(!ws.should_capture_glass_env(tex_a));
+    ws.frame_counter = 1;
+    assert!(ws.should_capture_glass_env(tex_a));
+
+    // Off-cab drying in `step()` clears `last_env_capture` so re-wetting captures immediately.
+    ws.frame_counter = 4; // increments to 5 (multiple of 5 -> dry tick executes)
+    ws.flags = 8 | 32;
+    ws.dry_steps = 1;
+    ws.alpha_buf.fill(0);
+    ws.last_env_capture = Some((tex_a, 5));
+    let _ = ws.step(1.0 / 60.0, 0.0, false, 100.0, 0.0, false);
+    assert!(!ws.show_glass());
+    assert!(ws.last_env_capture.is_none());
+    ws.flags = 8;
+    assert!(ws.should_capture_glass_env(tex_a));
+
+    // `reset()` clears `last_env_capture`.
+    ws.last_env_capture = Some((tex_a, ws.frame_counter));
+    ws.reset();
+    ws.flags = 8;
+    assert!(ws.should_capture_glass_env(tex_a));
+}
+
+#[test]
+fn retail_4d_2b4_economy_f4_f5_gas_service_endgame_and_devmenu_render_cleanly() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let Ok(mut engine) =
+        openkor_render::RenderEngine::new_offscreen(openkor_render::RenderConfig {
+            width: 1280,
+            height: 720,
+            force_fallback_adapter: false,
+            vsync: false,
+            msaa_samples: 1,
+        })
+    else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            show_mirror: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open retail game");
+    for _ in 0..5 {
+        live.step_one_fixed_frame();
+    }
+    let dump_dir = std::env::var("HT2_4D2B4_SMOKE_DIR").ok();
+    let dump_ppm = |eng: &mut RenderEngine, name: &str| {
+        let (w, h) = eng.scene_size();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        eng.readback(
+            ReadbackSource::Scene,
+            None,
+            &mut rgba,
+            w,
+            h,
+            (w * 4) as usize,
+            ReadbackFormat::Rgba8,
+        )
+        .expect("readback");
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20),
+            "{name} rendered all-black"
+        );
+        if let Some(ref out_dir) = dump_dir {
+            let mut out = Vec::with_capacity(32 + (w * h * 3) as usize);
+            out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+            for px in rgba.as_chunks::<4>().0 {
+                out.extend_from_slice(&px[0..3]);
+            }
+            let _ = std::fs::create_dir_all(out_dir);
+            let _ = std::fs::write(std::path::Path::new(out_dir).join(name), out);
+        }
+    };
+
+    // 1. Live-3D Filling Station (`BackGas.txr`)
+    let gas = live.host.ui_gas_station_info();
+    live.ui.economy = Some(EconomyDialog::open_refuel(&GasStationSnapshot {
+        fuel_liters: gas.fuel_liters * 0.4,
+        tank_cap: gas.tank_cap,
+        price_per_liter: gas.price_per_liter,
+        cash: gas.cash,
+        in_gas_zone: true,
+        stopped: true,
+    }));
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "01_gas_station.ppm");
+
+    // 2. Live-3D Service Station (`BackService.txr` + `servtruck.txr`)
+    live.ui.economy = Some(EconomyDialog::open_service());
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "02_service_station.ppm");
+
+    // 3. F4 Company / Exchange (`BackMy.txr`, frozen backdrop)
+    live.cached_exchange = ExchangeScreenSnapshot {
+        total_capital: 120_000,
+        cash: 75_000,
+        assets: 45_000,
+        max_bar_value: 150_000.0,
+        licences: 3,
+        company_logo_idx: 2,
+        is_licensed: true,
+        drivers: vec![ExchangeDriverRow {
+            player_id: 1,
+            name: "Петров".to_owned(),
+            skill_norm: 0.72,
+            profit: 4500,
+            vehicle_name: "КамАЗ-54115".to_owned(),
+            photo_idx: 4,
+            can_swap: true,
+        }],
+    };
+    live.ui.economy = Some(EconomyDialog::open_exchange());
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "03_f4_exchange.ppm");
+
+    // 4. F5 CB Radio Channel Selector (`BackF5cbradio.msk`)
+    let mafia_target = CbTargetSnapshot {
+        class_idx: 1,
+        variant: 1,
+        player_id: 99,
+        name: "Мафия".to_owned(),
+        portrait_idx: 2,
+        is_female: false,
+        offer_disabled: [false; 4],
+        offer_refusal_flag: [false; 4],
+        offer_prices: [2500, 1500, 0, 0],
+        can_order_truck: true,
+    };
+    live.cached_cb_targets = [None, Some(mafia_target.clone()), None, None, None];
+    live.ui.economy = Some(EconomyDialog::open_cb_radio(&live.cached_cb_targets));
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "04_f5_cbradio.ppm");
+
+    // 5. F5 Mafia Conversation (`BackF5maf.msk`, Ask menu)
+    live.ui.economy = Some(EconomyDialog::CbConversation {
+        target: mafia_target.clone(),
+        state: 1,
+        state_timer_ms: 0.0,
+        active_offer_idx: 0,
+        active_offer_mask: 0,
+        active_offer_price: 0,
+        used_ask_buttons: [false; 4],
+        truck_model_idx: 0,
+        truck_color_idx: 0,
+        nav_idx: None,
+    });
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "05_f5_mafia_conv.ppm");
+
+    // 6. F5 Custom Truck Order Picker (`BackF5tru.msk` + `m16\Daf1.msk`)
+    live.cached_cb_order = Some(CbVehicleOrderSnapshot {
+        model_idx: 0,
+        color_idx: 0,
+        mask_name: "m16\\Daf1.msk".to_owned(),
+        model_display_name: "DAF 95XF".to_owned(),
+        power_hp: 430,
+        payload_kg: 18_000,
+        location: "Южный".to_owned(),
+        order_fee: 4_000,
+    });
+    live.ui.economy = Some(EconomyDialog::CbConversation {
+        target: mafia_target,
+        state: 3,
+        state_timer_ms: 0.0,
+        active_offer_idx: 2,
+        active_offer_mask: 4,
+        active_offer_price: 0,
+        used_ask_buttons: [false; 4],
+        truck_model_idx: 0,
+        truck_color_idx: 0,
+        nav_idx: None,
+    });
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "06_f5_truck_order.ppm");
+
+    // 7. End-Game Victory Viewer (`BackWin.txr` `noload` + `ow_*`)
+    live.ui.economy = Some(EconomyDialog::open_end_game(EndGameMode::PlayerWin));
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "07_endgame_win.ppm");
+
+    // 8. Non-modal Warehouse Context Panel (`BackOrder.txr`) + Cyrillic 6-tab `dev_menu`
+    live.ui.economy = None;
+    live.cached_context_panel = Some(ContextPanelSnapshot::WarehouseOrder {
+        town_sort_key: 1,
+        bay: 2,
+        cargo_name: "Продукты".to_owned(),
+        illegal_name: None,
+        destination: "Алмазный".to_owned(),
+        reward: 5400,
+        duration_secs: 420,
+        weight_tons: 9.5,
+        volume_m3: 24.0,
+        fragility_pct: 90,
+    });
+    live.ui.dev_menu.open = true;
+    live.ui.dev_menu.mini_hud = true;
+    live.ui.dev_menu.tab = openkor_ui::DevMenuTab::Vehicles;
+    let _ = live.render(&mut engine, 0.0).unwrap();
+    dump_ppm(&mut engine, "08_warehouse_and_devmenu.ppm");
+
+    live.shutdown(Some(&mut engine));
+}
+
+#[test]
+fn project_world_to_screen_matches_d3d_y_forward_camera() {
+    let (w, h) = (1280i32, 720i32);
+    let proj_mat = build_perspective_proj(1.5, 1.125, false, Some(w as f32 / h as f32));
+    let cam = VisibilityCamera {
+        view_mat: Mat3x4::IDENTITY,
+        proj_mat,
+        viewport_width: w,
+        viewport_height: h,
+        near_z: 1.0,
+        far_z: 2200.0,
+        has_d3d_device: true,
+        ..VisibilityCamera::default()
+    };
+    let root_view = PortalViewState::from_camera(&cam);
+    let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, w, h]);
+    let (view_4x4, _) = build_d3d_camera_matrices(
+        &root_view.cam_view_mat,
+        &root_view.proj_mat,
+        root_view.near_z,
+        None,
+    );
+
+    // In HT2 world space, identity camera looks along +Y with +X right and +Z up.
+    let (cx, cy) =
+        project_world_to_screen(&view_4x4, &dev_vp.proj_4x4, [0.0, 20.0, 0.0], 1280.0, 720.0)
+            .expect("point 20m ahead (+Y) must project on screen");
+    assert!(
+        (cx - 640.0).abs() < 2.0 && (cy - 360.0).abs() < 2.0,
+        "point directly ahead must project to viewport center, got ({cx}, {cy})"
+    );
+
+    let (rx, uy) =
+        project_world_to_screen(&view_4x4, &dev_vp.proj_4x4, [5.0, 20.0, 3.0], 1280.0, 720.0)
+            .expect("point ahead-right-up must project on screen");
+    assert!(rx > 640.0, "+X must project to the right of center: {rx}");
+    assert!(uy < 360.0, "+Z must project above center: {uy}");
+
+    assert!(
+        project_world_to_screen(
+            &view_4x4,
+            &dev_vp.proj_4x4,
+            [0.0, -20.0, 0.0],
+            1280.0,
+            720.0
+        )
+        .is_none(),
+        "point behind camera (-Y) must be culled"
+    );
+}
+
+#[test]
+fn f3_first_place_bonus_uses_retail_1_5x_factor() {
+    let base_price = 4000.0;
+    let full_pay = openkor_ai::orders::order_pay(
+        base_price,
+        openkor_ai::orders::ORDER_KIND_STANDARD,
+        0.0,
+        true,
+        openkor_ai::orders::OrderPricingConfig::RETAIL_DEFAULTS.bonus_factor,
+    );
+    assert!(
+        (full_pay - 6000.0).abs() < 1e-6,
+        "retail standard order first-place bonus must be 1.5x base price, got {full_pay}"
+    );
+}
+
+#[test]
+fn windscreen_rain_works_at_non_positive_altitude_and_stops_above_470m() {
+    let mut ws = WindscreenRainState::new();
+    for _ in 0..40 {
+        ws.step(1.0 / 30.0, 0.9, false, -0.3, 15.0, true);
+    }
+    assert!(
+        ws.show_glass() && !ws.flakes.is_empty(),
+        "rain drops must accumulate even when car_z <= 0 (Gazelle/BMW/Patrol/valley roads)"
+    );
+    let mut snow_ws = WindscreenRainState::new();
+    for _ in 0..40 {
+        snow_ws.step(1.0 / 30.0, 0.9, false, 475.0, 15.0, true);
+    }
+    assert!(
+        snow_ws.flakes.is_empty(),
+        "rain must cut off above retail 470m mountain snow altitude"
+    );
+}
+
+#[test]
+fn side_mirror_projection_handles_close_cab_anchors_and_rects() {
+    let (w, h) = (1280i32, 720i32);
+    let proj_mat = build_perspective_proj(1.5, 1.125, false, Some(w as f32 / h as f32));
+    let cam = VisibilityCamera {
+        view_mat: Mat3x4::IDENTITY,
+        proj_mat,
+        viewport_width: w,
+        viewport_height: h,
+        near_z: 1.0,
+        far_z: 2200.0,
+        has_d3d_device: true,
+        ..VisibilityCamera::default()
+    };
+    let root_view = PortalViewState::from_camera(&cam);
+    let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, w, h]);
+    let (view_4x4, _) = build_d3d_camera_matrices(
+        &root_view.cam_view_mat,
+        &root_view.proj_mat,
+        root_view.near_z,
+        None,
+    );
+    // Close side-mirror anchor 0.65m ahead (< near_z = 1.0) must still project cleanly.
+    let (fx, fy) = project_world_to_screen_min_w(
+        &view_4x4,
+        &dev_vp.proj_4x4,
+        [-0.45, 0.65, 0.0],
+        1280.0,
+        720.0,
+        0.15,
+    )
+    .expect("close side mirror anchor must project");
+    let (l_frame, l_glass, l_unclipped, l_asset) =
+        retail_side_mirror_rects(1280, 720, fx, fy, true, 1.6, 0.0).expect("left side mirror rect");
+    assert_eq!(l_asset, "m16\\mirrll.msk");
+    assert!(l_frame.w > l_glass.width as f32 && l_frame.h > l_glass.height as f32);
+    assert!((l_unclipped.w - l_glass.width as f32).abs() <= 1.0);
+    // Zooming out (`xpyr = 2.0`) shrinks bezel proportionally; turning left widens foreshortening.
+    let (l_wide_fov, _, _, _) =
+        retail_side_mirror_rects(1280, 720, fx, fy, true, 2.0, 0.0).expect("wide fov left");
+    assert!(l_wide_fov.h < l_frame.h * 0.85);
+    let (l_turned, _, _, _) =
+        retail_side_mirror_rects(1280, 720, fx, fy, true, 1.6, 0.6).expect("turned left");
+    assert!(l_turned.w > l_frame.w * 1.1);
+    // Hi-res masks (`mirrLH.msk` / `mirrRH.msk`) activate at HD (`vh >= 900`).
+    let (_, _, _, l_hi_asset) = retail_side_mirror_rects(1920, 1080, 300.0, 540.0, true, 1.6, 0.0)
+        .expect("1080p left mirror");
+    assert_eq!(l_hi_asset, "m16\\mirrlh.msk");
+    // Heavy trucks push mirrors further outward than passenger cars.
+    assert!(side_mirror_outward_offset(false, 2.6) > side_mirror_outward_offset(true, 1.8) * 3.0);
+
+    let (r_frame, r_glass, _, r_asset) =
+        retail_side_mirror_rects(1280, 720, 960.0, 360.0, false, 1.6, 0.0)
+            .expect("right mirror rect");
+    assert_eq!(r_asset, "m16\\mirrrl.msk");
+    assert!(r_frame.w > r_glass.width as f32 && r_frame.h > r_glass.height as f32);
+
+    // Off-screen anchors must NOT be clamped inward onto the cab interior.
+    assert!(retail_side_mirror_rects(1280, 720, -200.0, 360.0, true, 1.6, 0.0).is_none());
+    assert!(retail_side_mirror_rects(1280, 720, 1480.0, 360.0, false, 1.6, 0.0).is_none());
+    // Partially overhanging mirror keeps its true negative `frame_x` without inward clamp
+    // and applies off-axis frustum scaling/offset instead of squashing horizontally.
+    let (edge_frame, edge_glass, edge_unclipped, _) =
+        retail_side_mirror_rects(1280, 720, 12.0, 360.0, true, 1.6, 0.0)
+            .expect("edge-overhanging left");
+    assert!(
+        edge_frame.x < 0.0,
+        "must not clamp inward, got {}",
+        edge_frame.x
+    );
+    assert_eq!(edge_glass.x, 0);
+    assert!(edge_glass.width >= 8 && edge_glass.width < 81);
+    let mut proj = build_perspective_proj(1.0, 3.0, true, None);
+    let orig_m0 = proj.m[0];
+    apply_mirror_subrect_proj(&mut proj, edge_unclipped, edge_glass);
+    assert!(
+        proj.m[0].abs() > orig_m0.abs() * 1.1 && proj.m[3] < -0.1,
+        "left-clipped mirror must zoom & shift off-axis instead of squashing: m0={} orig={} m3={}",
+        proj.m[0],
+        orig_m0,
+        proj.m[3]
+    );
+}
+
+#[test]
+fn vehicle_particle_pool_bounds_capacity_and_clears_on_reset() {
+    let mut r = LiveWorldRenderer::new(true);
+    for i in 0..(MAX_VEHICLE_PARTICLES + 40) {
+        r.push_vehicle_particle(VehicleParticle {
+            kind: VehicleParticleKind::ExhaustSmoke,
+            pos: Vec3::new(i as f32, 0.0, 0.0),
+            vel: Vec3::ZERO,
+            age: 0.0,
+            ttl: 1.0,
+            size0: 0.5,
+            size1: 4.0,
+            alpha0: 0.9,
+            alpha1: 0.18,
+            drag: 3.0,
+            swirl_rad: 0.0,
+            swirl_speed: 0.0,
+            tint: [1.0, 1.0, 1.0],
+            variant: (i & 3) as u8,
+        });
+    }
+    assert_eq!(r.vehicle_particles.len(), MAX_VEHICLE_PARTICLES);
+    r.reset_transient_fx();
+    assert!(r.vehicle_particles.is_empty());
+    assert!(r.last_side_mirrors.is_empty());
+
+    // Retail `Sky_DrawTinted`: dark storm sky gets lifted (`l + 0.375`) and desaturated (`s * 0.5`).
+    let mist = rgb_to_hsl_mod([51, 64, 89], 0.5, 0.0, 1.0, 0.375);
+    assert!(
+        mist[0] > 0.55 && mist[1] > 0.55 && mist[2] > 0.55,
+        "storm rain mist must be bright pale gray, got {mist:?}"
+    );
+    assert!(
+        (mist[2] - mist[0]) < (0.35 - 0.20),
+        "storm rain mist must halve saturation, got {mist:?}"
+    );
+}
+
+#[test]
+fn endgame_wrecked_restart_and_return_to_main_menu_never_hang() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live world");
+    assert!(live.world_loaded);
+
+    // Simulate drowning -> EndGameMode::Wrecked -> RestartGame (button 168) -> steps cleanly.
+    live.ui.economy = Some(EconomyDialog::open_end_game(EndGameMode::Wrecked));
+    live.execute_ui_actions(vec![UiAction::RestartGame]);
+    assert!(live.ui.screen.is_loading());
+    assert!(live.ui.economy.is_none());
+    let _ = live.step_sim(1.0 / 60.0);
+    assert!(live.world_loaded);
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    for _ in 0..5 {
+        live.step_one_fixed_frame();
+    }
+
+    // Simulate drowning -> EndGameMode::Wrecked -> ReturnToMainMenu (button 163 / Esc).
+    live.ui.economy = Some(EconomyDialog::open_end_game(EndGameMode::Wrecked));
+    live.execute_ui_actions(vec![UiAction::ReturnToMainMenu]);
+    assert!(!live.world_loaded);
+    assert!(live.ui.economy.is_none());
+    assert!(
+        matches!(live.ui.screen, UiScreen::MainMenu { .. }),
+        "ReturnToMainMenu from EndGame must transition to MainMenu, got {:?}",
+        live.ui.screen
+    );
+}
+
+#[test]
+fn mine_explosion_and_fire_flash_fx_advance_expire_and_reset() {
+    let mut r = LiveWorldRenderer::new(true);
+    r.push_mine_explosion(Vec3::new(10.0, 20.0, 1.0));
+    assert_eq!(r.mine_explosions.len(), 1);
+    assert_eq!(r.fx_flash_lights.len(), 1);
+    r.pending_blow_sounds.push(Vec3::new(0.0, 5.0, 1.0));
+
+    // Advance 0.5 s: flash light (0.45 s) expires while 9-frame mine explosion (0.9 s) persists.
+    for i in 0..5 {
+        r.step_bullet_fx(f64::from(i) * 0.1, 0.1);
+    }
+    assert!(r.fx_flash_lights.is_empty());
+    assert_eq!(r.mine_explosions.len(), 1);
+
+    // Advance another 0.5 s: mine explosion expires cleanly.
+    for i in 5..10 {
+        r.step_bullet_fx(f64::from(i) * 0.1, 0.1);
+    }
+    assert!(r.mine_explosions.is_empty());
+
+    // `reset_transient_fx` clears all mine/gas/fire FX queues.
+    r.push_mine_explosion(Vec3::new(1.0, 2.0, 3.0));
+    r.push_gas_pump_explosion(Vec3::new(4.0, 5.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+    r.push_gas_pump_fire(
+        Vec3::new(4.0, 5.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        60.0,
+        true,
+        false,
+    );
+    // Retail `mnBlow3` does not spawn an extra `mineExplose` bowl or spark burst.
+    assert_eq!(r.mine_explosions.len(), 1);
+    assert_eq!(r.gas_pump_bursts.len(), 1);
+    assert_eq!(r.gas_pump_fires.len(), 1);
+    assert!(!r.vehicle_particles.is_empty());
+    r.reset_transient_fx();
+    assert!(r.mine_explosions.is_empty());
+    assert!(r.fx_flash_lights.is_empty());
+    assert!(r.gas_pump_bursts.is_empty());
+    assert!(r.gas_pump_fires.is_empty());
+    assert!(r.active_fire_flash_cars.is_empty());
+    assert!(r.pending_blow_sounds.is_empty());
+}
+
+#[test]
+fn inactive_hit_slot_never_loops_crash_sfx_and_keybinding_sync_is_authoritative() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live world");
+    live.audio_baseline_ready = true;
+    live.host.env.clock.game_time = 5.0;
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+
+    // Inactive slot (`active == 0`) with stale `strength > 0.01` must NOT trigger crash SFX.
+    {
+        let v = live.host.world.core.vehicles.get_mut(pcar).unwrap();
+        v.hit_slots[3].active = 0;
+        v.hit_slots[3].strength = 0.85;
+    }
+    live.hit_slot_last_time[3] = -10.0;
+    live.sync_audio_after_step();
+    assert_eq!(
+        live.hit_slot_last_time[3], -10.0,
+        "inactive hit slot must never trigger looping crash audio"
+    );
+
+    // Active slot (`active != 0`) fires once and clears `active` to 0.
+    {
+        let v = live.host.world.core.vehicles.get_mut(pcar).unwrap();
+        v.hit_slots[3].active = 1;
+        v.hit_slots[3].strength = 0.85;
+    }
+    live.sync_audio_after_step();
+    assert_eq!(live.hit_slot_last_time[3], 5.0);
+    assert_eq!(
+        live.host.world.core.vehicles.get(pcar).unwrap().hit_slots[3].active,
+        0
+    );
+
+    // `matches_action_key` must reflect `host.env.input.bindings` only (not stale `ui.active_keys`).
+    live.ui.active_keys[29] = b'X';
+    live.host.env.input.bindings.primary_keys[29] = i32::from(b'K');
+    assert!(live.matches_action_key(29, u32::from(b'K')));
+    assert!(!live.matches_action_key(29, u32::from(b'X')));
+    sync_ui_keybindings(
+        &live.host.env.input.bindings,
+        &mut live.ui.active_keys,
+        &mut live.ui.active_alt_keys,
+    );
+    assert_eq!(live.ui.active_keys[29], b'K');
+}
+
+#[test]
+fn collision_hit_slot_triggers_ffb_bounce_before_audio_consumes_slot() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live world");
+    // Step past initial spawn drop so the truck settles onto the ground (`front_grounded == true`)
+    // and `game_time` advances well beyond 0.08 s.
+    for _ in 0..30 {
+        live.step_one_fixed_frame();
+    }
+    live.ui.options.ffb_force = 100;
+    live.gamepads
+        .attach_virtual(crate::gamepad::VirtualGamepad::standard_gamepad("Wheel"));
+    live.poll_gamepad_driving();
+    assert!(live.ffb_state.ensure_slots(&mut live.gamepads));
+
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+    {
+        let v = live.host.world.core.vehicles.get_mut(pcar).unwrap();
+        v.hit_slots[3].active = 1;
+        v.hit_slots[3].strength = 0.85;
+        v.hit_slots[3].stamp = 0.0;
+    }
+
+    live.sync_post_step_feedback();
+    let now_ms = live.sim_now_ms.max(0.0) as u64;
+    assert_ne!(
+        live.gamepads.ffb_status(live.ffb_state.slots[5], now_ms),
+        0,
+        "collision hit slot must trigger FFB bounce channel before audio sync clears active"
+    );
+    assert_eq!(
+        live.host.world.core.vehicles.get(pcar).unwrap().hit_slots[3].active,
+        0,
+        "audio sync must still consume and clear hit_slots[3].active after FFB reads it"
+    );
+}
+
+#[test]
+fn slice_a_skidmarks_debris_spray_and_fader_lights_lifecycle() {
+    let mut r = LiveWorldRenderer::new(true);
+    // Skidmark strip continuity & ring-buffer cap.
+    for i in 0..(MAX_SKIDMARK_QUADS + 20) {
+        r.push_trail_sample(TrailFollowVisualEvent {
+            wheel_idx: 0,
+            width: 0.45,
+            trail_kind: (i & 1) as i32,
+            point: Vec3::new(0.0, i as f32 * 0.5, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            game_time: i as f64 * (1.0 / 60.0),
+        });
+    }
+    assert_eq!(r.skidmark_quads.len(), MAX_SKIDMARK_QUADS);
+
+    r.push_debris_burst(DebrisBurstVisualEvent {
+        pos: Vec3::new(1.0, 2.0, 3.0),
+        normal: Vec3::new(0.0, 0.0, 1.0),
+        vel: Vec3::new(0.0, 2.0, 1.0),
+        size: 0.3,
+        count: 8,
+        speed: 5.0,
+        kind: 1,
+    });
+    r.push_wheel_spray(WheelSprayVisualEvent {
+        pos: Vec3::new(1.0, 2.0, 0.2),
+        dir: Vec3::new(0.0, -1.0, 0.3),
+        span: 1.4,
+        alt: true,
+    });
+    assert_eq!(r.debris_chunks.len(), 8);
+    assert!(r.debris_chunks.iter().all(|d| d.frame < 4
+        && (d.ttl - 3.0).abs() < 1e-4
+        && d.spin_speed.abs() >= core::f32::consts::PI));
+    assert_eq!(r.spray_drops.len(), 100);
+
+    // Ground bullet hit spawns 0.5 m `bulletDust` bowl; scrape sparks spawn `0.08 s` flash light.
+    r.push_bullet_event(
+        BulletVisualEvent {
+            from: Vec3::new(0.0, 0.0, 20.0),
+            to: Vec3::new(0.0, 0.0, 0.0),
+            hit_point: Some(Vec3::new(0.0, 0.0, 0.0)),
+            hit_car: false,
+            scrape_vel: Vec3::ZERO,
+        },
+        1.0,
+    );
+    assert_eq!(r.bullet_dust.len(), 1);
+    assert!((r.bullet_dust[0].size - 0.5).abs() < 1e-5);
+    // NaN velocity must never spawn bogus sparks or flash lights (`f32::NAN.min(100.0)` trap).
+    r.push_skid_sparks(
+        SkidFxVisualEvent {
+            point: Vec3::new(2.0, 3.0, 0.5),
+            vel: Vec3::new(f32::NAN, 0.0, 0.0),
+        },
+        1.0,
+    );
+    assert!(r.fx_flash_lights.is_empty());
+
+    r.push_skid_sparks(
+        SkidFxVisualEvent {
+            point: Vec3::new(2.0, 3.0, 0.5),
+            vel: Vec3::new(12.0, 0.0, 0.0),
+        },
+        1.0,
+    );
+    assert_eq!(r.fx_flash_lights.len(), 1);
+
+    // `build_live_weather_params` preserves retail 5 Hz lightning strobe while bit 1 is set.
+    let mut w_state = openkor_world::weather::WeatherState::default();
+    let mut w_mix = openkor_world::weather::WeatherMix::default();
+    let dummy_w = w_state.step_frame(
+        &openkor_world::weather::WeatherSettings::default(),
+        &mut w_mix,
+        0.0,
+        0.0,
+        0,
+        false,
+    );
+    let on_even = build_live_weather_params(&dummy_w, 14.0, 0.9, 2, 0.05);
+    let off_odd = build_live_weather_params(&dummy_w, 14.0, 0.9, 2, 0.25);
+    assert!(on_even.lightning_flash && !off_odd.lightning_flash);
+
+    // `RainSpray` quadratic swirl decay `(1 - age/ttl)^2` slows down as lifetime expires.
+    r.push_crash_burst(
+        CrashBurstVisualEvent {
+            point: Vec3::new(0.0, 0.0, 0.5),
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            vel: Vec3::new(0.0, 12.0, 0.0),
+            size: 0.5,
+            flags: 2,
+        },
+        [0.8, 0.85, 0.9],
+    );
+    assert_eq!(r.vehicle_particles.len(), 2);
+    let p0_init = r.vehicle_particles[0].swirl_rad;
+    let vfs_empty = Arc::new(openkor_vfs::MemoryVfs::new());
+    let host_empty = NativeWorldHost::new(vfs_empty);
+    r.step_vehicle_particles(&host_empty, 0.1, Vec3::ZERO);
+    let d_early = (r.vehicle_particles[0].swirl_rad - p0_init).abs();
+    for _ in 0..5 {
+        r.step_vehicle_particles(&host_empty, 0.1, Vec3::ZERO);
+    }
+    let p0_late = r.vehicle_particles[0].swirl_rad;
+    r.step_vehicle_particles(&host_empty, 0.1, Vec3::ZERO);
+    let d_late = (r.vehicle_particles[0].swirl_rad - p0_late).abs();
+    assert!(
+        d_early > d_late * 4.0,
+        "RainSpray swirl must decay quadratically: early={d_early}, late={d_late}"
+    );
+
+    // Retail `Gf_Sea` matches strictly coastal modules `bd`/`be`/`bf`/`bg` (not `ba`/`bc`/`af`/`cc`).
+    for m in ["bd", "be", "bf", "bg", "BD", "BF"] {
+        assert!(is_sea_module(m), "{m} must be an active sea module");
+    }
+    for m in ["ba", "bc", "af", "cc", "ap", "aa", ""] {
+        assert!(!is_sea_module(m), "{m} must not activate MarineRenderer");
+    }
+
+    // Lightning bolts spawn on `lightning_flags & 2`, expire at 0.7 s, and queue thunder on expiry.
+    let mut host_storm = NativeWorldHost::new(Arc::new(openkor_vfs::MemoryVfs::new()));
+    host_storm.env.clock.main_view_time = 12.0;
+    host_storm.env.lightning_flags = 2;
+    r.step_lightning_bolts(&host_storm, &Mat3x4::IDENTITY, 0.05);
+    assert_eq!(r.lightning_bolts.len(), 1);
+    assert!(!r.pending_thunder_sfx);
+    host_storm.env.lightning_flags = 0;
+    for _ in 0..8 {
+        r.step_lightning_bolts(&host_storm, &Mat3x4::IDENTITY, 0.1);
+    }
+    assert!(r.lightning_bolts.is_empty());
+    assert!(r.pending_thunder_sfx);
+
+    for i in 0..32 {
+        r.step_bullet_fx(f64::from(i) * 0.1, 0.1);
+    }
+    assert!(r.debris_chunks.is_empty());
+    assert!(r.spray_drops.is_empty());
+    assert!(r.bullet_dust.is_empty());
+    assert!(r.fx_flash_lights.is_empty());
+
+    r.reset_transient_fx();
+    assert!(r.skidmark_quads.is_empty());
+    assert!(r.last_trail_wheel.is_empty());
+
+    // `FaderList` dynamic light compiles cleanly via `compile_scene_light` without graph mutation.
+    let vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(vfs);
+    let nid = host.env.scene.graph.spawn_dynamic_light(
+        ClusterId(0),
+        "ThrowLamp",
+        openkor_formats::b3d::B3dLightKind::Point,
+        Vec3::new(10.0, 20.0, 3.0),
+        Vec3::ZERO,
+        [1.0, 0.0, 0.01, 0.8],
+        [1.0, 0.5, 0.2],
+        true,
+    );
+    let desc = compile_scene_light(
+        &host.env.scene.graph,
+        &ScopedLightInstance {
+            cluster: ClusterId(0),
+            node: nid,
+            world_mat: Mat3x4::IDENTITY,
+        },
+    )
+    .expect("fader light must compile");
+    assert_eq!(desc.light_type, SceneLightType::Point);
+    assert!(desc.diffuse[0] > 0.5 && desc.range > 10.0);
+}
+
+#[test]
+fn slice_c_png_screenshot_encoder_and_sequential_paths() {
+    let rgba: Vec<u8> = vec![
+        // top row (y=0): red, green, blue
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+        // bottom row (y=1): yellow, cyan, white
+        255, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255,
+    ];
+    let png = openkor_formats::png::encode_rgb_png(3, 2, &rgba).expect("valid PNG");
+    assert_eq!(&png[0..8], &openkor_formats::png::PNG_SIGNATURE);
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 3);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+
+    let vfs = openkor_vfs::MemoryVfs::new();
+    assert_eq!(next_screenshot_path(&vfs), "screenshots/ddphoto0000.png");
+    vfs.create_dir_all("screenshots").unwrap();
+    // Legacy retail BMPs and existing PNGs (including mixed-case and leading zeros) share numbering.
+    vfs.write("screenshots/ddphoto0000.bmp", b"BM").unwrap();
+    vfs.write("screenshots/ddphoto0007.bmp", b"BM").unwrap();
+    assert_eq!(next_screenshot_path(&vfs), "screenshots/ddphoto0008.png");
+
+    vfs.write("screenshots/DDPHOTO0009.PNG", &png).unwrap();
+    vfs.write("screenshots/ddphoto00003.png", &png).unwrap();
+    // Non-digit stems (including signed `+` accepted by raw `u32::parse`) must be ignored.
+    vfs.write("screenshots/ddphoto+99999.png", &png).unwrap();
+    vfs.write("screenshots/ddphotoabc.png", &png).unwrap();
+    vfs.write("screenshots/ddphoto.png", &png).unwrap();
+    assert_eq!(next_screenshot_path(&vfs), "screenshots/ddphoto0010.png");
+
+    // 5-digit numbers continue monotonically without truncation.
+    vfs.write("screenshots/ddphoto10000.png", &png).unwrap();
+    assert_eq!(next_screenshot_path(&vfs), "screenshots/ddphoto10001.png");
+}
+
+#[test]
+fn slice_c_controller_profile_ffb_and_options_propagation() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    vfs.write(
+        "kmjin.ini",
+        b"[AXES]\nsteer=1\ngas=2\nbrake=3\ninvert_steer=1\n[BUTTONS]\nbtn0=22\nbtn1=23\n",
+    )
+    .unwrap();
+    let prof = ControllerProfile::load_from_vfs(&vfs, "Driver.pl1");
+    assert_eq!(prof.steer_axis, 1);
+    assert_eq!(prof.gas_axis, 2);
+    assert_eq!(prof.brake_axis, 3);
+    assert!(prof.invert_steer);
+    assert_eq!(prof.button_actions[0], 22);
+    assert_eq!(prof.button_actions[1], 23);
+
+    // 6-channel RetailFfbState allocates 6 slots, scales rumble, and respects pause/reset.
+    let mut gm = GamepadManager::new(true);
+    let vpad = crate::gamepad::VirtualGamepad::standard_gamepad("Test Pad");
+    gm.attach_virtual(vpad);
+    let _ = gm.poll_default(0);
+
+    let mut ffb = RetailFfbState::default();
+    assert!(ffb.ensure_slots(&mut gm));
+    assert!(ffb.slots.iter().all(|&s| s > 0));
+    gm.ffb_set_periodic(ffb.slots[0], 5000, 0, 50_000, 10);
+    let (low, high) = gm.virtual_ref(0).unwrap().last_rumble;
+    assert!(low > 0 || high > 0);
+    ffb.set_paused(&mut gm, true, 20);
+    assert_eq!(gm.virtual_ref(0).unwrap().last_rumble, (0, 0));
+    ffb.reset(&mut gm, 30);
+    assert_eq!(ffb.slots, [0; 6]);
+
+    // Resolution flag mapping.
+    assert_eq!(resolution_from_video_flag(16), (640, 480));
+    assert_eq!(resolution_from_video_flag(32), (800, 600));
+    assert_eq!(resolution_from_video_flag(48), (1024, 768));
+    assert_eq!(resolution_from_video_flag(64), (1280, 1024));
+}
+
+#[test]
+fn slice_c_retail_session_options_fov_cheats_prompts_and_replay_roundtrip() {
+    let dir = game_dir();
+    if !dir.join("TRUCK.INI").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    // Unconditionally restore user's retail `TRUCK.INI` on drop so tests never mutate disk config.
+    struct RestoreTruckIni {
+        vfs: Arc<dyn Vfs>,
+        orig: Vec<u8>,
+    }
+    impl Drop for RestoreTruckIni {
+        fn drop(&mut self) {
+            let _ = self.vfs.write("TRUCK.INI", &self.orig);
+        }
+    }
+    let _ini_guard = RestoreTruckIni {
+        orig: vfs.read("TRUCK.INI").expect("read original TRUCK.INI"),
+        vfs: Arc::clone(&vfs),
+    };
+    let cfg = LiveGameConfig {
+        silent_audio: true,
+        music_enabled: false,
+        start_in_menu: false,
+        ..LiveGameConfig::default()
+    };
+    let mut live = LiveGameSession::open(Arc::clone(&vfs), cfg).expect("open live session");
+    assert_eq!(
+        live.ui.options.fullscreen,
+        load_truck_ini_fullscreen(vfs.as_ref()).unwrap_or(false),
+        "`!start_in_menu` (`--skip-menu`/`--profile`) must load TRUCK.INI fullscreen"
+    );
+
+    // 1. Runtime graphics options (`video`, `grf`, `dtl`, `fullscreen`, `deadzone_pct`, `split_pedals`).
+    let mut opts = live.ui.options.clone();
+    let next_fs = !opts.fullscreen;
+    opts.gfx_res_flag = 48;
+    opts.fullscreen = next_fs;
+    opts.gfx_detail = 40;
+    opts.gfx_quality = 25;
+    opts.deadzone_pct = 20;
+    opts.split_pedals = true;
+    live.execute_ui_actions(vec![UiAction::ApplyOptions(opts.clone())]);
+    assert_eq!(
+        live.take_pending_window_config(),
+        Some((1024, 768, Some(next_fs)))
+    );
+    assert_eq!(live.take_pending_window_config(), None);
+    assert_eq!(live.renderer.detail_level, 40);
+    assert_eq!(live.renderer.quality_level, 25);
+    assert!(live.host.env.input.split_pedals);
+
+    // Resolution-only change keeps fullscreen directive as `None`, and runtime override via
+    // `set_window_fullscreen_state` does not clobber persisted `TRUCK.INI` fullscreen on save.
+    live.set_window_fullscreen_state(!next_fs);
+    let mut res_only = live.ui.options.clone();
+    res_only.gfx_res_flag = 32;
+    live.execute_ui_actions(vec![UiAction::ApplyOptions(res_only)]);
+    assert_eq!(live.take_pending_window_config(), Some((800, 600, None)));
+    assert_eq!(load_truck_ini_fullscreen(vfs.as_ref()), Some(next_fs));
+
+    // 2. Cab-view `Home`/`End` FOV (`cab_xpyramid` clamped `1.2..=2.0`).
+    live.host.world.core.player_view.camera_mode_1400 = 0;
+    live.ui.options.cab_xpyramid = 1.25;
+    live.renderer.cab_xpyramid = 1.25;
+    if let Some(vk_home) = live.host.env.input.resolve_vk_for_action(24) {
+        live.host.env.input.set_key(usize::from(vk_home), true);
+        for _ in 0..30 {
+            live.step_one_fixed_frame();
+        }
+        live.host.env.input.set_key(usize::from(vk_home), false);
+        assert!((live.ui.options.cab_xpyramid - 1.2).abs() < 1e-4);
+        assert!((live.renderer.cab_xpyramid - 1.2).abs() < 1e-4);
+    }
+
+    // 3. Stopped engine prompt (`mess[118]`) & out-of-fuel `Space` (`mess[117]`).
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+    let cab_id = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .unwrap()
+        .cab
+        .unwrap();
+    live.host
+        .world
+        .core
+        .cabs
+        .get_mut(cab_id)
+        .unwrap()
+        .engine
+        .engine_on_10100 = 0;
+    live.active_screen_notice = None;
+    let snap = live.build_hud_snapshot();
+    assert!(snap.active_screen_notice.is_some());
+
+    // DEV-017: rebound Start Engine / Buy keys update mess[118] and HudSnapshot::prompt_key_bindings,
+    // while arbitrary non-prompt notices stay verbatim.
+    let prev_buy = live.host.env.input.bindings.primary_keys[33];
+    let prev_eng = live.host.env.input.bindings.primary_keys[41];
+    live.host.env.input.bindings.primary_keys[33] = i32::from(b'E');
+    live.host.env.input.bindings.primary_keys[41] = i32::from(b'F');
+    let snap_rebound = live.build_hud_snapshot();
+    assert_eq!(snap_rebound.prompt_key_bindings.buy.0, i32::from(b'E'));
+    assert_eq!(
+        snap_rebound.prompt_key_bindings.start_engine.0,
+        i32::from(b'F')
+    );
+    assert!(
+        snap_rebound
+            .active_screen_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("<F>") && !s.contains("<пробел>")),
+        "engine-off prompt must display rebound key <F>, got {:?}",
+        snap_rebound.active_screen_notice
+    );
+    live.active_screen_notice = Some(("Снимок: /tmp/плюс/shot<->.png".to_owned(), 2000.0));
+    let snap_verbatim = live.build_hud_snapshot();
+    assert_eq!(
+        snap_verbatim.active_screen_notice.as_deref(),
+        Some("Снимок: /tmp/плюс/shot<->.png")
+    );
+    live.active_screen_notice = None;
+    live.host.env.input.bindings.primary_keys[33] = prev_buy;
+    live.host.env.input.bindings.primary_keys[41] = prev_eng;
+
+    live.host
+        .world
+        .core
+        .cabs
+        .get_mut(cab_id)
+        .unwrap()
+        .wear
+        .ramps[1]
+        .set_value(0.0);
+    live.check_ignition_out_of_fuel_prompt();
+    assert!(live.active_screen_notice.is_some());
+
+    // 4. Paused classic retail cheat (`SLFILLUP`) refills empty tank.
+    live.paused = true;
+    live.host.env.paused = true;
+    for ch in b"SLFILLUP" {
+        live.handle_event(&AppEvent::Key {
+            code: KeyCode::Unknown,
+            vk: u32::from(*ch),
+            modifiers: crate::event::Modifiers::default(),
+            pressed: true,
+            repeat: false,
+            cp1251_char: *ch,
+        });
+    }
+    assert!(
+        live.host.world.core.cabs.get(cab_id).unwrap().wear.ramps[1].value() > 1.0,
+        "SLFILLUP cheat must refill empty tank while paused"
+    );
+    live.paused = false;
+    live.host.env.paused = false;
+
+    // 5. Live `.tr` replay recording + playback feeds recorded frames and stops cleanly at EOF.
+    let mem_vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    live.recording_replay = Some(TrReplay {
+        header: TrReplayHeader::default(),
+        frames: Vec::new(),
+    });
+    for _ in 0..5 {
+        live.step_one_fixed_frame();
+    }
+    let rec = live.recording_replay.take().unwrap();
+    assert_eq!(rec.frames.len(), 5);
+    rec.save_to_vfs(&mem_vfs, "unit_smoke", None).unwrap();
+    let decoded = TrReplay::load_from_vfs(mem_vfs.as_ref(), "unit_smoke").unwrap();
+    assert_eq!(decoded.frames.len(), 5);
+
+    live.playing_replay = Some(ActiveReplayPlayback::new("unit_smoke".to_owned(), decoded));
+    for _ in 0..6 {
+        live.step_one_fixed_frame();
+    }
+    assert!(
+        live.playing_replay.is_none(),
+        "replay must finish cleanly at EOF"
+    );
+    assert!(live.paused, "replay EOF pauses on final frame");
+
+    // 6. Verify `Tab` cycles replay speed through `handle_event` before `openkor-ui` swallows it,
+    //    and EOF unlocks analog steering while `cab_fov_dirty` was armed by Home/End.
+    live.paused = false;
+    live.host.env.paused = false;
+    live.playing_replay = Some(ActiveReplayPlayback::new(
+        String::new(),
+        TrReplay {
+            header: TrReplayHeader::default(),
+            frames: vec![TrReplayFrame {
+                steer_axis: 0.5,
+                gas_axis: 0.7,
+                ..TrReplayFrame::default()
+            }],
+        },
+    ));
+    live.handle_event(&AppEvent::Key {
+        code: KeyCode::Tab,
+        vk: 0x09,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+        cp1251_char: 0,
+    });
+    assert_eq!(live.playing_replay.as_ref().unwrap().speed_scale, 2.0);
+    live.step_one_fixed_frame(); // plays frame 0 (analog enabled)
+    live.step_one_fixed_frame(); // hits EOF (must disable analog lock)
+    assert!(live.playing_replay.is_none());
+    assert!(!live.host.world.core.player_view.engine_key_auto_6d205c);
+    assert!(live.cab_fov_dirty);
+    live.shutdown(None);
+    assert!(!live.cab_fov_dirty);
+}
+
+#[test]
+fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
+    // #1 + #14: `build_vehicle_shadow_mesh` uses exact `4x6` grid (`stride = 6`), Z-order
+    // `[FL, FR, BL, BR]`, zero `(0,0,0)` spikes, zero diagonal right-hand shear, and conforms
+    // across sloped multi-wheel `SurfaceRecord` planes.
+    let corners = [
+        Vec3::new(100.0, 206.0, 11.2), // FL
+        Vec3::new(102.5, 206.0, 11.2), // FR
+        Vec3::new(100.0, 200.0, 10.0), // BL
+        Vec3::new(102.5, 200.0, 10.0), // BR
+    ];
+    let slope_nrm = Vec3::new(0.0, -0.196, 0.981).normalized();
+    let recs = [
+        SurfaceRecord {
+            point: [101.25, 200.5, 10.1],
+            normal: [slope_nrm.x, slope_nrm.y, slope_nrm.z],
+        },
+        SurfaceRecord {
+            point: [101.25, 205.5, 11.1],
+            normal: [slope_nrm.x, slope_nrm.y, slope_nrm.z],
+        },
+    ];
+    for rows in [4_u32, 8, 16] {
+        let verts = build_vehicle_shadow_mesh(corners, 2.2, rows, 0.68, &recs);
+        assert_eq!(verts.len(), ((rows as usize) - 1) * 5 * 6);
+        let mut max_alpha = 0.0_f32;
+        for v in &verts {
+            assert!(
+                v.pos[0] > 99.4 && v.pos[0] < 103.1 && v.pos[1] > 198.5 && v.pos[1] < 207.5,
+                "shadow vertex escaped vehicle footprint (shear or origin spike!): {:?}",
+                v.pos
+            );
+            assert!(
+                v.pos[2] > 9.5 && v.pos[2] < 12.0,
+                "unexpected z: {:?}",
+                v.pos
+            );
+            assert!(
+                v.color[3] > 0.15 && v.color[3] <= 0.69,
+                "shadow alpha must stay softened below 0.69, got {}",
+                v.color[3]
+            );
+            max_alpha = max_alpha.max(v.color[3]);
+        }
+        assert!(
+            (max_alpha - 0.68).abs() < 1e-4,
+            "rows={rows} must reach full interior core alpha 0.68 without LOD pop, got {max_alpha}"
+        );
+    }
+
+    // #4: default gamepad button mappings match exact retail action IDs (21=horn, 35=map).
+    let def_prof = ControllerProfile::default();
+    assert_eq!(def_prof.button_actions[1], 21);
+    assert_eq!(def_prof.button_actions[6], 35);
+
+    // #3: `GamepadManager` deadzone & FFB slot reallocation across initial open and disconnect/reconnect.
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let host = NativeWorldHost::new(Arc::clone(&vfs));
+    let mut ui = UiController::new(true, "Driver.pl1");
+    ui.options.deadzone_pct = 25; // 2500/10000
+    let mut live = LiveGameSession {
+        host,
+        renderer: LiveWorldRenderer::new(false),
+        ui,
+        ui_renderer: None,
+        audio: WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true),
+        gamepads: GamepadManager::new(true),
+        free_cam: FreeCamState::default(),
+        config: LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: true,
+            ..LiveGameConfig::default()
+        },
+        sim_accum: 0.0,
+        sim_now_ms: 0.0,
+        sim_frame_count: 0,
+        world_loaded: false,
+        paused: false,
+        should_quit: false,
+        windscreen: WindscreenRainState::new(),
+        last_fps: 0.0,
+        viewport_size: (1280, 720),
+        needs_scene_grab: false,
+        was_frozen_backdrop: false,
+        cached_esc_thumbnail: None,
+        pending_load: None,
+        loading_frame_presented: false,
+        gpu_step_armed: false,
+        cached_map_roads: Arc::from([]),
+        cached_map_towns: Arc::from([]),
+        cached_map_services: Arc::from([]),
+        cached_map_bounds: [-1000.0, -1000.0, 1000.0, 1000.0],
+        cached_scenarios: Arc::from([]),
+        recent_hud_messages: VecDeque::new(),
+        pager_queue: VecDeque::new(),
+        pager_state: RadioPagerState {
+            current_text: String::new(),
+            scroll_chars: 1,
+            visible: false,
+        },
+        pager_tick_accum: 0.0,
+        prev_pad_buttons: 0,
+        prev_pad_pov: -1,
+        held_keys: BTreeSet::new(),
+        pending_one_frame_vks: Vec::new(),
+        gamepad_analog_active: false,
+        audio_baseline_ready: false,
+        prev_gear_shift_flag: 0,
+        prev_air_brake_on: false,
+        last_air_brake_idle_time: -10.0,
+        last_starter_time: -10.0,
+        engine_shutoff_frames: 0,
+        prev_puncture_flag: 0,
+        prev_breakdown_flag: 0,
+        prev_player_effect_state: 0,
+        trailer_hud_state: 0,
+        trailer_detached_at_secs: -10.0,
+        last_wreck_pop_time: -10.0,
+        wreck_pop_seq: 0,
+        sea_ambient_fade: 0.0,
+        water_splash_ema: 0.0,
+        hit_slot_last_time: [-10.0; 11],
+        radar_state: RadarDetectorState::default(),
+        right_mouse_down: false,
+        last_mouse: None,
+        last_status_note: None,
+        cached_context_panel: None,
+        cached_exchange: ExchangeScreenSnapshot::default(),
+        cached_cb_targets: [None, None, None, None, None],
+        cached_cb_order: None,
+        active_notice_card: None,
+        active_screen_notice: None,
+        cached_dm_vehicles: Arc::from([]),
+        cached_dm_trailers: Arc::from([]),
+        dev_sim_paused: false,
+        dev_step_once: false,
+        dev_god_mode: false,
+        dev_inf_fuel: false,
+        dev_ignore_police: false,
+        dev_freeze_time: false,
+        dev_locked_hour: 12.0,
+        dev_freeze_weather: false,
+        dev_locked_weather: 0.0,
+        dev_base_day_len: None,
+        dev_scenario_runner: None,
+        dev_scenario_error: false,
+        dev_scenario_status: String::new(),
+        pending_window_config: None,
+        last_applied_video_flag: 32,
+        last_applied_fullscreen: false,
+        persisted_fullscreen: false,
+        pending_screenshot: false,
+        controller_profile: ControllerProfile::default(),
+        prev_drive_pad_buttons: 0,
+        prev_drive_pad_pov: POV_CENTERED,
+        ffb_state: RetailFfbState::default(),
+        record_replay_enabled: false,
+        record_replay_name: "film_001".to_owned(),
+        recording_replay: None,
+        playing_replay: None,
+        pending_replay_edges: 0,
+        cab_fov_dirty: false,
+        pacing: PresentationPacing::default(),
+        pending_pacing_update: None,
+        pending_msaa_update: None,
+        msaa_synced_from_engine: false,
+        last_render_alpha: 1.0,
+        in_step_sim: false,
+        install_movie_dir: None,
+        active_movie: None,
+        deferred_new_game: None,
+        stale_movie_textures: Vec::new(),
+        pending_stale_cluster_unload: false,
+        mp: MpLiveRuntime::default(),
+    };
+    let mut vpad = crate::gamepad::VirtualGamepad::standard_gamepad("Wheel");
+    vpad.raw_axes[0] = 0.15; // below 25% deadzone
+    live.gamepads.attach_virtual(vpad);
+    live.poll_gamepad_driving();
+    // After first open, deadzone (25%) is re-applied; polling again filters 0.15 -> 0.
+    live.poll_gamepad_driving();
+    assert_eq!(live.host.env.input.steer_axis, 0.0);
+    assert!(live.ffb_state.ensure_slots(&mut live.gamepads));
+    assert!(live.ffb_state.slots.iter().all(|&s| s > 0));
+
+    // Disconnect clears slots, reconnect reallocates cleanly.
+    live.gamepads.virtual_mut(0).unwrap().connected = false;
+    live.poll_gamepad_driving();
+    assert_eq!(live.ffb_state.slots, [0; 6]);
+    live.gamepads.virtual_mut(0).unwrap().connected = true;
+    live.poll_gamepad_driving();
+    assert!(live.ffb_state.ensure_slots(&mut live.gamepads));
+    assert!(live.ffb_state.slots.iter().all(|&s| s > 0));
+
+    // #7: `reset_transient_fx()` clears `cab_dash_cache` and `chase_panel_parts`.
+    live.renderer
+        .cab_dash_cache
+        .insert(NodeId(1), CabDashboardParts::default());
+    live.renderer.chase_panel_parts = Some(ChasePanelParts {
+        panel_root: NodeId(1),
+        panel_space: NodeId(2),
+        tacho_space: None,
+        speed_space: None,
+        fuel_space: None,
+        switches: CabDashboardParts::default(),
+    });
+    live.renderer.reset_transient_fx();
+    assert!(live.renderer.cab_dash_cache.is_empty());
+    assert!(live.renderer.chase_panel_parts.is_none());
+}
+
+#[test]
+fn manual_smoke_regressions_menu_music_skidmarks_police_glow_and_video_ini() {
+    // 1. Retail `TRUCK.INI` `video` preserves `0x100 | (res & 0xF0) | 0x02` (`290` for 800x600)
+    //    so legacy `king_rev_arm64` never crashes `Dd_SurfaceFromPixels`, and `autgb` writes
+    //    retail `"on"`/`"off"` (never `"1"`/`"0"`) so both C++ `Shell_IniFlag` and
+    //    `NativeWorldHost` keep automatic transmission intact across binaries.
+    let mem = openkor_vfs::MemoryVfs::new();
+    let opts = UiOptions {
+        gfx_res_flag: 32,
+        auto_gearbox: true,
+        ..Default::default()
+    };
+    save_truck_ini_options(&mem, &opts, "Driver");
+    let raw_ini = String::from_utf8_lossy(&mem.read("TRUCK.INI").expect("TRUCK.INI")).into_owned();
+    assert!(
+        raw_ini.contains("video=290"),
+        "expected retail video=290 in TRUCK.INI, got:\n{raw_ini}"
+    );
+    assert!(
+        raw_ini.contains("autgb=on"),
+        "expected retail autgb=on in TRUCK.INI, got:\n{raw_ini}"
+    );
+    let mut loaded = UiOptions {
+        gfx_res_flag: 64,
+        auto_gearbox: false,
+        ..Default::default()
+    };
+    let mut loaded_driver = String::new();
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert_eq!(loaded.gfx_res_flag, 32);
+    assert!(loaded.auto_gearbox);
+
+    // Verify `autgb=off` round-trip and legacy `"1"`/`"0"` self-healing.
+    let opts_off = UiOptions {
+        auto_gearbox: false,
+        ..opts.clone()
+    };
+    save_truck_ini_options(&mem, &opts_off, "Driver");
+    let raw_off = String::from_utf8_lossy(&mem.read("TRUCK.INI").expect("TRUCK.INI")).into_owned();
+    assert!(
+        raw_off.contains("autgb=off"),
+        "expected retail autgb=off in TRUCK.INI, got:\n{raw_off}"
+    );
+    loaded.auto_gearbox = true;
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(!loaded.auto_gearbox);
+
+    mem.write_atomic("TRUCK.INI", b"[EFFECTS]\r\nautgb=1\r\n")
+        .unwrap();
+    loaded.auto_gearbox = false;
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(loaded.auto_gearbox);
+    mem.write_atomic("TRUCK.INI", b"[EFFECTS]\r\nautgb=0\r\n")
+        .unwrap();
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(!loaded.auto_gearbox);
+
+    // Verify `[EFFECTS] fullscreen` (`1`/`0`/`on`/`off`), inline `;` comments, and `[ENV]` fallback.
+    mem.write_atomic("TRUCK.INI", b"[ENV]\r\nfullscreen=on ; comment\r\n")
+        .unwrap();
+    loaded.fullscreen = false;
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(loaded.fullscreen);
+    mem.write_atomic(
+        "TRUCK.INI",
+        b"[ENV]\r\nfullscreen=on\r\n[EFFECTS]\r\nfullscreen=\r\n",
+    )
+    .unwrap();
+    loaded.fullscreen = false;
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(loaded.fullscreen);
+    mem.write_atomic(
+        "TRUCK.INI",
+        b"[ENV]\r\nfullscreen=on\r\n[EFFECTS]\r\nfullscreen=0 ; windowed\r\n",
+    )
+    .unwrap();
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(!loaded.fullscreen);
+    mem.write_atomic("TRUCK.INI", b"[EFFECTS]\r\nfullscreen=1\r\n")
+        .unwrap();
+    load_truck_ini_options(&mem, &mut loaded, &mut loaded_driver);
+    assert!(loaded.fullscreen);
+
+    // 2. Slow-speed skidmarks (< 43 km/h at 60 Hz, 0.08 m/tick) accumulate in state 1 without
+    //    overwriting `p0` and stream continuous connected quads in state 2.
+    let mut r = LiveWorldRenderer::new(false);
+    for i in 0..10usize {
+        r.push_trail_sample(TrailFollowVisualEvent {
+            wheel_idx: 0,
+            trail_kind: 0,
+            point: Vec3::new(0.0, i as f32 * 0.08, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            width: 0.32,
+            game_time: i as f64 * (1.0 / 60.0),
+        });
+    }
+    assert!(
+        r.skidmark_quads.len() >= 6,
+        "expected continuous slow-speed skidmark strip, got {} quads",
+        r.skidmark_quads.len()
+    );
+
+    // 3. Police 6-bulb pulsing beacon flares (`build_police_siren_glow_instances`):
+    //    visible from front/rear (`< 60 deg`), culled side-on (`90 deg`).
+    let parts = VehicleCarParts {
+        cop_glow_red: Some(NodeId(10)),
+        cop_glow_blue: Some(NodeId(11)),
+        cop_glow_red_pts: [
+            Some(Vec3::new(-0.135, 0.0, 1.35)),
+            Some(Vec3::new(-0.273, 0.0, 1.35)),
+            Some(Vec3::new(-0.410, 0.0, 1.35)),
+        ],
+        cop_glow_blue_pts: [
+            Some(Vec3::new(0.135, 0.0, 1.35)),
+            Some(Vec3::new(0.273, 0.0, 1.35)),
+            Some(Vec3::new(0.410, 0.0, 1.35)),
+        ],
+        ..Default::default()
+    };
+    let rear_flares = VehicleVisuals::build_police_siren_glow_instances(
+        &parts,
+        &Mat3x4::IDENTITY,
+        Vec3::new(0.0, -10.0, 2.0),
+        0.35,
+    );
+    assert!(
+        !rear_flares.is_empty() && rear_flares.len() <= 6,
+        "expected 1..=6 active police beacon flares from rear, got {}",
+        rear_flares.len()
+    );
+    let side_flares = VehicleVisuals::build_police_siren_glow_instances(
+        &parts,
+        &Mat3x4::IDENTITY,
+        Vec3::new(10.0, 0.0, 2.0),
+        0.35,
+    );
+    assert!(
+        side_flares.is_empty(),
+        "retail Cf_LampView must cull police beacon flares viewed side-on (90 deg)"
+    );
+
+    // 4. Front-end menu keeps soundtrack stopped even when `music_enabled = true`.
+    let mut audio = WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true);
+    audio.set_music_enabled(true);
+    assert!(audio.is_music_enabled());
+    assert!(!audio.is_music_started());
+
+    // 5. `build_vehicle_shadow_mesh` rejects stale/distant sloped records that would
+    //    extrapolate a rail-mode vehicle's shadow rectangle high into the sky.
+    let corners = [
+        Vec3::new(-1.0, 2.0, 10.0),
+        Vec3::new(1.0, 2.0, 10.0),
+        Vec3::new(-1.0, -2.0, 10.0),
+        Vec3::new(1.0, -2.0, 10.0),
+    ];
+    // Stale contact 400 m away with 10% grade -> extrapolates +40 m into sky.
+    let stale_sloped = [SurfaceRecord {
+        point: [0.0, 400.0, 10.0],
+        normal: [0.0, 0.10, 0.995],
+    }];
+    assert!(
+        build_vehicle_shadow_mesh(corners, 0.0, 4, 0.68, &stale_sloped).is_empty(),
+        "stale distant sloped plane must not project shadow into the sky"
+    );
+    // Overhead/distant height (`|point.z - avg_z| > 3.0 m`) rejected by `MEAN_H_TOL`.
+    let overhead_rec = [SurfaceRecord {
+        point: [0.0, 0.0, 25.0],
+        normal: [0.0, 0.0, 1.0],
+    }];
+    assert!(
+        build_vehicle_shadow_mesh(corners, 0.0, 4, 0.68, &overhead_rec).is_empty(),
+        "overhead record > 3m from car must be rejected"
+    );
+
+    // 6. Wheel gravel/grass spray spawns 100 opaque 2-color points (`Fountain_Construct`).
+    r.spray_drops.clear();
+    r.push_wheel_spray(WheelSprayVisualEvent {
+        pos: Vec3::new(0.0, 0.0, 0.2),
+        dir: Vec3::new(0.0, -1.0, 0.4),
+        span: 2.1,
+        alt: true,
+    });
+    assert_eq!(r.spray_drops.len(), 100);
+    assert!(r.spray_drops.iter().all(|p| p.color[3] == 1.0));
+}
+
+#[test]
+fn rain_sound_altitude_fade_silences_above_475m_and_under_roof() {
+    assert!((rain_sound_gain_for_altitude(0.8, 120.0, false) - 0.8).abs() < 1e-6);
+    assert!((rain_sound_gain_for_altitude(0.8, 470.0, false) - 0.8).abs() < 1e-6);
+    assert!((rain_sound_gain_for_altitude(0.8, 472.5, false) - 0.4).abs() < 1e-6);
+    assert_eq!(rain_sound_gain_for_altitude(0.8, 475.0, false), 0.0);
+    assert_eq!(rain_sound_gain_for_altitude(0.8, 520.0, false), 0.0);
+    assert_eq!(rain_sound_gain_for_altitude(0.8, 120.0, true), 0.0);
+}
+
+#[test]
+fn review_regressions_ini_faza8_shadow_quad_and_race_notices() {
+    // 1. `TRUCK.INI` reads `skyzb`/`skyfun` from `[RENDER]` (retail `MainView_Construct`)
+    //    and `[INSTALL] music` in one pass.
+    let ini = IniDocument::parse(
+        b"[INSTALL]\r\nmusic=MUSIC_CUSTOM\r\n[RENDER]\r\nskyzb=12.5\r\nskyfun=0.95\r\n[EFFECTS]\r\nskyzb=99.0\r\n",
+    );
+    let (music, zb, fun) = parse_truck_ini_render_and_music(&ini);
+    assert_eq!(music.as_deref(), Some("MUSIC_CUSTOM"));
+    assert_eq!(zb, Some(12.5));
+    assert_eq!(fun, Some(0.95));
+
+    // 2. `Faza8Key` cycles 8 frames per 1.0 s (8 Hz), matching retail `SwitchAnimator(8, 1.0)`.
+    assert_eq!(faza8_phase_for_time(0.0), 0);
+    assert_eq!(faza8_phase_for_time(0.13), 1);
+    assert_eq!(faza8_phase_for_time(0.50), 4);
+    assert_eq!(faza8_phase_for_time(0.99), 7);
+    assert_eq!(faza8_phase_for_time(1.26), 2);
+    assert_eq!(faza8_phase_for_time(-5.0), 0);
+
+    // 3. Parked-car Z-strip shadow quad triangulates without bowtie overlap and sits at `ground_z`.
+    let sq = [
+        [1.0, -2.0, 5.0],
+        [-1.0, -2.0, 5.0],
+        [1.0, 2.0, 5.0],
+        [-1.0, 2.0, 5.0],
+    ];
+    let verts = parked_shadow_quad_vertices(sq, 3.08);
+    assert!(verts.iter().all(|v| (v.pos[2] - 3.08).abs() < 1e-6));
+    let tri_area = |a: GpuVertex, b: GpuVertex, c: GpuVertex| -> f32 {
+        ((b.pos[0] - a.pos[0]) * (c.pos[1] - a.pos[1])
+            - (b.pos[1] - a.pos[1]) * (c.pos[0] - a.pos[0]))
+            .abs()
+            * 0.5
+    };
+    let total_area =
+        tri_area(verts[0], verts[1], verts[2]) + tri_area(verts[3], verts[4], verts[5]);
+    // 2 m x 4 m rectangle = 8.0 m^2 total area (a bowtie overlaps and drops half the quad).
+    assert!((total_area - 8.0).abs() < 1e-4, "area={total_area}");
+
+    // 4. Ring-race notices use retail `mess.txt` entries 3, 4+5, and 6 (not 87/88/89).
+    let mess = openkor_ui::MessTable::parse_bytes(
+        b"\"m0\"\n\"m1\"\n\"m2\"\n\"Laps %d of %d\"\n\"Wrong way.\"\n\"Restart.\"\n\"Checkpoint %d\"\n",
+    );
+    assert_eq!(format_race_notice(&mess, 3, 2, 3), "Laps 2 of 3");
+    assert_eq!(format_race_notice(&mess, 6, 0, 3), "Wrong way. Restart.");
+    assert_eq!(format_race_notice(&mess, 7, 1, 3), "Checkpoint 1");
+}
+
+#[test]
+fn stage4d5_packet_b_skidmark_corner_projection_and_tree_spring_sway() {
+    // 1. Per-corner skidmark projection conforms all 4 quad corners to sloped terrain (+0.06 m).
+    let mut r = LiveWorldRenderer::new(false);
+    let slope_z = |x: f32, y: f32, _rz: f32| Some(0.15 * x + 0.05 * y);
+    r.push_trail_sample_projected(
+        TrailFollowVisualEvent {
+            wheel_idx: 0,
+            trail_kind: 0,
+            point: Vec3::new(0.0, 0.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            width: 0.6,
+            game_time: 0.0,
+        },
+        slope_z,
+    );
+    r.push_trail_sample_projected(
+        TrailFollowVisualEvent {
+            wheel_idx: 0,
+            trail_kind: 0,
+            point: Vec3::new(0.0, 0.5, 0.025),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            width: 0.6,
+            game_time: 0.02,
+        },
+        slope_z,
+    );
+    assert_eq!(r.skidmark_quads.len(), 1);
+    for v in &r.skidmark_quads[0].verts {
+        let expected = 0.15 * v.pos[0] + 0.05 * v.pos[1] + 0.06;
+        assert!(
+            (v.pos[2] - expected).abs() < 1e-4,
+            "corner ({},{}) z={} expected {}",
+            v.pos[0],
+            v.pos[1],
+            v.pos[2],
+            expected
+        );
+    }
+
+    // 2. Presentation-only `Sign_Swing` spring oscillates after impulse and decays cleanly.
+    let nid = NodeId(77);
+    r.push_tree_swing(TreeSwingVisualEvent {
+        tree_node: nid,
+        impulse_xy: [8_000.0, 0.0],
+        radius: 4.0,
+    });
+    r.step_tree_springs(0.05);
+    let disp = r.tree_sway_offsets.get(&nid).copied().unwrap_or([0.0, 0.0]);
+    assert!(disp[0] > 0.01, "expected positive X sway, got {disp:?}");
+    for _ in 0..250 {
+        r.step_tree_springs(0.03);
+    }
+    assert!(
+        !r.tree_sway_offsets.contains_key(&nid),
+        "damped spring must decay and prune"
+    );
+
+    // 3. Regression (review #3): sloped road shadow conforms to 3D plane (never flattens to constant Z).
+    let slope_n = Vec3::new(0.0, -0.25, 1.0).normalized();
+    let sloped_rec = [SurfaceRecord {
+        point: [0.0, 0.0, 10.0],
+        normal: [slope_n.x, slope_n.y, slope_n.z],
+    }];
+    let corners = [
+        Vec3::new(-1.0, 2.0, 10.5),
+        Vec3::new(1.0, 2.0, 10.5),
+        Vec3::new(-1.0, -2.0, 9.5),
+        Vec3::new(1.0, -2.0, 9.5),
+    ];
+    let shadow_v = build_vehicle_shadow_mesh_with_terrain(corners, 1.5, 4, 0.6, &sloped_rec, None);
+    assert!(!shadow_v.is_empty());
+    let min_z = shadow_v
+        .iter()
+        .map(|v| v.pos[2])
+        .fold(f32::INFINITY, f32::min);
+    let max_z = shadow_v
+        .iter()
+        .map(|v| v.pos[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_z - min_z > 0.7,
+        "sloped shadow must conform across Y slope, not flatten (min_z={min_z}, max_z={max_z})"
+    );
+
+    // 4. Regression (review #4): headlight obstacle ray ignores uphill road normals & clips vertical walls.
+    let lamp = Vec3::new(0.0, 3.0, 1.0);
+    assert_eq!(
+        clip_headlight_ray_hit(lamp, Vec3::new(0.0, 8.0, 1.5), Vec3::new(0.0, -0.18, 0.98)),
+        None,
+        "uphill road normal must not clip headlight beam"
+    );
+    let wall_len =
+        clip_headlight_ray_hit(lamp, Vec3::new(0.0, 9.0, 1.0), Vec3::new(0.0, -1.0, 0.0));
+    assert!(
+        wall_len.is_some_and(|d| (d - 6.0).abs() < 1e-4),
+        "vertical wall 6 m ahead of lamp must clip to 6.0 m, got {wall_len:?}"
+    );
+}
+
+#[test]
+fn stage4d6_windscreen_masks_explosions_dust_and_offroad_beep() {
+    // 1. Retail `Gfx_MarkPixel` full-alpha (`0xF`) stamping: stationary drop = 2×2 round bead,
+    //    running streak = 1×1 rivulet, no cross arms, no evaporation during rain, wiper clears.
+    let mut ws = WindscreenRainState::new();
+    ws.mark_droplet(64, 64, true);
+    assert_eq!(ws.wet_pixel_count(), 4);
+    assert_eq!(ws.alpha_buf[64 * WindscreenRainState::SURF_SIZE + 64], 15);
+    assert_eq!(ws.alpha_buf[65 * WindscreenRainState::SURF_SIZE + 65], 15);
+    // Wiping across (64, 64) clears stamped pixels.
+    ws.clear_blade_line(58, 64, 70, 64);
+    assert_eq!(ws.alpha_buf[64 * WindscreenRainState::SURF_SIZE + 64], 0);
+
+    // Running streak outside wiper arc survives while wipers run, and does not evaporate in rain.
+    ws.reset();
+    ws.wipers_off = 0;
+    ws.flags = 2 | 4 | 8;
+    ws.mark_droplet(10, 10, false);
+    assert_eq!(ws.alpha_buf[10 * WindscreenRainState::SURF_SIZE + 10], 15);
+    ws.flakes.push((10, 10));
+    let _ = ws.step(1.0 / 30.0, 0.9, false, 10.0, 15.0, true);
+    assert!(
+        ws.flakes.contains(&(10, 10)),
+        "unwiped streak at (10, 10) must survive wiper pass"
+    );
+    assert_eq!(
+        ws.alpha_buf[10 * WindscreenRainState::SURF_SIZE + 10],
+        15,
+        "raindrops must accumulate without evaporating while raining"
+    );
+
+    // 2. Ballistic burning debris embers spawn on `push_gas_pump_explosion` and emit smoke
+    //    trail puffs during `step_vehicle_particles`, while `WheelDust` applies swirl drift.
+    let mut r = LiveWorldRenderer::new(false);
+    r.push_gas_pump_explosion(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+    assert_eq!(r.burning_debris.len(), 5);
+    r.vehicle_particles.clear();
+    r.push_vehicle_particle(VehicleParticle {
+        kind: VehicleParticleKind::WheelDust,
+        pos: Vec3::new(1.0, 2.0, 0.5),
+        vel: Vec3::ZERO,
+        age: 0.0,
+        ttl: 2.0,
+        size0: 2.0,
+        size1: 4.0,
+        alpha0: 1.0,
+        alpha1: 0.2,
+        drag: 0.0,
+        swirl_rad: 0.0,
+        swirl_speed: 0.4,
+        tint: retail_dust_color_tint(1.0, 0),
+        variant: 0,
+    });
+    let dummy_host = NativeWorldHost::new(Arc::new(openkor_vfs::MemoryVfs::new()));
+    r.step_vehicle_particles(&dummy_host, 0.1, Vec3::ZERO);
+    assert!(
+        r.vehicle_particles.iter().any(|p| matches!(
+            p.kind,
+            VehicleParticleKind::VehicleFireSmoke | VehicleParticleKind::VehicleFlame
+        )),
+        "ballistic burning debris must emit trailing smoke/flame puffs during flight"
+    );
+    let dust_after = r
+        .vehicle_particles
+        .iter()
+        .find(|p| p.kind == VehicleParticleKind::WheelDust)
+        .expect("wheel dust particle stays alive");
+    assert!(
+        dust_after.pos.x > 1.01,
+        "WheelDust Puff_CircleStep swirl must drift X when swirl_rad=0"
+    );
+    r.reset_transient_fx();
+    assert!(r.burning_debris.is_empty());
+    assert!(r.hood_blow_fountains.is_empty());
+
+    // 3. Retail `DustColor` (`252..=254`) produces 3 distinct daylight-scaled tints.
+    let c0 = retail_dust_color_tint(1.0, 0);
+    let c1 = retail_dust_color_tint(1.0, 1);
+    let c2 = retail_dust_color_tint(1.0, 2);
+    assert_ne!(c0, c1);
+    assert_ne!(c1, c2);
+    assert!(retail_dust_color_tint(0.2, 0)[0] < c0[0]);
+
+    // 4. Retail `g_hd696348` off-road warning window (`80 < st < 100`).
+    assert!(!is_offroad_warning_margin(80.0));
+    assert!(is_offroad_warning_margin(80.5));
+    assert!(is_offroad_warning_margin(99.5));
+    assert!(!is_offroad_warning_margin(100.0));
+    assert!(!is_offroad_warning_margin(f64::NAN));
+}
+
+#[test]
+fn wheel_dust_continuous_rate_fifo_eviction_and_rain_gate() {
+    // 1. Retail `Fx_TruckStill()` wet/rain gate (including NaN pass-through).
+    assert!(wheel_dust_allowed(0.0, 0.0));
+    assert!(wheel_dust_allowed(0.7, 0.001));
+    assert!(wheel_dust_allowed(f32::NAN, f32::NAN));
+    assert!(!wheel_dust_allowed(0.71, 0.0));
+    assert!(!wheel_dust_allowed(0.0, 0.01));
+
+    // 2. Retail 20 Hz density normalization at 0 Hz, 60 Hz, and 20 Hz.
+    assert_eq!(wheel_dust_spawn_prob(0.0), 0.0);
+    assert_eq!(wheel_dust_spawn_prob(-0.1), 0.0);
+    assert!((wheel_dust_spawn_prob(1.0 / 20.0) - 0.80).abs() < 1e-6);
+    assert!((wheel_dust_spawn_prob(1.0 / 60.0) - (0.80 / 3.0)).abs() < 1e-6);
+    assert_eq!(wheel_dust_spawn_prob(0.1), 0.80);
+
+    // 2b. Near-camera & spawn fade (`Sprite_DrawStrip` `depth > 1.0` + smooth ramp).
+    assert_eq!(wheel_dust_alpha_scale(0.0, 5.0), 0.0);
+    assert_eq!(wheel_dust_alpha_scale(0.5, 1.0), 0.0);
+    assert_eq!(wheel_dust_alpha_scale(0.5, -2.0), 0.0);
+    assert_eq!(wheel_dust_alpha_scale(f32::NAN, 5.0), 0.0);
+    assert_eq!(wheel_dust_alpha_scale(0.5, f32::NAN), 0.0);
+    assert!((wheel_dust_alpha_scale(0.075, 2.0) - 0.25).abs() < 1e-6);
+    assert_eq!(wheel_dust_alpha_scale(0.20, 3.5), 1.0);
+
+    // 3. Oldest-dust FIFO eviction keeps emitting continuously past `MAX_ACTIVE_WHEEL_DUST`
+    //    without evicting non-dust particles.
+    let mut r = LiveWorldRenderer::new(false);
+    r.push_vehicle_particle(VehicleParticle {
+        kind: VehicleParticleKind::ExhaustSmoke,
+        pos: Vec3::new(-9.0, 0.0, 1.0),
+        vel: Vec3::ZERO,
+        age: 0.0,
+        ttl: 1.0,
+        size0: 0.5,
+        size1: 2.0,
+        alpha0: 1.0,
+        alpha1: 0.2,
+        drag: 0.0,
+        swirl_rad: 0.0,
+        swirl_speed: 0.0,
+        tint: [1.0, 1.0, 1.0],
+        variant: 0,
+    });
+    let mut active = 0usize;
+    for i in 0..(MAX_ACTIVE_WHEEL_DUST + 25) {
+        r.push_wheel_dust_particle(
+            VehicleParticle {
+                kind: VehicleParticleKind::WheelDust,
+                pos: Vec3::new(i as f32, 0.0, 0.5),
+                vel: Vec3::ZERO,
+                age: 0.0,
+                ttl: 3.0,
+                size0: 2.0,
+                size1: 4.0,
+                alpha0: 1.0,
+                alpha1: 0.2,
+                drag: 0.7,
+                swirl_rad: 0.0,
+                swirl_speed: 0.4,
+                tint: [1.0, 1.0, 1.0],
+                variant: 0,
+            },
+            &mut active,
+        );
+    }
+    assert_eq!(active, MAX_ACTIVE_WHEEL_DUST);
+    assert_eq!(
+        r.vehicle_particles
+            .iter()
+            .filter(|p| p.kind == VehicleParticleKind::WheelDust)
+            .count(),
+        MAX_ACTIVE_WHEEL_DUST
+    );
+    assert_eq!(
+        r.vehicle_particles
+            .iter()
+            .filter(|p| p.kind == VehicleParticleKind::ExhaustSmoke)
+            .count(),
+        1,
+        "FIFO wheel dust eviction must not drop ExhaustSmoke"
+    );
+    let newest_x = r
+        .vehicle_particles
+        .iter()
+        .rev()
+        .find(|p| p.kind == VehicleParticleKind::WheelDust)
+        .expect("newest wheel dust")
+        .pos
+        .x;
+    let oldest_x = r
+        .vehicle_particles
+        .iter()
+        .find(|p| p.kind == VehicleParticleKind::WheelDust)
+        .expect("oldest wheel dust")
+        .pos
+        .x;
+    assert_eq!(newest_x, (MAX_ACTIVE_WHEEL_DUST + 24) as f32);
+    assert_eq!(oldest_x, 25.0);
+
+    // 4. Full shared queue (`MAX_VEHICLE_PARTICLES`) with interleaved `push_vehicle_particle`
+    //    evicting front `WheelDust` keeps `active` synchronized and never exceeds capacity.
+    let mut r2 = LiveWorldRenderer::new(false);
+    let mk = |kind: VehicleParticleKind, x: f32| VehicleParticle {
+        kind,
+        pos: Vec3::new(x, 0.0, 0.5),
+        vel: Vec3::ZERO,
+        age: 0.0,
+        ttl: 3.0,
+        size0: 2.0,
+        size1: 4.0,
+        alpha0: 1.0,
+        alpha1: 0.2,
+        drag: 0.7,
+        swirl_rad: 0.0,
+        swirl_speed: 0.4,
+        tint: [1.0, 1.0, 1.0],
+        variant: 0,
+    };
+    let mut active2 = 0usize;
+    for i in 0..MAX_ACTIVE_WHEEL_DUST {
+        r2.push_wheel_dust_particle(mk(VehicleParticleKind::WheelDust, i as f32), &mut active2);
+    }
+    // Fill remaining slots + 10 extra ExhaustSmoke particles via `push_vehicle_particle`
+    // so 10 front `WheelDust` entries are evicted without updating `active2`.
+    let extra_exhaust = (MAX_VEHICLE_PARTICLES - MAX_ACTIVE_WHEEL_DUST) + 10;
+    for i in 0..extra_exhaust {
+        r2.push_vehicle_particle(mk(VehicleParticleKind::ExhaustSmoke, i as f32));
+    }
+    assert_eq!(r2.vehicle_particles.len(), MAX_VEHICLE_PARTICLES);
+    assert_eq!(active2, MAX_ACTIVE_WHEEL_DUST); // intentionally stale before next dust push
+    // Next `push_wheel_dust_particle` must resync `active2` (502 -> 501 after front dust pop -> 502).
+    r2.push_wheel_dust_particle(mk(VehicleParticleKind::WheelDust, 9999.0), &mut active2);
+    let actual_dust = r2
+        .vehicle_particles
+        .iter()
+        .filter(|p| p.kind == VehicleParticleKind::WheelDust)
+        .count();
+    assert_eq!(r2.vehicle_particles.len(), MAX_VEHICLE_PARTICLES);
+    assert_eq!(active2, actual_dust);
+    assert_eq!(actual_dust, MAX_ACTIVE_WHEEL_DUST - 10);
+}
+
+#[test]
+fn stage5b_interp_cache_blends_camera_vehicles_siren_wrap_and_snaps_on_look_and_teleport() {
+    // 1. Forward modular siren wraparound across 2*PI never flashes backward through PI.
+    let tau = core::f32::consts::TAU;
+    let mid_wrap = lerp_siren_phase(tau - 0.15, 0.15, 0.5);
+    assert!(
+        mid_wrap < 0.05 || (tau - mid_wrap) < 0.05,
+        "siren wrap must cross 0/TAU forward, got {mid_wrap}"
+    );
+    let beacon = beacon_angle_from_phase(tau - 0.2);
+    assert!(
+        (beacon - (-0.2)).abs() < 1e-4,
+        "beacon_angle must map (PI, TAU) to (-PI, 0), got {beacon}"
+    );
+    // Large jump (> PI forward, e.g. 0.5 -> 4.0 where delta = 3.5 > PI) snaps cleanly to curr.
+    assert!((lerp_siren_phase(0.5, 4.0, 0.5) - 4.0).abs() < 1e-5);
+
+    // 2. InterpPoseCache blends vehicle chassis, wheels, rock, cab, and game_time,
+    //    and snaps on > 25 m teleport or car_type/hidden->visible transitions.
+    let mut cache = InterpPoseCache::default();
+    let car_id = TruckCarId::new(1, 1).unwrap();
+    let prev_mat = Mat3x4::translation(Vec3::new(0.0, 0.0, 0.0));
+    let curr_mat = Mat3x4::translation(Vec3::new(10.0, 0.0, 0.0));
+    let prev_w = Mat3x4::rotation_x(0.0);
+    let curr_w = Mat3x4::rotation_x(0.6);
+    let mut prev_wheels = [Mat3x4::IDENTITY; 8];
+    let mut curr_wheels = [Mat3x4::IDENTITY; 8];
+    prev_wheels[0] = prev_w;
+    curr_wheels[0] = curr_w;
+    cache.vehicles.insert(
+        car_id,
+        PrevVehiclePose {
+            car_type: 3,
+            hidden: false,
+            visual_world_mat: prev_mat,
+            wheel_count: 4,
+            wheel_mats: prev_wheels,
+            rock_x: 0.0,
+            rock_y: -0.2,
+            siren_phase: tau - 0.2,
+        },
+    );
+    cache.cab = Some(PrevCabState {
+        car_id,
+        speed_mps: 10.0,
+        fwd_speed_mps: 10.0,
+        rpm: 20.0,
+        fuel: 0.4,
+        steer_pedal: -0.5,
+        wiper_rot_y: -1.0,
+    });
+    cache.game_time = 10.0;
+    cache.valid = true;
+
+    let curr_pose = PrevVehiclePose {
+        car_type: 3,
+        hidden: false,
+        visual_world_mat: curr_mat,
+        wheel_count: 4,
+        wheel_mats: curr_wheels,
+        rock_x: 0.4,
+        rock_y: 0.2,
+        siren_phase: 0.2,
+    };
+    let (m, ws, rx, ry, sp) = cache.interpolate_vehicle(car_id, curr_pose, 0.5);
+    assert!((m.m[9] - 5.0).abs() < 1e-4);
+    assert!((rx - 0.2).abs() < 1e-4 && ry.abs() < 1e-4);
+    assert!(sp < 0.05 || (tau - sp) < 0.05);
+    assert!((ws[0].m[4] - 0.3_f32.cos()).abs() < 0.05);
+
+    // Teleport > 25 m snaps directly to curr.
+    let far_mat = Mat3x4::translation(Vec3::new(100.0, 0.0, 0.0));
+    let (m_far, _, _, _, _) = cache.interpolate_vehicle(
+        car_id,
+        PrevVehiclePose {
+            visual_world_mat: far_mat,
+            ..curr_pose
+        },
+        0.5,
+    );
+    assert!((m_far.m[9] - 100.0).abs() < 1e-4);
+
+    // Cab & game_time midpoint blend.
+    let (sp_mps, fwd_mps, rpm, fuel, steer, wiper) = cache.interpolate_cab(
+        PrevCabState {
+            car_id,
+            speed_mps: 20.0,
+            fwd_speed_mps: 18.0,
+            rpm: 30.0,
+            fuel: 0.8,
+            steer_pedal: 0.5,
+            wiper_rot_y: 0.0,
+        },
+        0.5,
+    );
+    assert!((sp_mps - 15.0).abs() < 1e-4);
+    assert!((fwd_mps - 14.0).abs() < 1e-4);
+    assert!((rpm - 25.0).abs() < 1e-4);
+    assert!((fuel - 0.6).abs() < 1e-4);
+    assert!(steer.abs() < 1e-4);
+    assert!((wiper - (-0.5)).abs() < 1e-4);
+    assert!(
+        (cache.interpolate_game_time(10.0 + FIXED_SIM_DT_SECS, 0.5)
+            - (10.0 + FIXED_SIM_DT_SECS * 0.5))
+            .abs()
+            < 1e-6
+    );
+
+    // Camera & eye_frame snap cleanly when `look_dir_1396` changes (no 90° wrong-way whip).
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(vfs);
+    host.env.scene.camera_matrix = Mat3x4::translation(Vec3::new(10.0, 0.0, 0.0));
+    host.world.core.player_view.eye_frame_mat_1568 = Mat3x4::translation(Vec3::new(1.0, 2.0, 3.0));
+    host.world.core.player_view.camera_mode_1400 = 0;
+    host.world.core.player_view.look_dir_1396 = 0;
+    cache.camera_matrix = Mat3x4::IDENTITY;
+    cache.eye_frame_mat = Mat3x4::IDENTITY;
+    cache.camera_mode = 0;
+    cache.look_dir = 0;
+    cache.player_car = None;
+
+    let cam_mid = cache.interpolate_camera(&host, 0.5);
+    let eye_mid = cache.interpolate_eye_frame(&host, 0.5);
+    assert!((cam_mid.m[9] - 5.0).abs() < 1e-4);
+    assert!((eye_mid.m[10] - 1.0).abs() < 1e-4);
+
+    // Changing look_dir_1396 (Look Left) snaps both camera and eye_frame immediately.
+    host.world.core.player_view.look_dir_1396 = 1;
+    let cam_snap = cache.interpolate_camera(&host, 0.0);
+    let eye_snap = cache.interpolate_eye_frame(&host, 0.0);
+    assert!((cam_snap.m[9] - 10.0).abs() < 1e-4);
+    assert!((eye_snap.m[10] - 2.0).abs() < 1e-4);
+}
+
+#[test]
+fn stage5b_step_sim_alpha_lifecycle_cab_look_invariance_and_oracle_invariance() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+
+    // 1. Unlocked session vs unrendered baseline: Oracle invariance across alpha = 0.0 / 0.5 / 1.0.
+    let mut baseline = NativeWorldHost::new(Arc::clone(&vfs));
+    baseline.boot_assets().expect("boot baseline");
+    baseline
+        .start_new_game("Stage5bOracle")
+        .expect("start baseline");
+
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            driver_name: "Stage5bOracle".to_owned(),
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            vsync_override: Some(false),
+            max_fps_override: Some(240),
+            render_interpolation_override: Some(true),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live");
+    assert_eq!(
+        live.presentation_pacing(),
+        PresentationPacing {
+            vsync: false,
+            max_fps: 240,
+            render_interpolation: true,
+        }
+    );
+
+    let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+        width: 320,
+        height: 240,
+        vsync: false,
+        ..RenderConfig::default()
+    }) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    let mut sim_ms = 0.0;
+    let step_ms = FIXED_SIM_DT_SECS * 1000.0;
+    for f in 0..4u64 {
+        sim_ms += step_ms;
+        let _ = baseline.step_frame(sim_ms);
+        live.step_one_fixed_frame();
+        for &alpha in &[0.0_f32, 0.5_f32, 1.0_f32] {
+            let batches = live.render(&mut engine, alpha).expect("render alpha");
+            assert!(batches > 0, "frame {f} alpha {alpha} emitted 0 batches");
+        }
+        assert_eq!(
+            live.host.oracle_frame_snapshot(f, false),
+            baseline.oracle_frame_snapshot(f, false),
+            "Oracle snapshot diverged at frame {f}"
+        );
+    }
+
+    // 2. Manual pause holds last_render_alpha; +1 кадр returns 1.0; paused teleport snaps cache.
+    let (_, mid_alpha) = live.step_sim(FIXED_SIM_DT_SECS * 0.4);
+    assert!(
+        (mid_alpha - 0.4).abs() < 0.05,
+        "expected ~0.4 alpha, got {mid_alpha}"
+    );
+    live.paused = true;
+    let (p_steps, p_alpha) = live.step_sim(FIXED_SIM_DT_SECS * 0.5);
+    assert_eq!(p_steps, 0);
+    assert!(
+        (p_alpha - mid_alpha).abs() < 1e-5,
+        "manual pause must hold last_render_alpha without snapping backward"
+    );
+    live.paused = false;
+    live.dev_sim_paused = true;
+    live.dev_step_once = true;
+    let (s_steps, s_alpha) = live.step_sim(FIXED_SIM_DT_SECS * 0.2);
+    assert_eq!(s_steps, 1);
+    assert!(
+        (s_alpha - 1.0).abs() < 1e-5,
+        "+1 step must render exact curr"
+    );
+
+    // Paused DevMenu teleport clears prev cache so render reflects new position immediately.
+    assert!(live.renderer.interp.valid);
+    live.execute_ui_actions(vec![UiAction::TeleportTown { town_index: 0 }]);
+    assert!(
+        !live.renderer.interp.valid,
+        "paused teleport must clear InterpPoseCache"
+    );
+
+    // 3. cab_look_yaw slews at real render dt (60 Hz == 240 Hz) and render() never mutates it.
+    live.dev_sim_paused = false;
+    live.host.world.core.player_view.camera_mode_1400 = 0;
+    live.host.world.core.player_view.look_dir_1396 = 1;
+    live.renderer.cab_look_yaw = 0.0;
+    for _ in 0..6 {
+        live.step_cab_look_yaw(1.0 / 60.0);
+    }
+    let yaw_60 = live.renderer.cab_look_yaw;
+    live.renderer.cab_look_yaw = 0.0;
+    for _ in 0..24 {
+        live.step_cab_look_yaw(1.0 / 240.0);
+    }
+    let yaw_240 = live.renderer.cab_look_yaw;
+    assert!(
+        (yaw_60 - yaw_240).abs() < 0.03,
+        "cab_look_yaw must match across 60 Hz ({yaw_60}) and 240 Hz ({yaw_240})"
+    );
+    let _ = live.render(&mut engine, 0.5).expect("redraw 1");
+    let _ = live.render(&mut engine, 0.5).expect("redraw 2");
+    assert!(
+        (live.renderer.cab_look_yaw - yaw_240).abs() < 1e-6,
+        "render() must not double-slew cab_look_yaw"
+    );
+
+    // 4. Lockstep mode forces alpha = 1.0.
+    live.config.lockstep_60hz = true;
+    let (_, lock_alpha) = live.step_sim(FIXED_SIM_DT_SECS * 0.35);
+    assert!((lock_alpha - 1.0).abs() < 1e-6);
+
+    // 5. Paused `SLRECOVER` cheat snaps `InterpPoseCache` immediately.
+    live.config.lockstep_60hz = false;
+    live.step_one_fixed_frame();
+    assert!(live.renderer.interp.valid);
+    live.paused = true;
+    live.apply_retail_cheat(6);
+    assert!(
+        !live.renderer.interp.valid,
+        "SLRECOVER cheat must snap InterpPoseCache"
+    );
+
+    // 6. Mid-substep replay EOF break zeroes sim_accum and returns alpha = 1.0.
+    live.paused = false;
+    live.host.env.paused = false;
+    live.sim_accum = 0.0;
+    live.playing_replay = Some(ActiveReplayPlayback::new(
+        String::new(),
+        TrReplay {
+            header: TrReplayHeader::default(),
+            frames: Vec::new(),
+        },
+    ));
+    let (eof_steps, eof_alpha) = live.step_sim(FIXED_SIM_DT_SECS * 1.45);
+    assert_eq!(eof_steps, 1);
+    assert!(live.paused, "empty replay EOF must pause session");
+    assert!(
+        (eof_alpha - 1.0).abs() < 1e-6 && live.sim_accum == 0.0,
+        "substep-break freeze must zero sim_accum and return alpha=1.0, got {eof_alpha}"
+    );
+}
+
+#[test]
+fn retail_trailer_detach_10s_alarm_and_gravel_material_filter() {
+    // 1. Retail `Radio_Update` (`g_64b5f0 = 10000 ms`): uncoupling transitions
+    //    `1 -> 2` and keeps blinking/beeping for exact `10.0 s`, then expires to `0`.
+    let mut detached_at = -10.0;
+    let mut st = step_trailer_hud_state(0, &mut detached_at, true, 5.0);
+    assert_eq!(st, 1);
+
+    st = step_trailer_hud_state(st, &mut detached_at, false, 12.0);
+    assert_eq!(st, 2);
+    assert!((detached_at - 12.0).abs() < 1e-9);
+
+    // Still active at +5.0 s and +10.0 s inclusive (`now > lim` check in).
+    assert_eq!(step_trailer_hud_state(st, &mut detached_at, false, 17.0), 2);
+    assert_eq!(step_trailer_hud_state(st, &mut detached_at, false, 22.0), 2);
+    // Expires strictly after 10.0 s.
+    assert_eq!(
+        step_trailer_hud_state(st, &mut detached_at, false, 22.05),
+        0
+    );
+
+    // Re-coupling during the 10 s window cancels the alarm immediately (`2 -> 1`).
+    let mut detached_at2 = 12.0;
+    assert_eq!(step_trailer_hud_state(2, &mut detached_at2, true, 14.0), 1);
+
+    // 2. Retail `Vehicle_Sounds` (`vehicle.cpp:3601-3615`): `stonesSound` responds ONLY to
+    //    `mat_kind0 == 1 && (mat_kind1 == 2 || mat_kind1 == 6)`, NOT wet/water `4 | 7 | 9`.
+    let mut wheels = [openkor_world::vehicle::CabWheelSoundSample::default(); 4];
+    for wc in &mut wheels {
+        wc.touching = 1;
+        wc.has_material = true;
+        wc.mat_kind0 = 1;
+        wc.mat_kind1 = 4; // wet/water surface must NOT trigger gravel
+    }
+    assert_eq!(compute_gravel_sound_vol(0, 0, [0, 0], 8.0, &wheels), 0.0);
+
+    // 2 wheels on sand/gravel (`kind1 = 2`, `kind1 = 6`) at `speed = 8.0`:
+    // `sqrt((8 - 1) / 7) * (2 * 0.25) = 0.5`.
+    wheels[0].mat_kind1 = 2;
+    wheels[1].mat_kind1 = 6;
+    let vol = compute_gravel_sound_vol(0, 0, [0, 0], 8.0, &wheels);
+    assert!(
+        (vol - 0.5).abs() < 1e-5,
+        "expected 0.5 gravel vol, got {vol}"
+    );
+
+    // Front wheel airborne suppresses gravel (`!airborne[0] && !airborne[1]`).
+    assert_eq!(compute_gravel_sound_vol(0, 0, [1, 0], 8.0, &wheels), 0.0);
+}
+
+#[test]
+fn movie_playback_intro_demo_ingame_endgame_and_skip_rules() {
+    let dir = game_dir();
+    if !dir.join("Kotr.avi").is_file() || !dir.join("trp.bne").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: true,
+            enable_movies: true,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open with intro movie");
+    assert!(live.is_movie_playing(), "Kotr.avi intro should auto-start");
+
+    let mk_key = |code: KeyCode, vk: u32, pressed: bool, repeat: bool| AppEvent::Key {
+        code,
+        vk,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed,
+        repeat,
+    };
+
+    // Bare modifiers and key auto-repeat must NOT skip the movie.
+    live.handle_event(&mk_key(KeyCode::LShift, 0x10, true, false));
+    live.handle_event(&mk_key(KeyCode::LCtrl, 0x11, true, false));
+    live.handle_event(&mk_key(KeyCode::LAlt, 0x12, true, false));
+    live.handle_event(&mk_key(KeyCode::LSuper, 0x5B, true, false));
+    live.handle_event(&mk_key(KeyCode::Space, 0x20, true, true));
+    assert!(live.is_movie_playing());
+
+    // Offscreen render draws 1 letterboxed movie quad without touching UI.
+    let mut engine = RenderEngine::new_offscreen(RenderConfig {
+        width: 320,
+        height: 240,
+        vsync: false,
+        ..RenderConfig::default()
+    })
+    .ok();
+    if let Some(eng) = engine.as_mut() {
+        assert_eq!(live.render(eng, 1.0).expect("render intro movie"), 1);
+    }
+
+    // Non-repeat key skips intro into MainMenu.
+    live.handle_event(&mk_key(KeyCode::Escape, 0x1B, true, false));
+    assert!(!live.is_movie_playing());
+    assert!(matches!(live.ui.screen, UiScreen::MainMenu { .. }));
+
+    // Demo mode: Enter/NumpadEnter must NOT skip, while Space/Mouse/Touch do.
+    live.execute_ui_actions(vec![UiAction::PlayMovie {
+        filename: "KotrDemo.avi".to_owned(),
+        mode: UiMovieMode::Demo,
+    }]);
+    assert!(live.is_movie_playing());
+    live.handle_event(&mk_key(KeyCode::Enter, 0x0D, true, false));
+    live.handle_event(&mk_key(KeyCode::NumpadEnter, 0x0D, true, false));
+    assert!(live.is_movie_playing(), "Enter must not skip Demo");
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Started,
+        x: 10.0,
+        y: 10.0,
+    });
+    assert!(!live.is_movie_playing(), "Touch Started must skip Demo");
+
+    // StartNewGame with absent KotrNewgame.avi falls through directly to Loading -> world boot.
+    live.execute_ui_actions(vec![UiAction::StartNewGame {
+        driver_name: "MovieTest".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    }]);
+    assert!(!live.is_movie_playing());
+    assert!(live.ui.screen.is_loading());
+    let _ = live.step_sim(FIXED_SIM_DT_SECS);
+    assert!(live.world_loaded);
+
+    // Queue both a mid-game movie (Arrest -> trp.bne) and an end-game event (Wrecked -> trirr.bne)
+    // on the same tick: trp.bne must play first while pending_end_game waits.
+    live.host.env.ui_events.push_movie(UiMovieKind::Arrest);
+    live.host.env.ui_events.pending_end_game = Some(UiEndGameKind::Wrecked);
+    let sim_before = live.sim_frame_count;
+    let (steps, _) = live.step_sim(FIXED_SIM_DT_SECS * 3.0);
+    assert_eq!(
+        steps, 1,
+        "step_sim must break out of substeps when movie triggers"
+    );
+    assert_eq!(live.sim_frame_count, sim_before + 1);
+    assert!(live.is_movie_playing());
+    assert_eq!(
+        live.host.env.ui_events.pending_end_game,
+        Some(UiEndGameKind::Wrecked),
+        "pending_end_game must wait while mid-game clip plays"
+    );
+
+    // Stepping while movie is active must NOT advance simulation.
+    let (paused_steps, _) = live.step_sim(FIXED_SIM_DT_SECS * 2.0);
+    assert_eq!(paused_steps, 0);
+    assert_eq!(live.sim_frame_count, sim_before + 1);
+
+    // Skip trp.bne -> next sim step picks up Wrecked and starts trirr.bne.
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 50.0,
+        y: 50.0,
+    });
+    assert!(!live.is_movie_playing());
+    assert!(live.ui.economy.is_none());
+
+    let (end_steps, _) = live.step_sim(FIXED_SIM_DT_SECS);
+    assert_eq!(end_steps, 1);
+    assert!(
+        live.is_movie_playing(),
+        "trirr.bne must start before EndGame dialog"
+    );
+    assert!(live.ui.economy.is_none());
+
+    // QuitRequested must still work during an active movie.
+    live.handle_event(&AppEvent::QuitRequested);
+    assert!(live.should_quit);
+    live.should_quit = false;
+
+    // Skipping trirr.bne opens EndGameMode::Wrecked.
+    live.handle_event(&mk_key(KeyCode::Space, 0x20, true, false));
+    assert!(!live.is_movie_playing());
+    assert!(matches!(
+        live.ui.economy,
+        Some(EconomyDialog::EndGame {
+            mode: EndGameMode::Wrecked,
+            ..
+        })
+    ));
+
+    // With movies disabled, EndGame opens immediately with no movie.
+    live.ui.economy = None;
+    live.config.enable_movies = false;
+    live.host.env.ui_events.pending_end_game = Some(UiEndGameKind::Bankrupt);
+    live.step_one_fixed_frame();
+    assert!(!live.is_movie_playing());
+    assert!(matches!(
+        live.ui.economy,
+        Some(EconomyDialog::EndGame {
+            mode: EndGameMode::Bankrupt,
+            ..
+        })
+    ));
+
+    live.shutdown(engine.as_mut());
+}
+
+#[test]
+fn start_new_game_defers_world_load_while_kotr_newgame_avi_plays_and_freezes_ui_tick() {
+    fn build_minimal_cinepak_avi() -> Vec<u8> {
+        let mut strip = Vec::new();
+        strip.extend_from_slice(&0x2600u16.to_be_bytes());
+        strip.extend_from_slice(&8u16.to_be_bytes());
+        strip.extend_from_slice(&[64u8; 4]);
+        strip.extend_from_slice(&0x3200u16.to_be_bytes());
+        strip.extend_from_slice(&5u16.to_be_bytes());
+        strip.push(0);
+        let strip_sz = (strip.len() + 12) as u16;
+        let total = 10 + strip_sz as usize;
+        let mut pkt = Vec::with_capacity(total);
+        pkt.extend_from_slice(&[0, 0, ((total >> 8) & 0xFF) as u8, (total & 0xFF) as u8]);
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&0x1000u16.to_be_bytes());
+        pkt.extend_from_slice(&strip_sz.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 0]);
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&strip);
+
+        let push_chunk = |out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if (payload.len() & 1) != 0 {
+                out.push(0);
+            }
+        };
+        let push_list = |out: &mut Vec<u8>, lt: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(b"LIST");
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(lt);
+            out.extend_from_slice(body);
+            if (body.len() & 1) != 0 {
+                out.push(0);
+            }
+        };
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&83_333u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&2u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&4u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&4u32.to_le_bytes());
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"cvid");
+        strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&4i32.to_le_bytes());
+        strf[8..12].copy_from_slice(&4i32.to_le_bytes());
+        strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+        strf[16..20].copy_from_slice(b"cvid");
+        let mut strl = Vec::new();
+        push_chunk(&mut strl, b"strh", &strh);
+        push_chunk(&mut strl, b"strf", &strf);
+        let mut hdrl = Vec::new();
+        push_chunk(&mut hdrl, b"avih", &avih);
+        push_list(&mut hdrl, b"strl", &strl);
+        let mut movi = Vec::new();
+        push_chunk(&mut movi, b"00dc", &pkt);
+        push_chunk(&mut movi, b"00dc", &pkt);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"AVI ");
+        push_list(&mut body, b"hdrl", &hdrl);
+        push_list(&mut body, b"movi", &movi);
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+        riff
+    }
+
+    let vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    vfs.write("KotrNewgame.avi", &build_minimal_cinepak_avi())
+        .expect("write KotrNewgame.avi");
+    let host = NativeWorldHost::new(Arc::clone(&vfs) as Arc<dyn Vfs>);
+    let ui = UiController::new(true, "Driver.pl1");
+    let mut live = test_live_session(
+        host,
+        ui,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: true,
+            enable_movies: true,
+            ..LiveGameConfig::default()
+        },
+        false,
+    );
+
+    // StartNewGame with KotrNewgame.avi present starts MovieMode::NewGame instead of Loading.
+    live.execute_ui_actions(vec![UiAction::StartNewGame {
+        driver_name: "NewGameDriver".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    }]);
+    assert!(live.is_movie_playing());
+    assert!(live.pending_load.is_none());
+    assert!(live.deferred_new_game.is_some());
+
+    // UI timers must stay frozen while a movie is playing.
+    live.ui.hud.trigger_f3_peek();
+    let initial_peek = live.ui.hud.f3_peek_timer_ms;
+    assert!(initial_peek > 0);
+    let _ = live.step_sim(0.05);
+    assert!(live.is_movie_playing());
+    assert_eq!(
+        live.ui.hud.f3_peek_timer_ms, initial_peek,
+        "ui.tick must not run while a movie is playing"
+    );
+
+    // Skipping KotrNewgame.avi transitions cleanly into PendingWorldLoadKind::NewGame.
+    live.handle_event(&AppEvent::Key {
+        code: KeyCode::Space,
+        vk: 0x20,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    });
+    assert!(!live.is_movie_playing());
+    assert!(live.deferred_new_game.is_none());
+    assert!(live.ui.screen.is_loading());
+    assert!(matches!(
+        live.pending_load.as_ref().map(|p| &p.kind),
+        Some(PendingWorldLoadKind::NewGame { driver_name, .. }) if driver_name == "NewGameDriver"
+    ));
+}
+
+#[test]
+fn secondary_keybindings_edge_actions_joystick_preservation_and_f1_help() {
+    // 1. `format_f1_binding_label` formats dual bindings, deduplicates identical keys,
+    //    and ignores non-keyboard (`<= 0` / `>= 256`) codes.
+    assert_eq!(format_f1_binding_label(0x6B, 0xBB), "Num+/=");
+    assert_eq!(format_f1_binding_label(0x6D, 0xBD), "Num-/-");
+    assert_eq!(format_f1_binding_label(0x2E, i32::from(b'Q')), "Del/Q");
+    assert_eq!(format_f1_binding_label(0x24, 0xDB), "Home/[");
+    assert_eq!(
+        format_f1_binding_label(i32::from(b'Q'), i32::from(b'Q')),
+        "Q"
+    );
+    assert_eq!(format_f1_binding_label(-1, 0xBB), "=");
+    assert_eq!(format_f1_binding_label(0x31, 264), "1");
+    assert_eq!(format_f1_binding_label(-1, 264), "-");
+
+    // 2. `sync_ui_keybindings` accepts `1..=255` and strips `>= 256` joystick codes.
+    let mut kb = KeyBindings376 {
+        primary_keys: [-1; 47],
+        secondary_keys: [-1; 47],
+    };
+    kb.primary_keys[0] = 255;
+    kb.secondary_keys[0] = 255;
+    kb.secondary_keys[8] = 264;
+    let mut ak = [0u8; 47];
+    let mut sak = [0u8; 47];
+    sync_ui_keybindings(&kb, &mut ak, &mut sak);
+    assert_eq!(ak[0], 255);
+    assert_eq!(sak[0], 255);
+    assert_eq!(sak[8], 0);
+
+    // 3. `translate_app_event_to_ui` routes `Equal`/`Minus` as `UiKey::Other` with real VKs,
+    //    never aliasing them to `UiKey::NumAdd`/`NumSub`.
+    let eq_ui = translate_app_event_to_ui(&AppEvent::Key {
+        code: KeyCode::Equal,
+        vk: 0xBB,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    });
+    assert!(matches!(
+        eq_ui,
+        Some(UiInputEvent::Key {
+            key: UiKey::Other,
+            vk: 0xBB,
+            pressed: true,
+            ..
+        })
+    ));
+    let minus_ui = translate_app_event_to_ui(&AppEvent::Key {
+        code: KeyCode::Minus,
+        vk: 0xBD,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    });
+    assert!(matches!(
+        minus_ui,
+        Some(UiInputEvent::Key {
+            key: UiKey::Other,
+            vk: 0xBD,
+            pressed: true,
+            ..
+        })
+    ));
+
+    // 4. Secondary key triggers 1-frame edge actions (wipers `38`, camera `20`, ignition `41`),
+    //    and `SaveKeyBindings` preserves existing `>= 256` joystick/shifter codes.
+    let vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(Arc::clone(&vfs) as Arc<dyn Vfs>);
+    host.env.input.bindings.secondary_keys[20] = i32::from(b'C'); // alt camera
+    host.env.input.bindings.secondary_keys[38] = i32::from(b'R'); // alt wipers
+    host.env.input.bindings.secondary_keys[8] = 264; // joystick shifter code
+    let mut ui = UiController::new(false, "Driver.pl1");
+    sync_ui_keybindings(
+        &host.env.input.bindings,
+        &mut ui.active_keys,
+        &mut ui.active_alt_keys,
+    );
+    let mut live = test_live_session(
+        host,
+        ui,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            ..LiveGameConfig::default()
+        },
+        true,
+    );
+
+    // Pressing secondary wiper key 'R' triggers 1-frame rising edge + toggles wipers.
+    let wipers_before = live.windscreen.wipers_off;
+    live.handle_event(&AppEvent::Key {
+        code: KeyCode::R,
+        vk: u32::from(b'R'),
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    });
+    assert_ne!(live.windscreen.wipers_off, wipers_before);
+    assert!(live.pending_one_frame_vks.contains(&usize::from(b'R')));
+    assert_ne!(live.pending_replay_edges & (1 << 3), 0);
+
+    // Pressing secondary camera key 'C' triggers 1-frame rising edge + replay bit 4.
+    live.handle_event(&AppEvent::Key {
+        code: KeyCode::C,
+        vk: u32::from(b'C'),
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    });
+    assert!(live.pending_one_frame_vks.contains(&usize::from(b'C')));
+    assert_ne!(live.pending_replay_edges & (1 << 4), 0);
+
+    // SaveKeyBindings preserves joystick/shifter code 264 on secondary_keys[8].
+    let mut new_keys = live.ui.active_keys;
+    let mut new_alt = live.ui.active_alt_keys;
+    new_keys[1] = b'J';
+    new_alt[8] = 0; // UI sees 0 for non-keyboard code 264
+    live.execute_ui_actions(vec![UiAction::SaveKeyBindings {
+        profile_path: "Driver.pl1".to_owned(),
+        keys: new_keys,
+        alt_keys: new_alt,
+    }]);
+    assert_eq!(
+        live.host.env.input.bindings.primary_keys[1],
+        i32::from(b'J')
+    );
+    assert_eq!(
+        live.host.env.input.bindings.secondary_keys[8], 264,
+        "SaveKeyBindings must preserve >= 256 joystick/shifter codes"
+    );
+    let prof = Pl1Profile::open(
+        Arc::clone(&vfs) as Arc<dyn Vfs>,
+        "Driver.pl1",
+        OpenMode::Read,
+    )
+    .unwrap();
+    let saved_dev = prof
+        .read_device_bindings(PL1_STREAM_DEV_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_dev.bindings.secondary_keys[8], 264);
+    assert_eq!(saved_dev.bindings.secondary_keys[33], 0xBB);
+}
+
+fn test_live_session(
+    host: NativeWorldHost,
+    ui: UiController,
+    config: LiveGameConfig,
+    world_loaded: bool,
+) -> LiveGameSession {
+    LiveGameSession {
+        host,
+        renderer: LiveWorldRenderer::new(false),
+        ui,
+        ui_renderer: None,
+        audio: WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true),
+        gamepads: GamepadManager::new(true),
+        free_cam: FreeCamState::default(),
+        config,
+        sim_accum: 0.0,
+        sim_now_ms: 0.0,
+        sim_frame_count: 0,
+        world_loaded,
+        paused: false,
+        should_quit: false,
+        windscreen: WindscreenRainState::new(),
+        last_fps: 0.0,
+        viewport_size: (1280, 720),
+        needs_scene_grab: false,
+        was_frozen_backdrop: false,
+        cached_esc_thumbnail: None,
+        pending_load: None,
+        loading_frame_presented: false,
+        gpu_step_armed: false,
+        cached_map_roads: Arc::from([]),
+        cached_map_towns: Arc::from([]),
+        cached_map_services: Arc::from([]),
+        cached_map_bounds: [-1000.0, -1000.0, 1000.0, 1000.0],
+        cached_scenarios: Arc::from([]),
+        recent_hud_messages: VecDeque::new(),
+        pager_queue: VecDeque::new(),
+        pager_state: RadioPagerState {
+            current_text: String::new(),
+            scroll_chars: 1,
+            visible: false,
+        },
+        pager_tick_accum: 0.0,
+        prev_pad_buttons: 0,
+        prev_pad_pov: -1,
+        held_keys: BTreeSet::new(),
+        pending_one_frame_vks: Vec::new(),
+        gamepad_analog_active: false,
+        audio_baseline_ready: false,
+        prev_gear_shift_flag: 0,
+        prev_air_brake_on: false,
+        last_air_brake_idle_time: -10.0,
+        last_starter_time: -10.0,
+        engine_shutoff_frames: 0,
+        prev_puncture_flag: 0,
+        prev_breakdown_flag: 0,
+        prev_player_effect_state: 0,
+        trailer_hud_state: 0,
+        trailer_detached_at_secs: -10.0,
+        last_wreck_pop_time: -10.0,
+        wreck_pop_seq: 0,
+        sea_ambient_fade: 0.0,
+        water_splash_ema: 0.0,
+        hit_slot_last_time: [-10.0; 11],
+        radar_state: RadarDetectorState::default(),
+        right_mouse_down: false,
+        last_mouse: None,
+        last_status_note: None,
+        cached_context_panel: None,
+        cached_exchange: ExchangeScreenSnapshot::default(),
+        cached_cb_targets: [None, None, None, None, None],
+        cached_cb_order: None,
+        active_notice_card: None,
+        active_screen_notice: None,
+        cached_dm_vehicles: Arc::from([]),
+        cached_dm_trailers: Arc::from([]),
+        dev_sim_paused: false,
+        dev_step_once: false,
+        dev_god_mode: false,
+        dev_inf_fuel: false,
+        dev_ignore_police: false,
+        dev_freeze_time: false,
+        dev_locked_hour: 12.0,
+        dev_freeze_weather: false,
+        dev_locked_weather: 0.0,
+        dev_base_day_len: None,
+        dev_scenario_runner: None,
+        dev_scenario_error: false,
+        dev_scenario_status: String::new(),
+        pending_window_config: None,
+        last_applied_video_flag: 32,
+        last_applied_fullscreen: false,
+        persisted_fullscreen: false,
+        pending_screenshot: false,
+        controller_profile: ControllerProfile::default(),
+        prev_drive_pad_buttons: 0,
+        prev_drive_pad_pov: POV_CENTERED,
+        ffb_state: RetailFfbState::default(),
+        record_replay_enabled: false,
+        record_replay_name: "film_001".to_owned(),
+        recording_replay: None,
+        playing_replay: None,
+        pending_replay_edges: 0,
+        cab_fov_dirty: false,
+        pacing: PresentationPacing::default(),
+        pending_pacing_update: None,
+        pending_msaa_update: None,
+        msaa_synced_from_engine: false,
+        last_render_alpha: 1.0,
+        in_step_sim: false,
+        install_movie_dir: None,
+        active_movie: None,
+        deferred_new_game: None,
+        stale_movie_textures: Vec::new(),
+        pending_stale_cluster_unload: false,
+        mp: MpLiveRuntime::default(),
+    }
+}
+
+#[test]
+fn gamepad_dev001_unbind_rebind_roundtrip_and_vtr_replay_controls() {
+    let mem_vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    let vfs_arc: Arc<dyn Vfs> = Arc::clone(&mem_vfs) as Arc<dyn Vfs>;
+    let mut live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs_arc)),
+        UiController::new(false, "PADTEST.pl1"),
+        LiveGameConfig::default(),
+        false,
+    );
+
+    // 1. SaveGamepadBindings: unbind default Horn (action 21, originally btn 1) and move
+    //    Steer Left (action 1) to btn 8, with Cyrillic CP1251 device name; reload must NOT
+    //    resurrect default button 1 -> action 21.
+    let mut keys = [-1i16; 47];
+    keys[1] = 8;
+    live.execute_ui_actions(vec![UiAction::SaveGamepadBindings {
+        profile_path: "PADTEST.pl1".to_owned(),
+        device_name: "Руль 1".to_owned(),
+        button_keys: keys,
+    }]);
+    let reloaded = ControllerProfile::load_from_vfs(&vfs_arc, "PADTEST.pl1");
+    assert_eq!(reloaded.button_actions[8], 1, "rebound action 1 on btn 8");
+    assert_eq!(
+        reloaded.button_actions[1], -1,
+        "unbound default Horn on btn 1 must stay -1 after reload"
+    );
+    let prof = Pl1Profile::open(vfs_arc, "PADTEST.pl1", OpenMode::Read).unwrap();
+    let dev1 = prof
+        .read_device_bindings(PL1_STREAM_DEV_001)
+        .unwrap()
+        .unwrap();
+    let nul = dev1
+        .raw_header
+        .name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(dev1.raw_header.name.len());
+    assert_eq!(
+        openkor_formats::cp1251::decode_cp1251(&dev1.raw_header.name[..nul]),
+        "Руль 1"
+    );
+
+    // 2. VTR ReplayControl state transitions (`Stop`, `StepForward`, `Slower`, `Faster`, `Play`, `Off`).
+    live.playing_replay = Some(ActiveReplayPlayback::new(
+        String::new(),
+        TrReplay {
+            header: TrReplayHeader::default(),
+            frames: vec![TrReplayFrame::default(); 4],
+        },
+    ));
+    assert!(live.is_replay_playing());
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::Stop)]);
+    assert!(live.playing_replay.as_ref().unwrap().paused);
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::StepForward)]);
+    assert!(live.playing_replay.as_ref().unwrap().step_once);
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::Slower)]);
+    assert!((live.playing_replay.as_ref().unwrap().speed_scale - 0.5).abs() < 1e-6);
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::Faster)]);
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::Faster)]);
+    assert!((live.playing_replay.as_ref().unwrap().speed_scale - 2.0).abs() < 1e-6);
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::Play)]);
+    let pb = live.playing_replay.as_ref().unwrap();
+    assert!(!pb.paused && (pb.speed_scale - 1.0).abs() < 1e-6);
+    live.execute_ui_actions(vec![UiAction::ReplayControl(ReplayCommand::Off)]);
+    assert!(!live.is_replay_playing());
+}
+
+#[test]
+fn rebuild_map_cache_matches_retail_per_edge_hidden_flag_rules() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut live = test_live_session(
+        NativeWorldHost::new(vfs),
+        UiController::new(false, "MAPTEST.pl1"),
+        LiveGameConfig::default(),
+        true,
+    );
+
+    let make_obj = |flags: u32, x0: f64, x1: f64| {
+        let mut obj = openkor_road::RoadObjectGeom::new(
+            0,
+            0,
+            openkor_road::RoadObjectShape::from_polyline(vec![
+                openkor_math::DVec3::new(x0, 0.0, 0.0),
+                openkor_math::DVec3::new(x1, 0.0, 0.0),
+            ]),
+        );
+        obj.flags = flags;
+        obj
+    };
+
+    // Edge 0: mixed-flag hidden edge (retail `edge 753` pattern: `objects[0]` has `0x20`,
+    // subsequent objects do not). Must be completely hidden until discovered or revealed.
+    let edge_hidden_mixed = openkor_road::RoadEdgeGeom {
+        id: 0,
+        objects: vec![make_obj(0x35, 100.0, 110.0), make_obj(0x05, 110.0, 120.0)],
+        ..openkor_road::RoadEdgeGeom::default()
+    };
+
+    // Edge 1: reverse mixed-flag edge (`objects[0]` visible, `objects[1]` has `0x20`).
+    // Retail checks only `objects[0]`, so the entire edge stays visible.
+    let edge_visible_mixed = openkor_road::RoadEdgeGeom {
+        id: 1,
+        objects: vec![make_obj(0x05, 500.0, 510.0), make_obj(0x25, 510.0, 520.0)],
+        ..openkor_road::RoadEdgeGeom::default()
+    };
+
+    // Edge 2: empty objects list must not panic and emits no segments.
+    let edge_empty = openkor_road::RoadEdgeGeom {
+        id: 2,
+        ..openkor_road::RoadEdgeGeom::default()
+    };
+
+    live.host.world.ai.road_net.edges = vec![edge_hidden_mixed, edge_visible_mixed, edge_empty];
+
+    // 1. Undiscovered (`flags == 0`, `map_reveal == false`): edge 0 hidden, edge 1 visible.
+    live.rebuild_map_cache();
+    assert!(
+        !live.cached_map_roads.iter().any(|s| s.x0 < 200.0),
+        "mixed-flag hidden edge must emit zero segments while undiscovered"
+    );
+    assert!(
+        live.cached_map_roads
+            .iter()
+            .any(|s| (s.x0 - 500.0).abs() < 1e-3)
+            && live
+                .cached_map_roads
+                .iter()
+                .any(|s| (s.x0 - 510.0).abs() < 1e-3),
+        "edge whose objects[0] lacks 0x20 must emit all of its objects"
+    );
+
+    // 2. Discovered (`edge.flags |= 0x200`): all objects of edge 0 appear.
+    live.host.world.ai.road_net.edges[0].flags |= 0x200;
+    live.rebuild_map_cache();
+    assert!(
+        live.cached_map_roads
+            .iter()
+            .any(|s| (s.x0 - 100.0).abs() < 1e-3)
+            && live
+                .cached_map_roads
+                .iter()
+                .any(|s| (s.x0 - 110.0).abs() < 1e-3),
+        "discovered mixed-flag edge must emit all of its objects"
+    );
+
+    // 3. Undiscovered + `map_reveal == true`: all objects of edge 0 appear.
+    live.host.world.ai.road_net.edges[0].flags = 0;
+    live.host.env.ui_events.map_reveal = true;
+    live.rebuild_map_cache();
+    assert!(
+        live.cached_map_roads
+            .iter()
+            .any(|s| (s.x0 - 100.0).abs() < 1e-3)
+            && live
+                .cached_map_roads
+                .iter()
+                .any(|s| (s.x0 - 110.0).abs() < 1e-3),
+        "map_reveal must reveal undiscovered hidden edges"
+    );
+}
+
+#[test]
+fn phase0_new_game_unload_clears_dev_menu_reveal_map_even_if_boot_fails() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut live = test_live_session(
+        NativeWorldHost::new(vfs),
+        UiController::new(false, "UNLOAD.pl1"),
+        LiveGameConfig::default(),
+        true,
+    );
+    live.host.env.ui_events.map_reveal = true;
+    live.ui.dev_menu.reveal_map = true;
+    live.ui.dev_menu.sim_paused = true;
+    live.pending_load = Some(PendingWorldLoad::new(
+        PendingWorldLoadKind::NewGame {
+            driver_name: "TEST".to_owned(),
+            options: SinglePlayerStartOptions::default(),
+        },
+        live.host.env.ai_loaded_subdir(),
+        live.host.world.ai.route_tables[0].is_empty(),
+        0.0,
+    ));
+
+    live.advance_pending_world_load();
+
+    assert!(!live.world_loaded);
+    assert!(!live.host.env.ui_events.map_reveal);
+    assert!(!live.ui.dev_menu.reveal_map);
+    assert!(!live.ui.dev_menu.sim_paused);
+}
+
+#[test]
+fn pending_world_load_selects_cold_vs_warm_computing_routes_weight() {
+    let new_game = || PendingWorldLoadKind::NewGame {
+        driver_name: "DRIVER".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    };
+    let load_save = || PendingWorldLoadKind::LoadSave {
+        profile_path: "DRIVER.pl1".to_owned(),
+        save_name: "quick".to_owned(),
+    };
+
+    // Cold NewGame (roads already loaded by boot_assets, route_tables still empty).
+    let cold_ng = PendingWorldLoad::new(new_game(), "ENV/", true, 0.0);
+    assert!(cold_ng.cold_routes);
+    // Cold LoadSave from main menu (route_tables still empty).
+    let cold_ls = PendingWorldLoad::new(load_save(), "ENV/", true, 0.0);
+    assert!(cold_ls.cold_routes);
+    // Warm F9 LoadSave (roads loaded and route_tables populated).
+    let warm_ls = PendingWorldLoad::new(load_save(), "ENV/", false, 0.0);
+    assert!(!warm_ls.cold_routes);
+    // Warm second NewGame from pause menu (roads loaded and route_tables populated).
+    let warm_ng = PendingWorldLoad::new(new_game(), "ENV/", false, 0.0);
+    assert!(!warm_ng.cold_routes);
+    // Reload with uncached roads forces LoadingRoads (which clears route_tables) -> cold.
+    let reload_roads = PendingWorldLoad::new(new_game(), "", false, 0.0);
+    assert!(
+        reload_roads
+            .cpu_phases
+            .contains(&WorldLoadPhase::LoadingRoads)
+    );
+    assert!(reload_roads.cold_routes);
+
+    assert!(
+        world_load_phase_weight(WorldLoadPhase::ComputingRoutes, true, true)
+            > world_load_phase_weight(WorldLoadPhase::ComputingRoutes, false, false)
+    );
+}
+
+#[test]
+fn failed_load_save_syncs_host_unload_and_slmap_cheat_syncs_dev_menu() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut live = test_live_session(
+        NativeWorldHost::new(vfs),
+        UiController::new(false, "FAILSAVE.pl1"),
+        LiveGameConfig::default(),
+        true,
+    );
+    let load_kind = PendingWorldLoadKind::LoadSave {
+        profile_path: "FAILSAVE.pl1".to_owned(),
+        save_name: "slot0".to_owned(),
+    };
+
+    // 1. Early `LoadSave` failure (host still loaded): preserve session and return to EscMenu.
+    live.host.env.world_loaded = true;
+    live.ui.dev_menu.reveal_map = true;
+    live.fail_pending_world_load(&load_kind, "missing slot");
+    assert!(live.world_loaded);
+    assert!(live.ui.dev_menu.reveal_map);
+    assert!(matches!(live.ui.screen, UiScreen::EscMenu { .. }));
+
+    // 2. Mid-load `LoadSave` failure after host called `unload_world()`: clear session/DevMenu
+    //    flags and return to MainMenu instead of EscMenu over an unloaded world.
+    live.host.env.world_loaded = false;
+    live.ui.dev_menu.sim_paused = true;
+    live.fail_pending_world_load(&load_kind, "corrupt terrain");
+    assert!(!live.world_loaded);
+    assert!(!live.ui.dev_menu.reveal_map);
+    assert!(!live.ui.dev_menu.sim_paused);
+    assert!(matches!(live.ui.screen, UiScreen::MainMenu { .. }));
+
+    // 3. `SLMAP` cheat syncs `dev_menu.reveal_map` so unrelated DevMenu toggles keep it enabled.
+    live.world_loaded = true;
+    live.host.env.world_loaded = true;
+    live.apply_retail_cheat(3);
+    assert!(live.host.env.ui_events.map_reveal);
+    assert!(live.ui.dev_menu.reveal_map);
+    live.execute_ui_actions(vec![UiAction::DevSetBackgroundFlags {
+        god_mode: true,
+        inf_fuel: false,
+        ignore_police: false,
+        reveal_map: live.ui.dev_menu.reveal_map,
+        freeze_time: false,
+        locked_hour: 12.0,
+        freeze_weather: false,
+        locked_weather: 0.0,
+    }]);
+    assert!(live.host.env.ui_events.map_reveal);
+}
+
+#[test]
+fn truck_ini_roundtrips_mp_sliders_and_live_mp_lobby_flow() {
+    use openkor_net::transport::{ALL_PLAYERS, HOST_PLAYER_ID, JoinResult, TransportEvent};
+    use std::sync::Mutex;
+
+    // 1. TRUCK.INI [EFFECTS] trafm / daym / weatm persistence.
+    let mem_vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut opts = UiOptions::default();
+    opts.sp.arcade = true;
+    opts.mp.traffic = 25;
+    opts.mp.day_length = 80;
+    opts.mp.weather = 15;
+    save_truck_ini_options(mem_vfs.as_ref(), &opts, "MpHost");
+
+    let mut loaded = UiOptions::default();
+    let mut drv = String::new();
+    load_truck_ini_options(mem_vfs.as_ref(), &mut loaded, &mut drv);
+    assert_eq!(drv, "MpHost");
+    assert!(
+        loaded.mp.arcade,
+        "TRUCK.INI arcad must populate opts.mp.arcade"
+    );
+    assert_eq!(loaded.mp.traffic, 25);
+    assert_eq!(loaded.mp.day_length, 80);
+    assert_eq!(loaded.mp.weather, 15);
+
+    // 2. Deterministic in-memory SessionTransport connecting host & client sessions.
+    #[derive(Default)]
+    struct Hub {
+        to_host: VecDeque<TransportEvent>,
+        to_client: VecDeque<TransportEvent>,
+        client_connected: bool,
+    }
+    struct MockTransport {
+        hub: Arc<Mutex<Hub>>,
+        is_host: bool,
+        allow_join: bool,
+        local_id: u32,
+    }
+    impl SessionTransport for MockTransport {
+        fn configure(&mut self, _port: u16, _address: &str) {}
+        fn host(&mut self, _max_players: usize) -> JoinResult {
+            self.is_host = true;
+            self.local_id = HOST_PLAYER_ID;
+            JoinResult::Ready
+        }
+        fn join(&mut self) -> JoinResult {
+            if !self.allow_join {
+                return JoinResult::NotFound;
+            }
+            self.is_host = false;
+            self.local_id = 2;
+            let mut h = self.hub.lock().unwrap();
+            h.client_connected = true;
+            JoinResult::Ready
+        }
+        fn close(&mut self) {
+            self.local_id = 0;
+        }
+        fn local_player_id(&self) -> u32 {
+            self.local_id
+        }
+        fn remote_players(&self) -> Vec<u32> {
+            let h = self.hub.lock().unwrap();
+            if !h.client_connected {
+                Vec::new()
+            } else if self.is_host {
+                vec![2]
+            } else {
+                vec![HOST_PLAYER_ID]
+            }
+        }
+        fn send(&mut self, to: u32, data: &[u8]) {
+            let mut h = self.hub.lock().unwrap();
+            if self.is_host && (to == ALL_PLAYERS || to == 2) {
+                h.to_client.push_back(TransportEvent::GamePacket {
+                    from: HOST_PLAYER_ID,
+                    data: data.to_vec(),
+                });
+            } else if !self.is_host && (to == ALL_PLAYERS || to == HOST_PLAYER_ID) {
+                h.to_host.push_back(TransportEvent::GamePacket {
+                    from: 2,
+                    data: data.to_vec(),
+                });
+            }
+        }
+        fn receive(&mut self) -> Option<TransportEvent> {
+            let mut h = self.hub.lock().unwrap();
+            if self.is_host {
+                h.to_host.pop_front()
+            } else {
+                h.to_client.pop_front()
+            }
+        }
+    }
+
+    let hub = Arc::new(Mutex::new(Hub::default()));
+    let vfs_arc: Arc<dyn Vfs> = Arc::clone(&mem_vfs) as Arc<dyn Vfs>;
+
+    // Host LiveGameSession
+    let mut host_live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs_arc)),
+        UiController::new(true, "Host.pl1"),
+        LiveGameConfig::default(),
+        false,
+    );
+    host_live.ui.active_driver = "Host".to_owned();
+    host_live.mp.transport = Box::new(MockTransport {
+        hub: Arc::clone(&hub),
+        is_host: true,
+        allow_join: true,
+        local_id: 0,
+    });
+    host_live.ui.screen = UiScreen::MpPopup {
+        kind: MpPopupKind::HostLobby {
+            players: vec!["Host".to_owned()],
+        },
+        selected_btn: 0,
+    };
+    host_live.execute_ui_actions(vec![UiAction::MpStartHost {
+        options: MultiplayerStartOptions {
+            race_type: 2,
+            traffic: 30,
+            day_length: 40,
+            weather: 50,
+            ..MultiplayerStartOptions::default()
+        },
+    }]);
+    assert_eq!(host_live.mp.session.role, SessionRole::Host);
+
+    // Client LiveGameSession: test 10 s timeout -> WaitOrCancel -> MpRetryJoin -> Join!
+    let mut client_live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs_arc)),
+        UiController::new(true, "Client.pl1"),
+        LiveGameConfig::default(),
+        false,
+    );
+    client_live.ui.active_driver = "Client".to_owned();
+    client_live.mp.transport = Box::new(MockTransport {
+        hub: Arc::clone(&hub),
+        is_host: false,
+        allow_join: false,
+        local_id: 0,
+    });
+    client_live.ui.screen = UiScreen::MpPopup {
+        kind: MpPopupKind::ClientConnecting { connected: false },
+        selected_btn: 0,
+    };
+    client_live.execute_ui_actions(vec![UiAction::MpStartJoin {
+        use_ip_address: true,
+        address: "127.0.0.1".to_owned(),
+        selected_vehicle: 2,
+        selected_color: 3,
+    }]);
+    client_live.poll_mp_lobby(MP_CONNECT_TIMEOUT_MS + 10.0);
+    assert!(matches!(
+        client_live.ui.screen,
+        UiScreen::MpPopup {
+            kind: MpPopupKind::WaitOrCancel,
+            ..
+        }
+    ));
+
+    // Retry with reachable host -> handshake completes (`902`/`901`), host lobby sees Client.
+    client_live.mp.transport = Box::new(MockTransport {
+        hub: Arc::clone(&hub),
+        is_host: false,
+        allow_join: true,
+        local_id: 0,
+    });
+    client_live.ui.screen = UiScreen::MpPopup {
+        kind: MpPopupKind::ClientConnecting { connected: false },
+        selected_btn: 0,
+    };
+    client_live.execute_ui_actions(vec![UiAction::MpRetryJoin]);
+    client_live.poll_mp_lobby(16.0);
+    host_live.poll_mp_lobby(16.0);
+    client_live.poll_mp_lobby(16.0);
+    assert_eq!(client_live.mp.session.role, SessionRole::Client);
+    assert!(matches!(
+        host_live.ui.screen,
+        UiScreen::MpPopup {
+            kind: MpPopupKind::HostLobby { ref players },
+            ..
+        } if players == &vec!["Host".to_owned(), "Client".to_owned()]
+    ));
+
+    // Host launches game -> broadcasts `950`, client queues PendingWorldLoadKind::Multiplayer.
+    host_live.execute_ui_actions(vec![UiAction::MpLaunchGame]);
+    assert!(matches!(
+        host_live.pending_load.as_ref().map(|p| &p.kind),
+        Some(PendingWorldLoadKind::Multiplayer(cfg))
+            if cfg.is_host
+                && cfg.race_type == MultiplayerRaceType::Truckball
+                && cfg.players_count == 2
+                && cfg.peer_slots.get(&HOST_PLAYER_ID) == Some(&0)
+                && cfg.peer_slots.get(&2) == Some(&1)
+    ));
+    client_live.poll_mp_lobby(16.0);
+    assert!(matches!(
+        client_live.pending_load.as_ref().map(|p| &p.kind),
+        Some(PendingWorldLoadKind::Multiplayer(cfg))
+            if !cfg.is_host
+                && cfg.race_type == MultiplayerRaceType::Truckball
+                && cfg.selected_vehicle == 2
+                && cfg.selected_color == 3
+    ));
+
+    // Pause / F8 / F9 are blocked when `mp_sync.is_some()`.
+    host_live.host.env.mp_sync = Some(openkor_world::mp_sync::MpWorldSyncState::new(
+        MultiplayerStartConfig::default(),
+    ));
+    host_live.world_loaded = true;
+    host_live.ui.screen = UiScreen::InGame;
+    host_live.handle_event(&AppEvent::Key {
+        code: KeyCode::Pause,
+        vk: 0x13,
+        pressed: true,
+        repeat: false,
+        modifiers: crate::event::Modifiers::default(),
+        cp1251_char: 0,
+    });
+    assert!(!host_live.paused, "Pause must be disabled in MP");
+
+    // 3. Regression coverage for `pump_and_sync_multiplayer`:
+    //    - late-loading client receiving `MSG_TRAFFIC_LIGHT(-1)` unlocks Go & exits `MpConnect`
+    //    - host `EndGame` phase 3 + 20 s auto-restart triggers `954` reload
+    //    - client `END_GAME_PHASE_EXIT_TO_MENU (6)` & `host_dropped` return to Notice(309)
+    //    - host `QuitApp` broadcasts `END_GAME_PHASE_HOST_LEFT (4)`.
+    let mut late_client_cfg = MultiplayerStartConfig {
+        is_host: false,
+        race_type: MultiplayerRaceType::Truckball,
+        remote_transport_ids: vec![HOST_PLAYER_ID],
+        ..MultiplayerStartConfig::default()
+    };
+    client_live.host.env.mp_sync = Some(openkor_world::mp_sync::MpWorldSyncState::new(
+        late_client_cfg.clone(),
+    ));
+    client_live.mp.session.host_player = HOST_PLAYER_ID;
+    client_live.world_loaded = true;
+    client_live.ui.screen = UiScreen::open_mp_connect(false, vec![("Host".to_owned(), true)]);
+    client_live
+        .host
+        .world
+        .core
+        .player_view
+        .start_lights
+        .hold_active_80 = true;
+    client_live
+        .host
+        .world
+        .core
+        .player_view
+        .start_lights
+        .go_fired_40 = false;
+    let mut tl_msg = openkor_net::inet_message::InetMessage::new();
+    tl_msg
+        .add_data_block(
+            openkor_net::records::MSG_TRAFFIC_LIGHT,
+            &(-1i32).to_le_bytes(),
+        )
+        .unwrap();
+    hub.lock()
+        .unwrap()
+        .to_client
+        .push_back(TransportEvent::GamePacket {
+            from: HOST_PLAYER_ID,
+            data: tl_msg.as_bytes().to_vec(),
+        });
+    client_live.pump_and_sync_multiplayer(16.0);
+    assert_eq!(
+        client_live.ui.screen,
+        UiScreen::InGame,
+        "late-loading client must exit MpConnect on MSG_TRAFFIC_LIGHT(-1)"
+    );
+    assert_eq!(
+        client_live
+            .host
+            .world
+            .core
+            .player_view
+            .start_lights
+            .selected_36,
+        3,
+        "late-loading client must inject green state 3 once to unlock b9984"
+    );
+
+    // Client receiving phase 3 opens MpTballLose, then phase 6 (`EXIT_TO_MENU`) exits to Notice(309).
+    client_live
+        .host
+        .env
+        .mp_sync
+        .as_mut()
+        .unwrap()
+        .pending_mp_end_game = Some(3);
+    client_live.pump_and_sync_multiplayer(16.0);
+    assert!(matches!(
+        client_live.ui.economy,
+        Some(EconomyDialog::EndGame {
+            mode: EndGameMode::MpTballLose,
+            ..
+        })
+    ));
+    client_live
+        .host
+        .env
+        .mp_sync
+        .as_mut()
+        .unwrap()
+        .pending_mp_end_game = Some(END_GAME_PHASE_EXIT_TO_MENU);
+    client_live.pump_and_sync_multiplayer(16.0);
+    assert!(matches!(
+        client_live.ui.screen,
+        UiScreen::MpPopup {
+            kind: MpPopupKind::Notice { mess_id: 309, .. },
+            ..
+        }
+    ));
+
+    // Client abrupt host disconnect (`PlayerLeft(HOST_PLAYER_ID)`) also exits to Notice(309).
+    late_client_cfg.remote_transport_ids = vec![HOST_PLAYER_ID];
+    client_live.host.env.mp_sync = Some(openkor_world::mp_sync::MpWorldSyncState::new(
+        late_client_cfg,
+    ));
+    client_live.mp.session.host_player = HOST_PLAYER_ID;
+    client_live.world_loaded = true;
+    client_live.ui.screen = UiScreen::InGame;
+    hub.lock()
+        .unwrap()
+        .to_client
+        .push_back(TransportEvent::PlayerLeft {
+            player_id: HOST_PLAYER_ID,
+        });
+    client_live.pump_and_sync_multiplayer(16.0);
+    assert!(matches!(
+        client_live.ui.screen,
+        UiScreen::MpPopup {
+            kind: MpPopupKind::Notice { mess_id: 309, .. },
+            ..
+        }
+    ));
+
+    // Host on MP EndGame auto-restarts after 20 s (`954`) and enqueues reload.
+    host_live.pending_load = None;
+    host_live.mp.last_start_cfg = Some(MultiplayerStartConfig::default());
+    host_live.ui.economy = Some(EconomyDialog::open_end_game(EndGameMode::MpRaceWin));
+    host_live.mp.endgame_elapsed_ms = 0.0;
+    host_live.pump_and_sync_multiplayer(MP_ENDGAME_AUTO_RESTART_MS);
+    assert!(matches!(
+        host_live.pending_load.as_ref().map(|p| &p.kind),
+        Some(PendingWorldLoadKind::Multiplayer(_))
+    ));
+
+    // Host QuitApp broadcasts `952(END_GAME_PHASE_HOST_LEFT)` before closing socket.
+    hub.lock().unwrap().to_client.clear();
+    host_live.execute_ui_actions(vec![UiAction::QuitApp]);
+    assert!(host_live.should_quit);
+    let sent_host_left = hub.lock().unwrap().to_client.iter().any(|ev| match ev {
+        TransportEvent::GamePacket { data, .. } => {
+            openkor_net::inet_message::InetMessage::from_bytes(data)
+                .ok()
+                .and_then(|m| {
+                    m.find_data_block(openkor_net::records::MSG_END_GAME)
+                        .and_then(|b| b.first().copied())
+                })
+                == Some(END_GAME_PHASE_HOST_LEFT)
+        }
+        _ => false,
+    });
+    assert!(sent_host_left, "host QuitApp must broadcast 952(4)");
+}
+
+#[test]
+fn mp_restart_prunes_departed_nicknames_while_preserving_players_count() {
+    use openkor_net::transport::HOST_PLAYER_ID;
+
+    let vfs_arc: Arc<dyn openkor_vfs::Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs_arc)),
+        UiController::new(true, "ClientC.pl1"),
+        LiveGameConfig::default(),
+        false,
+    );
+    let initial_cfg = MultiplayerStartConfig {
+        is_host: false,
+        race_type: MultiplayerRaceType::Trial,
+        local_player_index: 2,
+        lobby_slot: 2,
+        players_count: 3,
+        lobby_nicknames: vec![
+            "Host".to_owned(),
+            "ClientB".to_owned(),
+            "ClientC".to_owned(),
+        ],
+        local_transport_id: 3,
+        remote_transport_ids: vec![HOST_PLAYER_ID, 2],
+        peer_slots: std::collections::BTreeMap::from([(HOST_PLAYER_ID, 0), (2, 1), (3, 2)]),
+        ..MultiplayerStartConfig::default()
+    };
+    live.mp.last_start_cfg = Some(initial_cfg.clone());
+    let mut mp = openkor_world::mp_sync::MpWorldSyncState::new(initial_cfg);
+    // Simulate ClientB (slot 1) disconnecting mid-match.
+    mp.peer_slots.remove(&2);
+    mp.config.lobby_nicknames[1].clear();
+    mp.loaded_flags[0] = true;
+    mp.loaded_flags[1] = false;
+    mp.loaded_flags[2] = true;
+    live.host.env.mp_sync = Some(mp);
+
+    // MpConnect ready list skips blank departed slot 1.
+    assert_eq!(
+        live.mp_players_ready_list(),
+        vec![("Host".to_owned(), true), ("ClientC".to_owned(), true)]
+    );
+
+    // 954 restart copies pruned lobby_nicknames & peer_slots while keeping players_count == 3.
+    live.enqueue_mp_restart_from_last_cfg();
+    let Some(PendingWorldLoadKind::Multiplayer(restarted)) =
+        live.pending_load.as_ref().map(|p| &p.kind)
+    else {
+        panic!("expected PendingWorldLoadKind::Multiplayer");
+    };
+    assert_eq!(restarted.players_count, 3);
+    assert_eq!(restarted.local_player_index, 2);
+    assert_eq!(
+        restarted.lobby_nicknames,
+        vec!["Host".to_owned(), String::new(), "ClientC".to_owned()]
+    );
+    assert!(!restarted.peer_slots.contains_key(&2));
+    assert_eq!(restarted.peer_slots.get(&3), Some(&2));
+}
+
+#[test]
+fn android_unidentified_browser_back_translates_to_ui_escape() {
+    use winit::keyboard::{Key, NamedKey, NativeKeyCode, PhysicalKey};
+
+    let physical = PhysicalKey::Unidentified(NativeKeyCode::Android(4));
+    let logical = Key::Named(NamedKey::BrowserBack);
+    let mods = crate::Modifiers::default();
+    let code = crate::keymap::normalize_winit_keycode(physical, &logical);
+    let vk = crate::keymap::winit_key_to_vk(&logical, physical);
+    let cp1251_char = crate::keymap::translate_key_char(&logical, code, None, mods);
+
+    let app_ev = AppEvent::Key {
+        code,
+        vk,
+        cp1251_char,
+        modifiers: mods,
+        pressed: true,
+        repeat: false,
+    };
+    assert_eq!(
+        translate_app_event_to_ui(&app_ev),
+        Some(UiInputEvent::Key {
+            key: UiKey::Escape,
+            vk: 27,
+            pressed: true,
+            shift: false,
+        })
+    );
+}
+
+#[test]
+fn granular_loading_pipeline_headless_drains_and_midload_gates_hud_snapshot() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            start_in_menu: true,
+            silent_audio: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open session");
+
+    // Headless (`ui_renderer.is_none()`): one `step_sim` drains CPU load synchronously into InGame.
+    live.execute_ui_actions(vec![UiAction::StartNewGame {
+        driver_name: "HEADLESS".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    }]);
+    assert!(live.ui.screen.is_loading());
+    assert!(!live.build_hud_snapshot().world_loaded);
+    let _ = live.step_sim(1.0 / 60.0);
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    assert!(live.pending_load.is_none());
+    assert!(live.is_world_ready());
+    assert!(live.build_hud_snapshot().world_loaded);
+
+    // Mid-load safety: while a stepped load is queued, `build_hud_snapshot` must NOT inspect
+    // a half-loaded world even if `world_loaded` was previously true.
+    live.enqueue_world_load(PendingWorldLoadKind::NewGame {
+        driver_name: "MIDLOAD".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    });
+    assert!(live.pending_load.is_some());
+    assert!(!live.is_world_ready());
+    assert!(
+        !live.build_hud_snapshot().world_loaded,
+        "build_hud_snapshot must stay gated while pending_load is active"
+    );
+    // Stepping the first CPU phase unloads the active world and syncs `self.world_loaded`.
+    live.advance_pending_world_load();
+    assert!(!live.world_loaded);
+    assert!(!live.host.env.world_loaded);
+    assert!(live.pending_load.is_some());
+}
+
+#[test]
+fn granular_loading_pipeline_gpu_warmup_f9_skip_resize_guard_and_oracle_parity() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 640,
+        height: 360,
+        ..RenderConfig::default()
+    }) else {
+        // Headless CI / sandbox without a GPU adapter.
+        return;
+    };
+    let base_vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mem = Arc::new(openkor_vfs::MemoryVfs::new());
+    let fixture = dir.join("DRIVER.pl1");
+    let fixture_save = if let Ok(bytes) = std::fs::read(&fixture) {
+        mem.write("TEST_F9.pl1", &bytes).unwrap();
+        let tmp_vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::OverlayVfs::new(
+            vec![Arc::clone(&mem) as Arc<dyn Vfs>],
+            Arc::clone(&base_vfs),
+        ));
+        Pl1Profile::open(tmp_vfs, "TEST_F9.pl1", OpenMode::Read)
+            .ok()
+            .and_then(|p| p.list_saves().ok())
+            .and_then(|s| s.into_iter().next())
+            .map(|e| e.utf8)
+    } else {
+        None
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::OverlayVfs::new(
+        vec![mem as Arc<dyn Vfs>],
+        Arc::clone(&base_vfs),
+    ));
+
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            start_in_menu: true,
+            silent_audio: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live");
+    // Attach UiRenderer by rendering one front-end frame first.
+    live.render(&mut engine, 0.0).unwrap();
+    assert!(live.ui_renderer.is_some());
+
+    // 1. First NewGame: includes base COMMON.RES before non-base packs + WarmupGpuScene before 100%.
+    live.execute_ui_actions(vec![UiAction::StartNewGame {
+        driver_name: "DRIVER".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    }]);
+    assert!(matches!(live.ui.screen, UiScreen::Loading { progress } if progress == 0.0));
+
+    let mut progress_log: Vec<f32> = Vec::new();
+    let mut saw_gpu_queue = false;
+    let mut verified_resize_guard = false;
+    for _ in 0..256 {
+        live.render(&mut engine, 0.0).unwrap();
+        if let UiScreen::Loading { progress } = live.ui.screen {
+            progress_log.push(progress);
+        }
+
+        // Once we enter the GPU stage, verify base-first ordering AND verify a resize-only
+        // extra `render()` without `step_sim()` does NOT spuriously pop a GPU step.
+        if !verified_resize_guard
+            && let Some(job) = live.pending_load.as_ref()
+            && let LoadPipelineStage::Gpu { queue } = &job.stage
+        {
+            saw_gpu_queue = true;
+            let res_steps: Vec<bool> = queue
+                .iter()
+                .filter_map(|s| match s {
+                    GpuLoadStep::RegisterClusterRes { is_base, .. } => Some(*is_base),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                res_steps.len() >= 3 && res_steps[0],
+                "first NewGame must register base COMMON.RES first, got {res_steps:?}"
+            );
+            let len_before = queue.len();
+            assert!(!live.gpu_step_armed);
+            live.render(&mut engine, 0.0).unwrap();
+            let len_after = match live.pending_load.as_ref().map(|j| &j.stage) {
+                Some(LoadPipelineStage::Gpu { queue }) => queue.len(),
+                _ => 0,
+            };
+            assert_eq!(
+                len_before, len_after,
+                "resize-only redraw must not advance GPU loading queue"
+            );
+            verified_resize_guard = true;
+        }
+
+        let _ = live.step_sim(1.0 / 60.0);
+        if live.ui.screen == UiScreen::InGame {
+            break;
+        }
+    }
+    assert!(saw_gpu_queue && verified_resize_guard);
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    assert!(progress_log.windows(2).all(|w| w[1] >= w[0]));
+    let increases = progress_log
+        .windows(2)
+        .filter(|w| w[1] > w[0] + 1e-4)
+        .count();
+    assert!(
+        increases >= 5,
+        "expected >=5 distinct checkpoints, got {progress_log:?}"
+    );
+    assert_eq!(progress_log.last().copied(), Some(1.0));
+    // All mounted clusters were registered BEFORE exiting Loading!
+    assert!(
+        live.renderer
+            .unregistered_mounted_clusters(&live.host)
+            .is_empty()
+    );
+
+    // Verify bit-exact Oracle parity against a headless synchronous `start_new_game_with_options`.
+    let mut ref_host = NativeWorldHost::new(Arc::clone(&vfs));
+    ref_host.boot_assets().unwrap();
+    ref_host.env.input.auto_gearbox = i32::from(live.ui.options.auto_gearbox);
+    let sp = SinglePlayerStartOptions::default();
+    ref_host
+        .start_new_game_with_options(
+            "DRIVER",
+            sp.arcade,
+            sp.start_car,
+            sp.traffic,
+            sp.day_length,
+            sp.weather,
+        )
+        .unwrap();
+    live.step_one_fixed_frame();
+    ref_host.step_frame(1.0 / 60.0);
+    assert_eq!(
+        live.host.oracle_frame_snapshot(1, false),
+        ref_host.oracle_frame_snapshot(1, false),
+        "GPU warmup during loading must preserve bit-exact tick-1 Oracle snapshot"
+    );
+
+    // 2. Subsequent F9 LoadSave: omits already-registered COMMON/TRUCKS/CABINES `.res` packs
+    //    and still progresses monotonically from 0% to 100%.
+    if let Some(save_name) = fixture_save {
+        live.execute_ui_actions(vec![UiAction::LoadSave {
+            profile_path: "TEST_F9.pl1".to_owned(),
+            save_name,
+        }]);
+        let mut f9_progress: Vec<f32> = Vec::new();
+        let mut f9_res_registered = Vec::new();
+        let mut checked_f9_gpu = false;
+        for _ in 0..256 {
+            live.render(&mut engine, 0.0).unwrap();
+            if let UiScreen::Loading { progress } = live.ui.screen {
+                f9_progress.push(progress);
+            }
+            if !checked_f9_gpu
+                && let Some(job) = live.pending_load.as_ref()
+                && let LoadPipelineStage::Gpu { queue } = &job.stage
+            {
+                for s in queue {
+                    if let GpuLoadStep::RegisterClusterRes { res_path, .. } = s {
+                        f9_res_registered.push(res_path.to_ascii_lowercase());
+                    }
+                }
+                checked_f9_gpu = true;
+            }
+            let _ = live.step_sim(1.0 / 60.0);
+            if live.ui.screen == UiScreen::InGame {
+                break;
+            }
+        }
+        assert!(checked_f9_gpu);
+        assert_eq!(live.ui.screen, UiScreen::InGame);
+        assert!(
+            !f9_res_registered.iter().any(|p| p.contains("common.res")
+                || p.contains("trucks.res")
+                || p.contains("cabines.res")),
+            "F9 quickload must omit already-registered common .res packs: {f9_res_registered:?}"
+        );
+        assert!(f9_progress.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(f9_progress.first().copied(), Some(0.0));
+        assert_eq!(f9_progress.last().copied(), Some(1.0));
+    }
+}
+
+#[test]
+fn granular_loading_almazny_aa_warmup_skips_terrain_solid_trees_and_suspend_resumes_cleanly() {
+    let dir = game_dir();
+    if !dir.join("ENV").join("aa.b3d").is_file() {
+        return;
+    }
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 640,
+        height: 360,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            start_in_menu: true,
+            silent_audio: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live");
+    live.render(&mut engine, 0.0).unwrap();
+
+    // 1. Mid-GPU-queue `on_suspended` / `on_resumed` & zero-size guard must preserve queue
+    //    and finish cleanly without stalling or skipping warmup.
+    live.execute_ui_actions(vec![UiAction::StartNewGame {
+        driver_name: "SUSPEND_DRV".to_owned(),
+        options: SinglePlayerStartOptions::default(),
+    }]);
+    let mut tested_suspend = false;
+    for _ in 0..256 {
+        live.render(&mut engine, 0.0).unwrap();
+        let _ = live.step_sim(1.0 / 60.0);
+        if !tested_suspend
+            && live.gpu_step_armed
+            && let Some(job) = live.pending_load.as_ref()
+            && let LoadPipelineStage::Gpu { queue } = &job.stage
+        {
+            let q_len_before = queue.len();
+            // Zero-size viewport must not pop armed GPU step.
+            live.viewport_size = (0, 0);
+            // Calling on_suspended clears `gpu_step_armed` cleanly without popping the queue.
+            live.on_suspended(Some(&mut engine));
+            assert!(!live.gpu_step_armed);
+            live.on_resumed();
+            live.viewport_size = (640, 360);
+            let q_len_after = match live.pending_load.as_ref().map(|j| &j.stage) {
+                Some(LoadPipelineStage::Gpu { queue }) => queue.len(),
+                _ => 0,
+            };
+            assert_eq!(q_len_before, q_len_after);
+            tested_suspend = true;
+        }
+        if live.ui.screen == UiScreen::InGame {
+            break;
+        }
+    }
+    assert!(tested_suspend);
+    assert_eq!(live.ui.screen, UiScreen::InGame);
+    assert!(live.pending_load.is_none());
+
+    // 2. Mount Almazny (`aa`) and run `InitTerrainRenderer` + `render_warmup`: terrain solid
+    //    tree collider injection must be skipped during warmup to preserve tick-0 Oracle parity.
+    let _ = live
+        .host
+        .env
+        .scene
+        .load_room(vfs.as_ref(), "aa", "room_aa_000")
+        .expect("load aa");
+    live.renderer.sync_with_host(&mut engine, &live.host);
+    assert!(live.renderer.terrain.is_some());
+    assert_eq!(live.host.env.scene.active_terrain_solid_tree_count(), 0);
+
+    live.renderer
+        .render_warmup(
+            &mut engine,
+            &mut live.host,
+            Some(&mut live.windscreen),
+            live.ui_renderer.as_mut(),
+        )
+        .expect("aa warmup");
+    assert_eq!(
+        live.host.env.scene.active_terrain_solid_tree_count(),
+        0,
+        "render_warmup must skip sync_terrain_solid_trees on aa"
+    );
+
+    // 3. Unmounting `aa` releases terrain's GPU slab cleanly, and live MSAA toggling +
+    //    frozen-backdrop re-grab stay bit-exact Oracle-invariant across `render()`.
+    assert!(
+        live.renderer
+            .terrain
+            .as_ref()
+            .is_some_and(TerrainRenderer::has_gpu_slab)
+    );
+    let _ = live
+        .host
+        .env
+        .scene
+        .load_room(vfs.as_ref(), "ap", "room_ap_044")
+        .expect("leave aa back to ap");
+    live.renderer.unload_stale_clusters(&mut engine, &live.host);
+    assert!(
+        !live
+            .renderer
+            .terrain
+            .as_ref()
+            .is_some_and(TerrainRenderer::has_gpu_slab),
+        "leaving `aa` must destroy terrain GPU static slab"
+    );
+
+    live.was_frozen_backdrop = true;
+    live.needs_scene_grab = false;
+    live.execute_ui_actions(vec![UiAction::SetMsaaSamples(4)]);
+    assert!(
+        live.needs_scene_grab,
+        "toggling MSAA over a frozen backdrop must re-arm needs_scene_grab"
+    );
+    let snap_before = live.host.oracle_frame_snapshot(0, false);
+    live.render(&mut engine, 1.0).expect("render with MSAA 4x");
+    assert_eq!(
+        engine.msaa_samples(),
+        engine.adapter_info().resolve_msaa_samples(4)
+    );
+    assert_eq!(live.msaa_samples(), engine.msaa_samples());
+    assert_eq!(
+        live.ui.dev_menu.supported_msaa_mask,
+        engine.adapter_info().supported_msaa_mask
+    );
+    live.execute_ui_actions(vec![UiAction::SetMsaaSamples(1)]);
+
+    // 4. Switching to MP Trial (`MTR/` + `"tr"`) reloads `TerrainRenderer` from `MTR/terrain0..2.raw`
+    //    and renders its GPU slab cleanly for `room_tr_000`.
+    live.host.env.scene.scene_subdir = "MTR/".to_owned();
+    let _ = live
+        .host
+        .env
+        .scene
+        .load_room(vfs.as_ref(), "tr", "room_tr_000")
+        .expect("load Trial tr");
+    assert!(live.renderer.needs_terrain_unload(&live.host));
+    assert!(live.renderer.needs_terrain_renderer_init(&live.host));
+    live.renderer.sync_with_host(&mut engine, &live.host);
+    assert!(live.renderer.terrain.is_some());
+    assert!(!live.renderer.needs_terrain_renderer_init(&live.host));
+    live.renderer
+        .render_warmup(
+            &mut engine,
+            &mut live.host,
+            Some(&mut live.windscreen),
+            live.ui_renderer.as_mut(),
+        )
+        .expect("tr warmup");
+    assert!(
+        live.renderer
+            .terrain
+            .as_ref()
+            .is_some_and(TerrainRenderer::has_gpu_slab),
+        "Trial `tr` must upload TerrainRenderer GPU slab"
+    );
+    live.render(&mut engine, 1.0)
+        .expect("render back at MSAA 1x");
+    assert_eq!(engine.msaa_samples(), 1);
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        snap_before,
+        "live MSAA toggling and rendering must leave Oracle snapshot bit-identical"
+    );
+}

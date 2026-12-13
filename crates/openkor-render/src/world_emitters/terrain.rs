@@ -1,0 +1,481 @@
+use crate::engine::RenderEngine;
+use crate::formats_upload::SceneAssetBank;
+use crate::pixels::unpack_d3d_argb;
+use crate::types::{CullMode, GpuVertex, RenderError, StaticBufferId};
+use openkor_scene::{
+    BoundingSphere, ClusterId, PortalViewState, SceneGraph, build_d3d_camera_matrices,
+    compile_fog_ambient,
+};
+use openkor_terrain::{
+    DECAL_LIST_COUNT, DecalVertex, GridBounds, NoiseTables, PlacePlantsConfig, SolidTree,
+    TILE_CELLS, TerrainCell, compute_tile_normals, decode_tile_heights, dirty_vertex_uvs,
+    place_plants_nearest, sample_height, tile_location,
+};
+use openkor_vfs::Vfs;
+
+use super::{DetRng, WorldEmitterCamera, build_named_material_draw_state, rank_lights_for_sphere};
+
+/// Retail sand-vs-rock terrain split height (`474.9 - 15.0 - 0.5 = 459.4`, `terrain.cpp:659`).
+pub const TERRAIN_SPLIT_HEIGHT: f32 = 459.4_f32;
+/// Retail terrain plateau bounds matching `GridBuildParams::compute([3550.0, -4480.0], 3000.0, 3000.0)`.
+pub const TERRAIN_GRID_BOUNDS: GridBounds = GridBounds {
+    origin_x: 2050.0,
+    max_x: 5050.0,
+    origin_y: -5980.0,
+    max_y: -2980.0,
+    scale_x: 3000.0 / 768.0,
+    scale_y: 3000.0 / 768.0,
+};
+const TERRAIN_FOLIAGE_MATERIALS: [&str; DECAL_LIST_COUNT] =
+    ["kust", "tree23", "tree45", "aa2", "aa3"];
+
+// ============================================================================
+// TerrainRenderer
+// ============================================================================
+
+/// Pure-Rust terrain heightfield & foliage billboard renderer (`ENV/terrain0..2.raw`).
+pub struct TerrainRenderer {
+    tiles: [Box<[TerrainCell; TILE_CELLS]>; 3],
+    bounds: GridBounds,
+    noise: NoiseTables,
+    gpu_slab: Option<StaticBufferId>,
+    low_index_range: (u32, u32),
+    high_index_range: (u32, u32),
+    scratch_decal_lists: [Vec<DecalVertex>; DECAL_LIST_COUNT],
+    scratch_decal_gpu: Vec<GpuVertex>,
+    /// Up to `MAX_SOLID_TREES` (`10`) near-camera solid procedural tree trunk bounds
+    /// (`[x0, y0, z0, x1, y1, z1]`) populated by the most recent `with_foliage = true` render,
+    /// consumed by `NativeSceneAdapter::sync_terrain_solid_trees` (`src/terrain/terrain.cpp:932-941`).
+    pub last_solid_trees: Vec<[f32; 6]>,
+    /// Foliage density factor (`0.0..=1.0`) mapped into `openkor_terrain::detail_levels` (retail `dtl`).
+    pub foliage_detail: f32,
+}
+
+pub(super) fn alloc_terrain_tile() -> Box<[TerrainCell; TILE_CELLS]> {
+    vec![TerrainCell::default(); TILE_CELLS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("exact TILE_CELLS length"))
+}
+
+fn alloc_raw_u16_tile() -> Box<[u16; TILE_CELLS]> {
+    vec![0u16; TILE_CELLS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("exact TILE_CELLS length"))
+}
+
+impl TerrainRenderer {
+    /// Loads `ENV/terrain0.raw`, `ENV/terrain1.raw`, and `ENV/terrain2.raw` (`257x257` LE `u16`)
+    /// through `Vfs` and synthesizes deterministic tile normals and foliage noise tables.
+    pub fn load_from_vfs(vfs: &dyn Vfs, dir: &str) -> Result<Self, RenderError> {
+        let mut tiles = [
+            alloc_terrain_tile(),
+            alloc_terrain_tile(),
+            alloc_terrain_tile(),
+        ];
+        let mut raw_u16 = alloc_raw_u16_tile();
+        for (i, tile) in tiles.iter_mut().enumerate() {
+            let path = if dir.is_empty() {
+                format!("terrain{i}.raw")
+            } else {
+                format!("{}/terrain{i}.raw", dir.trim_end_matches(['/', '\\']))
+            };
+            let bytes = vfs
+                .read(&path)
+                .map_err(|e| RenderError::ResourceUnavailable(format!("read {path}: {e}")))?;
+            let needed = TILE_CELLS * 2;
+            if bytes.len() < needed {
+                return Err(RenderError::InvalidInput(format!(
+                    "{path} truncated: {} < {needed}",
+                    bytes.len()
+                )));
+            }
+            for (dst, &chunk) in raw_u16.iter_mut().zip(bytes[..needed].as_chunks::<2>().0) {
+                *dst = u16::from_le_bytes(chunk);
+            }
+            decode_tile_heights(&raw_u16, tile);
+        }
+        Ok(Self::from_decoded_tiles(tiles, TERRAIN_GRID_BOUNDS))
+    }
+
+    /// Constructs a [`TerrainRenderer`] from pre-decoded height tiles (used by unit & golden tests).
+    #[must_use]
+    pub fn from_decoded_tiles(
+        mut tiles: [Box<[TerrainCell; TILE_CELLS]>; 3],
+        bounds: GridBounds,
+    ) -> Self {
+        let mut rng = DetRng::new(0x1234_5678);
+        {
+            let [t0, t1, t2] = &mut tiles;
+            let mut refs: [&mut [TerrainCell; TILE_CELLS]; 3] = [t0, t1, t2];
+            compute_tile_normals(&mut refs, || rng.next_i32());
+        }
+        let mut noise = NoiseTables::new();
+        noise.reseed(|| rng.next_i32());
+        Self {
+            tiles,
+            bounds,
+            noise,
+            gpu_slab: None,
+            low_index_range: (0, 0),
+            high_index_range: (0, 0),
+            scratch_decal_lists: core::array::from_fn(|_| Vec::new()),
+            scratch_decal_gpu: Vec::new(),
+            last_solid_trees: Vec::with_capacity(16),
+            foliage_detail: 0.75,
+        }
+    }
+
+    /// Builds compacted `(verts_low, idx_low, verts_high, idx_high)` for the full `192 × 192`
+    /// step-4 checkerboard plateau matching `openkor_terrain::sample_height`.
+    pub(super) fn build_compacted_plateau_meshes(
+        &self,
+    ) -> (Vec<GpuVertex>, Vec<u32>, Vec<GpuVertex>, Vec<u32>) {
+        const STEP: u32 = 4;
+        const QUADS: usize = 768 / STEP as usize;
+        const STRIDE: usize = QUADS + 1;
+        let vert_count = STRIDE * STRIDE;
+
+        let mut verts_low = Vec::with_capacity(vert_count);
+        let mut verts_high = Vec::with_capacity(vert_count);
+        let mut idx_low = Vec::with_capacity(QUADS * QUADS * 3);
+        let mut idx_high = Vec::with_capacity(QUADS * QUADS * 3);
+        let mut heights = Vec::with_capacity(vert_count);
+
+        let sample_cell = |tiles: &[Box<[TerrainCell; TILE_CELLS]>; 3], gx: u32, gy: u32| {
+            let loc = tile_location(gx, gy);
+            tiles[loc.tile_index][loc.cell_offset]
+        };
+
+        for iy in 0..=QUADS {
+            let gy = (iy as u32) * STEP;
+            let wy = self.bounds.origin_y + (gy as f32) * self.bounds.scale_y;
+            for ix in 0..=QUADS {
+                let gx = (ix as u32) * STEP;
+                let wx = self.bounds.origin_x + (gx as f32) * self.bounds.scale_x;
+                let cell = sample_cell(&self.tiles, gx, gy);
+                let [u0, v0, u1, v1] = dirty_vertex_uvs(gx, gy, 0.0, 0.0);
+                heights.push(cell.height);
+                verts_low.push(GpuVertex {
+                    pos: [wx, wy, cell.height, 1.0],
+                    normal: cell.normal,
+                    color: [1.0; 4],
+                    uv0: [u1, v1],
+                    uv1: [u1, v1],
+                    ..GpuVertex::default()
+                });
+                verts_high.push(GpuVertex {
+                    pos: [wx, wy, cell.height, 1.0],
+                    normal: cell.normal,
+                    color: [1.0; 4],
+                    uv0: [u0, v0],
+                    uv1: [u1, v1],
+                    ..GpuVertex::default()
+                });
+            }
+        }
+
+        for iy in 0..QUADS {
+            let gy = (iy as u32) * STEP;
+            for ix in 0..QUADS {
+                let gx = (ix as u32) * STEP;
+                let v00 = (iy * STRIDE + ix) as u32;
+                let v10 = (iy * STRIDE + ix + 1) as u32;
+                let v01 = ((iy + 1) * STRIDE + ix) as u32;
+                let v11 = ((iy + 1) * STRIDE + ix + 1) as u32;
+                let tris = if ((gx ^ gy) & STEP) != 0 {
+                    [[v00, v10, v01], [v10, v11, v01]]
+                } else {
+                    [[v00, v10, v11], [v00, v11, v01]]
+                };
+                for tri in tris {
+                    let all_low = heights[tri[0] as usize] < TERRAIN_SPLIT_HEIGHT
+                        && heights[tri[1] as usize] < TERRAIN_SPLIT_HEIGHT
+                        && heights[tri[2] as usize] < TERRAIN_SPLIT_HEIGHT;
+                    if all_low {
+                        idx_low.extend_from_slice(&tri);
+                    } else {
+                        idx_high.extend_from_slice(&tri);
+                    }
+                }
+            }
+        }
+
+        let compact = |verts: &mut Vec<GpuVertex>, indices: &mut [u32]| {
+            let mut remap = vec![u32::MAX; verts.len()];
+            let mut dense = Vec::with_capacity(verts.len() / 2);
+            for idx in indices.iter_mut() {
+                let old = *idx as usize;
+                let mapped = remap[old];
+                if mapped == u32::MAX {
+                    let next = dense.len() as u32;
+                    remap[old] = next;
+                    dense.push(verts[old]);
+                    *idx = next;
+                } else {
+                    *idx = mapped;
+                }
+            }
+            *verts = dense;
+        };
+        compact(&mut verts_low, &mut idx_low);
+        compact(&mut verts_high, &mut idx_high);
+        (verts_low, idx_low, verts_high, idx_high)
+    }
+
+    /// Releases any GPU-resident terrain slab buffer so subsequent renders cleanly re-upload
+    /// the plateau mesh.
+    pub fn clear_gpu_assets(&mut self, engine: &mut RenderEngine) {
+        if let Some(slab) = self.gpu_slab.take() {
+            engine.destroy_static_buffer(slab);
+        }
+        self.low_index_range = (0, 0);
+        self.high_index_range = (0, 0);
+    }
+
+    /// Returns `true` when the plateau heightfield slab is uploaded on the GPU.
+    #[must_use]
+    pub const fn has_gpu_slab(&self) -> bool {
+        self.gpu_slab.is_some()
+    }
+
+    /// Samples terrain height at world `(x, y)` via `openkor_terrain::sample_height`.
+    #[must_use]
+    pub fn height_at(&self, x: f32, y: f32) -> f32 {
+        let refs: [&[TerrainCell; TILE_CELLS]; 3] =
+            [&self.tiles[0], &self.tiles[1], &self.tiles[2]];
+        sample_height(&refs, &self.bounds, x, y) as f32
+    }
+
+    /// Renders the camera-centered terrain patch (`ter000` `< 459.4` with `uv1`, `ter100` `>= 459.4`
+    /// with `uv0`) and procedural foliage decals (`kust`, `tree23`, `tree45`, `aa2`, `aa3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        terrain_cluster: ClusterId,
+        ctx: &WorldEmitterCamera<'_>,
+        draw_foliage: bool,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        // Static full-plateau 4-cell checkerboard mesh uploaded once into a GPU-resident
+        // `StaticBufferId` slab (zero per-frame / per-mirror vertex/index staging uploads).
+        let root_view = PortalViewState::from_camera(ctx.camera);
+        let dev_vp = root_view.to_device_viewport(&root_view, ctx.params.win_rect);
+        let (view_4x4, _) = build_d3d_camera_matrices(
+            &ctx.camera.view_mat,
+            &ctx.camera.proj_mat,
+            ctx.camera.near_z,
+            None,
+        );
+        let pal = assets.palette_for_cluster(terrain_cluster);
+        let fog_amb = compile_fog_ambient(&ctx.fog_scope, &pal);
+        let cull = if root_view.mirror_parity {
+            CullMode::Ccw
+        } else {
+            CullMode::Cw
+        };
+
+        // Retail `TGridMesh` (`src/terrain/terrain.cpp:1160-1225`, `openkor-terrain/src/heightfield.rs`)
+        // caps subdivision at `deepest_level = 12` (`step = 4` cells = `15.625 m`) with checkerboard
+        // diagonals `((gx ^ gy) & 4) != 0`. The full `192 × 192` plateau (`193 × 193 = 37,249` verts)
+        // fits in `u16` indices, is built once (zero vertex popping/redrawing as the camera moves),
+        // spans the full `3000 × 3000 m` Almazny plateau out to `far_z`, and matches physics
+        // `sample_height` and `place_plants` foliage heights identically.
+        if self.gpu_slab.is_none() {
+            let (verts_low, idx_low, verts_high, idx_high) = self.build_compacted_plateau_meshes();
+            let low_v_len = verts_low.len();
+            let low_i_len = idx_low.len() as u32;
+            let high_i_len = idx_high.len() as u32;
+            let mut combined_verts = Vec::with_capacity(low_v_len + verts_high.len());
+            combined_verts.extend_from_slice(&verts_low);
+            combined_verts.extend_from_slice(&verts_high);
+            let mut combined_idx = Vec::with_capacity(idx_low.len() + idx_high.len());
+            combined_idx.extend_from_slice(&idx_low);
+            let high_base = low_v_len as u32;
+            for &hi in &idx_high {
+                combined_idx.push(high_base + hi);
+            }
+            if !combined_verts.is_empty() && !combined_idx.is_empty() {
+                let slab = engine.upload_static_buffer(&combined_verts, &combined_idx)?;
+                self.gpu_slab = Some(slab);
+                self.low_index_range = (0, low_i_len);
+                self.high_index_range = (low_i_len, high_i_len);
+            }
+        }
+
+        let sphere = BoundingSphere::new(ctx.camera_world_pos, 1500.0);
+        let lights = rank_lights_for_sphere(
+            ctx.global_lights,
+            sphere,
+            ctx.camera_world_pos,
+            ctx.camera.far_z,
+        );
+        let mut tris_drawn = 0usize;
+
+        if let Some(slab) = self.gpu_slab {
+            if self.low_index_range.1 > 0 {
+                let st = build_named_material_draw_state(
+                    engine,
+                    assets,
+                    graph,
+                    terrain_cluster,
+                    "ter000",
+                    true,
+                    [0.72, 0.68, 0.54, 1.0],
+                    cull,
+                    &dev_vp,
+                    view_4x4,
+                    &fog_amb,
+                    &lights,
+                    &ctx.params,
+                    vfs,
+                );
+                engine.draw_3d_static(&st, slab, self.low_index_range.0, self.low_index_range.1)?;
+                tris_drawn += (self.low_index_range.1 as usize) / 3;
+            }
+            if self.high_index_range.1 > 0 {
+                let st = build_named_material_draw_state(
+                    engine,
+                    assets,
+                    graph,
+                    terrain_cluster,
+                    "ter100",
+                    true,
+                    [0.42, 0.48, 0.36, 1.0],
+                    cull,
+                    &dev_vp,
+                    view_4x4,
+                    &fog_amb,
+                    &lights,
+                    &ctx.params,
+                    vfs,
+                );
+                engine.draw_3d_static(
+                    &st,
+                    slab,
+                    self.high_index_range.0,
+                    self.high_index_range.1,
+                )?;
+                tris_drawn += (self.high_index_range.1 as usize) / 3;
+            }
+        }
+
+        if draw_foliage {
+            for list in &mut self.scratch_decal_lists {
+                list.clear();
+            }
+            let refs: [&[TerrainCell; TILE_CELLS]; 3] =
+                [&self.tiles[0], &self.tiles[1], &self.tiles[2]];
+            let dl = openkor_terrain::detail_levels(self.foliage_detail.clamp(0.0, 1.0), 1.0);
+            let cfg = PlacePlantsConfig {
+                cam_x: ctx.camera_world_pos.x,
+                cam_y: ctx.camera_world_pos.y,
+                cam_yaw1: ctx.camera_yaw,
+                cam_yaw2: ctx.camera_yaw,
+                // `openkor_terrain::view::in_view` expects the plateau CENTER (`[origin - size/2 .. origin + size/2 - 60]`).
+                view_origin: [
+                    (self.bounds.origin_x + self.bounds.max_x) * 0.5,
+                    (self.bounds.origin_y + self.bounds.max_y) * 0.5,
+                ],
+                view_size: [
+                    self.bounds.max_x - self.bounds.origin_x,
+                    self.bounds.max_y - self.bounds.origin_y,
+                ],
+                grass_nx: dl.grass_nx,
+                grass_ny: dl.grass_ny,
+                grass_step_x: if dl.grass_nx > 0 {
+                    dl.grass_step_x
+                } else {
+                    16.0
+                },
+                grass_step_y: if dl.grass_ny > 0 {
+                    dl.grass_step_y
+                } else {
+                    16.0
+                },
+                tree_nx: dl.tree_nx,
+                tree_ny: dl.tree_ny,
+                tree_step_x: if dl.tree_nx > 0 { dl.tree_step_x } else { 45.0 },
+                tree_step_y: if dl.tree_ny > 0 { dl.tree_step_y } else { 45.0 },
+                tree_min_height: 467.0,
+                tree_high_height: 497.0,
+            };
+            // Retail `Fx_Scale75` supplies uniform daylight brightness (not per-tree random RGB,
+            // which caused trees to shift/flicker colors whenever the camera moved across grid cells).
+            let day_shade =
+                ((ctx.fog_scope.ambient[0] + ctx.fog_scope.ambient[1] + ctx.fog_scope.ambient[2])
+                    / 3.0)
+                    .clamp(0.22, 1.0);
+            let mut solid_trees = [SolidTree::default(); 16];
+            // Skip solid-tree tracking during mirror passes (`&mut []`) so rear-view mirrors
+            // neither do unnecessary O(N) nearest-tree work nor clobber main-camera colliders.
+            let solid_out: &mut [SolidTree] = if root_view.mirror_parity {
+                &mut []
+            } else {
+                &mut solid_trees
+            };
+            let solid_count = place_plants_nearest(
+                &self.noise,
+                &refs,
+                &self.bounds,
+                &cfg,
+                || day_shade,
+                |list_idx, v| {
+                    if let Some(list) = self.scratch_decal_lists.get_mut(list_idx) {
+                        list.push(v);
+                    }
+                },
+                solid_out,
+            );
+            if !root_view.mirror_parity {
+                self.last_solid_trees.clear();
+                for st in solid_trees.iter().take(solid_count) {
+                    self.last_solid_trees.push(st.bounds);
+                }
+            }
+
+            for (list_idx, mat_name) in TERRAIN_FOLIAGE_MATERIALS.iter().enumerate() {
+                let list = &self.scratch_decal_lists[list_idx];
+                if list.len() < 3 {
+                    continue;
+                }
+                self.scratch_decal_gpu.clear();
+                self.scratch_decal_gpu.reserve(list.len());
+                for dv in list {
+                    self.scratch_decal_gpu.push(GpuVertex {
+                        pos: [dv.pos[0], dv.pos[1], dv.pos[2], 1.0],
+                        normal: [0.0, 0.0, 1.0],
+                        color: unpack_d3d_argb(dv.color),
+                        uv0: [dv.u, dv.v],
+                        uv1: [dv.u, dv.v],
+                        ..GpuVertex::default()
+                    });
+                }
+                let st = build_named_material_draw_state(
+                    engine,
+                    assets,
+                    graph,
+                    terrain_cluster,
+                    mat_name,
+                    false,
+                    [0.24, 0.45, 0.20, 1.0],
+                    CullMode::None,
+                    &dev_vp,
+                    view_4x4,
+                    &fog_amb,
+                    &[],
+                    &ctx.params,
+                    vfs,
+                );
+                engine.draw_3d(&st, &self.scratch_decal_gpu, None)?;
+                tris_drawn += self.scratch_decal_gpu.len() / 3;
+            }
+        }
+
+        Ok(tris_drawn)
+    }
+}

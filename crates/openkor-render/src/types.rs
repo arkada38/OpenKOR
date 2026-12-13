@@ -1,0 +1,886 @@
+//! Public data types, enums, and configuration for `openkor-render`.
+
+use core::fmt;
+
+/// Maximum simultaneous hardware lights in the D3D7 WGSL vertex shader.
+pub const MAX_SHADER_LIGHTS: usize = 8;
+
+/// Maximum texture blend stages supported by the D3D7 WGSL combiner.
+pub const MAX_TEXTURE_STAGES: usize = 2;
+
+/// Generational texture handle (`0` is reserved as invalid/unbound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct TextureId(pub u64);
+
+impl TextureId {
+    /// Sentinel representing an unbound / invalid texture handle.
+    pub const INVALID: Self = Self(0);
+
+    /// Packs a 1-based slot index and generation into a non-zero `TextureId`.
+    #[inline]
+    pub const fn from_parts(slot: u32, generation: u32) -> Self {
+        Self(((generation as u64) << 32) | (slot as u64))
+    }
+
+    /// Returns the 0-based slot index and generation if valid.
+    #[inline]
+    pub const fn parts(self) -> Option<(usize, u32)> {
+        if self.0 == 0 {
+            return None;
+        }
+        let slot = (self.0 & 0xFFFF_FFFF) as u32;
+        let generation = (self.0 >> 32) as u32;
+        if slot == 0 {
+            None
+        } else {
+            Some(((slot - 1) as usize, generation))
+        }
+    }
+
+    /// Returns `true` if this handle is non-zero.
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Generational static vertex/index slab buffer handle (`0` is reserved as invalid/unbound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct StaticBufferId(pub u64);
+
+impl StaticBufferId {
+    /// Sentinel representing an unbound / invalid static buffer handle.
+    pub const INVALID: Self = Self(0);
+
+    /// Packs a 1-based slot index and generation into a non-zero `StaticBufferId`.
+    #[inline]
+    pub const fn from_parts(slot: u32, generation: u32) -> Self {
+        Self(((generation as u64) << 32) | (slot as u64))
+    }
+
+    /// Returns the 0-based slot index and generation if valid.
+    #[inline]
+    pub const fn parts(self) -> Option<(usize, u32)> {
+        if self.0 == 0 {
+            return None;
+        }
+        let slot = (self.0 & 0xFFFF_FFFF) as u32;
+        let generation = (self.0 >> 32) as u32;
+        if slot == 0 {
+            None
+        } else {
+            Some(((slot - 1) as usize, generation))
+        }
+    }
+
+    /// Returns `true` if this handle is non-zero.
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Bitmask constants for [`AdapterInfo::supported_msaa_mask`].
+pub const MSAA_MASK_1X: u8 = 1 << 0;
+pub const MSAA_MASK_2X: u8 = 1 << 1;
+pub const MSAA_MASK_4X: u8 = 1 << 2;
+
+/// Per-flush TBDR pass-store and transient attachment telemetry reported by
+/// [`crate::RenderEngine::last_flush_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassStoreStats {
+    /// Total scene render passes encoded during the flush.
+    pub scene_passes: u32,
+    /// Number of scene passes that discarded `scene_color_msaa` (`StoreOp::Discard` with resolve).
+    pub msaa_color_discards: u32,
+    /// Number of scene passes that discarded `scene_depth` (`StoreOp::Discard`).
+    pub depth_discards: u32,
+    /// Number of leading full-frame depth-only `ClearSubRect` ops promoted to hardware `LoadOp::Clear`.
+    pub promoted_depth_clears: u32,
+    /// Number of automatic `scene_color -> scene_color_msaa` seed blits issued before `LoadOp::Load`.
+    pub msaa_seed_blits: u32,
+}
+
+/// Configuration for creating a [`crate::RenderEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderConfig {
+    /// Initial native target width in pixels (clamped to `>= 1`).
+    pub width: u32,
+    /// Initial native target height in pixels (clamped to `>= 1`).
+    pub height: u32,
+    /// If `true`, skip hardware adapters and request a software fallback adapter.
+    pub force_fallback_adapter: bool,
+    /// If `true`, prefer `PresentMode::AutoVsync`; otherwise `AutoNoVsync`.
+    pub vsync: bool,
+    /// Requested multisample anti-aliasing count (`1`, `2`, or `4`; clamped to highest supported).
+    pub msaa_samples: u32,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 600,
+            force_fallback_adapter: false,
+            vsync: true,
+            msaa_samples: 1,
+        }
+    }
+}
+
+/// Information about the active GPU adapter selected by `wgpu`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub is_software: bool,
+    pub max_texture_dimension_2d: u32,
+    pub max_buffer_size: u64,
+    pub supports_wireframe: bool,
+    /// Bitmask of supported scene MSAA sample counts (`MSAA_MASK_1X | MSAA_MASK_2X | MSAA_MASK_4X`).
+    pub supported_msaa_mask: u8,
+}
+
+impl AdapterInfo {
+    /// Returns `true` if `samples` (`1`, `2`, or `4`) is supported for scene color + depth + resolve.
+    #[inline]
+    pub const fn supports_msaa(&self, samples: u32) -> bool {
+        let bit = match samples {
+            1 => MSAA_MASK_1X,
+            2 => MSAA_MASK_2X,
+            4 => MSAA_MASK_4X,
+            _ => return false,
+        };
+        (self.supported_msaa_mask & bit) != 0
+    }
+
+    /// Resolves `requested` MSAA sample count to the highest supported count `<= requested.clamp(1, 4)`.
+    #[inline]
+    pub const fn resolve_msaa_samples(&self, requested: u32) -> u32 {
+        let clamped = if requested <= 1 {
+            1
+        } else if requested >= 4 {
+            4
+        } else {
+            requested
+        };
+        if clamped >= 4 && self.supports_msaa(4) {
+            4
+        } else if clamped >= 2 && self.supports_msaa(2) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Typed errors returned by renderer creation, upload, readback, and presentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderError {
+    /// No compatible `wgpu` adapter (hardware or software fallback) was found.
+    NoAdapter,
+    /// Creating the `wgpu` surface from the supplied window target failed.
+    SurfaceCreation(String),
+    /// The surface reported zero supported texture formats.
+    UnsupportedSurface,
+    /// Requesting the logical GPU device failed.
+    DeviceRequest(String),
+    /// Surface frame acquisition failed.
+    SurfaceAcquire(String),
+    /// Invalid input dimensions, pitch, buffer length, or arguments.
+    InvalidInput(String),
+    /// Requested resource (such as `GrabbedScene` or `TextureId`) is not available.
+    ResourceUnavailable(String),
+    /// Mapping a GPU readback staging buffer failed.
+    ReadbackFailed(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAdapter => write!(f, "no compatible wgpu adapter found"),
+            Self::SurfaceCreation(msg) => write!(f, "surface creation failed: {msg}"),
+            Self::UnsupportedSurface => write!(f, "surface exposes no compatible texture formats"),
+            Self::DeviceRequest(msg) => write!(f, "wgpu device request failed: {msg}"),
+            Self::SurfaceAcquire(msg) => write!(f, "surface acquire failed: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid render input: {msg}"),
+            Self::ResourceUnavailable(msg) => write!(f, "render resource unavailable: {msg}"),
+            Self::ReadbackFailed(msg) => write!(f, "GPU readback failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// Retail DirectDraw / Direct3D 7 source pixel formats supported for upload and 2D presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelFormat {
+    Rgb565,
+    Rgb555,
+    Argb4444,
+    Argb1555,
+    V8U8,
+    Index8,
+    /// 32-bit `0xXXRRGGBB` opaque format (`pfAMask == 0`): forces `alpha = 0xFF`.
+    Xrgb8888,
+    /// 32-bit `0xAARRGGBB` alpha format (`pfAMask != 0`): preserves source alpha.
+    Argb8888,
+    /// 32-bit packed `R, G, B, A` bytes (in-memory RGBA8).
+    Rgba8,
+}
+
+impl PixelFormat {
+    /// Returns bytes per pixel for this format.
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Index8 => 1,
+            Self::Rgb565 | Self::Rgb555 | Self::Argb4444 | Self::Argb1555 | Self::V8U8 => 2,
+            Self::Xrgb8888 | Self::Argb8888 | Self::Rgba8 => 4,
+        }
+    }
+
+    /// Returns `true` if this format carries per-pixel alpha that should trigger edge dilation.
+    #[inline]
+    pub const fn has_alpha_channel(self) -> bool {
+        matches!(self, Self::Argb4444 | Self::Argb1555 | Self::Argb8888)
+    }
+}
+
+/// Source surface for GPU readback operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadbackSource {
+    /// Active offscreen native scene color target (`scene_color`).
+    Scene,
+    /// Native-resolution scene snapshot captured via `snapshot_scene`.
+    GrabbedScene,
+}
+
+/// Output pixel format for readback packing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadbackFormat {
+    /// 16-bit RGB565 little-endian (`2` bytes/pixel).
+    Rgb565,
+    /// 32-bit `0xFFRRGGBB` little-endian (`4` bytes/pixel).
+    Xrgb8888,
+    /// 32-bit packed `R, G, B, A` bytes (`4` bytes/pixel).
+    Rgba8,
+}
+
+impl ReadbackFormat {
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb565 => 2,
+            Self::Xrgb8888 | Self::Rgba8 => 4,
+        }
+    }
+}
+
+/// Direct3D 7 primitive topologies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum PrimitiveType {
+    PointList = 1,
+    LineList = 2,
+    LineStrip = 3,
+    TriangleList = 4,
+    TriangleStrip = 5,
+    TriangleFan = 6,
+}
+
+impl PrimitiveType {
+    pub const fn from_d3d(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::PointList),
+            2 => Some(Self::LineList),
+            3 => Some(Self::LineStrip),
+            4 => Some(Self::TriangleList),
+            5 => Some(Self::TriangleStrip),
+            6 => Some(Self::TriangleFan),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_triangle(self) -> bool {
+        matches!(
+            self,
+            Self::TriangleList | Self::TriangleStrip | Self::TriangleFan
+        )
+    }
+
+    #[inline]
+    pub const fn min_vertices(self) -> usize {
+        match self {
+            Self::PointList => 1,
+            Self::LineList | Self::LineStrip => 2,
+            Self::TriangleList | Self::TriangleStrip | Self::TriangleFan => 3,
+        }
+    }
+}
+
+/// Direct3D 7 depth/alpha comparison function (`D3DCMP_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum CompareFunc {
+    Never = 1,
+    Less = 2,
+    Equal = 3,
+    LessEqual = 4,
+    Greater = 5,
+    NotEqual = 6,
+    GreaterEqual = 7,
+    Always = 8,
+}
+
+impl CompareFunc {
+    pub const fn from_d3d(raw: u32) -> Self {
+        match raw {
+            1 => Self::Never,
+            2 => Self::Less,
+            3 => Self::Equal,
+            4 => Self::LessEqual,
+            5 => Self::Greater,
+            6 => Self::NotEqual,
+            7 => Self::GreaterEqual,
+            _ => Self::Always,
+        }
+    }
+}
+
+/// Direct3D 7 alpha blend factor (`D3DBLEND_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum BlendFactor {
+    Zero = 1,
+    One = 2,
+    SrcColor = 3,
+    InvSrcColor = 4,
+    SrcAlpha = 5,
+    InvSrcAlpha = 6,
+    DstAlpha = 7,
+    InvDstAlpha = 8,
+    DstColor = 9,
+    InvDstColor = 10,
+    SrcAlphaSat = 11,
+    BothSrcAlpha = 12,
+    BothInvSrcAlpha = 13,
+}
+
+impl BlendFactor {
+    pub const fn from_d3d(raw: u32) -> Self {
+        match raw {
+            1 => Self::Zero,
+            2 => Self::One,
+            3 => Self::SrcColor,
+            4 => Self::InvSrcColor,
+            5 => Self::SrcAlpha,
+            6 => Self::InvSrcAlpha,
+            7 => Self::DstAlpha,
+            8 => Self::InvDstAlpha,
+            9 => Self::DstColor,
+            10 => Self::InvDstColor,
+            11 => Self::SrcAlphaSat,
+            12 => Self::BothSrcAlpha,
+            13 => Self::BothInvSrcAlpha,
+            _ => Self::One,
+        }
+    }
+}
+
+/// Direct3D 7 face culling mode (`D3DCULL_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum CullMode {
+    None = 1,
+    Cw = 2,
+    Ccw = 3,
+}
+
+impl CullMode {
+    pub const fn from_d3d(raw: u32) -> Self {
+        match raw {
+            2 => Self::Cw,
+            3 => Self::Ccw,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Direct3D 7 polygon fill mode (`D3DFILL_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FillMode {
+    Point = 1,
+    Wireframe = 2,
+    Solid = 3,
+}
+
+impl FillMode {
+    pub const fn from_d3d(raw: u32) -> Self {
+        match raw {
+            1 => Self::Point,
+            2 => Self::Wireframe,
+            _ => Self::Solid,
+        }
+    }
+}
+
+/// Direct3D 7 texture addressing mode (`D3DTADDRESS_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum TexAddress {
+    Wrap = 1,
+    Mirror = 2,
+    Clamp = 3,
+}
+
+impl TexAddress {
+    pub const fn from_d3d(raw: u32) -> Self {
+        match raw {
+            2 => Self::Mirror,
+            3 | 4 => Self::Clamp,
+            _ => Self::Wrap,
+        }
+    }
+}
+
+/// Texture filter mode for magnification, minification, and mipmapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterMode {
+    Nearest,
+    Linear,
+}
+
+impl FilterMode {
+    #[inline]
+    pub const fn from_d3d_filter(raw: u32) -> Self {
+        if raw == 1 {
+            Self::Nearest
+        } else {
+            Self::Linear
+        }
+    }
+}
+
+/// Direct3D 7 light kind (`D3DLIGHT_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum LightType {
+    Point = 1,
+    Spot = 2,
+    Directional = 3,
+}
+
+impl LightType {
+    pub const fn from_d3d(raw: u32) -> Self {
+        match raw {
+            1 => Self::Point,
+            2 => Self::Spot,
+            _ => Self::Directional,
+        }
+    }
+}
+
+/// Clear target flags matching D3D7 `D3DCLEAR_TARGET` (1) and `D3DCLEAR_ZBUFFER` (2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ClearFlags {
+    pub color: bool,
+    pub depth: bool,
+}
+
+impl ClearFlags {
+    pub const COLOR: Self = Self {
+        color: true,
+        depth: false,
+    };
+    pub const DEPTH: Self = Self {
+        color: false,
+        depth: true,
+    };
+    pub const COLOR_AND_DEPTH: Self = Self {
+        color: true,
+        depth: true,
+    };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !self.color && !self.depth
+    }
+}
+
+/// Top-down unsigned pixel rectangle used for scissor and crop bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ScissorRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Native top-down pixel viewport (signed `x`/`y` allowed for overhanging mirrors).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelViewport {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+impl PixelViewport {
+    #[inline]
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: width as i32,
+            height: height as i32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }
+    }
+}
+
+/// Logical game viewport (`x, y, width, height`) used for `XYZRHW` screen projection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogicalViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl LogicalViewport {
+    #[inline]
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Scoped 2D/HUD widescreen scaling transform around an anchor point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudTransform {
+    pub active: bool,
+    pub apply_to_viewport: bool,
+    pub src_anchor_x: f32,
+    pub src_anchor_y: f32,
+    pub dst_anchor_x: f32,
+    pub dst_anchor_y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+}
+
+impl Default for HudTransform {
+    fn default() -> Self {
+        Self {
+            active: false,
+            apply_to_viewport: false,
+            src_anchor_x: 0.0,
+            src_anchor_y: 0.0,
+            dst_anchor_x: 0.0,
+            dst_anchor_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        }
+    }
+}
+
+/// Unified 3D/2D vertex matching `HalGpuVertex` (`19` floats = `76` bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuVertex {
+    pub pos: [f32; 4],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+    pub spec: [f32; 4],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+}
+
+impl Default for GpuVertex {
+    fn default() -> Self {
+        Self {
+            pos: [0.0, 0.0, 0.0, 1.0],
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            spec: [0.0, 0.0, 0.0, 1.0],
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+        }
+    }
+}
+
+/// 2D `dev_menu` overlay vertex matching `DmVertex` (`20` bytes: `x, y, u, v, rgba8`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayVertex {
+    pub x: f32,
+    pub y: f32,
+    pub u: f32,
+    pub v: f32,
+    /// Little-endian ABGR packed RGBA8 (`R` in bits `0..8`, `A` in bits `24..32`).
+    pub rgba: u32,
+}
+
+/// Active D3D7 fixed-function light description.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightDesc {
+    pub kind: LightType,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub diffuse: [f32; 4],
+    pub ambient: [f32; 4],
+    pub attenuation: [f32; 3],
+    pub range: f32,
+    pub falloff: f32,
+    pub theta: f32,
+    pub phi: f32,
+}
+
+impl Default for LightDesc {
+    fn default() -> Self {
+        Self {
+            kind: LightType::Directional,
+            position: [0.0; 3],
+            direction: [0.0, 0.0, 1.0],
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0, 0.0, 0.0, 1.0],
+            attenuation: [1.0, 0.0, 0.0],
+            range: 0.0,
+            falloff: 1.0,
+            theta: 0.0,
+            phi: 0.0,
+        }
+    }
+}
+
+/// D3D7 material color coefficients.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialDesc {
+    pub diffuse: [f32; 4],
+    pub ambient: [f32; 4],
+    pub emissive: [f32; 4],
+}
+
+impl Default for MaterialDesc {
+    fn default() -> Self {
+        Self {
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Single D3D7 texture stage configuration (stages `0` and `1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageState {
+    pub texture: TextureId,
+    pub color_op: u32,
+    pub color_arg1: u32,
+    pub color_arg2: u32,
+    pub alpha_op: u32,
+    pub alpha_arg1: u32,
+    pub alpha_arg2: u32,
+    pub tex_coord_index: u32,
+    pub tex_transform_flags: u32,
+    pub tex_matrix: [f32; 16],
+    pub address_u: TexAddress,
+    pub address_v: TexAddress,
+    pub mag_filter: FilterMode,
+    pub min_filter: FilterMode,
+    pub mip_enabled: bool,
+    pub planar_refl_active: bool,
+    pub planar_refl_scale: [f32; 2],
+}
+
+impl StageState {
+    pub const fn identity_matrix() -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0, //
+        ]
+    }
+
+    pub const fn default_stage(stage: usize) -> Self {
+        Self {
+            texture: TextureId::INVALID,
+            color_op: if stage == 0 { 4 } else { 1 },
+            color_arg1: 2,
+            color_arg2: if stage == 0 { 0 } else { 1 },
+            alpha_op: if stage == 0 { 2 } else { 1 },
+            alpha_arg1: 2,
+            alpha_arg2: if stage == 0 { 0 } else { 1 },
+            tex_coord_index: stage as u32,
+            tex_transform_flags: 0,
+            tex_matrix: Self::identity_matrix(),
+            address_u: TexAddress::Wrap,
+            address_v: TexAddress::Wrap,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mip_enabled: true,
+            planar_refl_active: false,
+            planar_refl_scale: [0.0, 0.0],
+        }
+    }
+}
+
+/// Complete per-draw state for submitting a 3D or `XYZRHW` D3D7 draw call.
+#[derive(Debug, Clone)]
+pub struct Draw3DState {
+    pub primitive: PrimitiveType,
+    pub is_rhw: bool,
+    pub has_normal: bool,
+    pub has_diffuse: bool,
+    pub has_specular: bool,
+
+    pub pixel_viewport: PixelViewport,
+    pub logical_viewport: LogicalViewport,
+    pub hud_xform: HudTransform,
+
+    pub world_matrix: [f32; 16],
+    pub view_matrix: [f32; 16],
+    pub proj_matrix: [f32; 16],
+
+    pub z_enable: bool,
+    pub z_write_enable: bool,
+    pub z_func: CompareFunc,
+    pub cull_mode: CullMode,
+    pub fill_mode: FillMode,
+
+    pub alpha_blend_enable: bool,
+    pub src_blend: BlendFactor,
+    pub dst_blend: BlendFactor,
+
+    pub alpha_test_enable: bool,
+    pub alpha_func: CompareFunc,
+    pub alpha_ref: u8,
+    pub color_key_enable: bool,
+
+    pub lighting_enable: bool,
+    pub color_vertex: bool,
+    pub diff_mat_src: u32,
+    pub amb_mat_src: u32,
+    pub emis_mat_src: u32,
+    pub global_ambient: [f32; 4],
+    pub material: MaterialDesc,
+    pub light_count: usize,
+    pub lights: [LightDesc; MAX_SHADER_LIGHTS],
+
+    pub fog_enable: bool,
+    pub fog_mode: u32,
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub fog_density: f32,
+    pub fog_color: [f32; 4],
+
+    pub specular_enable: bool,
+    pub tex_factor: [f32; 4],
+    pub stages: [StageState; MAX_TEXTURE_STAGES],
+}
+
+impl Default for Draw3DState {
+    fn default() -> Self {
+        let id = StageState::identity_matrix();
+        Self {
+            primitive: PrimitiveType::TriangleList,
+            is_rhw: false,
+            has_normal: false,
+            has_diffuse: true,
+            has_specular: false,
+            pixel_viewport: PixelViewport::full(800, 600),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 800.0, 600.0),
+            hud_xform: HudTransform::default(),
+            world_matrix: id,
+            view_matrix: id,
+            proj_matrix: id,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::LessEqual,
+            cull_mode: CullMode::Ccw,
+            fill_mode: FillMode::Solid,
+            alpha_blend_enable: false,
+            src_blend: BlendFactor::One,
+            dst_blend: BlendFactor::Zero,
+            alpha_test_enable: false,
+            alpha_func: CompareFunc::Always,
+            alpha_ref: 0,
+            color_key_enable: true,
+            lighting_enable: false,
+            color_vertex: true,
+            diff_mat_src: 1,
+            amb_mat_src: 0,
+            emis_mat_src: 0,
+            global_ambient: [0.0, 0.0, 0.0, 1.0],
+            material: MaterialDesc::default(),
+            light_count: 0,
+            lights: [LightDesc::default(); MAX_SHADER_LIGHTS],
+            fog_enable: false,
+            fog_mode: 0,
+            fog_start: 0.0,
+            fog_end: 1.0,
+            fog_density: 1.0,
+            fog_color: [0.0, 0.0, 0.0, 1.0],
+            specular_enable: false,
+            tex_factor: [1.0, 1.0, 1.0, 1.0],
+            stages: [StageState::default_stage(0), StageState::default_stage(1)],
+        }
+    }
+}
+
+/// Source texture selection for batched 2D HUD/sprite quad submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quad2DSource {
+    /// Solid untextured colored quad.
+    Solid,
+    /// Uploaded texture handle.
+    Texture(TextureId),
+    /// Native-resolution scene snapshot captured via `snapshot_scene`.
+    GrabbedScene,
+}
+
+/// Batch description for `draw_2d_quads` (matching `Flush2DQuadBatch`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Draw2DBatchDesc {
+    pub source: Quad2DSource,
+    pub filter: FilterMode,
+    pub color_key: bool,
+    pub sharp_2d: bool,
+    pub output_box: ScissorRect,
+    pub logical_width: u32,
+    pub logical_height: u32,
+}
+
+/// Explicit mipmap level descriptor for texture uploads.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureMipLevel<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: usize,
+    pub data: &'a [u8],
+}
+
+/// Pre-decoded tightly packed `RGBA8` mipmap level (`width * height * 4` bytes).
+#[derive(Debug, Clone, Copy)]
+pub struct Rgba8MipLevel<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub data: &'a [u8],
+}
+
+/// Options for uploading a retail-format texture into `RenderEngine`.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureUploadDesc<'a> {
+    pub format: PixelFormat,
+    pub color_key: Option<u32>,
+    pub palette: Option<&'a [[u8; 4]; 256]>,
+    pub generate_mipmaps: bool,
+}

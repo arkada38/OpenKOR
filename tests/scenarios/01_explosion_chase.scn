@@ -1,0 +1,51 @@
+# @title: 1. Взрыв цистерны + Погоня (Полиция + Мафия + Ка-50)
+# @desc: Ставит топливную цистерну поперёк трассы, таранит в бок до взрыва, поднимает полицию, мафию и Ка-50, затем полностью очищает сцену.
+
+section "Подготовка трассы и окружения"
+start_new_game
+wait_world 1800
+set_god_mode 0
+set_ignore_police 0
+set_money 250000
+set_time 14.0
+set_weather 0 0
+set_vehicle tractor 0
+detach_trailer
+clear_police
+repair_all
+refuel_full
+tp_town 0 45
+clear_traffic
+wait_frames 15
+
+section "Вызов вертолёта, полиции и мафии"
+summon_copter 75 28
+assert copter_present
+summon_ai police 1 70
+summon_ai mafia 1 -40
+call_mafia
+trigger_wanted 11
+assert wanted
+
+section "Спаун топливной цистерны поперёк (90°) и таран в бок"
+stop_car
+spawn_trailer_ahead tanker 18 2.5 90
+wait_frames 15
+stop_car
+mark_wear
+set_speed_kmh 260
+wait_until target_exploded 120
+assert player_damaged
+wait_until copter_chasing 180
+radio_msg "[SCENARIO] Взрыв цистерны от удара в бок подтверждён, вертолёт в погоне!"
+wait_frames 90
+
+section "Восстановление и полная очистка после погони"
+recover_wrecked
+repair_all
+cleanup
+wait_frames 15
+assert_not ui_wrecked
+assert_not copter_present
+snapshot chase_clean
+radio_msg "[SCENARIO] Погоня завершена, трасса и вертолёт очищены"

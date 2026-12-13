@@ -1,0 +1,59 @@
+# @title: 4. Интерфейсы F1–F4, карта, рация, камеры и погода
+# @desc: Перебирает экраны F1–F4, карту, рацию, виды камер (1-е и 3-е лицо), ночь, грозу, дворники и палитры погодных зон.
+
+section "Меню F1-F4 и карта"
+start_new_game
+wait_world 1800
+wait_frames 10
+key_tap act_f1 2
+wait_until ui_f1 60
+wait_frames 20
+key_tap act_f1 2
+wait_frames 8
+key_tap act_f2 2
+wait_until ui_f2 60
+wait_frames 20
+key_tap act_f2 2
+wait_frames 8
+key_tap act_f3 2
+wait_until ui_f3 60
+wait_frames 20
+key_tap act_f3 2
+wait_frames 8
+key_tap act_f4 2
+wait_until ui_f4 60
+wait_frames 20
+key_tap act_f4 2
+wait_frames 8
+key_tap act_map 2
+wait_until ui_map 60
+wait_frames 15
+key_tap act_map 2
+wait_frames 15
+key_tap act_map 2
+wait_frames 8
+
+section "Рация и радиосообщения"
+radio_msg "[SCENARIO] Проверка рации и радиоэфира"
+key_tap act_radio 2
+wait_until ui_radio 60
+wait_frames 20
+key_tap esc 2
+wait_frames 12
+
+section "Камеры, ночь, гроза, дворники и палитры зон"
+set_camera 0
+set_time 0.0
+set_weather 100 0
+key_tap act_wipers 2
+wait_frames 30
+set_weather 40 4
+wait_frames 20
+set_weather 20 5
+wait_frames 20
+set_camera 1
+set_time 12.0
+set_weather 0 0
+wait_frames 10
+cleanup
+snapshot hud_env_clean

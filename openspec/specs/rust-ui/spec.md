@@ -1,0 +1,270 @@
+# rust-ui Specification
+
+## Purpose
+
+Provides the headless pure-Rust UI domain crate (`crates/openkor-ui`) owning menus (`MainMenu`, `SinglePlayer`, `Options`, `Controls`, `EscMenu`, `SaveLoad`, `ExitConfirm`), in-game HUD/gauges/map/F1–F4 overlays, CB Radio & 911 (`166`), Cargo Market, Service Station, Truck Dealer / Hire Drivers, `dev_menu`, unified keyboard/mouse/gamepad/Android touch input routing, and resolution-independent 2D `UiDrawList` generation across Windows, Linux, macOS, and Android.
+
+## Requirements
+
+### Requirement: Safe Headless UI Crate Layering and Determinism
+`crates/openkor-ui` SHALL declare `#![forbid(unsafe_code)]`, forbid stdout/stderr printing, depend only on leaf headless crates (`openkor-math`, `openkor-vfs`, `openkor-formats`), and emit deterministic 2D draw lists without relying on `HashMap`/`HashSet` iteration order.
+
+#### Scenario: Workspace audit and headless compilation pass
+- **WHEN** `cargo test -p openkor-ui` and `python tools/rust_audit.py` run
+- **THEN** `openkor-ui` compiles and passes tests with zero GPU, audio, windowing, or FFI dependencies and zero audit violations.
+
+### Requirement: Unified Multi-Modal Input and Resolution-Independent 2D Draw List
+The UI crate SHALL accept keyboard, pointer/mouse, gamepad navigation, and multi-touch input events, map them into explicit `UiAction` intents, and emit a renderer-agnostic `UiDrawList` supporting solid rectangles, 2D lines, textured sprites, bitmap font text, scissor clips, 4:3 letterboxed canvases, and Hor+ widescreen HUD panels.
+
+#### Scenario: Touch and gamepad navigation drive menus and virtual driving controls
+- **WHEN** gamepad D-pad/confirm or touch tap/drag events are dispatched on a menu screen or active HUD
+- **THEN** menu focus/activation updates identically to mouse/keyboard input and virtual driving touch zones produce normalized steer/gas/brake/button outputs.
+
+#### Scenario: 4:3 menu letterbox vs Hor+ widescreen HUD layout
+- **WHEN** `UiDrawList` is built for a `1920x1080` viewport in `MainMenu` versus `InGame`
+- **THEN** `MainMenu` uses a centered 4:3 `800x600` logical canvas and `InGame` uses the full native viewport with 4:3 aspect-preserved HUD panels.
+
+### Requirement: In-Game HUD, Gauges, Map, and Radio Ticker
+The UI crate SHALL render the retail in-game HUD matching `Heli_Dash_Draw`, `Hud_DrawOverlays`, `Hud_DrawLights`, `CarList_Draw`, `Scores_Draw`, `Radio_Update`, and `Map_Draw`: `m16\tablo.txr` top bar (`matrix.fon`/`icon.fon`, blinking pager), F1–F3 (`BackF1..F3.txr`, `matrix1/2.fon`, `upgradet/c.txr`, 21 `up_*` pairs, `escphoto53.txr`), `MessTop.txr`, `pause.msk`, `mirrTL.msk`, and map (`M`/`Tab`: Off->Full->Minimap) with `I_*` icons and 4:3 bounds anchored at `x = W / 20`.
+
+#### Scenario: HUD snapshot reflects live vehicle and economy telemetry without mutating simulation
+- **WHEN** a `HudSnapshot` is extracted from `NativeWorldHost` and rendered into a `UiDrawList`
+- **THEN** speed, RPM, gear, fuel, wear, money, clock, and warning lamp indicators match simulation state while leaving simulation RNG and entity state unchanged.
+
+#### Scenario: Full-screen map preserves 4:3 aspect anchored at left margin
+- **WHEN** the player toggles the map (`M`) on a widescreen viewport
+- **THEN** the emitted `UiDrawList` draws green road segments, town markers, and the player heading inside a 4:3 rectangle anchored at `x = W / 20`.
+
+#### Scenario: Retail top dashboard bar emits `tablo.txr`, `icon.fon` digits, and blinking pager
+- **WHEN** `draw_hud` runs for a loaded world with speed, RPM, gear, fuel, wear, and an active radio message
+- **THEN** `UiDrawList` emits `m16\tablo.txr` cropped `[479, 0, 1024, 50]`, `icon.fon` `Hd_Lit` digits and fuel/health glyph pairs (`?P..Y`, `OP..Y`/`_P..Y`), `matrix.fon` labels from `MessTable`, and `m16\pager_p.msk` with clipped 247px scrolling text.
+
+#### Scenario: F3 status panel emits `BackF3.txr`, bars, and 21 `up_*` schematic lights
+- **WHEN** F3 status overlay is active on a truck or passenger car with damage/upgrade flags
+- **THEN** `UiDrawList` emits `m_16\BackF3.txr`, driver/truck names in `matrix1.fon`, capital/profit/cargo/order/wear bars, `m_16\upgradet.txr` (or `upgradec.txr`), matching `m_16\up_*_{0,1}.msk` overlays, and `m16\escphoto53.txr`.
+
+#### Scenario: Map cycles Off, Full Map, and Minimap with retail icons and 4:3 anchoring
+- **WHEN** the player presses `M` repeatedly on a widescreen viewport
+- **THEN** the map cycles Off -> Full Map -> Minimap -> Off, drawing `RGB(0, 255, 120)` roads, `RGB(0, 120, 255)` minimap border, `m_16\I_city*`/`I_fuel*`/`I_repair`/`I_park`/`I_debris`/`I_race` icons, `matrix1.fon` town names, and `m_16\I_tr_my%02d_%d.msk` inside 4:3 bounds anchored at `x = W / 20`.
+
+### Requirement: Front-End Menus, Profile Saves, Options, and Pause Flow
+The UI crate SHALL implement 1:1 retail `LOAD.RES` front-end menus (`MainMenu` ring `101..108`, `SinglePlayer`, `DriverChoice`, `GraphicsOptions`, `Controls`, `Records`, `ExitConfirm`, and 64-bit DirectPlay notice popup), `COMMON/ind16.RES` loading screen (`loadpix.txr` + `loadrunner.txr`), and `COMMON/esc16.RES` left-anchored ESC pause menus (`BackEscMain`, `BackEscSave`, `BackEscLoad`, `BackEscSnd`, `BackEscCtrl`, and Leave Confirm) backed by `Vfs`, `.pl1` profiles/thumbnails, and `TRUCK.INI`.
+
+#### Scenario: Complete menu-to-gameplay-to-save-to-exit round trip
+- **WHEN** the user navigates `MainMenu -> SinglePlayer -> New Game` (`109`), enters gameplay via the retail loading screen, opens `EscMenu -> Save Game` (`167` -> `173`), and later selects `Load Save` (`110`) or `ExitConfirm` (`153`/`171`)
+- **THEN** the UI emits the corresponding `StartNewGame`, `SaveGame`, `LoadSave`, and `QuitApp` actions and persists/lists saves via `Vfs`.
+
+#### Scenario: Front-end Demo playback and Multiplayer launch
+- **WHEN** the user activates Multiplayer (`104`) or Demo (`106`) on the Main Menu ring
+- **THEN** Multiplayer (`104`) opens `UiScreen::Multiplayer` (11×4 tractors, LAN/IP selector, Host/Join flow), while Demo (`106`) emits `UiAction::PlayMovie` for `KotrDemo.avi` in demo mode (returning cleanly to `MainMenu` when playback finishes, is skipped, or the file is absent).
+
+#### Scenario: Retail Main Menu ring navigation and Single Player launch
+- **WHEN** the user enters `MainMenu`, activates `SinglePlayer` (`102`), adjusts difficulty/sliders/vehicle radios or selects a `.pl1` save with its `72×54` thumbnail preview, and confirms New Game (`109`) or Load (`110`)
+- **THEN** `UiDrawList` emits `m\back_main.txr`, `m\*.msk` ring buttons, `s\backSing*.txr`, `UiDrawCmd::IndexedImage` at `(487, 390)` with `DD-MM HH:MM` timestamp at `(490, 464)`, and dispatches `StartNewGame` or `LoadSave` with the selected options.
+
+#### Scenario: Driver Profile, Graphics Options, Controls Rebinding, and Records screens
+- **WHEN** the user opens `DriverChoice` (`105`), `GraphicsOptions` (`107`), `Controls` (`103`), or `Records` (`101`) from the Main Menu ring
+- **THEN** each screen emits its exact `LOAD.RES` artwork (`d\backDriv*`/`logo1..8`/`photo01..51`, `g\backGraf*`, `c\backCtrl*` 2×11 action grid, `r\backRcrd*` with `*.tr` list and `.mvp` thumbnail), supports CP1251 `EditBox` typing and click-to-rebind capture, and persists profile/options/bindings via typed actions.
+
+#### Scenario: Retail Loading Screen and ESC Pause Menu sidebar flow
+- **WHEN** the game enters world loading or the player opens the ESC Pause Menu during gameplay
+- **THEN** loading emits centered 4:3 `m16\loadpix.txr` with cropped `m16\loadrunner.txr` at `y = 552`, and ESC emits `UiDrawCmd::GrabbedBackdrop` behind the top HUD bar plus `m_16\BackEsc*.txr` anchored at `(0, -216 * vh / 768)` supporting Save, Load, Restart, 911 (`166`), Controls, Sound, Main Menu, and Exit Confirm (`exsave`/`exnsave`/`excanc`).
+
+### Requirement: In-Game Economy, CB Radio/911, Service Station, and Dealer Dialogs
+The UI crate SHALL implement 1:1 retail `COMMON/esc16.RES` in-game economy and communication screens: `F4` Exchange (`BackMy.txr`, driver swap/fire), `F5` CB Radio (`BackF5cbradio.msk` + `BackF5{pol,maf,opp,nei,tru}.msk`, 100 m scan, 27×4 truck picker), Gas (`BackGas.txr`, animated pump, `icon.fon`), Service (`BackService.txr`, 20 upgrade + 8 repair checkboxes), `CopterPanel` (`BackOrder`/`BackInfo`/`BackSale`/`BackJob`), `CopterNotice` (`mess*.msk`), and End-Game (`BackWin`/`BackLoose*`).
+
+#### Scenario: CB Radio 911 triggers road recovery without spawning a police helicopter
+- **WHEN** the player triggers `911` (`166`) from ESC Menu or roadside recovery
+- **THEN** the UI emits the emergency road-recovery action and displays confirmation without invoking police helicopter logic.
+
+#### Scenario: Cargo market and service actions dispatch domain intents
+- **WHEN** the player interacts with base cargo bays, service upgrades/repairs, refuel, or driver hiring
+- **THEN** the UI emits the corresponding typed `UiAction` with validated indices and updates displayed dialog state.
+
+#### Scenario: F4 Exchange and F5 CB Radio freeze world and dispatch real economy actions
+- **WHEN** the player presses `F4` or `F5` in-game and interacts with driver swap/fire or CB Radio channel search, talk, bribe, roadside repair, or 27×4 custom truck ordering
+- **THEN** the UI freezes gameplay behind `GrabbedBackdrop`, emits the exact `COMMON/esc16.RES` backdrops/buttons/portraits/previews, and dispatches typed `UiAction` commands without synthetic placeholder boxes.
+
+#### Scenario: Gas Station, Service Station, Context Panels, and End-Game match retail assets and actions
+- **WHEN** the player enters a Gas Station, Service Station, Warehouse Bay, Town Board, Parked Sale Truck, or Freelance Driver zone (or triggers Wrecked/Bankrupt/Victory)
+- **THEN** the UI displays `BackGas.txr`, `BackService.txr`, `BackOrder`/`BackInfo`/`BackSale`/`BackJob`, `m16\mess*.msk` receipts/fines, or `BackWin`/`BackLoose*` with exact retail checkboxes, sliders, prices, and non-stubbed `Num+`/`Num-`/Pay/Confirm actions.
+
+### Requirement: Pure-Rust `dev_menu` Overlay
+The UI crate SHALL implement the 1:1 6-tab Russian `dev_menu` toggled via `F11` or `` ` `` (`~`) on any screen without auto-pausing simulation, featuring a draggable `760×540` panel, header controls (`|| Пауза сим.`, `+1 кадр`, `Free Cam`, `X`), all 6 tabs (`1. Транспорт`, `2. Игрок`, `3. Среда`, `4. Телепорт`, `5. Отладка`, `6. Сценарии`), `dev_menu.ini` persistence via `Vfs`, and persistent Mini-HUD / 3D traffic / 3D light / scenario overlays.
+
+#### Scenario: Dev menu toggles and dispatches diagnostic actions
+- **WHEN** the user opens `dev_menu`, switches tabs, and triggers time-of-day change, repair/refuel, town teleport, or Free Cam toggle
+- **THEN** `dev_menu` consumes navigation input without leaking to driving controls and emits the corresponding diagnostic `UiAction`.
+
+#### Scenario: Dev menu toggles via F11 or tilde, persists INI settings, and drives all 6 tabs
+- **WHEN** the user toggles `dev_menu` with `F11` or `` ` ``, switches across tabs `1..6`, adjusts sliders/checkboxes/bookmarks, or triggers vehicle spawn, trailer hitch, upgrades, weather/zone, teleport, or scenario execution
+- **THEN** `dev_menu` consumes input cleanly without auto-pausing unless `|| Пауза сим.` is toggled, persists `[DEBUG]` and `[BOOKMARKS]` to `dev_menu.ini` via `Vfs`, and emits exact diagnostic `UiAction` commands.
+
+### Requirement: Retail Localization Table (`mess.txt`) and Raw CP1251 Glyph Support
+`crates/openkor-ui` SHALL parse retail `mess.txt` via `Vfs` into a deterministic `MessTable` matching `Messages_Load` (skipping blank/comment lines without quotes, preserving all 310 quoted entries `0..309` and 3-digit `\NNN` octal escapes as raw CP1251 bytes and UTF-8 strings) and support raw CP1251 byte-slice text commands (`UiDrawCmd::TextBytes`) for retail `.fon` icon fonts.
+
+#### Scenario: Retail `mess.txt` parses all 310 quoted entries and octal escapes accurately
+- **WHEN** `MessTable::load_from_vfs` reads retail `mess.txt`
+- **THEN** blank and `/* ... */` comment lines are skipped, entry `89` resolves to `"ПОЗИЦИЯ"`, entry `93` to `"км/ч"`, entry `91` to `"АКПП  %c"`, entry `126+` stays aligned across comment blocks, and `\NNN` octal escapes decode to exact CP1251 bytes without panicking.
+
+### Requirement: Retail 2D Asset References and All 9 Retail Fonts
+`UiDrawList` SHALL reference retail `.txr` and `.msk` assets by pack (`Esc16`, `Ind16`, `Load`) and normalized name with optional `src_rect` cropping, `color_key`, and `nearest` filtering, and expose all 9 retail fonts (`MenuSft`, `D1Sft`, `MenuFon`, `LargeFon`, `MenuBlkFon`, `IconFon`, `MatrixFon`, `Matrix1Fon`, `Matrix2Fon`) plus `Mono8x16` with `Top`/`Bottom` baseline selection.
+
+#### Scenario: Named sprite with `src_rect` crop and raw CP1251 bytes
+- **WHEN** a HUD command emits `m16\tablo.txr` cropped to `[479, 0, 1024, 50]` and raw `icon.fon` bytes
+- **THEN** `UiDrawList` records the exact pack, normalized asset name, `src_rect`, font slot, baseline, and CP1251 byte payload deterministically with zero GPU or `HashMap` dependencies.
+
+### Requirement: Retail 4-State Widgets, Hover Cursors, and 500 ms Tooltips
+`crates/openkor-ui` SHALL provide deterministic headless retail widgets matching `controls.cpp`: 4/6-state image Push/Radio/Check buttons, `0..100` Sliders, scrollable `ListBox`es, CP1251 `EditBox`es (`0x80000000` overwrite + 300 ms blinking cursor via `UiController::tick`), full modal touch routing, context-specific cursors (`LOAD.RES` vs `ind16.RES`), and 500 ms tooltip banners (`MessTable[id + 26]`).
+
+#### Scenario: Push, Radio, CheckBox, Slider, and EditBox match retail interaction semantics
+- **WHEN** pointer hover/press/release, drag, and keyboard events are delivered to retail buttons, checkboxes, sliders, and editboxes
+- **THEN** Push buttons activate on release inside bounds, CheckBoxes toggle state and return checked/unchecked intent, Sliders track pointer drag smoothly in `0..=100`, and EditBoxes clear initial text on first printable CP1251 character while blinking their underline cursor every 300 ms.
+
+#### Scenario: Hovering a control for 500 ms shows the retail tooltip banner
+- **WHEN** the pointer rests over a control with ID `102` (or `>= 1000`) for more than 500 ms without input
+- **THEN** `UiDrawList` emits `tip1_left.msk`, tiled `tip1_midd.msk`, and `tip1_right.msk` near the cursor with `MessTable[128]` (or `MessTable[170]` for control rebind rows) clamped inside the canvas.
+
+### Requirement: Palette-Indexed Thumbnails and Frozen Scene Backdrop Draw Commands
+`UiDrawList` SHALL expose `UiDrawCmd::IndexedImage` (carrying raw 8-bit palette-indexed pixels, dimensions, content key, and source palette pack) and `UiDrawCmd::GrabbedBackdrop` (referencing the renderer's captured native 3D frame) while keeping `openkor-ui` strictly headless.
+
+#### Scenario: Singleplayer save thumbnail and ESC backdrop emit deterministic draw commands
+- **WHEN** `SinglePlayer` displays a `.pl1` save with a `72×54` `cont` stream or `EscMenu` renders over a paused world
+- **THEN** `UiDrawList` records `UiDrawCmd::IndexedImage` with `UiPackId::Load` palette metadata or `UiDrawCmd::GrabbedBackdrop` deterministically with zero GPU or `HashMap` dependencies.
+
+### Requirement: Singleplayer `F1–F3` Overlay Pause and Dismiss Parity
+Opening `F1`, `F2`, or `F3` overlays in singleplayer SHALL request simulation freeze via frozen-frame backdrop without enabling the manual `Pause` (`m16\pause.msk`) overlay; pressing `F1`, `F2`, `F3`, or `Esc` while any `F1–F3` overlay is open SHALL dismiss all `F1–F3` overlays and resume simulation without opening `EscMenu` on the first `Esc`.
+
+#### Scenario: F1–F3 pauses simulation cleanly and Esc dismisses F1–F3 before ESC menu
+- **WHEN** the player presses `F1` while driving, then presses `Esc` once, and then presses `Esc` a second time
+- **THEN** `F1` freezes simulation without displaying `m16\pause.msk`, the first `Esc` closes `F1` and resumes simulation while staying `InGame`, and the second `Esc` opens `EscMenu`.
+
+### Requirement: Live Replay Controls, Steering/Pedal Options, and Music Shuffle UI
+`UiController` SHALL emit live playback and recording actions from the `Records` screen (removing the Play stub notice), expose deadzone, split-pedal, `$dev_001+` controller axis/button binding, and music shuffle options, and support subtle UI click audio cues.
+
+#### Scenario: Clicking Play on a replay emits live playback action
+- **WHEN** the user selects an existing `.tr` entry on the `Records` screen and activates Play
+- **THEN** `UiController` emits a live replay start action instead of a stub notice popup
+
+### Requirement: Out-of-Fuel, Ignition-Off, and Outside-Cab Gauge HUD Telemetry
+`openkor-ui` SHALL render retail bottom-strip prompts for empty fuel (`mess[117]`) and stopped ignition (`mess[118]`) in `HudSnapshot` and provide outside-cab gauge telemetry formatting for chase-view mini-panel display.
+
+#### Scenario: Empty fuel or stopped engine displays retail bottom-strip prompt
+- **WHEN** the player presses ignition with empty fuel or sits with the engine stopped
+- **THEN** the HUD displays `mess[117]` or `mess[118]` in the retail bottom notification strip without colliding with higher-priority notices
+
+### Requirement: Resolution-Independent Centered Map and Minimap Icons
+`openkor-ui` SHALL emit map and minimap icons (`I_tr_my*`, `I_tr_opp`, `I_tr_myc`, towns, fuel, STO, parking, race ring, obstacles, presents) anchored at their isotropic projected center point `(x, y)` rather than a fixed unscaled `-5.0` top-left offset or horizontally compressed coordinate so markers align on road lines across all resolutions and aspect ratios.
+
+#### Scenario: Player chevron and traffic icons align on road center at 1080p and 1440p
+- **WHEN** `HudState` draws the minimap or full map at `1920x1080` or `2560x1440` with a vehicle on a road segment
+- **THEN** the emitted icon command carries centered anchoring at the exact isotropic projected road coordinates without unscaled `-5.0` drift or horizontal squish.
+
+### Requirement: Runtime VSync, FPS Cap, and Interpolation Controls in `dev_menu`
+`dev_menu` Tab 5 (`Отладка`) SHALL lay out its top section in two non-overlapping columns placing VSync (`vsync`), Render Interpolation (`render_interpolation`), and FPS Limit preset cycling (`Без лим. / 60 / 120 / 144 / 240`) alongside the 4 existing debug checkboxes above Clear Traffic and Light Inspector, persist all three settings in `dev_menu.ini` `[DEBUG]` via `Vfs`, and emit a typed `UiAction` whenever changed.
+
+#### Scenario: Two-column Tab 5 controls stay inside bounds, emit actions, and round-trip INI
+- **WHEN** the user activates VSync, toggles Render Interpolation, or cycles the FPS Limit button in `dev_menu` Tab 5 (`Отладка`) at minimum (`440 px`) or default (`540 px`) panel height
+- **THEN** all Tab 5 checkboxes, buttons, and Light Inspector boxes have non-overlapping hitboxes inside the panel, `dev_menu` emits `UiAction::SetPresentationPacing { vsync, max_fps, render_interpolation }`, and all three values round-trip cleanly in `dev_menu.ini`
+
+### Requirement: Dual-Column Controls Rebinding and Compact Default Reset
+`crates/openkor-ui` SHALL initialize `active_alt_keys` with the 6 compact alternates, SHALL support selecting, capturing, and clearing both primary and secondary columns on `Controls` via mouse (left-click capture, outside-grid cancel, overlay-guarded right-click clear) and directional keyboard/gamepad navigation (`Left`/`Right`, `Enter`, idle `Backspace` clear), SHALL emit `SaveKeyBindings` only on actual changes, and SHALL restore compact `alt_keys` on Default (`141`).
+
+#### Scenario: Binding, clearing, and overlay-safe right-click in the Controls screen
+- **WHEN** the user selects the secondary column via mouse or directional `Right` (`Left` selects primary), captures a non-`Esc` key, and later right-clicks a slot (with `dev_menu` and economy dialogs closed) or presses `Backspace` while not capturing
+- **THEN** duplicates are cleared across all `keys` and `alt_keys` entries (including the same action) before writing the target column, `Escape` or outside-grid click cancels capture without change, clearing sets only the target slot to `0`, and leaving `Controls` emits `SaveKeyBindings` only if `keys` or `alt_keys` differs from `orig_keys`/`orig_alt_keys`
+
+#### Scenario: Default button restores retail primary and compact secondary bindings
+- **WHEN** the user activates the Default button (`141`) on `UiScreen::Controls` after customizing primary and secondary bindings
+- **THEN** `keys` resets to the 43 retail defaults and `alt_keys` resets to the 6 compact alternates (`[`, `]`, `Q`, `E`, `=`, `-`)
+
+### Requirement: Dynamic Key Prompt Substitution in Bottom HUD Prompts (`DEV-017`)
+The HUD prompt pipeline SHALL rewrite hardcoded retail key tokens in actual bottom-screen key prompts (`mess[57]`, `58`, `72`, `118`, `306`) via a single-pass scanner to show the player's live bound key (`<Key>`) for `Buy/Refuel` (action 33), `Sell/Unload` (action 34), or `Start Engine` (action 41) when active bindings differ from retail defaults, leaving default/unbound/non-keyboard bindings and non-prompt notices untouched and matching Cyrillic words (`плюс`, `минус`) only as whole words.
+
+#### Scenario: Rebound Buy/Refuel key updates gas and warehouse prompts
+- **WHEN** the player rebinds action 33 (`Buy/Refuel`) from retail default `Num+` (`0x6B`) to `E` (`0x45`) and sees `mess[306]` (`"остановитесь и нажмите <+> для обслуживания"`) or `mess[58]` (`"Для покупки нажмите плюс"`)
+- **THEN** the prompt displays `<E>` in place of `<+>` and whole-word `плюс` without altering substrings inside unrelated words
+
+#### Scenario: Rebound Start Engine key updates ignition prompt
+- **WHEN** the player's engine is stopped and action 41 (`Start Engine`) is rebound from `Space` (`0x20`) to `F` (`0x46`)
+- **THEN** the ignition prompt (`mess[118]`) replaces `<Space Bar>` or `<пробел>` with `<F>`
+
+#### Scenario: Swapped or cross-token bindings do not double-substitute
+- **WHEN** the player binds action 33 (`Buy/Refuel`) to `-` (`0xBD`, formatted as `<->`) and action 34 (`Sell/Unload`) to `E` (`0x45`, formatted as `<E>`) on `mess[57]` (`"Для загрузки/выгрузки используйте плюс/минус"`)
+- **THEN** single-pass scanning produces `"Для загрузки/выгрузки используйте <->/<E>"` without re-matching the emitted `<->` as `Sell`
+
+#### Scenario: Non-prompt notices are never rewritten
+- **WHEN** an arbitrary non-prompt notice such as `"Снимок: /tmp/плюс/shot.png"` or an AI screen message containing `<->` is displayed in `active_screen_notice` while action 33 or 34 is rebound
+- **THEN** the bottom notice strip displays the notice text verbatim without substituting key names
+
+#### Scenario: Default or unbound keys preserve original retail prompt text
+- **WHEN** an action still uses its retail default primary key (`Num+` for 33, `Num-` for 34, `Space` for 41, even with `DEV-016` secondary compact alternates) or has no valid keyboard binding (`1..=255`)
+- **THEN** the prompt preserves the original `mess.txt` token text verbatim
+
+#### Scenario: Secondary-only keyboard binding is shown when primary is cleared
+- **WHEN** the player clears primary action 33 (`-1` or `0`) while keeping a keyboard secondary binding such as `=` (`0xBB`)
+- **THEN** the prompt replaces the Buy/Refuel token with `<=>`
+
+### Requirement: Isotropic Widescreen Map Projection Without Horizontal Compression
+`draw_retail_map` SHALL project Full Map and Minimap road segments, icons, and labels onto `LogicalCanvas::FullViewport` using a single isotropic scale `s` bounded by continuous 4:3 reference width `vw.min(vh * 4/3)` and height `vh` without extra horizontal compression, anchoring at `W / 20` on widescreen (`40.0` on 4:3 full map), keeping full-map roads within `vw - 40.0`, and keeping the minimap box 4:3-proportional.
+
+#### Scenario: Equal world X and Y road segments render with identical screen lengths across aspect ratios
+- **WHEN** `draw_hud` renders `MapMode::Full` or `MapMode::Minimap` on `1280x720` (16:9), `3440x1440` (21:9), `2560x1900` (near-4:3 HiDPI), and `1080x2400` (portrait) with equal-length east-west and north-south road segments
+- **THEN** emitted `UiDrawCmd::Line` screen lengths for both segments are equal (`|dx_px - dy_px| < 1e-3`), full-map roads stay within `[left, vw - 40.0]` without right-edge overflow, the minimap box stays 4:3-proportional anchored at `x = W / 20`, and the player arrow sits at the exact minimap box center
+
+#### Scenario: 4:3 viewports preserve retail Full Map and Minimap pixel layout
+- **WHEN** `draw_hud` renders `MapMode::Full` and `MapMode::Minimap` on `800x600` (4:3)
+- **THEN** full-map origin uses `(40.0 - s * min_x, 40.0 - s * min_ny)` and minimap box uses `[W/20, W/3 - W/20] x [H/4, 3H/4]` centered at `(W/6, H/2)`
+
+### Requirement: Dev-Menu Map Reveal Reset on World Unload
+`DevMenuState::on_world_unloaded` SHALL reset `reveal_map` to `false` alongside `sim_paused` so a previously toggled DevMenu map-reveal flag does not stay checked or out of sync after returning to the menu or loading another world.
+
+#### Scenario: Unloading a world clears DevMenu reveal_map state
+- **WHEN** `dev_menu.reveal_map` is enabled during gameplay and `dev_menu.on_world_unloaded()` runs on world exit or reload
+- **THEN** `dev_menu.reveal_map` is `false`
+
+### Requirement: Retail Front-End Multiplayer Setup, Host, and Lobby Popups
+`crates/openkor-ui` SHALL implement `UiScreen::Multiplayer`, `UiScreen::MpHost`, and `UiScreen::MpPopup` using verified retail `LOAD.RES` assets and coordinates (11×4 tractor masks `n\%s%d.msk`, LAN/IP list with control ID `123`, Arcade/Sim + Circuit/Trial/Truckball + `trafm`/`daym`/`weatm` sliders, and `MenuPopup{A0,A1,A2,A3,B}.msk` popups including 3-line `mess[77..=79]` IP prompt and tooltips) while remaining strictly headless with zero networking dependencies.
+
+#### Scenario: Main Menu Multiplayer opens vehicle/connection screen and transitions to Host or Join popups
+- **WHEN** the user activates `CMD_MULTIPLAYER` (`104`) on `UiScreen::MainMenu`, cycles tractor/color, and clicks `Host` or `Join` (with LAN vs IP selected)
+- **THEN** `UiScreen` transitions from `MainMenu` to `Multiplayer` (cycling 11 tractors and 4 colors), opens `MpHost` on `Host` (emitting `MpStartHost` on `Next` with persisted `trafm`/`daym`/`weatm` and `arcad`), opens `MpPopup::Address` (`MenuPopupB`) on IP `Join` or emits `MpStartJoin` directly on LAN `Join`, and renders cleanly via `UiDrawList`.
+
+### Requirement: In-Game Multiplayer Connect Sidebar and End-Game Scoreboard Screens
+`crates/openkor-ui` SHALL implement `UiScreen::MpConnect` (`COMMON/esc16.RES` `m_16\BackConnect.txr` left sidebar with `start`/`mmenu` buttons and per-player Ready/Not Ready rows for host, plus waiting status for clients) and extend `EndGameMode` with `MpRaceWin` (`BackWin1.txr`), `MpRaceLose` (`BackLoose3.txr`), `MpTballWin` (`BackWin2.txr`), and `MpTballLose` (`BackLoose4.txr`) rendering the 2×4 `ScoreRow` scoreboard.
+
+#### Scenario: Host Connect sidebar renders readiness list and emits start/main-menu actions
+- **WHEN** `UiScreen::MpConnect` renders with host lobby nicknames and `loaded_flags` and the host clicks `start` (`162`) or `mmenu` (`163`)
+- **THEN** each player row displays its nickname and localized Ready/Not Ready text at retail coordinates `(60/131, 538 + row*13)`, clicking `start` emits `UiAction::MpStartRace`, and clicking `mmenu` emits `UiAction::MpReturnToMainMenu`.
+
+#### Scenario: Multiplayer EndGame renders retail win/lose backdrop and 2x4 scoreboard
+- **WHEN** `EconomyDialog::EndGame` renders with `MpRaceWin`, `MpRaceLose`, `MpTballWin`, or `MpTballLose` and populated `HudSnapshot::score_rows`
+- **THEN** it draws the matching `m_16\BackWin{1,2}.txr` or `m_16\BackLoose{3,4}.txr` backdrop and renders up to 8 ranked rows (`m:ss` for Ring/Trial, `$score` for Truckball).
+
+### Requirement: Retail Multiplayer HUD and ESC Menu Restrictions
+When `HudSnapshot::mp_mode != 0`, `UiController` (keyboard, gamepad, and touch quick buttons) and `UiScreen::MpEscMenu` SHALL disable `F3`/`F4`/`F5`, Save/Load (rendering retail `_f.txr` disabled faces), quicksave/quickload, and world pause on `Esc`/`F1`/`F2`/touch Pause; SHALL allow live `F2` scoreboard toggle in Truckball without pausing; and SHALL disable `Tab`/touch map cycling in Truckball while keeping map enabled in Ring/Trial.
+
+#### Scenario: Multiplayer gameplay blocks SP-only panels and pause while keeping live Truckball F2 scoreboard
+- **WHEN** `UiController` receives `F2`, `F3`, `F4`, `F5`, `Tab`, `Esc`, or touch quick buttons with `snap.mp_mode != 0`
+- **THEN** `F3`/`F4`/`F5` and touch `CompanyF4`/`Radio`/`Interact` are ignored, `Esc`/touch `Pause` opens `MpEscMenu` without emitting `SetPaused(true)` and disables Save/Load (and Restart for clients), `F2` toggles the live Truckball scoreboard without pausing (`snap.mp_race_type == 2`), and `Tab`/touch `Map` is ignored in Truckball (`mp_race_type == 2`) while working in Ring/Trial.
+
+### Requirement: Active Text-Input Demand Query for OS and Mobile IME
+`crates/openkor-ui` SHALL expose `UiController::wants_text_input(&self) -> bool` with exact overlay precedence: if `dev_menu.open`, return `dev_menu.active_edit_id != 0`; else if `economy.is_some()`, return `false`; else return `true` only when a `RetailEditBox` is actively focused (`DriverChoice`, `EscSave`, `Records` film input, or `MpPopup { kind: MpPopupKind::Address { .. } }`).
+
+#### Scenario: Text-input query respects overlay precedence and edit-box focus
+- **WHEN** `UiController` is evaluated across `MainMenu`, `InGame`, `EscMenu`, `Multiplayer` lobby, `EconomyDialog`, `dev_menu.open` (with `active_edit_id == 0` over `DriverChoice` vs `active_edit_id != 0`), and focused `RetailEditBox` states (`DriverChoice`, `EscSave`, `Records`, `MpPopupKind::Address`)
+- **THEN** `wants_text_input()` returns `true` only when `dev_menu` is editing or an unobstructed `RetailEditBox` is focused, and `false` in all other states
+
+### Requirement: Dev Menu Tab 5 MSAA Preset Control and INI Persistence
+`DevMenuState` SHALL store `msaa_samples` (default `1`) and `supported_msaa_mask` (default `1x`/`2x`/`4x`), persist `[DEBUG] msaa=<1|2|4>` in `dev_menu.ini` via `Vfs` without overwriting disk when a CLI override is active, and place a non-overlapping MSAA preset button (`MSAA: Выкл / 2x / 4x`) on Tab 5 that cycles only through adapter-supported sample counts and emits `UiAction::SetMsaaSamples(u32)`.
+
+#### Scenario: Tab 5 MSAA button cycles only supported presets and isolates CLI overrides
+- **WHEN** `DevMenuState` has `supported_msaa_mask` allowing `{1, 4}` (no `2x`) and the user clicks the Tab 5 MSAA button twice, and in a separate session a CLI override sets `msaa = 4` over persisted `msaa = 1` before saving unrelated flags
+- **THEN** clicking the button cycles `1 -> 4 -> 1` without getting trapped at `1x`, emits `UiAction::SetMsaaSamples(4)` then `UiAction::SetMsaaSamples(1)`, overlaps zero existing Tab 5 widgets, and preserves `msaa=1` on disk during an active CLI override until explicitly modified in Tab 5
+
+### Requirement: Fullscreen Clear Flag on Frozen-Backdrop UI Screens
+`UiController::build_draw_list` SHALL set `UiDrawList::clear_black = true` whenever `freezes_world_with_backdrop()` is active (in addition to front-end and fullscreen end-game viewer screens), because frozen modals render an opaque fullscreen `GrabbedBackdrop` quad and setting `clear_black = true` lets `RenderEngine` stay on a single `LoadOp::Clear` + `StoreOp::Discard` pass with zero MSAA reseeding.
+
+#### Scenario: Frozen ESC/Map/Economy modals emit clear_black while live-3D HUD keeps clear_black false
+- **WHEN** `UiController::build_draw_list` runs for an in-game frozen modal (`EscMenu`, `Map`, `Warehouse`, `Shop`) versus live in-game driving (`UiScreen::InGame` with no freezing modal)
+- **THEN** frozen modals emit `dl.clear_black == true` alongside `UiDrawCmd::GrabbedBackdrop`, while live in-game HUD emits `dl.clear_black == false`

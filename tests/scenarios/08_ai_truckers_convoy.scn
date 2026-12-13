@@ -1,0 +1,40 @@
+# @title: 8. ИИ-водители с полуприцепами (колонна на трассе)
+# @desc: Выставляет двух ИИ-дальнобойщиков с сухогрузом (+45 м) и цистерной (+95 м) на прямой трассе в движении; в ручном запуске они остаются в трафике и выгружаются сами при удалении.
+
+section "1. Подготовка открытой прямой трассы и игрока"
+start_new_game
+wait_world 1800
+set_god_mode 0
+set_ignore_police 1
+set_time 11.0
+set_weather 0 0
+set_vehicle tractor 0
+attach_trailer cargo 0
+assert has_trailer
+set_camera 0
+tp_toward -4096.0 1875.0 10.5 -4096.0 2200.0 free room_au_039
+clear_traffic
+wait_frames 15 35
+stop_car
+
+section "2. Спаун ИИ-тягачей с полуприцепами (сухогруз +45 м, цистерна +95 м)"
+spawn_ai_trucker tractor cargo 45 3.5 traffic
+spawn_ai_trucker tractor tanker 95 3.5 traffic
+wait_frames 10 30
+snapshot ai_convoy_spawned
+
+section "3. Совместное движение колонной по трассе"
+key_down act_gas
+set_speed_kmh 35
+wait_frames 120 300
+key_up act_gas
+wait_frames 25 60
+assert has_trailer
+stop_car
+snapshot ai_convoy_after_sim
+
+section "4. Завершение сценария"
+cleanup
+wait_frames 10
+snapshot ai_convoy_cleaned
+log "AI TRUCKERS CONVOY PASSED"

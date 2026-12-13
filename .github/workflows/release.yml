@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - label: windows-arm64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            archive: zip
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: zip
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dev packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p openkor-app --bin openkor
+
+      - name: Package Linux archive (.tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          PKG_DIR="OpenKOR-${VERSION}-${{ matrix.label }}"
+          mkdir -p "dist/${PKG_DIR}"
+          cp "target/${{ matrix.target }}/release/openkor" "dist/${PKG_DIR}/"
+          cp README.md README.ru.md LICENSE docs/DEVIATIONS.md "dist/${PKG_DIR}/"
+          tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - name: Package macOS app bundle (.zip)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          PKG_DIR="OpenKOR-${VERSION}-${{ matrix.label }}"
+          mkdir -p "dist/${PKG_DIR}"
+          python3 tools/package_macos_app.py \
+            --binary "target/${{ matrix.target }}/release/openkor" \
+            --version "${VERSION}" \
+            --out-dir "dist/${PKG_DIR}"
+          cp README.md README.ru.md LICENSE docs/DEVIATIONS.md "dist/${PKG_DIR}/"
+          ditto -c -k --sequesterRsrc --keepParent "dist/${PKG_DIR}" "dist/${PKG_DIR}.zip"
+
+      - name: Package Windows archive (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkgDir = "OpenKOR-$version-${{ matrix.label }}"
+          New-Item -ItemType Directory -Force -Path "dist/$pkgDir" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/openkor.exe" "dist/$pkgDir/"
+          Copy-Item README.md, README.ru.md, LICENSE, docs/DEVIATIONS.md "dist/$pkgDir/"
+          Compress-Archive -Path "dist/$pkgDir" -DestinationPath "dist/$pkgDir.zip" -Force
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  android:
+    name: Build (android-arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+
+      - name: Build Android Release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.OPENKOR_KEYSTORE_BASE64 }}
+          OPENKOR_KEYSTORE_PASSWORD: ${{ secrets.OPENKOR_KEYSTORE_PASSWORD }}
+          OPENKOR_KEY_ALIAS: ${{ secrets.OPENKOR_KEY_ALIAS }}
+          OPENKOR_KEY_PASSWORD: ${{ secrets.OPENKOR_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+          fi
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist
+          if [ -n "${KEYSTORE_B64}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/openkor-release.jks"
+            printf '%s' "${KEYSTORE_B64}" | base64 -di > "${KEYSTORE_PATH}"
+            export OPENKOR_KEYSTORE_FILE="${KEYSTORE_PATH}"
+          fi
+          (cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon)
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk \
+              "dist/OpenKOR-${VERSION}-android-arm64-v8a.apk"
+          else
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk \
+              "dist/OpenKOR-${VERSION}-android-arm64-v8a-unsigned.apk"
+          fi
+
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/openkor-release.jks"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-arm64-v8a
+          path: dist/*.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [desktop, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

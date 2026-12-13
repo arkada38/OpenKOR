@@ -1,0 +1,21 @@
+schema: spec-driven
+
+context: |
+  Project: OpenKOR — 100% pure-Rust (Edition 2024, MSRV 1.89) open-source engine reimplementation of Hard Truck 2: King of the Road (v8.0 30.01.03) targeting Windows, Linux, macOS, and Android.
+  Workspace: 18 crates under `crates/openkor-*` (17 `#![forbid(unsafe_code)]` + thin `openkor-android` entry shell under `#![deny(unsafe_code)]` solely for `#[unsafe(no_mangle)] pub fn android_main`). Sole binaries: `openkor` and `openkor-headless`.
+  Authoritative rules live in `AGENTS.md`:
+  - Edition 2024, Rust `stable` (`rust-toolchain.toml`, MSRV `1.89`), strict `#![forbid(unsafe_code)]` across workspace crates, zero `unsafe` blocks/fns, zero `extern "C"`, no `print_stdout`/`print_stderr` in library crates, headless domain crates free of GPU/audio/UI/Android dependencies.
+  - Determinism (never depend on `HashMap`/`HashSet` iteration order in simulation, AI, script, or serialization), IEEE-754 + `openkor_math::safe_sqrt`/`safe_acos`, UTF-8 inside Rust (CP1251 conversion exclusively at `openkor-formats` IO boundaries), case-insensitive `Vfs`.
+  - Retail file formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`) remain binary-compatible; intentional gameplay/visual departures are tracked in `docs/DEVIATIONS.md`.
+  - Verification: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `uv run python tools/rust_audit.py`, and release builds of `openkor` and `openkor-headless`.
+
+rules:
+  proposal:
+    - State explicitly how the change fits OpenKOR's pure-Rust architecture and preserves 4-OS portability (Windows, Linux, macOS, Android).
+    - Always list what is out of scope to prevent scope creep.
+  specs:
+    - Keep ADDED requirement descriptions concise (<= 500 characters), focused on observable behavior, and paired with testable WHEN/THEN scenarios.
+  design:
+    - Verify crate DAG layering, `#![forbid(unsafe_code)]`, determinism, and 4-OS (Windows/Linux/macOS/Android) compatibility for every design decision.
+  tasks:
+    - Order tasks by dependency with explicit verification criteria on every checkbox; group cohesive slices of one subsystem into a single change when practical.

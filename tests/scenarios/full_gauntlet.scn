@@ -1,0 +1,243 @@
+# @title: Полный тест всех механик (Full Gauntlet v2)
+# @desc: Быстрый сквозной прогон: автопарк (1-е/3-е лицо), езда с полуприцепом, подъезд к базе (5 м), HUD, погода, взрыв+погоня, брод на Кольце, глубокая вода+911, шипы+мина, ИИ-дальнобойщик, очистка и снапшоты.
+
+section "0. Старт и подготовка"
+start_new_game
+wait_world 1800
+wait_frames 15
+set_god_mode 0
+set_ignore_police 0
+set_time 12.0
+set_weather 0 0
+set_money 250000
+
+section "1. Автопарк (1-е/3-е лицо), апгрейды СТО и езда с полуприцепом"
+set_vehicle car 0
+set_camera 0
+wait_frames 6
+set_camera 1
+wait_frames 6
+set_vehicle lorry 0
+set_camera 0
+wait_frames 6
+set_camera 1
+wait_frames 6
+set_vehicle tractor 0
+set_camera 0
+wait_frames 6
+set_camera 1
+wait_frames 6
+install_upgrades
+refuel_full
+attach_trailer cargo 0
+assert has_trailer
+tp_town 3 65
+clear_traffic
+wait_frames 12
+key_down act_gas
+wait_frames 18
+key_tap act_left 4
+wait_frames 10
+key_tap act_right 4
+wait_until speed_gt 35 200
+key_up act_gas
+key_down act_brake
+wait_until speed_lt 5 160
+key_up act_brake
+stop_car
+assert has_trailer
+
+section "2. Груз, подъезд перед выгрузкой, сброс и найм водителя"
+tp_town 0 16
+wait_frames 12
+mark_money
+take_cargo
+assert has_cargo
+wait_frames 12
+tp_order_dest 16
+wait_frames 10
+assert has_cargo
+key_down act_gas
+wait_frames 65
+key_up act_gas
+stop_car
+deliver_cargo
+assert_not has_cargo
+assert money_increased
+wait_frames 8
+take_cargo
+assert has_cargo
+wait_frames 8
+drop_cargo
+assert_not has_cargo
+grant_licenses 5
+hire_driver
+assert drivers_gt 0
+wait_frames 8
+snapshot gauntlet_after_cargo
+
+section "3. Интерфейсы F1-F4, карта и рация"
+key_tap act_f1 2
+wait_until ui_f1 60
+wait_frames 12
+key_tap act_f1 2
+wait_frames 6
+key_tap act_f2 2
+wait_until ui_f2 60
+wait_frames 12
+key_tap act_f2 2
+wait_frames 6
+key_tap act_f3 2
+wait_until ui_f3 60
+wait_frames 12
+key_tap act_f3 2
+wait_frames 6
+key_tap act_f4 2
+wait_until ui_f4 60
+wait_frames 12
+key_tap act_f4 2
+wait_frames 6
+key_tap act_map 2
+wait_until ui_map 60
+wait_frames 10
+key_tap act_map 2
+wait_frames 6
+key_tap act_map 2
+wait_frames 6
+radio_msg "[SCENARIO] Проверка рации и радиоэфира"
+key_tap act_radio 2
+wait_until ui_radio 60
+wait_frames 12
+key_tap esc 2
+wait_frames 10
+
+section "4. Погода, ночь, дворники, зоны и камеры"
+set_camera 0
+set_time 0.0
+set_weather 100 0
+key_tap act_wipers 2
+wait_frames 20
+set_weather 50 4
+wait_frames 12
+set_camera 1
+set_time 12.0
+set_weather 0 0
+wait_frames 8
+
+section "5. Взрыв топливной цистерны (90° в бок) + Полиция + Мафия + Вертолёт"
+detach_trailer
+clear_police
+repair_all
+tp_town 0 45
+clear_traffic
+wait_frames 12
+summon_copter 70 28
+assert copter_present
+summon_ai police 1 65
+summon_ai mafia 1 -45
+call_mafia
+trigger_wanted 11
+assert wanted
+stop_car
+spawn_trailer_ahead tanker 18 2.5 90
+wait_frames 12
+stop_car
+mark_wear
+set_speed_kmh 260
+wait_until target_exploded 120
+assert player_damaged
+wait_until copter_chasing 180
+wait_frames 45
+recover_wrecked
+repair_all
+cleanup
+wait_frames 10
+assert_not ui_wrecked
+assert_not copter_present
+snapshot gauntlet_after_chase
+
+section "6. Брод на Кольце (проезд с разгона без утопления)"
+set_camera 1
+tp_toward -2982.0 -3051.7 0.5 -2860.0 -3051.7 free room_dr_048
+clear_traffic
+wait_frames 15 40
+assert_not ui_wrecked
+key_down act_gas
+set_speed_kmh 82
+wait_until player_in_water 240
+assert_not ui_wrecked
+set_speed_kmh 75
+wait_until near_xyz -2870.0 -3051.7 14 360
+wait_frames 20 60
+key_up act_gas
+assert_not ui_wrecked
+assert_not player_in_water
+stop_car
+snapshot gauntlet_after_ford
+
+section "7. Глубокая вода (река af), «Восстановлению не подлежит» и 911"
+tp_xyz -2352.3 3016.9 1.5 snap
+wait_frames 10
+tp_xyz -2410.2 2669.0 0.2 free 0 room_af_016
+wait_until player_in_water 120
+wait_until ui_wrecked 120
+wait_frames 25 60
+recover_wrecked
+wait_frames 15
+assert_not ui_wrecked
+assert_not player_in_water
+call_911
+wait_frames 12
+assert_not ui_wrecked
+
+section "8. Шипы (PinKey), мина (MineKey) и ИИ-дальнобойщик на прямой трассе"
+set_camera 0
+tp_toward -4096.0 1875.0 10.5 -4096.0 2200.0 free room_au_039
+clear_traffic
+repair_all
+wait_frames 10 30
+spawn_spikes_ahead 45 0
+wait_frames 8 45
+key_down act_gas
+set_speed_kmh 75
+wait_until tire_punctured 240
+set_camera 1
+wait_frames 45 120
+key_up act_gas
+stop_car
+repair_all
+cleanup
+set_camera 0
+tp_toward -4096.0 1875.0 10.5 -4096.0 2200.0 free room_au_039
+clear_traffic
+wait_frames 10 30
+mark_wear
+spawn_mine_ahead 45 -1.4
+spawn_mine_ahead 45 0
+spawn_mine_ahead 45 1.4
+wait_frames 8 45
+key_down act_gas
+set_speed_kmh 75
+wait_until mine_exploded 240
+set_camera 1
+wait_frames 40 120
+key_up act_gas
+assert player_damaged
+recover_wrecked
+repair_all
+cleanup
+set_camera 0
+tp_toward -4096.0 1875.0 10.5 -4096.0 2200.0 free room_au_039
+clear_traffic
+wait_frames 10 25
+spawn_ai_trucker tractor cargo 55 3.5 traffic
+wait_frames 60 180
+cleanup
+wait_frames 10
+
+section "9. Сохранение .pl1, чистое завершение и финальный снапшот"
+save_game scn_full
+wait_frames 10
+assert_not copter_present
+snapshot gauntlet_clean
+log "FULL GAUNTLET PASSED"

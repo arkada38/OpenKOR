@@ -1,0 +1,42 @@
+# @title: 9. Полная матрица: все машины (1/3 лицо), базы, склады, погода×время
+# @desc: Исчерпывающий прогон: 100% автопарка из каталога от 1-го и 3-го лица, телепорт ко всем базам (включая Алмазный и Горный), все склады и АЗС, все 8 зон погоды × 4 времени суток.
+
+section "1. Старт и подготовка"
+start_new_game
+wait_world 1800
+set_god_mode 1
+set_ignore_police 1
+set_time 12.0
+set_weather 0 0
+detach_trailer
+clear_traffic
+wait_frames 10
+
+section "2. Все машины каталога (вид из кабины + вид сзади)"
+sweep_vehicles 4 all
+wait_frames 10
+snapshot matrix_after_vehicles
+
+section "3. Все базы (включая Алмазный и Горный, перед выгрузкой)"
+set_vehicle tractor 0
+wait_frames 10
+sweep_bases 5 16
+wait_frames 10
+snapshot matrix_after_bases
+
+section "4. Все склады, АЗС и точки погрузки (перед точкой)"
+sweep_warehouses 5 16
+wait_frames 10
+snapshot matrix_after_warehouses
+
+section "5. Все 8 зон погоды x 4 режима x 4 времени суток"
+tp_town 3 5
+wait_frames 10
+sweep_weather_time 2
+wait_frames 10
+snapshot matrix_after_weather
+
+section "6. Финальная уборка"
+cleanup
+wait_frames 10
+log "DEEP MATRIX SWEEPS PASSED"

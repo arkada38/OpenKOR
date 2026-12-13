@@ -1,0 +1,30 @@
+[package]
+name = "openkor-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openkor-ai.workspace = true
+openkor-audio.workspace = true
+openkor-formats.workspace = true
+openkor-math.workspace = true
+openkor-net.workspace = true
+openkor-oracle.workspace = true
+openkor-render.workspace = true
+openkor-road.workspace = true
+openkor-scene.workspace = true
+openkor-ui.workspace = true
+openkor-vfs.workspace = true
+openkor-world.workspace = true
+log.workspace = true
+winit.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gilrs.workspace = true

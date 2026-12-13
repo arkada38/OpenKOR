@@ -1,0 +1,69 @@
+# @title: 7. Дорожные опасности: шипы и мины на трассе
+# @desc: Прямая открытая трасса (вид от 3-го лица): шипы (PinKey) в 50 м впереди — проезд на скорости с продолжением движения, ремонт; затем мина (MineKey) в 50 м — подрыв с огнём и продолжением качения.
+
+section "1. Подготовка прямой асфальтовой трассы"
+start_new_game
+wait_world 1800
+set_god_mode 0
+set_ignore_police 0
+set_time 12.0
+set_weather 0 0
+set_vehicle tractor 0
+detach_trailer
+set_camera 0
+tp_toward -4096.0 1875.0 10.5 -4096.0 2200.0 free room_au_039
+clear_traffic
+clear_police
+repair_all
+refuel_full
+wait_frames 15 40
+
+section "2. Шипы на трассе (PinKey, +45 м) — проезд и оценка прокола"
+stop_car
+assert_not tire_punctured
+spawn_spikes_ahead 45 0
+wait_frames 8 60
+key_down act_gas
+set_speed_kmh 75
+wait_until tire_punctured 240
+set_camera 1
+wait_frames 60 180
+key_up act_gas
+stop_car
+wait_frames 10 45
+snapshot after_spikes
+repair_all
+wait_frames 10 30
+assert_not tire_punctured
+
+section "3. Ряд мин мафии на трассе (MineKey, 3 шт, +45 м) — подрыв, огонь и повреждения"
+cleanup
+tp_toward -4096.0 1875.0 10.5 -4096.0 2200.0 free room_au_039
+clear_traffic
+set_camera 0
+wait_frames 10 40
+set_god_mode 0
+set_ignore_police 0
+repair_all
+mark_wear
+spawn_mine_ahead 45 -1.4
+spawn_mine_ahead 45 0
+spawn_mine_ahead 45 1.4
+wait_frames 8 60
+key_down act_gas
+set_speed_kmh 75
+wait_until mine_exploded 240
+set_camera 1
+wait_frames 45 180
+key_up act_gas
+assert player_damaged
+snapshot after_mine
+
+section "4. Восстановление и очистка трассы"
+recover_wrecked
+repair_all
+cleanup
+wait_frames 10
+assert_not ui_wrecked
+snapshot hazards_clean
+log "HAZARDS MINES & SPIKES PASSED"

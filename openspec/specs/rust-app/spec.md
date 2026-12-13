@@ -1,0 +1,366 @@
+# rust-app Specification
+
+## Purpose
+
+Provides the pure-Rust `winit` + `gilrs` application shell (`crates/openkor-app`) with a step-driven `update`/`render` lifecycle, Android `Suspended`/`Resumed` surface coordination, keyboard/CP1251/IME/mouse translation, controller/wheel/FFB mixing, 4:3 letterbox viewport math, monotonic/repeating timers, and frame pacing across Windows, Linux, macOS, and Android.
+
+## Requirements
+
+### Requirement: Safe Pure-Rust Shell with Step-Driven, Pump, and Headless Execution
+`crates/openkor-app` SHALL declare `#![forbid(unsafe_code)]`, forbid stdout/stderr printing, provide a step-driven `AppDelegate` lifecycle backed by `winit` (`on_suspended` strictly before dropping `Arc<Window>`), expose a process-reusable `DesktopHost` via `pump_events` (including splash show/redraw, resize, and minimize helpers), and support `run_headless` with zero `winit`/`gilrs` OS initialization.
+
+#### Scenario: Headless step loop drives delegate deterministically without OS windowing
+- **WHEN** `run_headless` executes an `AppDelegate` configured to step for 5 frames and return `StepAction::Exit(42)`
+- **THEN** `on_resumed` fires once, `on_update` fires 5 times with deterministic non-negative `dt_secs`, `on_suspended` fires on exit, no OS window or GPU surface is requested, and `run_headless` returns `Ok(42)`
+
+#### Scenario: Lifecycle state machine tracks Suspended, Resumed, Minimized, and splash reveal
+- **WHEN** `LifecycleMachine` starts hidden behind a splash window, receives resize `(1920, 1080)`, minimizes via `(0, 0)` or `on_minimized()`, restores, loses focus while in relative mouse mode, suspends, and resumes with `(1280, 720)`
+- **THEN** minimizing sets `drawable_size() == (0, 0)` while retaining `scene_size() == (1920, 1080)`, focus loss clears relative mouse mode, `on_suspended()` increments `surface_epoch` and marks surface detached before window drop, `on_resumed(1280, 720)` marks surface creation needed, and splash events never leak into main-window quit/focus/resize/mouse handling
+
+### Requirement: Keyboard, Cyrillic Layout, IME, Mouse, and Overlay Input Translation
+The app shell SHALL translate `winit` key events (`physical_key`, `logical_key`, `text`), `Ime::Commit`, tracked modifiers, and physical-pixel mouse/wheel/delta events into canonical `KeyCode`, Win32 `VK_*`, strict CP1251 `WM_CHAR` bytes (`0` for unmappable/control chars), UTF-8 `TextInput`, cached-position `MouseButton`, and `dev_menu` Free Cam / cursor-capture controls.
+
+#### Scenario: ASCII, Cyrillic layout, OS-shifted text, AltGr, and strict CP1251 map accurately
+- **WHEN** key events arrive for `KeyEvent::text` (shifted Latin, `CapsLock`, Russian Cyrillic `А..Я`/`а..я`/`Ё`/`ё`/`№`, `AltGr`, literal `'?'`, and unmappable Unicode such as `'é'`/`'😀'`/`'\x7f'`), physical non-Latin scancodes, numpad/F1–F24 keys, `LSuper`/`RSuper`, and `Ime::Commit`
+- **THEN** physical scancodes resolve Win32 `VK_*` without double-shifting OS-translated text, strict CP1251 lookup returns `0` for unmappable/control chars and `b'?'` only for `'?'`, `TextInput` emits printable UTF-8 from both `KeyEvent::text` and `Ime::Commit`, `keycode_to_simple_vk(LSuper/RSuper)` returns `VK_MENU` while `keycode_to_vk` returns `VK_LWIN`/`VK_RWIN`, and Free Cam blocked keys are classified accurately
+
+#### Scenario: Physical-pixel mouse buttons, wheel, relative delta, and cursor arbitration work consistently
+- **WHEN** cursor movement updates cached physical `(x, y)` before `MouseInput`, mouse wheels report line or pixel deltas, relative mouse mode is toggled on/off or focus is lost, or an overlay captures the mouse
+- **THEN** `MouseButton` carries the last cached physical `(x, y)`, wheel deltas normalize consistently, `MouseDelta` emits only when `relative_mouse_mode && focused`, and effective cursor visibility resolves to `overlay_capturing_mouse || (!game_cursor_hidden && !relative_mouse_mode)`
+
+### Requirement: Unified Controller, Steering Wheel, and Force Feedback Engine
+`GamepadManager` SHALL enumerate and poll gamepads/wheels/joysticks via `gilrs` on non-Android targets (skipped in headless mode; zero-hardware stub on Android), negate stick Y-axes to match DirectInput, scale triggers (`LeftTrigger2`/`RightTrigger2`) and deadzones (`0..=9500`), map 8-way D-pad POV, mix 16 Force Feedback slots (`Periodic`, `Constant`, `Condition`, `Damper`) with bitflag commands, and support deterministic `VirtualGamepad` injection.
+
+#### Scenario: Virtual and gilrs controllers scale axes, deadzones, 11 buttons, and 8-way POV
+- **WHEN** a `VirtualGamepad` or `gilrs` controller reports stick X/Y (with deadzone `2000`), analog triggers `[0.0..1.0]`, the 11 standard gamepad buttons, unmapped axes/buttons, and all 8 D-pad combinations plus opposing `up+down`
+- **THEN** stick Y-axis up maps negative (`-1000`), inputs inside the deadzone map to `0`, outside inputs rescale linearly to `[-1000, 1000]` (triggers `[0, 1000]`), buttons populate indices `0..11` with `0x80`, opposing D-pad directions map to `0xFFFFFFFF`, and unmapped devices iterate deterministically sorted by code
+
+#### Scenario: Force feedback mixer preserves slot allocation on Reset/StopAll and synthesizes rumble
+- **WHEN** `Constant` (initial gain from `abs(param)`) and `Periodic` FFB effects are created (1-based IDs `1..=16`), updated, restarted as timed one-shots (`60..=1500 ms` clamp), paused/continued, reset via `FfbCommand::Reset`/`StopAll` bitflags, and destroyed via `destroy_all`
+- **THEN** `(low, high)` rumble mixes follow exact weights clamped to `[0, 65535]`, expired one-shots clear running state, `Pause` zeroes output without deleting slots, `Reset`/`StopAll` stop running effects while keeping slots allocated (`inUse`), and `destroy_all` frees all slots
+
+### Requirement: 4:3 Letterbox Viewport Math, Repeating Timers, and Frame Pacer
+`crates/openkor-app` SHALL provide deterministic 4:3 letterbox rectangle computation (landscape and portrait), bidirectional physical-pixel client↔logical coordinate mapping, a 16-slot repeating monotonic window timer scheduler (with in-place update and `cancel_owner`), and a configurable FPS pacer (`0..=1000`) with VSync cadence snap, post-sleep deadline commit, and reset.
+
+#### Scenario: Letterbox rectangle and mouse coordinate mapping preserve 4:3 proportions on widescreen and portrait
+- **WHEN** an `800x600` logical canvas is presented on `1920x1080` (16:9), `3440x1440` (21:9), or `1080x2400` (portrait)
+- **THEN** `letterbox_rect` returns the centered 4:3 rectangle (`1440x1080` at `x=240`, `1920x1440` at `x=760`, `1080x810` at `y=795`), and `map_client_to_logical` / `map_logical_to_client` round-trip interior points within 1 logical pixel while clamping border clicks to `[0, logical-1]`
+
+#### Scenario: Repeating timers handle updates/cancellation and frame pacer commits post-sleep deadlines
+- **WHEN** repeating timers are registered, updated in place by `(owner_id, timer_id)`, fired monotonically, and cancelled via `cancel_owner`, and `FramePacer` runs under `max_fps = 60` (both VSync-blocked and unthrottled) and `max_fps = 0`
+- **THEN** duplicate `(owner_id, timer_id)` updates without allocating a second slot, `cancel_owner` clears all timers for that window, due timers fire in slot order with rescheduled deadlines, `FramePacer` snaps without sleeping when VSync blocked near cadence, `commit_after_sleep` prevents drift, and `reset` / `max_fps = 0` yields zero sleep
+
+### Requirement: Runnable Pure-Rust 3D Retail Map Viewer Binary
+`crates/openkor-app` SHALL provide a `#![forbid(unsafe_code)]` binary (`openkor_viewer`) that loads retail assets through case-insensitive `Vfs` and renders interactive 3D maps (`ENV/ap`, `ENV/aa` with terrain, `ENV/ak`, `ENV/bf`/`bd` with marine sea, or any `--map <code>`), `COMMON/TRUCKS.B3D` vehicles, weather/lighting presets, and a live rear-view mirror via `AppDelegate` and `openkor-render`.
+
+#### Scenario: Interactive viewer controls switch maps, presets, mirrors, and survive suspend/resume cleanly
+- **WHEN** `openkor_viewer` runs on retail assets via `run_app` (`winit` + `wgpu`) and receives keyboard/mouse navigation, map hotkeys (`1..4`), mirror toggle (`M`), weather preset cycle (`L`), fog toggle (`F`), vehicle toggle/cycle (`T`/`N`), minimize/restore, or `on_suspended` followed by `on_resumed`
+- **THEN** the viewer reloads or updates the active cluster/emitters without leaking GPU textures, reattaches the existing `RenderEngine` via `resume_surface` on resume without invalidating cached `TextureId`s, and maintains responsive free-fly Z-up Hor+ camera navigation
+
+#### Scenario: Headless snapshot mode renders deterministic offscreen frames without an OS display
+- **WHEN** `openkor_viewer` is invoked with `--headless-render <output.ppm>` and `--map <code|path>` (e.g., `ap`, `aa`, `ak`, `bf`)
+- **THEN** the binary renders the selected retail location offscreen via `RenderEngine::new_offscreen` with zero OS window creation, writes a valid binary `P6` PPM image, and exits cleanly with status code `0`
+
+### Requirement: Pure-Rust `openkor-headless` Executable and Hard Oracle v2 Parity Stop-Gate
+`crates/openkor-app` SHALL provide a `#![forbid(unsafe_code)]` pure-Rust `openkor-headless` binary (`src/bin/openkor-headless.rs`) wiring `HostFs`, `NativeWorldHost`, `HeadlessMenuShell`, `ScenarioRunner`, and `openkor-oracle` codecs to honor all `tools/run_scenarios.py` environment variables and pass the Wave B Oracle v2 parity stop-gate without polluting headless physics RNG with C++ render-side draws.
+
+#### Scenario: `openkor-headless` passes pure-Rust baselines, C++ bit-exact prefix checks, deep scenarios, and bidirectional `.pl1` round-trips
+- **WHEN** `tools/run_scenarios.py` runs `--exe target/release/openkor-headless.exe --suite deep` and bidirectional `--save-roundtrip` (`openkor-headless -> king_rev_arm64` and `king_rev_arm64 -> openkor-headless`)
+- **THEN** all 3 `.rec` replays match pure-Rust baselines (`tests/oracle/rust/*.ref.dump`, `600`/`992`/`1685` frames) AND bit-exact C++ v2 prefixes against `tests/oracle/*.ref.dump` (`menu_idle` `F0..F599`, `short_drive` `F0..F360`, `ai_traffic` `F0..F651`), all 11 `.scn` scripts (`01..10.scn` + `full_gauntlet x2`) pass with `tracked=0`, both cross-binary `.pl1` round-trips pass with live world state (`4967936B`, `992` frames), and `crates/legacy-ffi` (`503` exports) and `src/` remain untouched
+
+### Requirement: Reusable Pure-Rust Live Driving Session (`step_sim` / `render`) and World Renderer
+`crates/openkor-app` SHALL provide a `#![forbid(unsafe_code)]` library module (`live_game`) composing `NativeWorldHost`, `openkor-render`, `openkor-audio`, keyboard bindings, and `GamepadManager` with fixed-step `step_sim(dt_secs)` and read-only `render(engine, alpha)` that preserves simulation determinism and Android `Suspended`/`Resumed` GPU and audio lifecycle safety.
+
+#### Scenario: Rendering every frame produces bit-exact Oracle snapshots identical to headless stepping
+- **WHEN** two `NativeWorldHost` sessions start identically on retail assets and advance `N` fixed-step frames, with session A never rendering and session B executing `LiveWorldRenderer::render` offscreen every frame (including sky, terrain/marine, map rooms, live vehicles, and rear-view mirror)
+- **THEN** every frame's `OracleFrameSnapshot` from session B matches session A bit-for-bit, proving `render(alpha)` leaves `SceneGraph` and simulation PRNG/state unperturbed
+
+#### Scenario: Dynamic room streaming and suspend/resume keep GPU assets and audio healthy
+- **WHEN** `LiveGameSession` syncs newly streamed or unloaded map clusters into `SceneAssetBank` and receives `on_suspended` followed by `on_resumed`
+- **THEN** unmounted clusters release their cached GPU textures without leaking, newly mounted clusters register their `.res` packs automatically, audio pauses on suspend and resumes on resume, and `RenderEngine` detaches/reattaches its surface cleanly
+
+### Requirement: Runnable Pure-Rust Interactive Driving Binary (`openkor`)
+`crates/openkor-app` SHALL provide a `#![forbid(unsafe_code)]` executable (`openkor`) that boots retail assets via `HostFs`, starts a new game or loads a `.pl1` save, supports interactive desktop driving (`winit` + `gilrs`) and deterministic headless offscreen rendering (`--headless-frames`, `--headless-render`) with silent audio and zero C++/FFI dependencies.
+
+#### Scenario: Headless offscreen mode drives `NativeWorldHost` and writes a non-blank PPM image
+- **WHEN** `openkor` is invoked with `--game-dir ../game --headless-frames 15 --headless-render <out.ppm>`
+- **THEN** `openkor` boots retail assets, starts a new game, steps 15 simulation frames in silent-audio mode with zero OS window creation, renders the live 3D world offscreen via `RenderEngine::new_offscreen`, writes a valid binary `P6` PPM image with non-uniform scene pixels, and exits with status code `0`
+
+
+### Requirement: Multi-Touch Event Support and Full Pure-Rust UI Integration in `openkor`
+`crates/openkor-app` SHALL expose `TouchEvent`/`TouchPhase` via a default `AppDelegate::on_touch` method wired from `winit` for Android touch controls (without modifying `crates/legacy-ffi`), and SHALL integrate `openkor-ui` and `UiRenderer` into `LiveGameSession` and `openkor` supporting `MainMenu <-> InGame <-> EscMenu <-> Economy/Radio/Service <-> DevMenu` transitions while keeping rendering Oracle-invariant and preserving `--skip-menu` / `--headless-frames` CLI compatibility.
+
+#### Scenario: Interactive session boots into MainMenu and enters live gameplay
+- **WHEN** `LiveGameSession` starts with default menu mode and receives input selecting `Single Player -> New Game`
+- **THEN** the session transitions from `MainMenu` into `InGame`, boots the world via `NativeWorldHost`, steps simulation only while unpaused in-game, and renders 3D world plus HUD/overlays cleanly.
+
+#### Scenario: Headless and direct-drive CLI modes remain backward compatible
+- **WHEN** `openkor` is invoked with `--skip-menu`, `--profile`, or `--headless-frames N --headless-render out.ppm`
+- **THEN** it enters `InGame` directly, renders the 3D world and HUD into the offscreen target, and leaves simulation state bit-exact invariant across `render()`.
+
+### Requirement: 1:1 Retail 3D Cab Gauges (`Car_SetGauges`) and Live Retail HUD Telemetry
+`LiveWorldRenderer` SHALL animate interior 3D cabin gauge needles (`{prefix}TachoSpace`, `{prefix}SpeedSpace`, `{prefix}FuelArrowSpace` via `gauge_params_2056[0..5]`) in Cab view with unconditional `SceneGraph` restore, and `LiveGameSession` SHALL load `mess.txt` and build a strictly read-only retail `HudSnapshot` from `NativeWorldHost`.
+
+#### Scenario: 3D cab gauge animation leaves `SceneGraph` and Oracle snapshots invariant
+- **WHEN** `LiveWorldRenderer::render` draws a frame in Cab view (`camera_mode == 0`) with nonzero vehicle speed, RPM, and fuel
+- **THEN** the speedometer, tachometer, and fuel needle nodes rotate during the cab pass and are restored to their exact original local matrices immediately after the pass, leaving `OracleSnapshot` bit-identical to headless simulation.
+
+#### Scenario: Live HUD snapshot populates retail telemetry strictly read-only
+- **WHEN** `LiveGameSession::build_hud_snapshot` runs during gameplay
+- **THEN** it extracts `VehicleHudLightsSnapshot`, 19 `AiWorld::player_get_state` lights, turn signal, carried orders, competitor car list, town flags, active obstacles, and `mapSto`/`mapPark` nodes without mutating `NativeWorldHost` state.
+
+### Requirement: Frozen Scene Backdrop Capture, Retail Loading Presentation, and `.pl1`/INI Persistence
+`LiveGameSession` SHALL capture `RenderEngine::snapshot_scene()` inside `render()` when entering ESC menus or singleplayer `F1–F3` overlays (re-arming on resize/resume), pause simulation during `F1–F3` without showing `m16\pause.msk`, present the retail `loadpix`/`loadrunner` loading screen before deferred world loads, capture downsampled quantized `72×54` `Pl1Thumbnail`s on ESC Save, apply 4-bus ESC Sound volumes, and persist driver profiles, `$dev_000` keybindings, and `TRUCK.INI` via `Vfs`.
+
+#### Scenario: F1–F3 freeze preserves Oracle invariance and hides manual pause banner
+- **WHEN** `LiveGameSession` opens `F1`, steps frames while `F1` is open, and then dismisses `F1` with `Esc`
+- **THEN** simulation frame counter and vehicle state remain frozen while `F1` is open, `m16\pause.msk` is not emitted, `GrabbedBackdrop` displays behind `BackF1.txr`, and dismissing with `Esc` resumes simulation cleanly.
+
+#### Scenario: ESC Save writes a `72×54` thumbnail readable by SinglePlayer Load
+- **WHEN** a live session opens `EscMenu -> Save`, saves to a `.pl1` profile via `Vfs`, and returns to `MainMenu -> SinglePlayer`
+- **THEN** the written `.pl1` save contains a valid `3988`-byte `cont` thumbnail (`SaveThumbHdr100` + `72×54` `LOAD.RES` indices) displayed in the `SinglePlayer` preview box while preserving headless `save_game` bit-exact Oracle behavior.
+
+### Requirement: Live Economy Triggers, F4/F5 Audio/Backdrop Wiring, and Full `dev_menu` Integration in `openkor`
+`LiveGameSession` SHALL wire retail zone/proximity triggers, `F4`/`F5`/`Num+`/`Num-`/`F11`/`~` inputs, cab park/restore for live-3D Gas/Service screens, frozen `GrabbedBackdrop` for F4/F5/End-Game, real economy/voice SFX (`WorldAudioPresenter`), `dev_menu` simulation pause/`+1 frame`/background cheats/3D traffic & light label projection/in-game scenario runner, and contextual touch controls while keeping `render()` bit-exact Oracle-invariant.
+
+#### Scenario: Live session renders retail economy screens and dev_menu with bit-exact Oracle invariance
+- **WHEN** `LiveGameSession` opens F4 Exchange, F5 CB Radio/Conversation, Gas Station, Service Station, End-Game Viewer, or `dev_menu` (`F11`) and executes real actions or offscreen renders
+- **THEN** every screen renders its retail `esc16.RES` artwork or Cyrillic `dev_menu` cleanly, executes non-stubbed `NativeWorldHost` mutations, plays retail SFX, and preserves bit-exact Oracle invariance during `render()`.
+
+### Requirement: Live World FX, Fader Lights, Spatial Audio, and Secret-Road Map Refresh
+`LiveWorldRenderer` and `LiveGameSession` SHALL render skidmark/shadow/headlight decals, debris/spray/skid/crash FX, `VehGlowTable`/`EffectPool` glares, police siren/beacon/cargo switches, `FaderList` dynamic point lights, cab dashboard switches, and outside-cab mini-panels, drive 3D spatialized audio + full retail SFX, and rebuild the map road cache immediately when `map_roads_dirty` is set.
+
+#### Scenario: Newly discovered secret road appears immediately on map and fader lights illuminate scene
+- **WHEN** the player discovers a secret road or triggers a `FaderList` flash light during live play
+- **THEN** the map road cache rebuilds on the next tick revealing the road and active `fader_lights` illuminate nearby geometry in main and mirror passes
+
+### Requirement: Live `.tr` Replay Playback/Recording, `F6` PNG Screenshots, and Paused Cheats
+`LiveGameSession` SHALL support live `.tr`/`.mvp` replay recording and playback from the `Records` screen, capture `F6` lossless 24-bit RGB PNG screenshots (`screenshots/ddphotoNNNN.png` + `photoSound`, Deviation `DEV-029`) via `Vfs` and `RenderEngine` readback, edge-trigger `Space` ignition (`action 41`) with `mess[117]`/`mess[118]` prompts, and dispatch classic retail cheat codes while paused.
+
+#### Scenario: Pressing F6 writes sequential PNG screenshot via Vfs
+- **WHEN** the player presses `F6` during gameplay
+- **THEN** `LiveGameSession` reads back the rendered frame, encodes a lossless 24-bit RGB PNG, writes the next sequential `screenshots/ddphotoNNNN.png` through `Vfs`, updates the on-screen notice, and plays `photoSound`
+
+#### Scenario: Sequential numbering avoids colliding with legacy BMP and existing PNG screenshots
+- **WHEN** `screenshots/` already contains legacy `ddphotoNNNN.bmp` files, existing `ddphotoNNNN.png` files, or mixed-case names
+- **THEN** `next_screenshot_path` computes `max_seen + 1` across both `.bmp` and `.png` entries (starting at `0000` when none exist) and returns `screenshots/ddphoto{next:04}.png`
+
+### Requirement: 6-Channel Force Feedback, Wheel/Gamepad Remapping, Runtime Graphics Options, and Cab FOV
+`LiveGameSession` and `openkor` SHALL drive all 6 retail Force Feedback channels into `GamepadManager.ffb` scaled by `opts.ffb_force`, apply configurable deadzones, split-pedal mode, `$dev_001+` axis/button bindings, and gamepad driving buttons, apply `TRUCK.INI` `video`/`grf`/`dtl` options at runtime (window size/fullscreen, `detail_level`, `LodConfig`, `far_z`), and adjust Cab-view FOV (`xpyramid` `1.2..2.0`) on `Home`/`End`.
+
+#### Scenario: Applying Graphics options and pressing Home/End in Cab view takes immediate effect
+- **WHEN** the user applies a new resolution/detail preset in Graphics Options or presses `Home`/`End` in Cab view
+- **THEN** `openkor` updates window/fullscreen state and scene `detail_level`/`LodConfig`/`far_z` immediately, and Cab-view `xpyramid` adjusts smoothly within `1.2..2.0` and persists to `TRUCK.INI`
+
+### Requirement: Live Session Gameplay, VFX, and Audio Parity Wiring
+`LiveGameSession` and `LiveWorldRenderer` SHALL wire Arcade Service Station auto-repair (`case 15`), presentation-only `SwitchAnimator("Faza8Key")`, tanker fire/explosion bursts (`BlowProcessTank`), altitude-faded `rainSound`, B3D Kind 25 world audio sources, `emptytankSound` HUD warning triggers, `BackWin`/`BackLoose*` music stop, and `TRUCK.INI` `skyzb`/`skyfun` + `[INSTALL] music` settings while keeping Oracle v2 simulation state strictly invariant.
+
+#### Scenario: End-game screen stops music and snow altitude silences rain audio
+- **WHEN** `LiveGameSession` enters `BackWin`/`BackLoose*` or moves the camera above `475 m` in snow precipitation
+- **THEN** music playback stops on end-game entry and `WorldAudioFrame::rain_intensity` drops to `0.0` above `475 m` while simulation RNG and Oracle snapshots remain bit-exact.
+
+### Requirement: Live Visual, Lighting, Shadow, and Spatial Audio Polish Wiring
+`LiveGameSession` and `LiveWorldRenderer` SHALL wire `shadtree0`/`shadtree1` tree shadows, `build_object_decal` bridge shadows, 3-layer headlights (`VehGlowTable` + wall-clipped `Fx_Beam` + Layer 2 `kind = 1`), `BACKFILES` backdrops, cab daylight modulation, `Effects_FromSettings` gates, corner-projected skidmarks, `Sign_Swing` tree sway, Kind 25 `CopSiren`, turn-hint `emptytankSound`, and 3D-panned impacts while keeping Oracle v2 simulation bit-exact.
+
+#### Scenario: Full visual and audio polish preserves bit-exact Oracle invariance
+- **WHEN** `LiveGameSession` steps and renders frames with all Packet A–C polish features active
+- **THEN** `LiveWorldRenderer::render` leaves `SceneGraph` and simulation PRNG strictly invariant and `openkor-headless` passes `--suite deep` (`14/14`) without regressions.
+
+
+### Requirement: Retail Windscreen Droplet Masks & Explosion/Dust VFX
+`LiveWorldRenderer` MUST stamp decoded retail `5×5` `txr\glass_1.msk`/`glass_2.msk` droplet sprites onto `WindscreenRainState`, emit ballistic burning debris with smoke trails on fuel-pump/tanker blasts and `0.3 s` `Blow_Construct` hood fire fountains, and tint `WheelDust` with retail `DustColor` (`252..254`) and spiral drift.
+
+#### Scenario: Retail 5x5 droplet mask stamps multiple shaded pixels and clears under wiper
+- **WHEN** `WindscreenRainState` loads `txr\glass_1.msk` and stamps a raindrop
+- **THEN** multiple non-zero shaded pixels matching the `5×5` mask appear on the `256×256` windshield buffer and are cleanly erased when the wiper blade sweeps across them.
+
+#### Scenario: Ballistic burning debris spawns smoke trail puffs during flight
+- **WHEN** a gas-station fuel pump or class-3 tanker explodes
+- **THEN** ballistic burning embers travel under gravity and emit trailing smoke puffs along their trajectory without modifying simulation state.
+
+### Requirement: Off-Road EmptyTankWarn & External-Camera 3D Engine Audio
+`LiveGameSession` MUST drive the 4th `emptytankSound` HUD trigger from `core.ai_drivers.player_lat_margin_696348` (`80.0 < st < 100.0`) and forward external-camera 3D engine pan to `WorldAudioPresenter`.
+
+#### Scenario: Off-road margin 80..100 m triggers EmptyTankWarn without turn-signal shortcut
+- **WHEN** the player vehicle has road-tracking flag `0x2000` set and `player_lat_margin_696348` is strictly between `80.0` and `100.0`
+- **THEN** `LiveGameSession` emits `WorldAudioEvent::EmptyTankWarn` on retail cadence without perturbing deterministic simulation state.
+
+### Requirement: Render-Only Pose and Time Interpolation Across Unlocked Frame Rates
+`LiveGameSession` and `LiveWorldRenderer` SHALL cache start-of-tick `prev` poses right before `host.step_frame()` (camera, `eye_frame_mat_1568`, vehicles/wheels/rock/wraparound sirens, cab & chase-panel gauges/wipers, `game_time`), blend `prev -> live_host_curr` across all 4 `collect_visible_interpolated` passes, shadows, and cab lighting, slew `cab_look_yaw` in `step_sim` at real render `dt`, and snap on loads, teleports, mode/`look_dir`/type changes, or jumps `> 25 m`.
+
+#### Scenario: Sub-tick alpha blends camera, cab eye, vehicles, shadows, sirens, gauges, and scene nodes cleanly
+- **WHEN** a live session advances fixed simulation frames with a moving truck, spinning wheels, rotating police siren across `2π`, cab gauges/wipers, and a moving dynamic scene node, and renders at `alpha = 0.0`, `0.5`, and `1.0`
+- **THEN** `alpha = 0.5` interpolates camera, `eye_frame_mat_1568`, chassis, upright ground shadow, wheels, forward-wrapping `siren_phase`/`beacon_angle`, cab & chase-panel needles, wipers, scene nodes, and monotonic `render_frame_time` cleanly, while `look_dir_1396` changes, teleports `> 25 m`, or paused `dev_menu` teleports reflect immediately without wrong-way whip or stretch
+
+#### Scenario: Render interpolation preserves bit-exact Oracle invariance and pause/lockstep stability
+- **WHEN** `LiveWorldRenderer::render` executes at arbitrary `alpha` in `[0.0, 1.0]`, pauses (`P` or `F1–F3`), hits replay EOF/end-game mid-substep, single-steps (`+1 кадр`), or runs in lockstep/headless capture mode
+- **THEN** every `OracleFrameSnapshot` remains bit-identical to unrendered headless stepping, `$$WeldingSparkles` stays gated on simulation `game_time`, `cab_look_yaw` slews identically at 60 vs 240 FPS without double-stepping on redraws, manual pause holds `last_render_alpha`, and substep-break pause / single-step / lockstep / headless capture render at exact `alpha = 1.0`
+
+### Requirement: Unlocked FPS Frame Pacing, Dynamic VSync, and Tri-State CLI in `openkor`
+`openkor` SHALL wire adaptive `FramePacer` + `MonotonicClock` (with overshoot margin, spin-yield tail, and per-tick redraw guard) and dynamic `RenderEngine::set_vsync`, configured by tri-state CLI flags (`--vsync`, `--no-vsync`, `--max-fps`, `--lockstep`, `--no-interp`) over `dev_menu.ini` without clobbering disk defaults, while keeping `openkor-headless` strictly 1:1 60 Hz lockstep.
+
+#### Scenario: Tri-state CLI flags and runtime `dev_menu` settings configure VSync, FPS cap, and lockstep cleanly
+- **WHEN** `openkor` starts with omitted CLI flags (reading `dev_menu.ini`), with explicit `--no-vsync --max-fps 144` or `--lockstep`, or receives a runtime `dev_menu` pacing action
+- **THEN** omitted CLI flags honor `dev_menu.ini`, explicit CLI flags override runtime pacing without overwriting `dev_menu.ini`, `RenderEngine::set_vsync` applies `AutoVsync`/`AutoNoVsync` at boot and live, `FramePacer` paces caps accurately even under 15.6 ms OS timer ticks and resets on suspend/minimize, and `openkor-headless` remains unaffected
+
+### Requirement: Step-Driven Pure-Rust Movie Player with A/V Sync and Letterbox Presentation
+`crates/openkor-app` SHALL provide a step-driven `MoviePlayer` (`openkor-formats` AVI/Cinepak/Indeo 5 + `openkor-audio` `avi_*` + `openkor-render` `upload_rgba8_mips`/`draw_2d_quads`) that syncs video to `avi_played_bytes()` while live audio plays, switches to monotonic `dt` after audio drains or when `WorldAudioPresenter::is_silent()` / no PCM applies, renders aspect-preserving centered letterboxed frames, hides the OS cursor, and destroys GPU textures on exit/shutdown.
+
+#### Scenario: Video frames stay synchronized and finish cleanly even when PCM audio is shorter than video
+- **WHEN** `MoviePlayer` plays any 12 fps retail `.avi` or `.bne` clip whose PCM audio drains slightly before the final video frame (e.g., `TRw.bne`, `trp.bne`)
+- **THEN** it feeds PCM chunks with backpressure safety, syncs frames via `avi_played_bytes()` while audio plays, switches seamlessly to monotonic `dt` once audio drains, uploads RGBA8 frames to a reused GPU texture, and reaches EOF without hanging
+
+#### Scenario: Silent-audio, missing-device, and missing-audio playback use monotonic clock fallback
+- **WHEN** `WorldAudioPresenter::is_silent()` is true (explicit `--silent-audio` or automatic silent fallback) or an AVI lacks a valid PCM stream
+- **THEN** `MoviePlayer` advances frames using elapsed monotonic frame time and completes cleanly at EOF without stalling on frame 0
+
+### Requirement: All 10 Retail Movie Triggers, Path Normalization, Skip Input, and Headless Isolation
+`LiveGameSession` and `openkor` SHALL wire all 10 retail movies (`Kotr.avi` intro, `KotrDemo.avi`, optional `KotrNewgame.avi` on `StartNewGame`, 4 mid-game `UiMovieKind` clips, and 3 end-game `pending_end_game` clips `\trirr`/`\trbn`/`\trw1`), normalizing `[INSTALL] movie=` / `.` VFS paths, pausing world substeps and music in-place, intercepting non-repeat skip inputs before UI/`dev_menu`, honoring `--no-movies`, and keeping `openkor-headless` movie-free.
+
+#### Scenario: Startup intro, demo, and in-game clips pause/restore state and filter key auto-repeat
+- **WHEN** a movie starts over gameplay or menu while keys are held
+- **THEN** `LiveGameSession` breaks out of world substeps, clears held driving keys, pauses music in-place, ignores `Key { repeat: true }` and bare modifier keys (plus `Enter` in `Demo`), intercepts fresh skip presses/clicks/taps/gamepad buttons before `openkor-ui`/`dev_menu`, and transitions cleanly to `MainMenu`, resumed gameplay with music restored, or the deferred `EndGame` screen + stinger
+
+#### Scenario: Missing or unreadable movie files degrade gracefully and Oracle stays bit-exact
+- **WHEN** a referenced movie (such as optional `KotrNewgame.avi`) is missing, unreadable, or disabled via `--no-movies` or headless mode
+- **THEN** playback skips immediately without crashing or stalling, `EndGame`/menu/gameplay transitions proceed normally, and `openkor-headless` Oracle v2 runs remain 14/14 bit-exact
+
+### Requirement: Display Handle Forwarding Without Retaining Window Ownership
+`crates/openkor-app` SHALL expose `AppContext::display_handle()` returning `Option<winit::event_loop::OwnedDisplayHandle>` captured from `ActiveEventLoop::owned_display_handle()` before `delegate.on_resumed` (and preserved/refreshed across suspend/resume), and `openkor` SHALL forward that display handle (not a cloned `Arc<Window>`) to `RenderEngine::new_with_surface`, preserving `suspend_before_drop` window teardown on Android and Wayland.
+
+#### Scenario: Windowed startup forwards OwnedDisplayHandle and drops Window cleanly on suspend
+- **WHEN** `DelegateAppRunner::resumed` creates the main window and invokes `InteractiveGameApp::on_resumed`, and later `on_suspended` runs
+- **THEN** `AppContext::display_handle()` returns `Some(OwnedDisplayHandle)` in windowed mode (`None` in `run_headless`), `OwnedDisplayHandle` satisfies `openkor_render::wgpu::rwh::HasDisplayHandle + core::fmt::Debug + Send + Sync + 'static` (accepted by `InstanceDescriptor::new_with_display_handle(Box::new(..))`), `openkor` passes it to `RenderEngine::new_with_surface`, and `RenderEngine` holds no strong `Arc<Window>` reference after `suspend_surface` so the OS window drops cleanly on suspend
+
+### Requirement: Secondary Keybinding Parity on Edge Actions, Joystick Preservation, Sync, and F1 Help
+`LiveGameSession` SHALL match both `primary_keys` and `secondary_keys` for 1-frame edge actions (`20`, `38`, `41`), SHALL preserve non-keyboard codes (`>= 256`) when persisting `SaveKeyBindings`, SHALL route `Equal`/`Minus` strictly through their real VKs (`0xBB`/`0xBD`) rather than `UiKey::NumAdd`/`NumSub`, SHALL sync keyboard VKs across `1..=255`, and SHALL format F1 Help entries as `<primary>/<alt>` when two distinct keyboard slots are bound.
+
+#### Scenario: Secondary bindings trigger edge actions, preserve joystick codes, and render in F1 Help
+- **WHEN** a profile binds a secondary key to action `20` (camera), `38` (wipers), or `41` (ignition), has a `>= 259` joystick/shifter code on a slot when `SaveKeyBindings` commits, or displays compact defaults in F1 Help
+- **THEN** pressing the secondary key triggers the 1-frame edge action identically to the primary key, `SaveKeyBindings` preserves existing `>= 256` codes on zeroed UI slots, `sync_ui_keybindings` preserves `1..=255`, `Equal`/`Minus` dispatch only via `0xBB`/`0xBD`, and F1 Help renders `<primary>/<alt>` (deduplicating identical keys) for dual-bound rows
+
+### Requirement: Repeatable --mod-dir overlay CLI and OPENKOR_MOD_DIRS headless support
+`openkor` SHALL accept repeatable `--mod-dir <path>` arguments (applied identically to interactive and `--headless-frames` runs) and `openkor-headless` SHALL accept `--game-dir <path>` (defaulting to cwd), repeatable `--mod-dir <path>`, and `OPENKOR_MOD_DIRS` (split via OS path-list separator with empty segments ignored; CLI `--mod-dir` overriding `OPENKOR_MOD_DIRS`) mounted via `OverlayVfs` over the writable base directory, failing closed on missing or non-directory mod paths.
+
+#### Scenario: Multiple --mod-dir flags stack in last-wins priority over --game-dir
+- **WHEN** `openkor` (interactive or `--headless-frames`) or `openkor-headless` is launched with `--game-dir <base> --mod-dir <mod1> --mod-dir <mod2>` (or `OPENKOR_MOD_DIRS` plus `--mod-dir` in `openkor-headless`)
+- **THEN** files in `<mod2>` override `<mod1>`, CLI `--mod-dir` overrides `OPENKOR_MOD_DIRS`, `<mod1>` overrides `<base>`, saves and config writes stay in `<base>`, and launching without mod dirs keeps the direct `HostFs` path unchanged
+
+#### Scenario: Missing or invalid --mod-dir path fails closed before session boot
+- **WHEN** a user supplies `--mod-dir` (or non-empty `OPENKOR_MOD_DIRS` segment) pointing to a nonexistent path or a regular file, or omits the `--mod-dir` value
+- **THEN** the binary exits with a non-zero exit code and a clear diagnostic error on stderr without silently ignoring the broken mod path
+
+### Requirement: Common audio and UI palette resource pack resolution honors .rmp/.res/.pro
+`openkor-app` (`live_game.rs`) and `openkor-render` (`ui_renderer.rs`) SHALL resolve `COMMON/COMMON` via `resolve_scene_res_path` (`.rmp` -> `.res` -> `.pro`) rather than hardcoding `"COMMON/COMMON.RES"` so modded `COMMON/COMMON.RMP`/`.PRO` packs supply common audio and UI palettes consistently with 3D scene assets.
+
+#### Scenario: Modded COMMON/COMMON.RMP supplies common sounds and UI palette consistently
+- **WHEN** an active `Vfs` provides `COMMON/COMMON.RMP` alongside `COMMON/COMMON.RES`
+- **THEN** common scene loading, common sound loading, and UI base palette loading all resolve `COMMON/COMMON.RMP`
+
+### Requirement: Retail Per-Edge Hidden Road Visibility in Map Cache
+`LiveGameSession::rebuild_map_cache` SHALL determine whether a road edge starts hidden from its first road object (`edge.objects.first().is_some_and(|o| (o.flags & 0x20) != 0)`) matching retail `Map_BuildRoads`, omitting all objects of that edge until `map_reveal` is active or `(edge.flags & 0x200) != 0`.
+
+#### Scenario: Mixed-flag hidden edge stays completely hidden until discovered
+- **WHEN** `LiveGameSession::rebuild_map_cache` builds map road segments for a road network containing a mixed-flag hidden edge whose first object has flag `0x20` and subsequent objects lack `0x20` (such as retail `edge 753` in `room_bd12`)
+- **THEN** zero segments of that edge are emitted while `(edge.flags & 0x200) == 0` and `map_reveal == false`, and all objects of that edge appear once `(edge.flags & 0x200) != 0` or `map_reveal == true`
+
+### Requirement: LiveGameSession Multiplayer Lifecycle, CLI Flags, and Config Persistence
+`crates/openkor-app` SHALL depend on `openkor-net`, own `NetTransport` and `NetSession` in `LiveGameSession`, parse `--mp-port` and `--mp-send-rate` in `openkor`, persist `trafm`/`daym`/`weatm` and `arcad` in `TRUCK.INI [EFFECTS]`, drive lobby polling, world startup, frame pumping, `ovation1Sound`, `score_rows`, `952`/`954` end-game/restart transitions, and clean shutdown teardown.
+
+#### Scenario: CLI flags and TRUCK.INI multiplayer sliders round-trip cleanly
+- **WHEN** `openkor` parses `--mp-port 28000 --mp-send-rate 60` and `LiveGameSession` saves and reloads `TRUCK.INI` with custom `trafm`/`daym`/`weatm` and `arcad` values
+- **THEN** `LiveGameConfig` stores `mp_port = 28000` and `mp_send_rate_hz = 60` (rejecting `--mp-port 0` / invalid values fail-closed), and `TRUCK.INI [EFFECTS]` preserves `trafm`, `daym`, `weatm`, and `arcad` alongside singleplayer keys.
+
+#### Scenario: LiveGameSession drives lobby actions, MP world load, scoreboard, and clean teardown
+- **WHEN** `LiveGameSession` handles `UiAction::MpStartHost`, `UiAction::MpLaunchGame`, `UiAction::MpStartRace`, incoming `952(3/4/6)`/`954`/`PlayerLeft(host)`, and `UiAction::MpReturnToMainMenu` / `UiAction::QuitApp`
+- **THEN** it transitions cleanly through `MpPopup::HostLobby` → `Loading` → `MpConnect` → `InGame` → `EndGame` with live `HudSnapshot::mp_mode`/`score_rows` updates, broadcasts `952(4)` on host exit, and destroys `NetSession` + `NetTransport` without leaking background threads on exit.
+
+### Requirement: Reusable InteractiveGameApp Delegate in openkor-app Library
+`crates/openkor-app` SHALL export `InteractiveGameApp` (frame pacing, `AdaptiveSleepMargin`, fullscreen hotkey classification, GPU surface init/resume/suspend, `viewport_size` sync on resume, audio pause/resume, cursor arbitration, IME active sync, and optional platform text-input poller) from its library API, gating desktop-only `set_title`/`take_pending_window_config` off on Android while keeping desktop `openkor` and `openkor-headless` unchanged.
+
+#### Scenario: Desktop openkor delegates directly to library InteractiveGameApp
+- **WHEN** `openkor` runs interactively or in `--headless-frames` mode after extraction
+- **THEN** all CLI flags, fullscreen toggles (`Alt+Enter` / `Cmd+Ctrl+F`), frame pacing, window title updates, and headless PPM captures behave identically to before
+
+#### Scenario: InteractiveGameApp syncs viewport size on resume and polls optional platform text input
+- **WHEN** `InteractiveGameApp` handles `on_resumed` with physical window dimensions `(w, h)` and later steps frames while `LiveGameSession::wants_text_input()` toggles between `false` and `true`
+- **THEN** `session.viewport_size` updates to `(w, h)` before touches arrive, `AppContext::set_text_input_active` tracks `wants_text_input()` transitions without redundant calls, and any registered text-input poller feeds UTF-8/Backspace events into `LiveGameSession`
+
+### Requirement: Android Back Key Normalization to Escape
+`crates/openkor-app` (`keymap.rs` and `runtime.rs`) SHALL map `NamedKey::BrowserBack | NamedKey::GoBack` and `WinitKeyCode::BrowserBack` to `VK_ESCAPE` (`0x1B`) and normalize `code` from `KeyCode::Unknown` to `KeyCode::Escape` when `logical_key` is `NamedKey::BrowserBack | NamedKey::GoBack`, so Android `PhysicalKey::Unidentified(Android(4))` Back events emit `KeyCode::Escape` and `UiKey::Escape`.
+
+#### Scenario: Android Unidentified BrowserBack key emits KeyCode::Escape and UiKey::Escape
+- **WHEN** `translate_window_event` processes `PhysicalKey::Unidentified(NativeKeyCode::Android(4))` paired with `Key::Named(NamedKey::BrowserBack)` (or `NamedKey::GoBack` / `WinitKeyCode::BrowserBack`)
+- **THEN** it emits `AppEvent::Key` with `code = KeyCode::Escape`, `vk = VK_ESCAPE`, and `cp1251_char = 0x1B`, which translates to `UiKey::Escape` while leaving existing desktop/Cyrillic mappings unchanged
+
+### Requirement: Dynamic Weighted CPU and GPU World-Loading Pipeline
+`LiveGameSession` SHALL replace fixed 5-phase loading with a dynamic weighted CPU and GPU pipeline covering only required steps (`WorldLoadSession` milestones, session/map init, stale GPU unload, per-frame unregistered `.res` registration, conditional `TerrainRenderer` init, and a pre-`100%` hidden 3D GPU warmup pass), advancing at most one presented step per frame while keeping `boot_assets()` in `open()`, headless draining synchronous, and Oracle snapshots bit-exact.
+
+#### Scenario: First load vs F9 quickload dynamically weight only required steps across 0%..100%
+- **WHEN** `LiveGameSession` executes a first `NewGame` (unregistered `COMMON`/`TRUCKS`/`CABINES`/`ap` `.res` packs) versus a subsequent `F9` `LoadSave` where `COMMON`/`TRUCKS`/`CABINES` are already registered in `LiveWorldRenderer`
+- **THEN** both loads report strictly non-decreasing progress across multiple visible intermediate checkpoints from `0.0` to `1.0`, the `F9` load omits already-registered `.res` cluster steps rather than jumping past them, and each step's progress update is presented on screen for at least one frame before that step executes.
+
+#### Scenario: GPU warmup completes before `100%` without stalling `InGame` entry or perturbing Oracle state
+- **WHEN** `LiveGameSession` runs with an attached `RenderEngine` and `UiRenderer` through the final loading stages into `UiScreen::InGame` (or `UiScreen::MpConnect` for multiplayer), including on an Almazny (`aa`) save or transient `SurfaceLost` / zero-size surface
+- **THEN** base `.res` packs (`is_base == true`) register before non-base packs, one hidden `LiveWorldRenderer` warmup pass executes without mutating simulation scene colliders (`sync_terrain_solid_trees` skipped during warmup), transient `SurfaceLost` or zero-size surfaces retry the GPU step without popping it or advancing to `1.0`, `1.0` renders only after warmup succeeds, and simulation state remains bit-exact Oracle-invariant.
+
+#### Scenario: Mid-load safety, headless execution, and resize-only redraws remain deterministic and safe
+- **WHEN** `LiveGameSession` runs with `ui_renderer.is_none()` (headless), receives extra `render()` redraws without an intervening `step_sim()`, or renders loading frames / `dev_menu` while `WorldLoadSession` is mid-load
+- **THEN** headless mode drains all CPU load steps synchronously in `step_sim()` and skips GPU-only steps cleanly, resize-only redraws do not spuriously advance GPU loading steps until `step_sim()` arms the next step, `world_loaded` stays synchronized with `host.env.world_loaded` so `build_hud_snapshot()` and `dev_menu` never inspect or mutate a half-loaded world, and `auto_gearbox` / pre-boot unload invariants remain intact.
+
+### Requirement: CLI MSAA Flag, Live MSAA Synchronization, and Static Terrain GPU Teardown
+`openkor` SHALL accept `--msaa <1|2|4>` as a non-destructive override, `InteractiveGameApp` and `run_headless_capture` SHALL pass startup `msaa_samples` into `RenderConfig` and sync `supported_msaa_mask` plus effective MSAA (re-arming `needs_scene_grab` over frozen backdrops) while remaining Oracle-invariant, and `LiveWorldRenderer` SHALL release `TerrainRenderer` slabs on `clear_gpu_assets` and `"aa"` unmount.
+
+#### Scenario: CLI --msaa override, startup config, live toggle, and terrain unmount stay Oracle-invariant
+- **WHEN** `openkor` parses `--msaa 4` (and rejects `--msaa 3` or missing value), initializes `RenderEngine` with `RenderConfig::msaa_samples`, toggles MSAA via `UiAction::SetMsaaSamples` (including while a frozen backdrop is open), unmounts `"aa"` or calls `clear_gpu_assets`, and steps simulation with offscreen rendering enabled
+- **THEN** CLI parsing validates `{1, 2, 4}`, `RenderEngine` boots directly at the effective MSAA count without a frame-1 rebuild, `DevMenuState` receives `supported_msaa_mask`, frozen backdrops re-grab on MSAA change, `TerrainRenderer` destroys and cleanly re-uploads static slabs across `"aa"` unmount/re-entry, and every frame's `OracleFrameSnapshot` stays bit-identical to headless stepping
+
+### Requirement: 30 Hz Simulation-Paced Windscreen Refraction Capture Cadence
+`WindscreenRainState` SHALL capture `glass_env.txr` immediately on the first wet frame, after drying completes (including while outside cab view), after `reset()`, or whenever the target `TextureId` changes, and otherwise throttle `capture_glass_refraction` to at least `2` simulation ticks (`30 Hz` on the 60 Hz sim clock), recording capture state only when `capture_glass_refraction` succeeds and without altering simulation or Oracle state.
+
+#### Scenario: Rainy cab rendering throttles glass_env capture across 120 FPS frames and recaptures immediately on state changes
+- **WHEN** `WindscreenRainState` becomes wet (`show_glass() == true`) and renders multiple times per 60 Hz simulation tick, then dries (`step()` clears `flags & 8` even while not in cab view) and gets wet again, or switches to a different `env_tex` `TextureId`, or `capture_glass_refraction` returns `false`
+- **THEN** frame 0 captures `glass_env.txr` immediately, failed captures do not suppress retries on the next render, subsequent renders within `< 2` sim ticks skip `capture_glass_refraction` (keeping those frames single-pass), rendering at `>= 2` sim ticks recaptures once, off-cab dry→wet or `reset()` or `TextureId` change recaptures immediately on the next render, and `OracleFrameSnapshot` remains bit-identical
+
+### Requirement: Collision Force Feedback Ordering
+`LiveGameSession::step_one_fixed_frame` SHALL evaluate `update_retail_ffb()` before `sync_audio_after_step()` consumes and clears vehicle hit slots so collision force feedback (`dief_Bounce`) triggers reliably on impacts.
+
+#### Scenario: Fresh collision hit slot triggers FFB bounce channel
+- **WHEN** a player vehicle records a fresh active hit slot with `strength > 0.15` during a fixed simulation frame
+- **THEN** `update_retail_ffb()` observes the active hit slot and triggers FFB channel 5 (`dief_Bounce`) before audio sync clears it
+
+### Requirement: Movie Audio-Stall Clock Fallback
+`MoviePlayer::step` SHALL fall back to monotonic `safe_dt` frame advancement when buffered movie audio playback stalls (for example after an audio device disconnect), preventing cutscenes from hanging indefinitely while resetting the stall timer across OS suspend/resume.
+
+#### Scenario: Stalled audio clock hands off smoothly to monotonic time
+- **WHEN** a movie in its audio-clock branch sees no advance in `avi_played_bytes()` for more than 0.5 seconds of wall-clock `safe_dt`
+- **THEN** `MoviePlayer::step` advances `elapsed_secs` monotonically and reaches `MovieStepOutcome::Finished` cleanly
+
+### Requirement: Minimized Event-Loop Throttling and Clean External Shutdown
+`AppRunner` SHALL refresh `ControlFlow::WaitUntil` (~16 ms) on every `about_to_wait` while minimized (`!can_present()`) to avoid 100% CPU busy-spinning, SHALL invoke `AppDelegate::on_exit` from `exiting()` before `suspend_and_drop_window()` (deduplicated via `exit_notified`) so OS-initiated quits run `LiveGameSession::shutdown`, and `on_suspended()` SHALL reset FFB and flush dirty `cab_fov`.
+
+#### Scenario: Minimized window throttles event loop instead of spinning
+- **WHEN** the main window transitions to `AppLifecycleState::Minimized` and runs repeated `about_to_wait` cycles
+- **THEN** `AppRunner` refreshes `ControlFlow::WaitUntil` on each cycle rather than spinning in `Poll`, restoring `Poll` upon returning to `Active`
+
+#### Scenario: External OS exit finalizes replay and saves dirty cab FOV
+- **WHEN** the OS initiates shutdown via `AppRunner::exiting()` while a `.tr` replay or dirty `cab_fov` is active
+- **THEN** `LiveGameSession::shutdown` runs once, finalizing the replay and persisting `cab_fov` cleanly
+
+### Requirement: Allocation-Lean HUD Snapshots and Safe Config/Profile Persistence
+`LiveGameSession` SHALL store static map/catalog caches in `Arc<[T]>`, populate overlay-only `HudSnapshot` collections lazily, skip `build_hud_snapshot()` on `PointerMove` during plain driving (`replay_player.is_none()` and no pointer-interactive UI active), sanitize `TRUCK.INI [EFFECTS] lastp`, preserve existing `TRUCK.INI`/`.pl1` files on non-`NotFound` I/O errors, write `dev_menu.ini` atomically, and log/surface profile/binding write failures.
+
+#### Scenario: Pointer movement during plain driving skips full HUD snapshot assembly while VTR hover stays live
+- **WHEN** the player moves the mouse while driving with no menu, dev menu, pointer overlay, or `.tr` replay active
+- **THEN** `LiveGameSession` skips `build_hud_snapshot()` without cloning road/catalog caches, whereas active `.tr` replay playback still routes `PointerMove` for VTR bar hover tooltips
+
+#### Scenario: Crafted lastp in TRUCK.INI cannot escape game directory
+- **WHEN** `TRUCK.INI` contains `[EFFECTS] lastp=../../escape`
+- **THEN** `load_truck_ini_options` sanitizes the driver name so quicksave and profile writes stay inside `game_dir`
+
+### Requirement: Live Session Restart Pruning and Lobby Slot Preservation
+Host match launch SHALL seed `peer_slots` from `NetSession::peer_lobby_slots()`, `mp_players_ready_list()` SHALL filter empty `lobby_nicknames` slots, and `enqueue_mp_restart_from_last_cfg()` SHALL copy pruned `lobby_nicknames` from `mp_sync` into `last_start_cfg` on both host and clients while keeping `players_count` fixed at the original lobby `slot_span`.
+
+#### Scenario: Restart after one client disconnects excludes the departed slot without shifting surviving slots
+- **WHEN** a 3-player session loses Client B mid-match and the host triggers `MpRestartRace` (`954`)
+- **THEN** both host and surviving Client C reload with Client B's `lobby_nicknames` slot cleared (omitted from `MpConnect`) while `players_count` remains `3` so prop partitioning and surviving `local_player_index` stay aligned.

@@ -1,0 +1,32 @@
+# @title: 2. Глубокая вода (река af), «Восстановлению не подлежит» и 911
+# @desc: Проверяет затопление в реке (af), появление экрана «Восстановлению не подлежит», эвакуацию, службу 911 и последующее движение.
+
+section "1. Заезд в реку (af) и появление «Восстановлению не подлежит»"
+start_new_game
+wait_world 1800
+set_god_mode 0
+set_time 13.0
+set_weather 0 0
+tp_xyz -2352.3 3016.9 1.5 snap
+wait_frames 10
+tp_xyz -2410.2 2669.0 0.2 free 0 room_af_016
+wait_until player_in_water 120
+wait_until ui_wrecked 120
+snapshot in_deep_water
+wait_frames 40
+
+section "2. Выход из «Восстановлению не подлежит», 911 и проверка хода"
+recover_wrecked
+wait_frames 20
+assert_not ui_wrecked
+assert_not player_in_water
+call_911
+wait_frames 15
+assert_not ui_wrecked
+radio_msg "[SCENARIO] Экран «Восстановлению не подлежит» закрыт, 911 завершён"
+set_speed_kmh 65
+wait_until speed_gt 40 45
+wait_frames 20
+stop_car
+cleanup
+snapshot water_911_clean

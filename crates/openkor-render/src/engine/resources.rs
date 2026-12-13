@@ -1,0 +1,1347 @@
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex};
+
+use crate::math::{SamplerKey, ScenePipelineKey, clamp_scissor_rect};
+use crate::pixels::{
+    convert_surface_to_rgba8, generate_rgba8_mipmaps, max_mip_levels, mip_dimensions,
+    pack_rgba8_readback, validate_readback_dst,
+};
+use crate::shaders::{
+    BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, DRAW_UNIFORMS_SIZE, GPU_VERTEX_FLOATS,
+    GPU_VERTEX_STRIDE, OVERLAY_UNIFORMS_SIZE, pack_blit_uniforms, pack_blit_uniforms_ext,
+    push_gpu_vertices,
+};
+use crate::types::{
+    GpuVertex, ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect,
+    StaticBufferId, TextureId, TextureMipLevel, TextureUploadDesc,
+};
+
+use super::init::{align_up_u64, create_r8_atlas};
+use super::{
+    GpuStaticBuffer, GpuTexture, MAX_TEX_BIND_GROUPS, PendingOp, RenderEngine, SCENE_COLOR_FORMAT,
+    SCENE_DEPTH_FORMAT, StaticBufferSlot, TexBindGroupKey, TexBindTarget, TextureSlot,
+};
+
+impl RenderEngine {
+    /// Allocates or updates a texture from one or more retail-format mip levels.
+    ///
+    /// Pass `existing = TextureId::INVALID` to allocate a new handle, or pass an existing valid
+    /// `TextureId` to update it in place (invalidating bind groups if dimensions/mip count change).
+    pub fn upload_texture(
+        &mut self,
+        existing: TextureId,
+        levels: &[TextureMipLevel<'_>],
+        desc: TextureUploadDesc<'_>,
+    ) -> Result<TextureId, RenderError> {
+        if levels.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "upload_texture requires at least base mip level 0".into(),
+            ));
+        }
+        let base = &levels[0];
+        let max_dim = self.adapter_info.max_texture_dimension_2d;
+        if base.width == 0 || base.height == 0 || base.width > max_dim || base.height > max_dim {
+            return Err(RenderError::InvalidInput(format!(
+                "invalid texture dimensions {}x{} (max {})",
+                base.width, base.height, max_dim
+            )));
+        }
+
+        let dilate = desc.color_key.is_some() || desc.format.has_alpha_channel();
+        let base_rgba = convert_surface_to_rgba8(
+            base.data,
+            base.width,
+            base.height,
+            base.pitch,
+            desc.format,
+            desc.color_key,
+            desc.palette,
+            dilate,
+        )?;
+
+        let mut uploaded_levels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let max_mips = max_mip_levels(base.width, base.height);
+        if levels.len() > 1 {
+            uploaded_levels.push((base.width, base.height, base_rgba));
+            for (i, mip) in levels.iter().enumerate().skip(1) {
+                if (i as u32) >= max_mips {
+                    break;
+                }
+                let (exp_w, exp_h) = mip_dimensions(base.width, base.height, i as u32);
+                if mip.width != exp_w || mip.height != exp_h {
+                    break;
+                }
+                let rgba = convert_surface_to_rgba8(
+                    mip.data,
+                    mip.width,
+                    mip.height,
+                    mip.pitch,
+                    desc.format,
+                    desc.color_key,
+                    desc.palette,
+                    dilate,
+                )?;
+                uploaded_levels.push((mip.width, mip.height, rgba));
+            }
+        } else if desc.generate_mipmaps
+            && desc.color_key.is_none()
+            && !desc.format.has_alpha_channel()
+            && base.width >= 4
+            && base.height >= 4
+        {
+            uploaded_levels = generate_rgba8_mipmaps(&base_rgba, base.width, base.height);
+        } else {
+            uploaded_levels.push((base.width, base.height, base_rgba));
+        }
+
+        let has_color_key = desc.color_key.is_some();
+        self.upload_rgba8_levels_inner(existing, &uploaded_levels, has_color_key)
+    }
+
+    /// Allocates or updates a texture from pre-decoded tightly packed `RGBA8` mip levels
+    /// (e.g. from `openkor-formats` `TxrImage::to_rgba8_mip` or `MskImage::to_rgba8`), preserving
+    /// `has_color_key` cutout alpha-test metadata and mipmap suppression rules.
+    pub fn upload_rgba8_mips(
+        &mut self,
+        existing: TextureId,
+        levels: &[Rgba8MipLevel<'_>],
+        has_color_key: bool,
+        generate_mipmaps: bool,
+    ) -> Result<TextureId, RenderError> {
+        if levels.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "upload_rgba8_mips requires at least base mip level 0".into(),
+            ));
+        }
+        let base = &levels[0];
+        let max_dim = self.adapter_info.max_texture_dimension_2d;
+        if base.width == 0 || base.height == 0 || base.width > max_dim || base.height > max_dim {
+            return Err(RenderError::InvalidInput(format!(
+                "invalid RGBA8 texture dimensions {}x{} (max {})",
+                base.width, base.height, max_dim
+            )));
+        }
+        let expected_base = (base.width as usize)
+            .checked_mul(base.height as usize)
+            .and_then(|c| c.checked_mul(4))
+            .ok_or_else(|| RenderError::InvalidInput("RGBA8 base size overflow".into()))?;
+        if base.data.len() < expected_base {
+            return Err(RenderError::InvalidInput(format!(
+                "RGBA8 base mip buffer too small: {} < {}",
+                base.data.len(),
+                expected_base
+            )));
+        }
+
+        let mut uploaded_levels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let max_mips = max_mip_levels(base.width, base.height);
+        if levels.len() > 1 {
+            uploaded_levels.push((base.width, base.height, base.data[..expected_base].to_vec()));
+            for (i, mip) in levels.iter().enumerate().skip(1) {
+                if (i as u32) >= max_mips {
+                    break;
+                }
+                let (exp_w, exp_h) = mip_dimensions(base.width, base.height, i as u32);
+                if mip.width != exp_w || mip.height != exp_h {
+                    break;
+                }
+                let req = (mip.width as usize)
+                    .checked_mul(mip.height as usize)
+                    .and_then(|c| c.checked_mul(4))
+                    .ok_or_else(|| RenderError::InvalidInput("RGBA8 mip size overflow".into()))?;
+                if mip.data.len() < req {
+                    return Err(RenderError::InvalidInput(format!(
+                        "RGBA8 mip {i} buffer too small: {} < {req}",
+                        mip.data.len()
+                    )));
+                }
+                uploaded_levels.push((mip.width, mip.height, mip.data[..req].to_vec()));
+            }
+        } else if generate_mipmaps && !has_color_key && base.width >= 4 && base.height >= 4 {
+            uploaded_levels =
+                generate_rgba8_mipmaps(&base.data[..expected_base], base.width, base.height);
+        } else {
+            uploaded_levels.push((base.width, base.height, base.data[..expected_base].to_vec()));
+        }
+
+        self.upload_rgba8_levels_inner(existing, &uploaded_levels, has_color_key)
+    }
+
+    fn upload_rgba8_levels_inner(
+        &mut self,
+        existing: TextureId,
+        uploaded_levels: &[(u32, u32, Vec<u8>)],
+        has_color_key: bool,
+    ) -> Result<TextureId, RenderError> {
+        let (base_width, base_height, _) = uploaded_levels[0];
+        let mip_count = uploaded_levels.len() as u32;
+
+        // Check if updating an existing texture currently referenced in pending commands.
+        if let Some((slot_idx, generation)) = existing.parts()
+            && let Some(slot) = self.textures.get(slot_idx)
+            && slot.generation == generation
+            && let Some(tex) = &slot.entry
+            && tex.used_in_epoch == self.submit_epoch
+        {
+            self.flush();
+        }
+
+        // Reuse GPU texture when dimensions & mip count match, else recreate and bump view_gen.
+        let mut reuse_existing_slot = None;
+        if let Some((slot_idx, generation)) = existing.parts()
+            && let Some(slot) = self.textures.get(slot_idx)
+            && slot.generation == generation
+            && slot.entry.is_some()
+        {
+            reuse_existing_slot = Some(slot_idx);
+        }
+
+        let (id, slot_idx) = if let Some(idx) = reuse_existing_slot {
+            (existing, idx)
+        } else {
+            self.alloc_texture_slot()
+        };
+
+        let needs_recreate = match &self.textures[slot_idx].entry {
+            Some(cur) => {
+                cur.width != base_width || cur.height != base_height || cur.mip_count != mip_count
+            }
+            None => true,
+        };
+
+        if needs_recreate {
+            let gpu_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("openkor-user-tex"),
+                size: wgpu::Extent3d {
+                    width: base_width,
+                    height: base_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: mip_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = gpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let view_gen = self.next_view_gen;
+            self.next_view_gen = self.next_view_gen.wrapping_add(1);
+            // Evict any cached bind groups referencing old texture views for this handle.
+            self.evict_tex_bind_groups_for(id);
+            self.textures[slot_idx].entry = Some(GpuTexture {
+                texture: gpu_tex,
+                view,
+                width: base_width,
+                height: base_height,
+                mip_count,
+                has_color_key,
+                view_gen,
+                used_in_epoch: 0,
+            });
+        } else if let Some(cur) = self.textures[slot_idx].entry.as_mut() {
+            cur.has_color_key = has_color_key;
+        }
+
+        let tex = self.textures[slot_idx]
+            .entry
+            .as_ref()
+            .expect("texture entry just populated");
+        for (level, (mw, mh, rgba)) in uploaded_levels.iter().enumerate() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex.texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(*mh),
+                },
+                wgpu::Extent3d {
+                    width: *mw,
+                    height: *mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        Ok(id)
+    }
+
+    /// Destroys a user texture handle (flushing first if used in the active command epoch).
+    pub fn destroy_texture(&mut self, id: TextureId) {
+        let Some((slot_idx, generation)) = id.parts() else {
+            return;
+        };
+        let used_now = self
+            .textures
+            .get(slot_idx)
+            .filter(|s| s.generation == generation)
+            .and_then(|s| s.entry.as_ref())
+            .is_some_and(|t| t.used_in_epoch == self.submit_epoch);
+        if used_now {
+            self.flush();
+        }
+        if let Some(slot) = self.textures.get_mut(slot_idx)
+            && slot.generation == generation
+            && slot.entry.is_some()
+        {
+            slot.entry = None;
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            self.evict_tex_bind_groups_for(id);
+        }
+    }
+
+    /// Returns `(width, height, mip_count, has_color_key)` for a live `TextureId`.
+    pub fn texture_info(&self, id: TextureId) -> Option<(u32, u32, u32, bool)> {
+        self.get_texture(id)
+            .map(|t| (t.width, t.height, t.mip_count, t.has_color_key))
+    }
+
+    /// Uploads an immutable GPU-resident vertex + `u32` index slab buffer, validating non-empty
+    /// slices, `max_buffer_size`, and index bounds once at upload time.
+    pub fn upload_static_buffer(
+        &mut self,
+        vertices: &[GpuVertex],
+        indices: &[u32],
+    ) -> Result<StaticBufferId, RenderError> {
+        if vertices.is_empty() || indices.is_empty() {
+            return Err(RenderError::InvalidInput(
+                "static buffer requires non-empty vertices and indices".into(),
+            ));
+        }
+        let vertex_count = u32::try_from(vertices.len())
+            .map_err(|_| RenderError::InvalidInput("static vertex count exceeds u32".into()))?;
+        let index_count = u32::try_from(indices.len())
+            .map_err(|_| RenderError::InvalidInput("static index count exceeds u32".into()))?;
+        for &idx in indices {
+            if idx >= vertex_count {
+                return Err(RenderError::InvalidInput(format!(
+                    "static index {idx} out of bounds for {vertex_count} vertices"
+                )));
+            }
+        }
+        let vb_floats = vertices
+            .len()
+            .checked_mul(GPU_VERTEX_FLOATS)
+            .ok_or_else(|| {
+                RenderError::InvalidInput("static vertex buffer byte length overflow".into())
+            })?;
+        let vb_bytes = (vb_floats as u64)
+            .checked_mul(core::mem::size_of::<f32>() as u64)
+            .ok_or_else(|| {
+                RenderError::InvalidInput("static vertex buffer byte length overflow".into())
+            })?;
+        let ib_bytes = (indices.len() as u64)
+            .checked_mul(core::mem::size_of::<u32>() as u64)
+            .ok_or_else(|| {
+                RenderError::InvalidInput("static index buffer byte length overflow".into())
+            })?;
+        let max_buf = self.device.limits().max_buffer_size;
+        if vb_bytes > max_buf || ib_bytes > max_buf {
+            return Err(RenderError::InvalidInput(format!(
+                "static buffer size (vb={vb_bytes}, ib={ib_bytes}) exceeds max_buffer_size={max_buf}"
+            )));
+        }
+
+        let mut packed_verts = Vec::with_capacity(vb_floats);
+        push_gpu_vertices(vertices, &mut packed_verts);
+        let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-static-vb"),
+            size: vb_bytes.max(4),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&packed_verts));
+
+        let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-static-ib"),
+            size: ib_bytes.max(4),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
+
+        let gpu_buf = GpuStaticBuffer {
+            vertex_buffer,
+            index_buffer,
+            vertex_count,
+            index_count,
+            used_in_epoch: 0,
+        };
+        if let Some((idx, slot)) = self
+            .static_buffers
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.entry.is_none())
+        {
+            slot.entry = Some(gpu_buf);
+            return Ok(StaticBufferId::from_parts(
+                (idx + 1) as u32,
+                slot.generation,
+            ));
+        }
+        let slot_idx = self.static_buffers.len();
+        self.static_buffers.push(StaticBufferSlot {
+            generation: 1,
+            entry: Some(gpu_buf),
+        });
+        Ok(StaticBufferId::from_parts((slot_idx + 1) as u32, 1))
+    }
+
+    /// Destroys a static slab buffer handle (flushing first if used in the active command epoch).
+    pub fn destroy_static_buffer(&mut self, id: StaticBufferId) {
+        let Some((slot_idx, generation)) = id.parts() else {
+            return;
+        };
+        let used_now = self
+            .static_buffers
+            .get(slot_idx)
+            .filter(|s| s.generation == generation)
+            .and_then(|s| s.entry.as_ref())
+            .is_some_and(|b| b.used_in_epoch == self.submit_epoch);
+        if used_now {
+            self.flush();
+        }
+        if let Some(slot) = self.static_buffers.get_mut(slot_idx)
+            && slot.generation == generation
+        {
+            slot.entry = None;
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Uploads the `dev_menu` `R8Unorm` glyph atlas texture.
+    pub fn overlay_upload_atlas_r8(
+        &mut self,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> Result<(), RenderError> {
+        let max_dim = self.adapter_info.max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::InvalidInput(format!(
+                "invalid R8 overlay atlas dimensions {width}x{height}"
+            )));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| RenderError::InvalidInput("R8 atlas size overflow".into()))?;
+        if data.len() < expected {
+            return Err(RenderError::InvalidInput(format!(
+                "R8 atlas buffer too small: {} < {}",
+                data.len(),
+                expected
+            )));
+        }
+        if self.overlay_atlas_used_epoch == self.submit_epoch {
+            self.flush();
+        }
+        self.overlay_atlas = create_r8_atlas(
+            &self.device,
+            &self.queue,
+            &self.overlay_tex_bgl,
+            &self.overlay_sampler,
+            width,
+            height,
+            &data[..expected],
+        );
+        Ok(())
+    }
+
+    /// Captures a GPU-to-GPU native-resolution snapshot of `scene_color` into `GrabbedScene`.
+    pub fn snapshot_scene(&mut self) {
+        let needs_recreate = match &self.grabbed_scene {
+            Some((_, _, gw, gh, _)) => *gw != self.scene_width || *gh != self.scene_height,
+            None => true,
+        };
+        if needs_recreate {
+            self.flush();
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("openkor-grabbed-scene"),
+                size: wgpu::Extent3d {
+                    width: self.scene_width,
+                    height: self.scene_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            if !self.pending_ops.is_empty() {
+                self.flush();
+            }
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let vgen = self.next_view_gen;
+            self.next_view_gen = self.next_view_gen.wrapping_add(1);
+            let bg = create_tex_sampler_bg(
+                &self.device,
+                "openkor-grabbed-blit-bg",
+                &self.blit_tex_bgl,
+                &view,
+                &self.blit_linear_sampler,
+            );
+            self.tex_bind_groups.retain(|k, _| {
+                !matches!(k.t0, TexBindTarget::GrabbedScene(_))
+                    && !matches!(k.t1, TexBindTarget::GrabbedScene(_))
+            });
+            self.grabbed_scene = Some((tex, view, self.scene_width, self.scene_height, vgen));
+            self.grabbed_blit_bg = Some(bg);
+        }
+
+        self.grabbed_valid = true;
+        self.pending_ops.push(PendingOp::SnapshotScene);
+    }
+
+    /// Returns `true` when `id` is a live single-mip user texture of `width × height`.
+    #[must_use]
+    pub fn is_single_mip_texture(&self, id: TextureId, width: u32, height: u32) -> bool {
+        self.get_texture(id)
+            .is_some_and(|t| t.width == width && t.height == height && t.mip_count == 1)
+    }
+
+    /// Captures the live `scene_color` backbuffer through retail `Dial_Update` wavy refraction
+    /// into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU (zero CPU readback stall).
+    pub fn capture_glass_refraction(&mut self, target: TextureId) -> bool {
+        let Some((tw, th)) = self.get_texture(target).map(|t| (t.width, t.height)) else {
+            return false;
+        };
+        if tw == 0 || th == 0 {
+            return false;
+        }
+        let needs_recreate = match &self.glass_env_target {
+            Some((_, _, ew, eh)) => *ew != tw || *eh != th,
+            None => true,
+        };
+        if needs_recreate {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("openkor-glass-env-refract"),
+                size: wgpu::Extent3d {
+                    width: tw,
+                    height: th,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.glass_env_target = Some((tex, view, tw, th));
+        }
+        // Retail `Dial_Update` (`weather.cpp:1871-1880`) crops ~2.5% X / ~8.3% Y margins.
+        let packed = pack_blit_uniforms_ext([0.025, 0.083, 0.975, 0.917], true, false, true);
+        let uniform_offset = push_aligned_uniform(
+            &mut self.staging.blit_uniforms,
+            self.small_uniform_stride_words,
+            &packed,
+        );
+        self.pending_ops.push(PendingOp::CaptureGlassRefraction {
+            target,
+            uniform_offset,
+        });
+        true
+    }
+
+    /// Reads back `Scene` or `GrabbedScene` at full native resolution (or crops `src_rect` and
+    /// packs into `dst` of `dst_w x dst_h` with `dst_pitch`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn readback(
+        &mut self,
+        source: ReadbackSource,
+        src_rect: Option<ScissorRect>,
+        dst: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+        dst_pitch: usize,
+        format: ReadbackFormat,
+    ) -> Result<(), RenderError> {
+        validate_readback_dst(dst, dst_w, dst_h, dst_pitch, format)?;
+        self.flush();
+        let (src_w, src_h, raw, padded_row) = match source {
+            ReadbackSource::Scene => {
+                let (w, h) = (self.scene_width, self.scene_height);
+                let (buf, row) = self.copy_scene_texture_to_cpu(false, w, h)?;
+                (w, h, buf, row)
+            }
+            ReadbackSource::GrabbedScene => {
+                if !self.grabbed_valid {
+                    return Err(RenderError::ResourceUnavailable(
+                        "GrabbedScene has not been captured".into(),
+                    ));
+                }
+                let (_, _, w, h, _) = self.grabbed_scene.as_ref().ok_or_else(|| {
+                    RenderError::ResourceUnavailable("GrabbedScene texture missing".into())
+                })?;
+                let (w, h) = (*w, *h);
+                let (buf, row) = self.copy_scene_texture_to_cpu(true, w, h)?;
+                (w, h, buf, row)
+            }
+        };
+
+        pack_rgba8_readback(
+            &raw, src_w, src_h, padded_row, src_rect, dst, dst_w, dst_h, dst_pitch, format,
+        )
+    }
+
+    /// Hardware-downsamples `src_rect` of `Scene` or `GrabbedScene` via a linear blit pass into a
+    /// `dst_w x dst_h` readback target, then copies and packs into `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn readback_downsampled(
+        &mut self,
+        source: ReadbackSource,
+        src_rect: Option<ScissorRect>,
+        dst: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+        dst_pitch: usize,
+        format: ReadbackFormat,
+    ) -> Result<(), RenderError> {
+        validate_readback_dst(dst, dst_w, dst_h, dst_pitch, format)?;
+        self.flush();
+
+        let (src_w, src_h) = match source {
+            ReadbackSource::Scene => (self.scene_width, self.scene_height),
+            ReadbackSource::GrabbedScene => {
+                if !self.grabbed_valid {
+                    return Err(RenderError::ResourceUnavailable(
+                        "GrabbedScene has not been captured".into(),
+                    ));
+                }
+                let (_, _, w, h, _) = self.grabbed_scene.as_ref().ok_or_else(|| {
+                    RenderError::ResourceUnavailable("GrabbedScene texture missing".into())
+                })?;
+                (*w, *h)
+            }
+        };
+
+        let crop = match src_rect {
+            Some(r) => clamp_scissor_rect(r, src_w, src_h).ok_or_else(|| {
+                RenderError::InvalidInput("downsampled readback src_rect is empty".into())
+            })?,
+            None => ScissorRect {
+                x: 0,
+                y: 0,
+                width: src_w,
+                height: src_h,
+            },
+        };
+
+        if src_w <= dst_w && src_h <= dst_h && crop.width == src_w && crop.height == src_h {
+            return self.readback(source, Some(crop), dst, dst_w, dst_h, dst_pitch, format);
+        }
+
+        let max_dim = self.adapter_info.max_texture_dimension_2d;
+        if dst_w > max_dim || dst_h > max_dim {
+            return Err(RenderError::InvalidInput(
+                "downsampled readback target exceeds max_texture_dimension_2d".into(),
+            ));
+        }
+
+        let needs_recreate = match &self.readback_target {
+            Some((_, _, rw, rh)) => *rw != dst_w || *rh != dst_h,
+            None => true,
+        };
+        if needs_recreate {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("openkor-readback-downsample"),
+                size: wgpu::Extent3d {
+                    width: dst_w,
+                    height: dst_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.readback_target = Some((tex, view, dst_w, dst_h));
+        }
+
+        let uv_rect = [
+            crop.x as f32 / src_w as f32,
+            crop.y as f32 / src_h as f32,
+            (crop.x + crop.width) as f32 / src_w as f32,
+            (crop.y + crop.height) as f32 / src_h as f32,
+        ];
+        let uniform_words = pack_blit_uniforms(uv_rect, false, false);
+        let u_bytes = bytemuck::cast_slice(&uniform_words);
+        let padded_bytes = align_up_u64(u_bytes.len() as u64, 256) as usize;
+        let padded_row = align_up_u64(
+            u64::from(dst_w) * 4,
+            u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+        );
+        let copy_size = padded_row * u64::from(dst_h);
+
+        self.ensure_blit_ub(padded_bytes);
+        self.ensure_readback_staging(copy_size);
+
+        let (ub, _, ub_bg) = self.buffers.blit_ub.as_ref().expect("blit_ub allocated");
+        self.queue.write_buffer(ub, 0, u_bytes);
+
+        let src_bg = match source {
+            ReadbackSource::Scene => &self.scene_blit_bg,
+            ReadbackSource::GrabbedScene => self.grabbed_blit_bg.as_ref().ok_or_else(|| {
+                RenderError::ResourceUnavailable("GrabbedScene bind group missing".into())
+            })?,
+        };
+
+        let (rb_tex, rb_view, _, _) = self.readback_target.as_ref().expect("readback_target");
+        let (staging_buf, _) = self
+            .buffers
+            .readback_staging
+            .as_ref()
+            .expect("readback staging");
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("openkor-readback-downsample-enc"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-readback-downsample-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: rb_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.blit_readback_pipeline);
+            pass.set_bind_group(0, ub_bg, &[0]);
+            pass.set_bind_group(1, src_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: rb_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(dst_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: dst_w,
+                height: dst_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(core::iter::once(encoder.finish()));
+
+        let raw = self.map_readback_staging(copy_size)?;
+        pack_rgba8_readback(
+            &raw,
+            dst_w,
+            dst_h,
+            padded_row as usize,
+            None,
+            dst,
+            dst_w,
+            dst_h,
+            dst_pitch,
+            format,
+        )
+    }
+
+    fn copy_scene_texture_to_cpu(
+        &mut self,
+        from_grabbed: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<u8>, usize), RenderError> {
+        let padded_row = align_up_u64(
+            u64::from(width) * 4,
+            u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+        );
+        let copy_size = padded_row * u64::from(height);
+        self.ensure_readback_staging(copy_size);
+        let (staging_buf, _) = self
+            .buffers
+            .readback_staging
+            .as_ref()
+            .expect("readback staging");
+
+        let src_tex = if from_grabbed {
+            &self
+                .grabbed_scene
+                .as_ref()
+                .ok_or_else(|| RenderError::ResourceUnavailable("GrabbedScene missing".into()))?
+                .0
+        } else {
+            &self.scene_color
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("openkor-readback-copy-enc"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: src_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(core::iter::once(encoder.finish()));
+
+        let raw = self.map_readback_staging(copy_size)?;
+        Ok((raw, padded_row as usize))
+    }
+
+    fn map_readback_staging(&self, copy_size: u64) -> Result<Vec<u8>, RenderError> {
+        let (buf, _) = self
+            .buffers
+            .readback_staging
+            .as_ref()
+            .ok_or_else(|| RenderError::ReadbackFailed("missing staging buffer".into()))?;
+        let slice = buf.slice(0..copy_size);
+        let status: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
+            Arc::new(Mutex::new(None));
+        let status_cb = Arc::clone(&status);
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let mut guard = status_cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
+        let map_res = status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| RenderError::ReadbackFailed("map_async callback did not fire".into()))?;
+        map_res.map_err(|e| RenderError::ReadbackFailed(e.to_string()))?;
+
+        let result = slice
+            .get_mapped_range()
+            .map(|view| view.to_vec())
+            .map_err(|e| RenderError::ReadbackFailed(e.to_string()));
+        buf.unmap();
+        result
+    }
+
+    fn alloc_texture_slot(&mut self) -> (TextureId, usize) {
+        for (i, slot) in self.textures.iter().enumerate() {
+            if slot.entry.is_none() {
+                let id = TextureId::from_parts((i + 1) as u32, slot.generation);
+                return (id, i);
+            }
+        }
+        let idx = self.textures.len();
+        self.textures.push(TextureSlot {
+            generation: 1,
+            entry: None,
+        });
+        (TextureId::from_parts((idx + 1) as u32, 1), idx)
+    }
+
+    pub(super) fn get_texture(&self, id: TextureId) -> Option<&GpuTexture> {
+        let (slot_idx, generation) = id.parts()?;
+        let slot = self.textures.get(slot_idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.entry.as_ref()
+    }
+
+    pub(super) fn resolve_stage_texture(&self, id: TextureId) -> (TexBindTarget, bool, bool, bool) {
+        if let Some(tex) = self.get_texture(id) {
+            return (
+                TexBindTarget::User(id, tex.view_gen),
+                true,
+                tex.mip_count > 1,
+                tex.has_color_key,
+            );
+        }
+        (TexBindTarget::White, false, false, false)
+    }
+
+    pub(super) fn mark_texture_used_in_epoch(&mut self, id: TextureId) {
+        let epoch = self.submit_epoch;
+        if let Some((slot_idx, generation)) = id.parts()
+            && let Some(slot) = self.textures.get_mut(slot_idx)
+            && slot.generation == generation
+            && let Some(tex) = slot.entry.as_mut()
+        {
+            tex.used_in_epoch = epoch;
+        }
+    }
+
+    fn evict_tex_bind_groups_for(&mut self, id: TextureId) {
+        self.tex_bind_groups.retain(|k, _| {
+            !matches!(k.t0, TexBindTarget::User(tid, _) if tid == id)
+                && !matches!(k.t1, TexBindTarget::User(tid, _) if tid == id)
+        });
+    }
+
+    fn ensure_sampler(&mut self, key: SamplerKey) {
+        if self.samplers.contains_key(&key) {
+            return;
+        }
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("openkor-sampler"),
+            address_mode_u: map_address(key.addr_u),
+            address_mode_v: map_address(key.addr_v),
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: if key.mag_linear {
+                wgpu::FilterMode::Linear
+            } else {
+                wgpu::FilterMode::Nearest
+            },
+            min_filter: if key.min_linear {
+                wgpu::FilterMode::Linear
+            } else {
+                wgpu::FilterMode::Nearest
+            },
+            mipmap_filter: if key.mip_linear {
+                wgpu::MipmapFilterMode::Linear
+            } else {
+                wgpu::MipmapFilterMode::Nearest
+            },
+            lod_max_clamp: if key.mip_linear { 32.0 } else { 0.0 },
+            anisotropy_clamp: key.anisotropy,
+            ..Default::default()
+        });
+        self.samplers.insert(key, sampler);
+    }
+
+    pub(super) fn ensure_tex_bind_group(&mut self, key: TexBindGroupKey) {
+        if self.tex_bind_groups.contains_key(&key) {
+            return;
+        }
+        if self.tex_bind_groups.len() >= MAX_TEX_BIND_GROUPS {
+            // Flush queued draws before evicting bind groups they reference.
+            self.flush();
+            self.tex_bind_groups.clear();
+        }
+        self.ensure_sampler(key.s0);
+        self.ensure_sampler(key.s1);
+
+        let v0 = self.view_for_target(key.t0);
+        let v1 = self.view_for_target(key.t1);
+        let s0 = self.samplers.get(&key.s0).expect("s0 cached");
+        let s1 = self.samplers.get(&key.s1).expect("s1 cached");
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("openkor-scene-tex-bg"),
+            layout: &self.scene_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(v0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(s0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(v1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(s1),
+                },
+            ],
+        });
+        self.tex_bind_groups.insert(key, bg);
+    }
+
+    fn view_for_target(&self, target: TexBindTarget) -> &wgpu::TextureView {
+        match target {
+            TexBindTarget::White => &self.white_view,
+            TexBindTarget::GrabbedScene(_) => self
+                .grabbed_scene
+                .as_ref()
+                .map_or(&self.white_view, |(_, v, _, _, _)| v),
+            TexBindTarget::User(id, _) => {
+                self.get_texture(id).map_or(&self.white_view, |t| &t.view)
+            }
+        }
+    }
+
+    pub(super) fn ensure_scene_pipeline(&mut self, key: ScenePipelineKey) {
+        if self.scene_pipelines.contains_key(&key) {
+            return;
+        }
+        let cull_mode = match key.cull_mode {
+            1 => Some(wgpu::Face::Back),  // D3DCULL_CW
+            2 => Some(wgpu::Face::Front), // D3DCULL_CCW
+            _ => None,
+        };
+        let blend = if key.blend_enable {
+            let comp = wgpu::BlendComponent {
+                src_factor: key.src_blend.to_wgpu(),
+                dst_factor: key.dst_blend.to_wgpu(),
+                operation: wgpu::BlendOperation::Add,
+            };
+            Some(wgpu::BlendState {
+                color: comp,
+                alpha: comp,
+            })
+        } else {
+            None
+        };
+        let bias = if key.decal_depth_bias {
+            wgpu::DepthBiasState {
+                constant: -2,
+                slope_scale: -1.0,
+                clamp: 0.0,
+            }
+        } else {
+            wgpu::DepthBiasState::default()
+        };
+        let depth_compare = map_compare(key.z_func);
+        let strip_index_format = if key.strip_indexed {
+            Some(wgpu::IndexFormat::Uint32)
+        } else {
+            None
+        };
+
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-scene-pipeline"),
+                layout: Some(&self.scene_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.scene_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: GPU_VERTEX_STRIDE,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                offset: 0,
+                                shader_location: 0,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 16,
+                                shader_location: 1,
+                                format: wgpu::VertexFormat::Float32x3,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 28,
+                                shader_location: 2,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 44,
+                                shader_location: 3,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 60,
+                                shader_location: 4,
+                                format: wgpu::VertexFormat::Float32x2,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 68,
+                                shader_location: 5,
+                                format: wgpu::VertexFormat::Float32x2,
+                            },
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.scene_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_COLOR_FORMAT,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: key.topology.to_wgpu(),
+                    strip_index_format,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    polygon_mode: if key.wireframe {
+                        wgpu::PolygonMode::Line
+                    } else {
+                        wgpu::PolygonMode::Fill
+                    },
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: SCENE_DEPTH_FORMAT,
+                    depth_write_enabled: Some(key.z_write_enable),
+                    depth_compare: Some(depth_compare),
+                    stencil: wgpu::StencilState::default(),
+                    bias,
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: self.msaa_samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+        self.scene_pipelines.insert(key, pipeline);
+    }
+
+    pub(super) fn ensure_scene_vb(&mut self, needed: usize) {
+        ensure_raw_buffer(
+            &self.device,
+            &mut self.buffers.scene_vb,
+            needed,
+            64 * 1024,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            "openkor-scene-vb",
+        );
+    }
+
+    pub(super) fn ensure_scene_ib(&mut self, needed: usize) {
+        ensure_raw_buffer(
+            &self.device,
+            &mut self.buffers.scene_ib,
+            needed,
+            64 * 1024,
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            "openkor-scene-ib",
+        );
+    }
+
+    pub(super) fn ensure_draw_ub(&mut self, needed: usize) {
+        ensure_uniform_buffer(
+            &self.device,
+            &mut self.buffers.draw_ub,
+            &self.scene_uniform_bgl,
+            needed,
+            64 * 1024,
+            DRAW_UNIFORMS_SIZE,
+            "openkor-draw-ub",
+        );
+    }
+
+    pub(super) fn ensure_clear_ub(&mut self, needed: usize) {
+        ensure_uniform_buffer(
+            &self.device,
+            &mut self.buffers.clear_ub,
+            &self.clear_uniform_bgl,
+            needed,
+            4096,
+            CLEAR_UNIFORMS_SIZE,
+            "openkor-clear-ub",
+        );
+    }
+
+    pub(super) fn ensure_blit_ub(&mut self, needed: usize) {
+        ensure_uniform_buffer(
+            &self.device,
+            &mut self.buffers.blit_ub,
+            &self.blit_uniform_bgl,
+            needed,
+            4096,
+            BLIT_UNIFORMS_SIZE,
+            "openkor-blit-ub",
+        );
+    }
+
+    pub(super) fn ensure_overlay_ub(&mut self, needed: usize) {
+        ensure_uniform_buffer(
+            &self.device,
+            &mut self.buffers.overlay_ub,
+            &self.overlay_uniform_bgl,
+            needed,
+            4096,
+            OVERLAY_UNIFORMS_SIZE,
+            "openkor-overlay-ub",
+        );
+    }
+
+    pub(super) fn ensure_overlay_vb(&mut self, needed: usize) {
+        ensure_raw_buffer(
+            &self.device,
+            &mut self.buffers.overlay_vb,
+            needed,
+            16 * 1024,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            "openkor-overlay-vb",
+        );
+    }
+
+    fn ensure_readback_staging(&mut self, needed: u64) {
+        if self
+            .buffers
+            .readback_staging
+            .as_ref()
+            .is_some_and(|(_, cap)| *cap >= needed)
+        {
+            return;
+        }
+        let cap = needed.max(4096).next_power_of_two();
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-readback-staging"),
+            size: cap,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.buffers.readback_staging = Some((buf, cap));
+    }
+}
+
+pub(super) fn push_aligned_uniform(
+    arena: &mut Vec<u32>,
+    stride_words: usize,
+    words: &[u32],
+) -> u32 {
+    let offset_bytes = (arena.len() * 4) as u32;
+    let start = arena.len();
+    arena.resize(start + stride_words, 0);
+    arena[start..start + words.len()].copy_from_slice(words);
+    offset_bytes
+}
+
+pub(super) fn create_tex_sampler_bg(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn map_compare(raw: u8) -> wgpu::CompareFunction {
+    match raw {
+        1 => wgpu::CompareFunction::Never,
+        2 => wgpu::CompareFunction::Less,
+        3 => wgpu::CompareFunction::Equal,
+        4 => wgpu::CompareFunction::LessEqual,
+        5 => wgpu::CompareFunction::Greater,
+        6 => wgpu::CompareFunction::NotEqual,
+        7 => wgpu::CompareFunction::GreaterEqual,
+        _ => wgpu::CompareFunction::Always,
+    }
+}
+
+fn map_address(raw: u8) -> wgpu::AddressMode {
+    match raw {
+        2 => wgpu::AddressMode::MirrorRepeat,
+        3 => wgpu::AddressMode::ClampToEdge,
+        _ => wgpu::AddressMode::Repeat,
+    }
+}
+
+fn ensure_raw_buffer(
+    device: &wgpu::Device,
+    slot: &mut Option<(wgpu::Buffer, usize)>,
+    needed: usize,
+    min_cap: usize,
+    usage: wgpu::BufferUsages,
+    label: &str,
+) {
+    if slot.as_ref().is_some_and(|(_, cap)| *cap >= needed) {
+        return;
+    }
+    let cap = needed.max(min_cap).next_power_of_two();
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: cap as u64,
+        usage,
+        mapped_at_creation: false,
+    });
+    *slot = Some((buf, cap));
+}
+
+fn ensure_uniform_buffer(
+    device: &wgpu::Device,
+    slot: &mut Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
+    layout: &wgpu::BindGroupLayout,
+    needed: usize,
+    min_cap: usize,
+    binding_size: u64,
+    label: &str,
+) {
+    if slot.as_ref().is_some_and(|(_, cap, _)| *cap >= needed) {
+        return;
+    }
+    let cap = needed.max(min_cap).next_power_of_two();
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: cap as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buf,
+                offset: 0,
+                size: NonZeroU64::new(binding_size),
+            }),
+        }],
+    });
+    *slot = Some((buf, cap, bg));
+}

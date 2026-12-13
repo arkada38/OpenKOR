@@ -1,0 +1,61 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust headless UI domain crate (`openkor-ui`, Stage `4d-2b`).
+//!
+//! Provides retail localization (`MessTable` / `mess.txt`), named retail `.txr`/`.msk`
+//! asset draw lists, retail 4-state widgets & tooltips, 1:1 retail front-end/loading/ESC
+//! menus (`LOAD.RES`, `COMMON/ind16.RES`, `COMMON/esc16.RES`), 1:1 retail in-game HUD/side
+//! panels/map (`Heli_Dash_Draw`, `Hud_DrawOverlays`, `Hud_DrawLights`, `Map_Draw`), economy
+//! dialogs, `dev_menu`, and unified keyboard/mouse/gamepad/Android touch input routing.
+//!
+//! Strictly headless: zero GPU, audio, windowing, or FFI dependencies.
+
+pub mod controller;
+pub mod dev_menu;
+pub mod draw_list;
+pub mod economy;
+pub mod hud;
+pub mod input;
+pub mod menus;
+pub mod mess;
+pub mod widgets;
+
+pub use controller::UiController;
+pub use dev_menu::{DevBookmark, DevMenuState, DevMenuTab};
+pub use draw_list::{
+    LogicalCanvas, TextAlign, TextBaseline, UiColor, UiDrawCmd, UiDrawList, UiFontId, UiImageRef,
+    UiPackId, UiRect, letterbox_4x3, normalize_res_asset_name,
+};
+pub use economy::{
+    CB_TRUCK_MASK_PREFIXES, CbTargetSnapshot, CbVehicleOrderSnapshot, EconomyDialog, EndGameMode,
+    ExchangeDriverRow, ExchangeScreenSnapshot, GasStationSnapshot, ServiceScreenSnapshot,
+    icon_digital_bytes,
+};
+pub use hud::{
+    ActiveOrderHud, CarListRow, ContextPanelSnapshot, DevCatalogRow, DevLightInspectRow,
+    DevProjectedLabel, DevScenarioBanner, HudLightsData, HudSnapshot, HudState, MapMode,
+    MapObstacle, MapPresentKind, MapPresentMarker, MapRoadSegment, MapServiceKind, MapServiceNode,
+    MapTownMarker, MapVehicleMarker, NoticeCardSnapshot, PromptKeyBindings, RadioPagerState,
+    ReplayHudSnapshot, ScoreRow, SideMirrorOverlay, TopDashBarLayout, TopHudConfig, TownBoardRow,
+    bind_key_hints, draw_car_list_rows, draw_hud, top_dash_bar_layout_ex,
+};
+pub use input::{
+    GamepadNav, MultiplayerStartOptions, ReplayCommand, SinglePlayerStartOptions, TouchDriveState,
+    TouchPhase, TouchQuickButton, UiAction, UiInputEvent, UiKey, UiMouseButton, UiMovieMode,
+    UiOptions, VirtualTouchControls, touch_boost_rects, touch_control_rects,
+    touch_quick_button_rects,
+};
+pub use menus::{
+    CMD_CANCEL, CMD_CONTROLS, CMD_DEMO, CMD_DRIVER, CMD_ESC_911, CMD_ESC_CONTROLS, CMD_ESC_EXITSYS,
+    CMD_ESC_MAIN, CMD_ESC_RESTART, CMD_ESC_SAVE, CMD_ESC_SOUND, CMD_EXIT, CMD_GRAPHICS,
+    CMD_LOAD_SAVE, CMD_MULTIPLAYER, CMD_NEW_GAME, CMD_RECORDS, CMD_SINGLE_PLAYER,
+    CONTROLS_GRID_ROWS, DEFAULT_GAMEPAD_KEYS, DEFAULT_RETAIL_KEYS, DriverFocus, EscLeaveTarget,
+    MP_VEHICLE_MASK_NAMES, MenuPointerState, MpPopupKind, RecordsFocus, SaveEntry,
+    SaveThumbnailPreview, SinglePlayerFocus, UiScreen, esc_sidebar_transform, list_pl1_drivers,
+    list_pl1_saves, list_replays, read_pl1_avatar, vk_to_retail_key_name,
+};
+pub use mess::{MessEntry, MessTable};
+pub use widgets::{
+    ButtonAssetExt, CursorContext, HeldListScroll, HeldSliderArrow, ListPressResult,
+    ListScrollSkin, RetailButtonKind, RetailButtonSpec, RetailEditBox, RetailListBox,
+    RetailSliderSpec, SliderPressResult, TooltipTracker, draw_retail_cursor,
+};

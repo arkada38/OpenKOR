@@ -1,0 +1,59 @@
+# @title: 3. Езда с полуприцепом, подъезд к базе (5 м), грузы и найм
+# @desc: Разгон, подруливание и торможение с полуприцепом живым вводом, телепорт за 5 м до точки выгрузки, заезд на склад, сброс груза и найм водителя.
+
+section "1. Подготовка тягача и полуприцепа + езда живым вводом"
+start_new_game
+wait_world 1800
+set_money 250000
+set_vehicle tractor 0
+wait_frames 10
+attach_trailer cargo 0
+assert has_trailer
+tp_town 3 65
+clear_traffic
+wait_frames 15
+key_down act_gas
+wait_frames 20
+key_tap act_left 4
+wait_frames 12
+key_tap act_right 4
+wait_until speed_gt 35 240
+key_up act_gas
+key_down act_brake
+wait_until speed_lt 5 180
+key_up act_brake
+stop_car
+assert has_trailer
+snapshot after_trailer_drive
+
+section "2. Взятие груза, телепорт перед выгрузкой и заезд в точку"
+tp_town 0 16
+wait_frames 15
+mark_money
+take_cargo
+assert has_cargo
+wait_frames 15
+tp_order_dest 16
+wait_frames 10
+assert has_cargo
+key_down act_gas
+wait_frames 70
+key_up act_gas
+stop_car
+deliver_cargo
+assert_not has_cargo
+assert money_increased
+snapshot after_delivery
+
+section "3. Повторный заказ, сброс груза и найм ИИ-водителя"
+take_cargo
+assert has_cargo
+wait_frames 10
+drop_cargo
+assert_not has_cargo
+grant_licenses 5
+hire_driver
+assert drivers_gt 0
+wait_frames 15
+cleanup
+snapshot cargo_company_clean

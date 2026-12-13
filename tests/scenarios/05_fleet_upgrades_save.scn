@@ -1,0 +1,39 @@
+# @title: 5. Автопарк (1-е/3-е лицо), апгрейды СТО, 911 и .pl1
+# @desc: Переключает легковые, грузовики и тягачи с проверкой обеих камер, прицепляет груз и цистерну, ставит апгрейды СТО, вызывает 911 и сохраняет .pl1.
+
+section "Перебор классов техники (1-е и 3-е лицо) и полуприцепов"
+start_new_game
+wait_world 1800
+set_vehicle car 0
+set_camera 0
+wait_frames 8
+set_camera 1
+wait_frames 8
+set_vehicle lorry 0
+set_camera 0
+wait_frames 8
+set_camera 1
+wait_frames 8
+set_vehicle tractor 0
+set_camera 0
+wait_frames 8
+set_camera 1
+wait_frames 8
+install_upgrades
+refuel_full
+attach_trailer cargo 0
+assert has_trailer
+wait_frames 12
+attach_trailer tanker 0
+assert has_trailer
+wait_frames 12
+detach_trailer
+assert_not has_trailer
+
+section "Служба 911, сохранение .pl1 и очистка"
+call_911
+wait_frames 15
+save_game scn_fleet
+wait_frames 10
+cleanup
+snapshot fleet_clean

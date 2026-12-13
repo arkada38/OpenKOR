@@ -1,0 +1,41 @@
+# @title: 6. Проезд брода на Кольце (с разгона, без утопления)
+# @desc: Старт по прямой асфальтовой дороге за 60 м до брода (-2982.0, -3051.7), вид от 3-го лица, проход спуска с водой на высокой скорости и выход на сухой подъём.
+
+section "1. Выход на прямую за 60 м до брода на Кольце"
+start_new_game
+wait_world 1800
+set_god_mode 0
+set_ignore_police 1
+set_time 13.0
+set_weather 0 0
+set_vehicle tractor 0
+detach_trailer
+repair_all
+refuel_full
+set_camera 1
+tp_toward -2982.0 -3051.7 0.5 -2860.0 -3051.7 free room_dr_048
+clear_traffic
+wait_frames 15 45
+assert_not ui_wrecked
+snapshot ring_ford_entry
+
+section "2. Скоростной проезд брода к (-2860.0, -3051.7)"
+key_down act_gas
+set_speed_kmh 82
+wait_until player_in_water 240
+assert_not ui_wrecked
+snapshot ring_ford_in_water
+set_speed_kmh 75
+wait_until near_xyz -2870.0 -3051.7 14 360
+wait_frames 25 90
+key_up act_gas
+assert_not ui_wrecked
+assert_not player_in_water
+stop_car
+wait_frames 10 45
+snapshot ring_ford_exit
+
+section "3. Наведение порядка"
+cleanup
+wait_frames 5
+log "RING FORD PASSED"

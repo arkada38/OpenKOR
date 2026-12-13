@@ -1,0 +1,18 @@
+[package]
+name = "openkor-ai"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+openkor-formats.workspace = true
+openkor-math.workspace = true
+openkor-road.workspace = true
+openkor-script.workspace = true
+openkor-vfs.workspace = true
+
+[lints]
+workspace = true

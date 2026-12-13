@@ -1,0 +1,23 @@
+[package]
+name = "openkor-world"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+openkor-ai.workspace = true
+openkor-formats.workspace = true
+openkor-math.workspace = true
+openkor-net.workspace = true
+openkor-oracle.workspace = true
+openkor-physics.workspace = true
+openkor-road.workspace = true
+openkor-scene.workspace = true
+openkor-terrain.workspace = true
+openkor-vfs.workspace = true
+
+[lints]
+workspace = true

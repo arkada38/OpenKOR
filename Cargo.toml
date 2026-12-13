@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/openkor-math",
+    "crates/openkor-vfs",
+    "crates/openkor-formats",
+    "crates/openkor-net",
+    "crates/openkor-oracle",
+    "crates/openkor-marine",
+    "crates/openkor-physics",
+    "crates/openkor-road",
+    "crates/openkor-script",
+    "crates/openkor-terrain",
+    "crates/openkor-scene",
+    "crates/openkor-ai",
+    "crates/openkor-world",
+    "crates/openkor-ui",
+    "crates/openkor-audio",
+    "crates/openkor-render",
+    "crates/openkor-app",
+    "crates/openkor-android",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/arkada38/OpenKOR"
+publish = false
+
+[workspace.dependencies]
+openkor-ai = { path = "crates/openkor-ai" }
+openkor-app = { path = "crates/openkor-app" }
+openkor-audio = { path = "crates/openkor-audio" }
+openkor-formats = { path = "crates/openkor-formats" }
+openkor-marine = { path = "crates/openkor-marine" }
+openkor-math = { path = "crates/openkor-math" }
+openkor-net = { path = "crates/openkor-net" }
+openkor-oracle = { path = "crates/openkor-oracle" }
+openkor-physics = { path = "crates/openkor-physics" }
+openkor-render = { path = "crates/openkor-render" }
+openkor-road = { path = "crates/openkor-road" }
+openkor-scene = { path = "crates/openkor-scene" }
+openkor-script = { path = "crates/openkor-script" }
+openkor-terrain = { path = "crates/openkor-terrain" }
+openkor-ui = { path = "crates/openkor-ui" }
+openkor-vfs = { path = "crates/openkor-vfs" }
+openkor-world = { path = "crates/openkor-world" }
+
+android-activity = { version = "0.6", default-features = false }
+android_logger = "0.15"
+bytemuck = { version = "1", default-features = false }
+cpal = "0.18"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gilrs = "0.11"
+log = "0.4"
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "pcm", "wav", "id3v1", "id3v2"] }
+wgpu = { version = "31", default-features = false }
+winit = "0.30"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+large_enum_variant = "deny"
+
+# Strip full PDB/DWARF debuginfo from third-party dependencies (e.g. wgpu/naga/windows)
+# to avoid MSVC LNK1318 PDB stream limits and multi-GB duplicate debug target dirs while
+# keeping full debuginfo for all workspace crates.
+[profile.dev.package."*"]
+debug = 0
+
+# Keep `naga` optimized in dev builds so recursive WGSL validation fits comfortably within
+# Android's 1 MB `android_main` pthread stack and compiles shaders quickly in debug APKs.
+[profile.dev.package.naga]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

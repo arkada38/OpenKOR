@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenKOR</string>
+    <string name="setup_title">OpenKOR — Hard Truck 2</string>
+    <string name="setup_subtitle">Select a .zip archive or folder containing the original Hard Truck 2: King of the Road game files (TRUCK.INI and COMMON/). Files are copied once into app-private storage; you may remove the archive or folder afterwards.</string>
+    <string name="setup_pick_zip_button">Select ZIP archive</string>
+    <string name="setup_pick_button">Select game folder</string>
+    <string name="setup_cancel_button">Cancel import</string>
+    <string name="setup_progress_format">Imported %1$d files (%2$s)…</string>
+    <string name="setup_progress_percent_format">Importing %1$d%% (%2$d files, %3$s)…</string>
+    <string name="setup_error_missing_markers">Selected archive or folder is missing TRUCK.INI or COMMON/. Choose a retail game archive or root folder.</string>
+    <string name="setup_error_invalid_zip">Selected file is not a valid ZIP archive.</string>
+    <string name="setup_error_insufficient_space">Not enough free storage space (need at least %1$s, available %2$s).</string>
+    <string name="setup_error_import_failed">Import failed: %1$s</string>
+</resources>

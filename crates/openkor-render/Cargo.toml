@@ -1,0 +1,35 @@
+[package]
+name = "openkor-render"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+openkor-formats.workspace = true
+openkor-marine.workspace = true
+openkor-math.workspace = true
+openkor-scene.workspace = true
+openkor-terrain.workspace = true
+openkor-ui.workspace = true
+openkor-vfs.workspace = true
+log.workspace = true
+wgpu = { workspace = true, features = ["std", "wgsl"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { workspace = true, features = ["gles"] }
+
+[lints]
+workspace = true
