@@ -450,7 +450,7 @@ class RetailGameStorageTest {
 
     @Test
     fun promoteStagingDirRollsBackBackupWhenStagingRenameFails() {
-        val root = createTempDirectory("openkor_promote_rollback").toFile()
+        val root = newTempDir("openkor_promote_rollback")
         try {
             val existingGame = File(root, "game")
             File(existingGame, "COMMON").mkdirs()
