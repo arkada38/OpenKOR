@@ -343,17 +343,17 @@ impl RenderEngine {
                 config,
                 wgpu::Backends::VULKAN,
             ) {
-                Ok(engine) => return Ok(engine),
+                Ok(engine) => Ok(engine),
                 Err(vk_err) => {
                     log::warn!(
                         "openkor-render: Android Vulkan init failed ({vk_err}); retrying GLES-only backend"
                     );
-                    return Self::new_with_surface_backends(
+                    Self::new_with_surface_backends(
                         wgpu::SurfaceTarget::Window(Box::new(target_arc)),
                         display_arc,
                         config,
                         wgpu::Backends::GL,
-                    );
+                    )
                 }
             }
         }

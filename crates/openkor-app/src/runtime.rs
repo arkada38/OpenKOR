@@ -331,9 +331,9 @@ pub fn run_app<D: AppDelegate>(config: AppConfig, mut delegate: D) -> Result<i32
     #[cfg(target_os = "android")]
     {
         let _ = &mut delegate;
-        return Err(AppError::Unsupported(
+        Err(AppError::Unsupported(
             "Android requires run_app_with_event_loop with AndroidApp",
-        ));
+        ))
     }
     #[cfg(not(target_os = "android"))]
     {
