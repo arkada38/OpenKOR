@@ -87,8 +87,20 @@ jobs:
           java-version: "21"
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK & NDK
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "${GITHUB_ENV}"
+          fi
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "${SDKMANAGER}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -z "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | head -n 1)"
+          fi
+          test -x "${SDKMANAGER}"
+          (yes || true) | "${SDKMANAGER}" --licenses > /dev/null
 
       - name: Install Rust toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
@@ -104,11 +116,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy for openkor-android (arm64-v8a)
-        run: |
-          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
-            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
-          fi
-          cargo ndk --platform 26 -t arm64-v8a clippy -p openkor-android --all-targets --locked -- -D warnings
+        run: cargo ndk --platform 26 -t arm64-v8a clippy -p openkor-android --all-targets --locked -- -D warnings
 
       - name: Run Android JVM unit tests
         working-directory: android

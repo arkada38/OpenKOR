@@ -133,8 +133,20 @@ jobs:
           java-version: "21"
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK & NDK
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "${GITHUB_ENV}"
+          fi
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "${SDKMANAGER}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -z "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | head -n 1)"
+          fi
+          test -x "${SDKMANAGER}"
+          (yes || true) | "${SDKMANAGER}" --licenses > /dev/null
 
       - name: Install Rust toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
@@ -158,9 +170,6 @@ jobs:
           OPENKOR_KEY_PASSWORD: ${{ secrets.OPENKOR_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
-            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
-          fi
           VERSION="${GITHUB_REF_NAME:-dev}"
           mkdir -p dist
           if [ -n "${KEYSTORE_B64}" ]; then
