@@ -114,7 +114,7 @@ jobs:
           Compress-Archive -Path "dist/$pkgDir" -DestinationPath "dist/$pkgDir.zip" -Force
 
       - name: Upload desktop artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.label }}
           path: dist/*.${{ matrix.archive }}
@@ -191,7 +191,7 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/openkor-release.jks"
 
       - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-android-arm64-v8a
           path: dist/*.apk
@@ -204,7 +204,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -214,7 +214,7 @@ jobs:
         run: sha256sum * > SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
           generate_release_notes: true
