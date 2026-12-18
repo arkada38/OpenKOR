@@ -502,8 +502,7 @@ impl LiveGameSession {
         self.ui.economy = None;
         self.ui.dev_menu.on_world_unloaded();
         self.free_cam.active = false;
-        self.ui.clear_touches();
-        self.host.env.input.clear_touch_driving();
+        self.reset_touch_input_session();
         self.prev_gear_shift_flag = 0;
         self.hit_slot_last_time = [-10.0; 11];
         self.renderer.cab_look_yaw = 0.0;

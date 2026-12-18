@@ -39,10 +39,15 @@ pub use hud::{
     bind_key_hints, draw_car_list_rows, draw_hud, top_dash_bar_layout_ex,
 };
 pub use input::{
-    GamepadNav, MultiplayerStartOptions, ReplayCommand, SinglePlayerStartOptions, TouchDriveState,
-    TouchPhase, TouchQuickButton, UiAction, UiInputEvent, UiKey, UiMouseButton, UiMovieMode,
-    UiOptions, VirtualTouchControls, touch_boost_rects, touch_control_rects,
-    touch_quick_button_rects,
+    GamepadNav, MultiplayerStartOptions, ReplayCommand, SinglePlayerStartOptions,
+    TOUCH_MAX_SAFE_INSET_PX, TouchContextButton, TouchDrawerButton, TouchDriveState,
+    TouchGearButton, TouchHudConfig, TouchHudHit, TouchPhase, TouchQuickButton, TouchSteerMode,
+    UiAction, UiInputEvent, UiKey, UiMouseButton, UiMovieMode, UiOptions, VirtualTouchControls,
+    active_context_buttons, has_touch_bottom_prompt, has_touch_interact, touch_boost_rects,
+    touch_boost_rects_ex, touch_bottom_prompt_rect, touch_context_button_rects,
+    touch_control_rects, touch_control_rects_ex, touch_drawer_layout, touch_gear_rects_ex,
+    touch_minimap_rect, touch_pager_rect, touch_quick_button_rects, touch_quick_button_rects_ex,
+    touch_slider_half_travel, touch_slider_zone,
 };
 pub use menus::{
     CMD_CANCEL, CMD_CONTROLS, CMD_DEMO, CMD_DRIVER, CMD_ESC_911, CMD_ESC_CONTROLS, CMD_ESC_EXITSYS,

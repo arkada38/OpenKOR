@@ -11,7 +11,9 @@ use crate::hud::{
     DevCatalogRow, HudSnapshot, TOP_HUD_ASYMMETRY_PX, TOP_HUD_MAX_GAP_PX, TOP_HUD_SCALE_PCT_MAX,
     TOP_HUD_SCALE_PCT_MIN, TopHudConfig,
 };
-use crate::input::{GamepadNav, UiAction, UiKey, UiOptions};
+use crate::input::{
+    GamepadNav, TOUCH_MAX_SAFE_INSET_PX, TouchSteerMode, UiAction, UiKey, UiOptions,
+};
 
 pub const DM_MAX_BOOKMARKS: usize = 24;
 
@@ -327,6 +329,18 @@ impl DevMenuState {
                                 v.clamp(TOP_HUD_SCALE_PCT_MIN, TOP_HUD_SCALE_PCT_MAX);
                         }
                     }
+                    "touch_steer_mode" => {
+                        options.touch_hud.steer_mode = if val.eq_ignore_ascii_case("slider") {
+                            TouchSteerMode::Slider
+                        } else {
+                            TouchSteerMode::Buttons
+                        };
+                    }
+                    "touch_safe_inset" => {
+                        if let Ok(v) = val.parse::<u32>() {
+                            options.touch_hud.safe_inset_px = v.min(TOUCH_MAX_SAFE_INSET_PX);
+                        }
+                    }
                     _ => {}
                 },
                 "BOOKMARKS" if key.starts_with("bm") && self.bookmarks.len() < DM_MAX_BOOKMARKS => {
@@ -379,6 +393,13 @@ impl DevMenuState {
         let top_hud = options.top_hud.clamped();
         out.push_str(&format!("hud_top_gap={}\r\n", top_hud.gap_px));
         out.push_str(&format!("hud_scale_pct={}\r\n", top_hud.scale_pct));
+        let touch_hud = options.touch_hud.clamped();
+        let steer_str = match touch_hud.steer_mode {
+            TouchSteerMode::Buttons => "buttons",
+            TouchSteerMode::Slider => "slider",
+        };
+        out.push_str(&format!("touch_steer_mode={steer_str}\r\n"));
+        out.push_str(&format!("touch_safe_inset={}\r\n", touch_hud.safe_inset_px));
         out.push_str("\r\n[BOOKMARKS]\r\n");
         out.push_str(&format!("count={}\r\n", self.bookmarks.len()));
         for (i, bm) in self.bookmarks.iter().take(DM_MAX_BOOKMARKS).enumerate() {
@@ -3188,5 +3209,31 @@ mod tests {
         );
         assert!(a_sw.is_empty());
         assert!(dm.status_msg.contains("MSAA"));
+    }
+
+    #[test]
+    fn touch_hud_settings_roundtrip_and_clamp_in_dev_menu_ini() {
+        let vfs = MemoryVfs::new();
+        let dm = DevMenuState::default();
+        let mut opts = UiOptions::default();
+        opts.touch_hud.steer_mode = TouchSteerMode::Slider;
+        opts.touch_hud.safe_inset_px = 48;
+        dm.save_ini(&vfs, &opts);
+
+        let mut dm2 = DevMenuState::default();
+        let mut loaded = UiOptions::default();
+        dm2.load_ini(&vfs, &mut loaded);
+        assert_eq!(loaded.touch_hud.steer_mode, TouchSteerMode::Slider);
+        assert_eq!(loaded.touch_hud.safe_inset_px, 48);
+
+        // Out-of-range safe inset clamps cleanly to TOUCH_MAX_SAFE_INSET_PX.
+        vfs.write(
+            "dev_menu.ini",
+            b"[DEBUG]\r\ntouch_steer_mode=buttons\r\ntouch_safe_inset=999\r\n",
+        )
+        .unwrap();
+        dm2.load_ini(&vfs, &mut loaded);
+        assert_eq!(loaded.touch_hud.steer_mode, TouchSteerMode::Buttons);
+        assert_eq!(loaded.touch_hud.safe_inset_px, TOUCH_MAX_SAFE_INSET_PX);
     }
 }

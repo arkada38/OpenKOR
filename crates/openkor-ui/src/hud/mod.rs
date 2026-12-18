@@ -11,7 +11,7 @@ use crate::economy::{
     CbTargetSnapshot, CbVehicleOrderSnapshot, ExchangeScreenSnapshot, GasStationSnapshot,
     ServiceScreenSnapshot,
 };
-use crate::input::TouchDriveState;
+use crate::input::{TouchDriveState, TouchHudConfig};
 use crate::menus::{DEFAULT_RETAIL_KEYS, vk_to_retail_key_name};
 use crate::mess::MessTable;
 
@@ -517,7 +517,15 @@ pub struct HudSnapshot {
     pub camera_chase: bool,
     pub free_cam_active: bool,
     pub headlights_on: bool,
+    /// Retail `v.engine_state_21012` (`0` = off/stalled, `1` = cranking, `2`/`3` = running).
+    pub engine_state: i32,
+    /// True when windshield wipers are actively sweeping (`windscreen.wipers_off == 0`).
+    pub wipers_on: bool,
+    /// True when the player's handbrake is engaged (either latched by touch or held via input).
+    pub handbrake_on: bool,
     pub trailer_hitched: bool,
+    /// True when the player drives an unhitched tractor near a free semitrailer.
+    pub nearby_trailer_attachable: bool,
     pub diff_lock: bool,
     pub brake_active: bool,
     pub police_law_flags: u32,
@@ -821,6 +829,8 @@ pub fn draw_hud(
         touch_state,
         false,
         TopHudConfig::default(),
+        TouchHudConfig::default(),
+        false,
     );
 }
 
@@ -835,6 +845,8 @@ pub(crate) fn draw_hud_ex(
     touch_state: TouchDriveState,
     modal_open: bool,
     top_hud: TopHudConfig,
+    touch_cfg: TouchHudConfig,
+    touch_drawer_open: bool,
 ) {
     let (vw, vh) = dl.canvas.size();
     let blink = ((snap.game_time_secs * 2.0).floor() as i64 & 1) != 0;
@@ -968,10 +980,18 @@ pub(crate) fn draw_hud_ex(
     }
 
     if show_touch && !modal_open {
-        let has_interact = snap.context_panel.is_some()
-            || (snap.gas_station.in_gas_zone && snap.gas_station.stopped)
-            || (snap.service_screen.in_service_zone && snap.service_screen.stopped);
-        draw_touch_overlay(dl, vw, vh, touch_state, has_interact);
+        draw_touch_overlay(
+            dl,
+            vw,
+            vh,
+            touch_state,
+            snap,
+            hud,
+            top_hud,
+            touch_cfg,
+            touch_drawer_open,
+            blink,
+        );
     }
 }
 

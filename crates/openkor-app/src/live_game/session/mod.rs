@@ -100,6 +100,7 @@ pub struct LiveGameSession {
     pub(in crate::live_game) held_keys: BTreeSet<u32>,
     pub(in crate::live_game) pending_one_frame_vks: Vec<usize>,
     pub(in crate::live_game) gamepad_analog_active: bool,
+    pub(in crate::live_game) touch_analog_steer_active: bool,
     pub(in crate::live_game) audio_baseline_ready: bool,
     pub(in crate::live_game) prev_gear_shift_flag: i32,
     pub(in crate::live_game) prev_air_brake_on: bool,
@@ -374,6 +375,7 @@ impl LiveGameSession {
             held_keys: BTreeSet::new(),
             pending_one_frame_vks,
             gamepad_analog_active: false,
+            touch_analog_steer_active: false,
             audio_baseline_ready: false,
             prev_gear_shift_flag: 0,
             prev_air_brake_on: false,
@@ -516,7 +518,14 @@ impl LiveGameSession {
         self.pending_one_frame_vks.clear();
         self.host.env.input.clear_keys();
         self.host.env.input.clear_analog_axes();
+        self.release_touch_analog_steer();
         self.ui.clear_touches();
+        if self.ui.touch_drive.handbrake {
+            self.host
+                .env
+                .input
+                .set_touch_driving(false, false, false, false, false, false, true);
+        }
         self.right_mouse_down = false;
         self.last_mouse = None;
     }
@@ -1649,11 +1658,12 @@ impl LiveGameSession {
             }
         }
 
-        // Only consume 1-frame edge keys once `player_frame` actually executed (`queue_tick >= 1`).
+        // Only consume 1-frame edge keys & touch pulses once `player_frame` actually executed (`queue_tick >= 1`).
         if stepped.is_some() {
             for vk in self.pending_one_frame_vks.drain(..) {
                 self.host.env.input.set_key(vk, false);
             }
+            self.host.env.input.consume_touch_pulses();
         }
 
         // Advance retail 3D cabin windshield raindrops & wipers (`Weather_Update` / `Windscreen_Frame`).
@@ -2415,8 +2425,17 @@ impl LiveGameSession {
         let Some(mut state) = self.gamepads.poll_default(now_ms) else {
             if self.gamepad_analog_active {
                 self.gamepad_analog_active = false;
+                let saved_touch_steer = if self.touch_analog_steer_active {
+                    Some(self.host.env.input.steer_axis)
+                } else {
+                    None
+                };
                 self.host.env.input.clear_analog_axes();
                 self.host.set_gamepad_analog_enabled(false);
+                if let Some(steer) = saved_touch_steer {
+                    self.host.set_touch_analog_steer_enabled(true);
+                    self.host.env.input.set_touch_steer_axis(steer);
+                }
             }
             self.ffb_state.slots = [0; 6];
             self.ffb_state.paused = false;

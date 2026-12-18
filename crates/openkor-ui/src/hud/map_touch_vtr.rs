@@ -1,11 +1,15 @@
 use crate::draw_list::{TextAlign, UiColor, UiDrawList, UiFontId, UiImageRef, UiRect};
 use crate::input::{
-    TouchDriveState, TouchQuickButton, touch_boost_rects, touch_control_rects,
-    touch_quick_button_rects, touch_ui_scale,
+    TouchContextButton, TouchDrawerButton, TouchDriveState, TouchHudConfig, TouchQuickButton,
+    TouchSteerMode, touch_boost_rects_ex, touch_context_button_rects, touch_control_rects_ex,
+    touch_drawer_layout, touch_gear_rects_ex, touch_quick_button_rects_ex,
+    touch_slider_half_travel, touch_ui_scale,
 };
 use crate::mess::MessTable;
 
-use super::{HudSnapshot, MapPresentKind, MapServiceKind, ReplayHudSnapshot};
+use super::{
+    HudSnapshot, HudState, MapPresentKind, MapServiceKind, ReplayHudSnapshot, TopHudConfig,
+};
 
 /// Strict 1:1 port of `Map_Draw` with Deviation DEV-004
 /// isotropic widescreen projection anchored at the retail 4:3 left margin (`x = W / 20`).
@@ -276,81 +280,197 @@ fn map_player_heading(fwd: [f32; 3], fallback_yaw: f32) -> usize {
     a.rem_euclid(24) as usize
 }
 
+fn format_touch_gear_badge(auto_gearbox: bool, gear: i32) -> String {
+    let prefix = if auto_gearbox { 'A' } else { 'M' };
+    match gear {
+        0 => format!("{prefix}:R"),
+        1 => format!("{prefix}:N"),
+        g if g >= 2 => format!("{prefix}:{}", g - 1),
+        _ => format!("{prefix}:-"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_touch_overlay(
     dl: &mut UiDrawList,
     vw: f32,
     vh: f32,
     state: TouchDriveState,
-    has_interact: bool,
+    snap: &HudSnapshot,
+    hud: &HudState,
+    top_hud: TopHudConfig,
+    touch_cfg: TouchHudConfig,
+    drawer_open: bool,
+    blink: bool,
 ) {
     let s = touch_ui_scale(vh);
-    let (steer_rect, brk_rect, gas_rect) = touch_control_rects(vw, vh);
-    let half_w = steer_rect.w * 0.5;
-    let split_gap = 2.0 * s;
-    let left_rect = UiRect::new(steer_rect.x, steer_rect.y, half_w - split_gap, steer_rect.h);
-    let right_rect = UiRect::new(
-        steer_rect.x + half_w + split_gap,
-        steer_rect.y,
-        half_w - split_gap,
-        steer_rect.h,
-    );
-    let left_col = if state.steer < -0.1 {
-        UiColor::rgba(70, 140, 210, 180)
-    } else {
-        UiColor::rgba(20, 28, 38, 120)
-    };
-    let right_col = if state.steer > 0.1 {
-        UiColor::rgba(70, 140, 210, 180)
-    } else {
-        UiColor::rgba(20, 28, 38, 120)
-    };
-    dl.panel(left_rect, left_col, UiColor::PANEL_BORDER);
-    dl.text(
-        UiFontId::LargeFon,
-        left_rect.x + left_rect.w * 0.5,
-        left_rect.y + left_rect.h * 0.35,
-        s,
-        UiColor::WHITE,
-        TextAlign::Center,
-        "<",
-    );
-    dl.panel(right_rect, right_col, UiColor::PANEL_BORDER);
-    dl.text(
-        UiFontId::LargeFon,
-        right_rect.x + right_rect.w * 0.5,
-        right_rect.y + right_rect.h * 0.35,
-        s,
-        UiColor::WHITE,
-        TextAlign::Center,
-        ">",
-    );
+    let (steer_rect, brk_rect, gas_rect) = touch_control_rects_ex(vw, vh, touch_cfg);
+    let park_on = state.handbrake || snap.handbrake_on;
 
+    draw_touch_steering(dl, vw, vh, s, steer_rect, state, touch_cfg.steer_mode);
+    draw_touch_pedals_and_gears(
+        dl, vw, vh, s, brk_rect, gas_rect, state, snap, touch_cfg, park_on,
+    );
+    draw_touch_top_strip(
+        dl,
+        vw,
+        vh,
+        s,
+        snap,
+        top_hud,
+        touch_cfg,
+        drawer_open,
+        park_on,
+        blink,
+    );
+    if drawer_open {
+        draw_touch_cab_drawer(dl, vw, vh, s, state, snap, hud, top_hud, touch_cfg, park_on);
+    }
+}
+
+fn draw_touch_steering(
+    dl: &mut UiDrawList,
+    vw: f32,
+    vh: f32,
+    s: f32,
+    steer_rect: UiRect,
+    state: TouchDriveState,
+    steer_mode: TouchSteerMode,
+) {
+    // 1. Steering: discrete `< / >` pads OR floating horizontal analog slider.
+    match steer_mode {
+        TouchSteerMode::Buttons => {
+            let half_w = steer_rect.w * 0.5;
+            let split_gap = 2.0 * s;
+            let left_rect =
+                UiRect::new(steer_rect.x, steer_rect.y, half_w - split_gap, steer_rect.h);
+            let right_rect = UiRect::new(
+                steer_rect.x + half_w + split_gap,
+                steer_rect.y,
+                half_w - split_gap,
+                steer_rect.h,
+            );
+            let left_col = if state.steer < -0.1 {
+                UiColor::rgba(70, 140, 210, 185)
+            } else {
+                UiColor::rgba(20, 28, 38, 125)
+            };
+            let right_col = if state.steer > 0.1 {
+                UiColor::rgba(70, 140, 210, 185)
+            } else {
+                UiColor::rgba(20, 28, 38, 125)
+            };
+            dl.panel(left_rect, left_col, UiColor::PANEL_BORDER);
+            dl.text(
+                UiFontId::LargeFon,
+                left_rect.x + left_rect.w * 0.5,
+                left_rect.y + left_rect.h * 0.35,
+                s,
+                UiColor::WHITE,
+                TextAlign::Center,
+                "<",
+            );
+            dl.panel(right_rect, right_col, UiColor::PANEL_BORDER);
+            dl.text(
+                UiFontId::LargeFon,
+                right_rect.x + right_rect.w * 0.5,
+                right_rect.y + right_rect.h * 0.35,
+                s,
+                UiColor::WHITE,
+                TextAlign::Center,
+                ">",
+            );
+        }
+        TouchSteerMode::Slider => {
+            let half_travel = touch_slider_half_travel(vw, vh);
+            let (cx, cy) = state.slider_origin.unwrap_or((
+                steer_rect.x + steer_rect.w * 0.5,
+                steer_rect.y + steer_rect.h * 0.5,
+            ));
+            let track_h = 24.0 * s;
+            let track_rect = UiRect::new(
+                cx - half_travel,
+                cy - track_h * 0.5,
+                half_travel * 2.0,
+                track_h,
+            );
+            dl.panel(
+                track_rect,
+                UiColor::rgba(18, 26, 36, 130),
+                UiColor::PANEL_BORDER,
+            );
+            // Center tick line
+            dl.line(
+                cx,
+                cy - track_h * 0.75,
+                cx,
+                cy + track_h * 0.75,
+                (1.5 * s).max(1.0),
+                UiColor::rgba(200, 220, 240, 175),
+            );
+            let knob_w = 34.0 * s;
+            let knob_h = 42.0 * s;
+            let knob_cx = cx + state.steer.clamp(-1.0, 1.0) * half_travel;
+            let knob_rect = UiRect::new(knob_cx - knob_w * 0.5, cy - knob_h * 0.5, knob_w, knob_h);
+            let (knob_bg, knob_border) = if state.analog_steer {
+                (UiColor::rgba(65, 145, 225, 210), UiColor::CYAN)
+            } else {
+                (UiColor::rgba(36, 52, 72, 165), UiColor::PANEL_BORDER)
+            };
+            dl.panel(knob_rect, knob_bg, knob_border);
+            dl.text(
+                UiFontId::Mono8x16,
+                knob_cx,
+                knob_rect.y + (knob_rect.h - 16.0 * s) * 0.5,
+                s,
+                UiColor::WHITE,
+                TextAlign::Center,
+                "<>",
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_pedals_and_gears(
+    dl: &mut UiDrawList,
+    vw: f32,
+    vh: f32,
+    s: f32,
+    brk_rect: UiRect,
+    gas_rect: UiRect,
+    state: TouchDriveState,
+    snap: &HudSnapshot,
+    touch_cfg: TouchHudConfig,
+    park_on: bool,
+) {
+    // 2. Two-zone tall pedals (`BRK`/`BRK+` and `GAS`/`GAS+`)
     let brake_col = if state.brake > 0.1 && !state.boost {
-        UiColor::rgba(210, 50, 50, 190)
+        UiColor::rgba(210, 50, 50, 195)
     } else {
         UiColor::rgba(45, 20, 22, 130)
     };
     let gas_col = if state.gas > 0.1 && !state.boost {
-        UiColor::rgba(50, 180, 75, 190)
+        UiColor::rgba(50, 180, 75, 195)
     } else {
         UiColor::rgba(20, 42, 26, 130)
     };
-    let (brk_boost_rect, gas_boost_rect) = touch_boost_rects(vw, vh);
+    let (brk_boost_rect, gas_boost_rect) = touch_boost_rects_ex(vw, vh, touch_cfg);
     let brk_boost_col = if state.brake > 0.1 && state.boost {
-        UiColor::rgba(235, 95, 35, 210)
+        UiColor::rgba(235, 95, 35, 215)
     } else {
-        UiColor::rgba(58, 24, 18, 130)
+        UiColor::rgba(58, 24, 18, 135)
     };
     let gas_boost_col = if state.gas > 0.1 && state.boost {
-        UiColor::rgba(140, 215, 45, 210)
+        UiColor::rgba(140, 215, 45, 215)
     } else {
-        UiColor::rgba(28, 48, 22, 130)
+        UiColor::rgba(28, 48, 22, 135)
     };
     dl.panel(brk_boost_rect, brk_boost_col, UiColor::AMBER);
     dl.text(
         UiFontId::MenuSft,
         brk_boost_rect.x + brk_boost_rect.w * 0.5,
-        brk_boost_rect.y + brk_boost_rect.h * 0.34,
+        brk_boost_rect.y + brk_boost_rect.h * 0.32,
         s,
         UiColor::WHITE,
         TextAlign::Center,
@@ -360,7 +480,7 @@ pub(super) fn draw_touch_overlay(
     dl.text(
         UiFontId::MenuSft,
         gas_boost_rect.x + gas_boost_rect.w * 0.5,
-        gas_boost_rect.y + gas_boost_rect.h * 0.34,
+        gas_boost_rect.y + gas_boost_rect.h * 0.32,
         s,
         UiColor::WHITE,
         TextAlign::Center,
@@ -387,14 +507,150 @@ pub(super) fn draw_touch_overlay(
         "GAS",
     );
 
-    for (btn, label, r) in touch_quick_button_rects(vw, vh) {
-        if btn == TouchQuickButton::Interact && !has_interact {
-            continue;
-        }
-        let (bg, border) = if btn == TouchQuickButton::Interact {
-            (UiColor::rgba(30, 120, 55, 200), UiColor::GREEN)
+    // 3. Gear shifter block directly above pedals (`R`/`D` in Auto, `G-`/`G+` in Manual)
+    let (gear_dn_rect, gear_up_rect) = touch_gear_rects_ex(vw, vh, touch_cfg);
+    let (dn_label, up_label) = if snap.auto_gearbox {
+        ("R", "D")
+    } else {
+        ("G-", "G+")
+    };
+    let in_reverse = snap.gear == 0;
+    let in_drive = snap.gear >= 2;
+    let (dn_bg, dn_border) = if snap.auto_gearbox && in_reverse {
+        (UiColor::rgba(170, 52, 40, 200), UiColor::AMBER)
+    } else {
+        (UiColor::rgba(22, 28, 38, 150), UiColor::PANEL_BORDER)
+    };
+    let (up_bg, up_border) = if snap.auto_gearbox && in_drive {
+        (UiColor::rgba(32, 135, 68, 200), UiColor::GREEN)
+    } else {
+        (UiColor::rgba(22, 28, 38, 150), UiColor::PANEL_BORDER)
+    };
+    dl.panel(gear_dn_rect, dn_bg, dn_border);
+    dl.text(
+        UiFontId::Mono8x16,
+        gear_dn_rect.x + gear_dn_rect.w * 0.5,
+        gear_dn_rect.y + (gear_dn_rect.h - 16.0 * s) * 0.5,
+        s,
+        UiColor::WHITE,
+        TextAlign::Center,
+        dn_label,
+    );
+    dl.panel(gear_up_rect, up_bg, up_border);
+    dl.text(
+        UiFontId::Mono8x16,
+        gear_up_rect.x + gear_up_rect.w * 0.5,
+        gear_up_rect.y + (gear_up_rect.h - 16.0 * s) * 0.5,
+        s,
+        UiColor::WHITE,
+        TextAlign::Center,
+        up_label,
+    );
+
+    // Compact live gear + parking-brake status pill above the gear buttons
+    let gear_span_x = gear_dn_rect.x;
+    let gear_span_w = (gear_up_rect.x + gear_up_rect.w) - gear_dn_rect.x;
+    let badge_h = 22.0 * s;
+    let badge_y = (gear_dn_rect.y - badge_h - 4.0 * s).max(0.0);
+    let gear_text = format_touch_gear_badge(snap.auto_gearbox, snap.gear);
+    let gear_badge_w = if park_on {
+        (gear_span_w - 6.0 * s) * 0.5
+    } else {
+        gear_span_w * 0.54
+    };
+    let gear_badge_x = if park_on {
+        gear_span_x
+    } else {
+        gear_span_x + (gear_span_w - gear_badge_w) * 0.5
+    };
+    let gear_badge_rect = UiRect::new(gear_badge_x, badge_y, gear_badge_w, badge_h);
+    let gear_text_col = if in_reverse {
+        UiColor::AMBER
+    } else if in_drive {
+        UiColor::GREEN
+    } else {
+        UiColor::WHITE
+    };
+    dl.panel(
+        gear_badge_rect,
+        UiColor::rgba(14, 18, 24, 165),
+        UiColor::PANEL_BORDER,
+    );
+    dl.text(
+        UiFontId::Mono8x16,
+        gear_badge_rect.x + gear_badge_rect.w * 0.5,
+        gear_badge_rect.y + (gear_badge_rect.h - 16.0 * s) * 0.5,
+        s,
+        gear_text_col,
+        TextAlign::Center,
+        gear_text,
+    );
+    if park_on {
+        let park_rect = UiRect::new(
+            gear_badge_rect.x + gear_badge_rect.w + 6.0 * s,
+            badge_y,
+            gear_badge_w,
+            badge_h,
+        );
+        dl.panel(park_rect, UiColor::rgba(165, 36, 36, 205), UiColor::RED);
+        dl.text(
+            UiFontId::Mono8x16,
+            park_rect.x + park_rect.w * 0.5,
+            park_rect.y + (park_rect.h - 16.0 * s) * 0.5,
+            s,
+            UiColor::WHITE,
+            TextAlign::Center,
+            "PARK",
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_top_strip(
+    dl: &mut UiDrawList,
+    vw: f32,
+    vh: f32,
+    s: f32,
+    snap: &HudSnapshot,
+    top_hud: TopHudConfig,
+    touch_cfg: TouchHudConfig,
+    drawer_open: bool,
+    park_on: bool,
+    blink: bool,
+) {
+    // 4. Permanent top-right quick row (`...`, `CAM`, `CB`, `F4`, `MAP`, `||`)
+    let is_mp = snap.mp_mode != 0;
+    let is_truckball = is_mp && snap.mp_race_type == 2;
+    for (btn, label, r) in touch_quick_button_rects_ex(vw, vh, top_hud, touch_cfg) {
+        let disabled = match btn {
+            TouchQuickButton::Radio | TouchQuickButton::CompanyF4 => is_mp,
+            TouchQuickButton::Map => is_truckball,
+            _ => false,
+        };
+        let (bg, border, text_col) = if disabled {
+            (
+                UiColor::rgba(16, 20, 26, 95),
+                UiColor::rgba(90, 100, 110, 120),
+                UiColor::rgba(150, 160, 170, 160),
+            )
+        } else if btn == TouchQuickButton::Drawer && drawer_open {
+            (
+                UiColor::rgba(36, 110, 175, 210),
+                UiColor::CYAN,
+                UiColor::WHITE,
+            )
+        } else if btn == TouchQuickButton::Drawer && park_on {
+            (
+                UiColor::rgba(110, 38, 34, 185),
+                UiColor::RED,
+                UiColor::WHITE,
+            )
         } else {
-            (UiColor::rgba(16, 22, 30, 150), UiColor::PANEL_BORDER)
+            (
+                UiColor::rgba(16, 22, 30, 155),
+                UiColor::PANEL_BORDER,
+                UiColor::WHITE,
+            )
         };
         dl.panel(r, bg, border);
         dl.text(
@@ -402,7 +658,314 @@ pub(super) fn draw_touch_overlay(
             r.x + r.w * 0.5,
             r.y + (r.h - 16.0 * s) * 0.5,
             s,
-            UiColor::WHITE,
+            text_col,
+            TextAlign::Center,
+            label,
+        );
+    }
+
+    // 5. Contextual action strip (`+`, `START`, `911`, `WIPER`, `LIGHT`, `TRAIL`)
+    for (btn, label, r) in touch_context_button_rects(vw, vh, top_hud, touch_cfg, snap) {
+        let (bg, border, text_col) = match btn {
+            TouchContextButton::Interact => (
+                UiColor::rgba(30, 125, 55, 210),
+                UiColor::GREEN,
+                UiColor::WHITE,
+            ),
+            TouchContextButton::StartEngine => {
+                if blink {
+                    (
+                        UiColor::rgba(215, 130, 20, 225),
+                        UiColor::RETAIL_YELLOW,
+                        UiColor::WHITE,
+                    )
+                } else {
+                    (
+                        UiColor::rgba(145, 78, 16, 205),
+                        UiColor::AMBER,
+                        UiColor::WHITE,
+                    )
+                }
+            }
+            TouchContextButton::Emergency911 => (
+                UiColor::rgba(175, 36, 36, 215),
+                UiColor::RED,
+                UiColor::WHITE,
+            ),
+            TouchContextButton::Wipers => {
+                if snap.wipers_on {
+                    (
+                        UiColor::rgba(32, 128, 168, 210),
+                        UiColor::CYAN,
+                        UiColor::WHITE,
+                    )
+                } else {
+                    (
+                        UiColor::rgba(22, 42, 62, 180),
+                        UiColor::CYAN,
+                        UiColor::WHITE,
+                    )
+                }
+            }
+            TouchContextButton::Lights => {
+                if snap.headlights_on {
+                    (
+                        UiColor::rgba(170, 140, 28, 210),
+                        UiColor::RETAIL_YELLOW,
+                        UiColor::WHITE,
+                    )
+                } else {
+                    (
+                        UiColor::rgba(42, 38, 22, 180),
+                        UiColor::AMBER,
+                        UiColor::WHITE,
+                    )
+                }
+            }
+            TouchContextButton::Trailer => {
+                if snap.trailer_hitched {
+                    (
+                        UiColor::rgba(26, 120, 108, 205),
+                        UiColor::CYAN,
+                        UiColor::WHITE,
+                    )
+                } else {
+                    (
+                        UiColor::rgba(26, 72, 48, 195),
+                        UiColor::GREEN,
+                        UiColor::WHITE,
+                    )
+                }
+            }
+        };
+        dl.panel(r, bg, border);
+        dl.text(
+            UiFontId::Mono8x16,
+            r.x + r.w * 0.5,
+            r.y + (r.h - 16.0 * s) * 0.5,
+            s,
+            text_col,
+            TextAlign::Center,
+            label,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_cab_drawer(
+    dl: &mut UiDrawList,
+    vw: f32,
+    vh: f32,
+    s: f32,
+    state: TouchDriveState,
+    snap: &HudSnapshot,
+    hud: &HudState,
+    top_hud: TopHudConfig,
+    touch_cfg: TouchHudConfig,
+    park_on: bool,
+) {
+    // 6. Expandable Cab Drawer (`...`)
+    let is_mp = snap.mp_mode != 0;
+    let is_truckball = is_mp && snap.mp_race_type == 2;
+    let (panel_rect, buttons) = touch_drawer_layout(vw, vh, top_hud, touch_cfg);
+    dl.panel(
+        panel_rect,
+        UiColor::rgba(12, 17, 24, 215),
+        UiColor::PANEL_BORDER,
+    );
+    let pager_active =
+        snap.pager.visible || snap.pager.scroll_chars > 1 || !snap.pager.current_text.is_empty();
+    for (btn, label, r) in buttons {
+        let disabled = match btn {
+            TouchDrawerButton::HudF3
+            | TouchDrawerButton::DropOrder
+            | TouchDrawerButton::Emergency911 => is_mp,
+            TouchDrawerButton::HudF2 => is_mp && !is_truckball,
+            _ => false,
+        };
+        let (bg, border, text_col) = if disabled {
+            (
+                UiColor::rgba(18, 22, 28, 110),
+                UiColor::rgba(80, 90, 100, 120),
+                UiColor::rgba(135, 145, 155, 150),
+            )
+        } else {
+            match btn {
+                TouchDrawerButton::Engine => {
+                    if snap.engine_state >= 2 {
+                        (
+                            UiColor::rgba(28, 115, 58, 200),
+                            UiColor::GREEN,
+                            UiColor::WHITE,
+                        )
+                    } else if snap.engine_state == 1 {
+                        (
+                            UiColor::rgba(36, 112, 165, 200),
+                            UiColor::CYAN,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(160, 88, 18, 205),
+                            UiColor::AMBER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::Wipers => {
+                    if snap.wipers_on {
+                        (
+                            UiColor::rgba(32, 128, 168, 205),
+                            UiColor::CYAN,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::Lights => {
+                    if snap.headlights_on {
+                        (
+                            UiColor::rgba(168, 136, 26, 205),
+                            UiColor::RETAIL_YELLOW,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::Trailer => {
+                    if snap.trailer_hitched {
+                        (
+                            UiColor::rgba(26, 120, 108, 205),
+                            UiColor::CYAN,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::Handbrake => {
+                    if park_on {
+                        (
+                            UiColor::rgba(175, 42, 38, 215),
+                            UiColor::RED,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::Horn => {
+                    if state.horn {
+                        (
+                            UiColor::rgba(195, 130, 26, 220),
+                            UiColor::AMBER,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::Pager => {
+                    if pager_active {
+                        (
+                            UiColor::rgba(32, 92, 132, 195),
+                            UiColor::CYAN,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::HudF2 => {
+                    if hud.show_f2_cars {
+                        (
+                            UiColor::rgba(36, 110, 175, 205),
+                            UiColor::CYAN,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::HudF3 => {
+                    if hud.show_f3_status {
+                        (
+                            UiColor::rgba(36, 110, 175, 205),
+                            UiColor::CYAN,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 30, 40, 175),
+                            UiColor::PANEL_BORDER,
+                            UiColor::WHITE,
+                        )
+                    }
+                }
+                TouchDrawerButton::DropOrder => {
+                    if snap.active_order.is_some() {
+                        (
+                            UiColor::rgba(138, 42, 38, 200),
+                            UiColor::RED,
+                            UiColor::WHITE,
+                        )
+                    } else {
+                        (
+                            UiColor::rgba(22, 26, 32, 140),
+                            UiColor::PANEL_BORDER,
+                            UiColor::rgba(165, 172, 180, 185),
+                        )
+                    }
+                }
+                TouchDrawerButton::SteerMode => (
+                    UiColor::rgba(32, 68, 112, 195),
+                    UiColor::CYAN,
+                    UiColor::WHITE,
+                ),
+                TouchDrawerButton::Emergency911 => (
+                    UiColor::rgba(155, 36, 36, 205),
+                    UiColor::RED,
+                    UiColor::WHITE,
+                ),
+            }
+        };
+        dl.panel(r, bg, border);
+        dl.text(
+            UiFontId::Mono8x16,
+            r.x + r.w * 0.5,
+            r.y + (r.h - 16.0 * s) * 0.5,
+            s,
+            text_col,
             TextAlign::Center,
             label,
         );
@@ -416,9 +979,11 @@ pub(crate) fn draw_modal_touch_quick_buttons(
     vw: f32,
     vh: f32,
     active_toggle: Option<TouchQuickButton>,
+    top_hud: TopHudConfig,
+    touch_cfg: TouchHudConfig,
 ) {
     let s = touch_ui_scale(vh);
-    for (btn, label, r) in touch_quick_button_rects(vw, vh) {
+    for (btn, label, r) in touch_quick_button_rects_ex(vw, vh, top_hud, touch_cfg) {
         let (text, bg, border) = if Some(btn) == active_toggle {
             (label, UiColor::rgba(40, 110, 175, 210), UiColor::CYAN)
         } else if btn == TouchQuickButton::Pause {

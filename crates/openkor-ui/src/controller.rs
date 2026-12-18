@@ -10,8 +10,9 @@ use crate::draw_list::{LogicalCanvas, UiDrawList};
 use crate::economy::EconomyDialog;
 use crate::hud::{ContextPanelSnapshot, HudSnapshot, HudState};
 use crate::input::{
-    GamepadNav, TouchDriveState, TouchPhase, TouchQuickButton, UiAction, UiInputEvent, UiKey,
-    UiMouseButton, UiOptions, VirtualTouchControls,
+    GamepadNav, TouchContextButton, TouchDrawerButton, TouchDriveState, TouchGearButton,
+    TouchHudHit, TouchPhase, TouchQuickButton, UiAction, UiInputEvent, UiKey, UiMouseButton,
+    UiOptions, VirtualTouchControls,
 };
 use crate::menus::{DEFAULT_GAMEPAD_KEYS, DEFAULT_RETAIL_KEYS, MenuPointerState, UiScreen};
 use crate::mess::MessTable;
@@ -222,13 +223,26 @@ impl UiController {
     }
 
     /// Clears transient touch and pointer press/drag states (call on Android `Suspended` or screen transitions).
+    /// Preserves any latched parking brake across modal visits so the truck stays braked upon return.
     pub fn clear_touches(&mut self) {
         self.touch.clear();
-        self.touch_drive = TouchDriveState::default();
+        self.touch_drive = TouchDriveState {
+            active: self.touch.handbrake_latched,
+            handbrake: self.touch.handbrake_latched,
+            ..TouchDriveState::default()
+        };
         self.menu_ptr.clear_active();
         if let Some(dlg) = self.economy.as_mut() {
             dlg.clear_pointer_drags();
         }
+    }
+
+    /// Full touchscreen session reset (clears active touches, collapses Cab Drawer, and releases
+    /// any latched parking brake when leaving a world or loading a fresh game).
+    pub fn reset_touch_session(&mut self) {
+        self.touch.reset_session();
+        self.touch_drive = TouchDriveState::default();
+        self.menu_ptr.clear_active();
     }
 
     /// Computes the active [`LogicalCanvas`] for the given physical viewport size.
@@ -476,6 +490,18 @@ impl UiController {
             }
             UiInputEvent::Touch { id, phase, x, y } => {
                 if self.captures_gameplay_input() {
+                    // Tap anywhere while a frozen singleplayer F1–F3 side overlay is open to
+                    // dismiss it cleanly on touchscreens (mirroring keyboard Esc/F1–F3).
+                    if *phase == TouchPhase::Started
+                        && self.options.show_touch_controls
+                        && self.screen == UiScreen::InGame
+                        && !self.dev_menu.open
+                        && self.economy.is_none()
+                        && self.hud.any_side_panel_open()
+                    {
+                        self.hud.close_side_panels();
+                        return (true, Vec::new());
+                    }
                     // Allow tapping the matching quick toggle (`CB`/`F4`) or modal close (`X`)
                     // button to dismiss escapable in-game economy modals on touchscreens.
                     if *phase == TouchPhase::Started
@@ -484,7 +510,14 @@ impl UiController {
                         && !self.dev_menu.open
                         && let Some(dlg) = self.economy.as_ref()
                         && !matches!(dlg, EconomyDialog::EndGame { .. })
-                        && let Some(qb) = crate::input::hit_test_quick_button(*x, *y, vw, vh)
+                        && let Some(qb) = crate::input::hit_test_quick_button_ex(
+                            *x,
+                            *y,
+                            vw,
+                            vh,
+                            self.options.top_hud,
+                            self.options.touch_hud,
+                        )
                     {
                         let close_toggle = matches!(
                             (qb, dlg),
@@ -540,46 +573,137 @@ impl UiController {
                     }
                     return (true, Vec::new());
                 }
-                // In-game virtual touch driving controls
-                let (drive, quick) = self.touch.handle_touch(*id, *phase, *x, *y, vw, vh);
+                // In-game virtual touch driving controls (3-layer HUD + interactive zones)
+                let (drive, hit) = self.touch.handle_touch_ex(
+                    *id,
+                    *phase,
+                    *x,
+                    *y,
+                    vw,
+                    vh,
+                    self.options.top_hud,
+                    self.options.touch_hud,
+                    snap,
+                    self.hud.map_mode,
+                );
                 self.touch_drive = drive;
                 let mut acts = Vec::new();
-                if let Some(qb) = quick {
+                if let Some(hit) = hit {
                     let is_mp = snap.mp_mode != 0;
                     let is_truckball = is_mp && snap.mp_race_type == 2;
-                    match qb {
-                        TouchQuickButton::Pause => {
-                            self.clear_touches();
-                            if is_mp {
-                                self.screen = UiScreen::MpEscMenu {
-                                    selected: 0,
-                                    is_host: snap.mp_mode == 1,
-                                };
-                            } else {
-                                self.screen = UiScreen::EscMenu { selected: 0 };
-                                acts.push(UiAction::SetPaused(true));
+                    match hit {
+                        TouchHudHit::Quick(qb) => match qb {
+                            TouchQuickButton::Drawer => {
+                                self.touch.drawer_open = !self.touch.drawer_open;
+                                if !self.touch.drawer_open {
+                                    self.touch.clear_horn_touches();
+                                    self.touch_drive = self.touch.compute_drive_state_ex(
+                                        vw,
+                                        vh,
+                                        self.options.touch_hud,
+                                    );
+                                }
                             }
-                        }
-                        TouchQuickButton::Map if !is_truckball => self.hud.cycle_map(),
-                        TouchQuickButton::CompanyF4 if !is_mp => {
-                            self.clear_touches();
-                            self.hud.close_side_panels();
-                            self.economy = Some(EconomyDialog::open_exchange());
-                        }
-                        TouchQuickButton::Radio if !is_mp => {
-                            self.clear_touches();
-                            self.hud.close_side_panels();
-                            self.economy = Some(EconomyDialog::open_cb_radio(&snap.cb_targets));
-                            acts.push(UiAction::RequestCbRadioScan);
-                        }
-                        TouchQuickButton::Camera => acts.push(UiAction::ToggleCameraMode),
-                        TouchQuickButton::Interact if !is_mp => {
+                            TouchQuickButton::Pause => {
+                                self.clear_touches();
+                                if is_mp {
+                                    self.screen = UiScreen::MpEscMenu {
+                                        selected: 0,
+                                        is_host: snap.mp_mode == 1,
+                                    };
+                                } else {
+                                    self.screen = UiScreen::EscMenu { selected: 0 };
+                                    acts.push(UiAction::SetPaused(true));
+                                }
+                            }
+                            TouchQuickButton::Map if !is_truckball => self.hud.cycle_map(),
+                            TouchQuickButton::CompanyF4 if !is_mp => {
+                                self.clear_touches();
+                                self.hud.close_side_panels();
+                                self.economy = Some(EconomyDialog::open_exchange());
+                            }
+                            TouchQuickButton::Radio if !is_mp => {
+                                self.clear_touches();
+                                self.hud.close_side_panels();
+                                self.economy = Some(EconomyDialog::open_cb_radio(&snap.cb_targets));
+                                acts.push(UiAction::RequestCbRadioScan);
+                            }
+                            TouchQuickButton::Camera => acts.push(UiAction::ToggleCameraMode),
+                            _ => {}
+                        },
+                        TouchHudHit::Context(cb) => match cb {
+                            TouchContextButton::Interact if !is_mp => {
+                                acts.extend(self.trigger_num_add_interaction(snap));
+                            }
+                            TouchContextButton::StartEngine => {
+                                acts.push(UiAction::ToggleIgnition);
+                            }
+                            TouchContextButton::Emergency911 if !is_mp => {
+                                acts.push(UiAction::Call911Recovery);
+                            }
+                            TouchContextButton::Wipers => acts.push(UiAction::ToggleWipers),
+                            TouchContextButton::Lights => acts.push(UiAction::ToggleHeadlights),
+                            TouchContextButton::Trailer => acts.push(UiAction::ToggleHitch),
+                            _ => {}
+                        },
+                        TouchHudHit::Drawer(db) => match db {
+                            TouchDrawerButton::Engine => acts.push(UiAction::ToggleIgnition),
+                            TouchDrawerButton::Wipers => acts.push(UiAction::ToggleWipers),
+                            TouchDrawerButton::Lights => acts.push(UiAction::ToggleHeadlights),
+                            TouchDrawerButton::Trailer => acts.push(UiAction::ToggleHitch),
+                            TouchDrawerButton::Handbrake => {
+                                self.touch.handbrake_latched = !self.touch.handbrake_latched;
+                                self.touch_drive = self.touch.compute_drive_state_ex(
+                                    vw,
+                                    vh,
+                                    self.options.touch_hud,
+                                );
+                            }
+                            TouchDrawerButton::Horn => {}
+                            TouchDrawerButton::Pager => acts.push(UiAction::CyclePager),
+                            TouchDrawerButton::HudF2
+                                if !snap.paused && (!is_mp || is_truckball) =>
+                            {
+                                self.clear_touches();
+                                self.hud.toggle_f2();
+                            }
+                            TouchDrawerButton::HudF3 if !snap.paused && !is_mp => {
+                                self.clear_touches();
+                                self.hud.toggle_f3();
+                            }
+                            TouchDrawerButton::DropOrder
+                                if !is_mp && snap.active_order.is_some() =>
+                            {
+                                acts.push(UiAction::DropOrdersForfeit);
+                            }
+                            TouchDrawerButton::SteerMode => {
+                                self.options.touch_hud.steer_mode =
+                                    self.options.touch_hud.steer_mode.toggled();
+                                self.touch.clear_slider_touches();
+                                self.dev_menu.save_ini(vfs, &self.options);
+                                self.touch_drive = self.touch.compute_drive_state_ex(
+                                    vw,
+                                    vh,
+                                    self.options.touch_hud,
+                                );
+                            }
+                            TouchDrawerButton::Emergency911 if !is_mp => {
+                                self.touch.drawer_open = false;
+                                acts.push(UiAction::Call911Recovery);
+                            }
+                            _ => {}
+                        },
+                        TouchHudHit::Gear(TouchGearButton::Up) => acts.push(UiAction::GearUp),
+                        TouchHudHit::Gear(TouchGearButton::Down) => acts.push(UiAction::GearDown),
+                        TouchHudHit::PagerZone => acts.push(UiAction::CyclePager),
+                        TouchHudHit::MinimapZone if !is_truckball => self.hud.cycle_map(),
+                        TouchHudHit::BottomPromptZone if !is_mp => {
                             acts.extend(self.trigger_num_add_interaction(snap));
                         }
                         _ => {}
                     }
                 }
-                // Emit TouchDrive *after* quick-button handling so modal opens that call
+                // Emit TouchDrive *after* quick/drawer handling so modal opens that call
                 // `clear_touches()` flush a cleared TouchDriveState instead of stuck pedals.
                 acts.insert(0, UiAction::TouchDrive(self.touch_drive));
                 (true, acts)
@@ -885,6 +1009,7 @@ impl UiController {
         }
 
         // In-game 3D HUD layer (suppresses non-modal context panels & bottom prompts when modal is active)
+        let side_panel_modal = self.mp_mode == 0 && self.hud.any_side_panel_open();
         crate::hud::draw_hud_ex(
             &mut dl,
             snap,
@@ -893,9 +1018,25 @@ impl UiController {
             self.options.show_hud,
             self.options.show_touch_controls,
             self.touch_drive,
-            self.economy.is_some() || self.screen != UiScreen::InGame,
+            self.economy.is_some() || self.screen != UiScreen::InGame || side_panel_modal,
             self.options.top_hud,
+            self.options.touch_hud,
+            self.touch.drawer_open,
         );
+        if self.options.show_touch_controls
+            && self.screen == UiScreen::InGame
+            && self.economy.is_none()
+            && side_panel_modal
+        {
+            crate::hud::draw_modal_touch_quick_buttons(
+                &mut dl,
+                viewport_w as f32,
+                viewport_h as f32,
+                None,
+                self.options.top_hud,
+                self.options.touch_hud,
+            );
+        }
 
         // Modal overlays above HUD
         if let Some(dlg) = &self.economy {
@@ -922,6 +1063,8 @@ impl UiController {
                     viewport_w as f32,
                     viewport_h as f32,
                     active_toggle,
+                    self.options.top_hud,
+                    self.options.touch_hud,
                 );
             }
             let hovered = dlg
@@ -2036,7 +2179,7 @@ mod tests {
                     assert!(ui.economy.is_none());
                     assert!(!ui.freezes_world_with_backdrop());
                 }
-                TouchQuickButton::Camera | TouchQuickButton::Interact => {}
+                TouchQuickButton::Camera | TouchQuickButton::Drawer => {}
             }
         }
     }
@@ -2385,5 +2528,308 @@ mod tests {
         ui.mp_mode = 0;
         assert!(ui.freezes_world_with_backdrop());
         assert!(ui.build_draw_list(1280, 720, &snap).clear_black);
+    }
+
+    #[test]
+    fn layered_touch_gears_context_cab_drawer_and_interactive_hud_zones() {
+        let vfs = MemoryVfs::new();
+        let mut ui = UiController::new(false, "Driver.pl1");
+        ui.screen = UiScreen::InGame;
+        ui.options.show_touch_controls = true;
+
+        let mut snap = HudSnapshot {
+            world_loaded: true,
+            auto_gearbox: true,
+            gear: 1, // N
+            engine_state: 0,
+            fuel_norm: 0.6,
+            raining: true,
+            wipers_on: false,
+            headlights_on: false,
+            nearby_trailer_attachable: true,
+            hour: 22.0,
+            active_order: Some(crate::hud::ActiveOrderHud {
+                cargo_name: "Cargo".to_owned(),
+                ..Default::default()
+            }),
+            pager: crate::hud::RadioPagerState {
+                current_text: "TEST MSG".to_owned(),
+                scroll_chars: 10,
+                visible: true,
+            },
+            context_panel: Some(ContextPanelSnapshot::WarehouseOrder {
+                town_sort_key: 1,
+                bay: 2,
+                cargo_name: "Steel".to_owned(),
+                illegal_name: None,
+                destination: "Yuzhny".to_owned(),
+                reward: 5000,
+                duration_secs: 600,
+                weight_tons: 10.0,
+                volume_m3: 20.0,
+                fragility_pct: 0,
+            }),
+            ..HudSnapshot::default()
+        };
+
+        let tap = |ui: &mut UiController, snap: &HudSnapshot, id: u64, x: f32, y: f32| {
+            let (_, acts) = ui.handle_input(
+                &UiInputEvent::Touch {
+                    id,
+                    phase: TouchPhase::Started,
+                    x,
+                    y,
+                },
+                1280,
+                720,
+                snap,
+                &vfs,
+            );
+            let _ = ui.handle_input(
+                &UiInputEvent::Touch {
+                    id,
+                    phase: TouchPhase::Ended,
+                    x,
+                    y,
+                },
+                1280,
+                720,
+                snap,
+                &vfs,
+            );
+            acts
+        };
+
+        // 1. Gear buttons (`R`/`D`) emit GearDown / GearUp.
+        let (dn_r, up_r) = crate::input::touch_gear_rects_ex(1280.0, 720.0, ui.options.touch_hud);
+        let acts_dn = tap(
+            &mut ui,
+            &snap,
+            1,
+            dn_r.x + dn_r.w * 0.5,
+            dn_r.y + dn_r.h * 0.5,
+        );
+        assert!(acts_dn.contains(&UiAction::GearDown));
+        let acts_up = tap(
+            &mut ui,
+            &snap,
+            2,
+            up_r.x + up_r.w * 0.5,
+            up_r.y + up_r.h * 0.5,
+        );
+        assert!(acts_up.contains(&UiAction::GearUp));
+
+        // 2. Contextual buttons emit Ignition, Wipers, Lights, Trailer, and Interact.
+        let ctx_btns = crate::input::touch_context_button_rects(
+            1280.0,
+            720.0,
+            ui.options.top_hud,
+            ui.options.touch_hud,
+            &snap,
+        );
+        for (btn, _, r) in ctx_btns {
+            let acts = tap(&mut ui, &snap, 10, r.x + r.w * 0.5, r.y + r.h * 0.5);
+            match btn {
+                TouchContextButton::StartEngine => {
+                    assert!(acts.contains(&UiAction::ToggleIgnition));
+                }
+                TouchContextButton::Wipers => assert!(acts.contains(&UiAction::ToggleWipers)),
+                TouchContextButton::Lights => assert!(acts.contains(&UiAction::ToggleHeadlights)),
+                TouchContextButton::Trailer => assert!(acts.contains(&UiAction::ToggleHitch)),
+                TouchContextButton::Interact => {
+                    assert!(acts.iter().any(|a| matches!(
+                        a,
+                        UiAction::InteractWarehouseBay {
+                            town_sort_key: 1,
+                            bay: 2,
+                            unload: false
+                        }
+                    )));
+                }
+                TouchContextButton::Emergency911 => {
+                    assert!(acts.contains(&UiAction::Call911Recovery));
+                }
+            }
+        }
+
+        // 3. Open Cab Drawer via `...`: latch Handbrake, hold Horn, drop order, toggle SteerMode.
+        let quick = crate::input::touch_quick_button_rects_ex(
+            1280.0,
+            720.0,
+            ui.options.top_hud,
+            ui.options.touch_hud,
+        );
+        let (_, _, drawer_r) = quick
+            .iter()
+            .copied()
+            .find(|(b, _, _)| *b == TouchQuickButton::Drawer)
+            .unwrap();
+        let _ = tap(
+            &mut ui,
+            &snap,
+            20,
+            drawer_r.x + drawer_r.w * 0.5,
+            drawer_r.y + drawer_r.h * 0.5,
+        );
+        assert!(ui.touch.drawer_open);
+
+        let (_, drawer_btns) = crate::input::touch_drawer_layout(
+            1280.0,
+            720.0,
+            ui.options.top_hud,
+            ui.options.touch_hud,
+        );
+        let find_db = |target: TouchDrawerButton| {
+            drawer_btns
+                .iter()
+                .copied()
+                .find(|(b, _, _)| *b == target)
+                .unwrap()
+                .2
+        };
+
+        // Handbrake latches ON and stays active after finger release.
+        let hnd_r = find_db(TouchDrawerButton::Handbrake);
+        let _ = tap(
+            &mut ui,
+            &snap,
+            21,
+            hnd_r.x + hnd_r.w * 0.5,
+            hnd_r.y + hnd_r.h * 0.5,
+        );
+        assert!(ui.touch.handbrake_latched);
+        assert!(ui.touch_drive.active && ui.touch_drive.handbrake);
+
+        // Hold Horn -> horn == true; closing drawer clears stuck horn!
+        let hrn_r = find_db(TouchDrawerButton::Horn);
+        let _ = ui.handle_input(
+            &UiInputEvent::Touch {
+                id: 22,
+                phase: TouchPhase::Started,
+                x: hrn_r.x + hrn_r.w * 0.5,
+                y: hrn_r.y + hrn_r.h * 0.5,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(ui.touch_drive.horn);
+
+        // Drop order emits DropOrdersForfeit.
+        let drop_r = find_db(TouchDrawerButton::DropOrder);
+        let drop_acts = tap(
+            &mut ui,
+            &snap,
+            23,
+            drop_r.x + drop_r.w * 0.5,
+            drop_r.y + drop_r.h * 0.5,
+        );
+        assert!(drop_acts.contains(&UiAction::DropOrdersForfeit));
+
+        // SteerMode switches Buttons -> Slider and persists to dev_menu.ini.
+        let steer_r = find_db(TouchDrawerButton::SteerMode);
+        let _ = tap(
+            &mut ui,
+            &snap,
+            24,
+            steer_r.x + steer_r.w * 0.5,
+            steer_r.y + steer_r.h * 0.5,
+        );
+        assert_eq!(
+            ui.options.touch_hud.steer_mode,
+            crate::input::TouchSteerMode::Slider
+        );
+        let ini_text = String::from_utf8(vfs.read("dev_menu.ini").unwrap()).unwrap();
+        assert!(ini_text.contains("touch_steer_mode=slider"));
+
+        // Opening F2 from drawer freezes world and tapping anywhere dismisses it.
+        let f2_r = find_db(TouchDrawerButton::HudF2);
+        let _ = tap(
+            &mut ui,
+            &snap,
+            25,
+            f2_r.x + f2_r.w * 0.5,
+            f2_r.y + f2_r.h * 0.5,
+        );
+        assert!(ui.hud.show_f2_cars);
+        assert!(!ui.touch.drawer_open);
+        assert!(!ui.touch_drive.horn);
+        let _ = tap(&mut ui, &snap, 26, 640.0, 360.0);
+        assert!(!ui.hud.show_f2_cars);
+
+        // 4. Interactive native HUD zones: Pager, Minimap, and Bottom Prompt strip.
+        let pager_r = crate::input::touch_pager_rect(1280.0, 720.0, ui.options.top_hud);
+        let pgr_acts = tap(
+            &mut ui,
+            &snap,
+            30,
+            pager_r.x + pager_r.w * 0.5,
+            pager_r.y + pager_r.h * 0.5,
+        );
+        assert!(pgr_acts.contains(&UiAction::CyclePager));
+
+        ui.hud.map_mode = crate::hud::MapMode::Minimap;
+        let mm_r = crate::input::touch_minimap_rect(1280.0, 720.0);
+        let _ = tap(
+            &mut ui,
+            &snap,
+            31,
+            mm_r.x + mm_r.w * 0.5,
+            mm_r.y + mm_r.h * 0.5,
+        );
+        assert_eq!(ui.hud.map_mode, crate::hud::MapMode::Off);
+
+        let prompt_r = crate::input::touch_bottom_prompt_rect(
+            1280.0,
+            720.0,
+            ui.options.top_hud,
+            ui.options.touch_hud,
+        );
+        let pr_acts = tap(
+            &mut ui,
+            &snap,
+            32,
+            prompt_r.x + prompt_r.w * 0.5,
+            prompt_r.y + prompt_r.h * 0.5,
+        );
+        assert!(pr_acts.iter().any(|a| matches!(
+            a,
+            UiAction::InteractWarehouseBay {
+                town_sort_key: 1,
+                bay: 2,
+                unload: false
+            }
+        )));
+
+        // 5. Render emits gear badge, PARK badge, contextual buttons, and manual G-/G+ labels.
+        snap.auto_gearbox = false;
+        snap.gear = 4; // 3rd gear
+        ui.touch.drawer_open = true;
+        let dl = ui.build_draw_list(1280, 720, &snap);
+        let labels: Vec<&str> = dl
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                crate::draw_list::UiDrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "G-",
+            "G+",
+            "M:3",
+            "PARK",
+            "START",
+            "WIPER",
+            "LIGHT",
+            "TRAIL",
+            "STEER: SLIDE",
+        ] {
+            assert!(
+                labels.contains(&expected),
+                "missing expected touch HUD label {expected:?} in {labels:?}"
+            );
+        }
     }
 }

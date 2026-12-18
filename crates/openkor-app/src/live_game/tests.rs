@@ -2123,6 +2123,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         held_keys: BTreeSet::new(),
         pending_one_frame_vks: Vec::new(),
         gamepad_analog_active: false,
+        touch_analog_steer_active: false,
         audio_baseline_ready: false,
         prev_gear_shift_flag: 0,
         prev_air_brake_on: false,
@@ -3643,6 +3644,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         held_keys: BTreeSet::new(),
         pending_one_frame_vks: Vec::new(),
         gamepad_analog_active: false,
+        touch_analog_steer_active: false,
         audio_baseline_ready: false,
         prev_gear_shift_flag: 0,
         prev_air_brake_on: false,
@@ -5157,6 +5159,7 @@ fn test_live_session(
         held_keys: BTreeSet::new(),
         pending_one_frame_vks: Vec::new(),
         gamepad_analog_active: false,
+        touch_analog_steer_active: false,
         audio_baseline_ready: false,
         prev_gear_shift_flag: 0,
         prev_air_brake_on: false,
@@ -6590,4 +6593,238 @@ fn live_session_auto_unloads_cargo_on_first_high_speed_crossing_without_empty_pa
         live.ui.hud.f3_peek_timer_ms > 0,
         "F3 cargo peek must trigger upon delivery"
     );
+}
+
+#[test]
+fn android_layered_touch_gears_ignition_wipers_slider_and_handbrake_flow() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(Arc::clone(&vfs));
+    host.env.world_loaded = true;
+    host.env.queue_tick = 1;
+    let mut ui = UiController::new(false, "Driver.pl1");
+    ui.screen = UiScreen::InGame;
+    ui.options.show_touch_controls = true;
+    let mut live = test_live_session(host, ui, LiveGameConfig::default(), true);
+    live.world_loaded = true;
+    live.viewport_size = (1280, 720);
+
+    let tap = |live: &mut LiveGameSession, id: u64, x: f32, y: f32| {
+        live.handle_touch(TouchEvent {
+            id,
+            phase: AppTouchPhase::Started,
+            x,
+            y,
+        });
+        live.handle_touch(TouchEvent {
+            id,
+            phase: AppTouchPhase::Ended,
+            x,
+            y,
+        });
+    };
+
+    // 1. Fast tap on GearDown (R) and GearUp (D): pulse must survive immediate TouchPhase::Ended
+    //    until the next fixed simulation step consumes it.
+    let (dn_r, up_r) = openkor_ui::touch_gear_rects_ex(1280.0, 720.0, live.ui.options.touch_hud);
+    tap(&mut live, 1, dn_r.x + dn_r.w * 0.5, dn_r.y + dn_r.h * 0.5);
+    assert_eq!(
+        live.host.env.input.action_pressed(6),
+        1,
+        "GearDown touch pulse must survive finger release before sim step"
+    );
+    live.step_one_fixed_frame();
+    assert_eq!(
+        live.host.env.input.action_pressed(6),
+        0,
+        "GearDown touch pulse must clear after one sim step"
+    );
+
+    tap(&mut live, 2, up_r.x + up_r.w * 0.5, up_r.y + up_r.h * 0.5);
+    assert_eq!(live.host.env.input.action_pressed(5), 1);
+    live.step_one_fixed_frame();
+    assert_eq!(live.host.env.input.action_pressed(5), 0);
+
+    // 2. Open Cab Drawer (`...`): toggle Wipers, trigger Ignition, latch Handbrake, hold Horn.
+    let quick = openkor_ui::touch_quick_button_rects_ex(
+        1280.0,
+        720.0,
+        live.ui.options.top_hud,
+        live.ui.options.touch_hud,
+    );
+    let (_, _, drawer_r) = quick
+        .iter()
+        .copied()
+        .find(|(b, _, _)| *b == openkor_ui::TouchQuickButton::Drawer)
+        .unwrap();
+    tap(
+        &mut live,
+        3,
+        drawer_r.x + drawer_r.w * 0.5,
+        drawer_r.y + drawer_r.h * 0.5,
+    );
+    assert!(live.ui.touch.drawer_open);
+
+    let (_, drawer_btns) = openkor_ui::touch_drawer_layout(
+        1280.0,
+        720.0,
+        live.ui.options.top_hud,
+        live.ui.options.touch_hud,
+    );
+    let find_db = |target: openkor_ui::TouchDrawerButton| {
+        drawer_btns
+            .iter()
+            .copied()
+            .find(|(b, _, _)| *b == target)
+            .unwrap()
+            .2
+    };
+
+    // Wipers toggle updates 3D windscreen state AND queues action 38 pulse.
+    assert_eq!(live.windscreen.wipers_off, 1);
+    let wip_r = find_db(openkor_ui::TouchDrawerButton::Wipers);
+    tap(
+        &mut live,
+        4,
+        wip_r.x + wip_r.w * 0.5,
+        wip_r.y + wip_r.h * 0.5,
+    );
+    assert_eq!(live.windscreen.wipers_off, 0);
+    assert_eq!(live.host.env.input.action_pressed(38), 1);
+    live.step_one_fixed_frame();
+    assert_eq!(live.host.env.input.action_pressed(38), 0);
+
+    // Ignition queues action 41 pulse across finger release.
+    let eng_r = find_db(openkor_ui::TouchDrawerButton::Engine);
+    tap(
+        &mut live,
+        5,
+        eng_r.x + eng_r.w * 0.5,
+        eng_r.y + eng_r.h * 0.5,
+    );
+    assert_eq!(live.host.env.input.action_pressed(41), 1);
+    live.step_one_fixed_frame();
+    assert_eq!(live.host.env.input.action_pressed(41), 0);
+
+    // Handbrake latches action 22 ON even after finger lifts, and stays engaged
+    // across opening and closing an in-game modal (CB Radio).
+    let hnd_r = find_db(openkor_ui::TouchDrawerButton::Handbrake);
+    tap(
+        &mut live,
+        6,
+        hnd_r.x + hnd_r.w * 0.5,
+        hnd_r.y + hnd_r.h * 0.5,
+    );
+    assert_eq!(live.host.env.input.action_pressed(22), 1);
+    live.step_one_fixed_frame();
+    assert_eq!(live.host.env.input.action_pressed(22), 1);
+    let (_, _, cb_r) = quick
+        .iter()
+        .copied()
+        .find(|(b, _, _)| *b == openkor_ui::TouchQuickButton::Radio)
+        .unwrap();
+    tap(&mut live, 61, cb_r.x + cb_r.w * 0.5, cb_r.y + cb_r.h * 0.5);
+    assert!(live.ui.economy.is_some());
+    assert_eq!(live.host.env.input.action_pressed(22), 1);
+    tap(&mut live, 62, cb_r.x + cb_r.w * 0.5, cb_r.y + cb_r.h * 0.5);
+    assert!(live.ui.economy.is_none());
+    assert!(live.ui.touch.handbrake_latched);
+    assert!(live.ui.touch_drive.handbrake);
+    assert_eq!(live.host.env.input.action_pressed(22), 1);
+    // Re-open drawer for subsequent horn/steer-mode checks.
+    tap(
+        &mut live,
+        63,
+        drawer_r.x + drawer_r.w * 0.5,
+        drawer_r.y + drawer_r.h * 0.5,
+    );
+    assert!(live.ui.touch.drawer_open);
+
+    // Horn is hold-to-honk (action 21) and clears on finger release.
+    let hrn_r = find_db(openkor_ui::TouchDrawerButton::Horn);
+    live.handle_touch(TouchEvent {
+        id: 7,
+        phase: AppTouchPhase::Started,
+        x: hrn_r.x + hrn_r.w * 0.5,
+        y: hrn_r.y + hrn_r.h * 0.5,
+    });
+    assert_eq!(live.host.env.input.action_pressed(21), 1);
+    live.handle_touch(TouchEvent {
+        id: 7,
+        phase: AppTouchPhase::Ended,
+        x: hrn_r.x + hrn_r.w * 0.5,
+        y: hrn_r.y + hrn_r.h * 0.5,
+    });
+    assert_eq!(live.host.env.input.action_pressed(21), 0);
+
+    // 3. Switch to Slider steering via Cab Drawer: dragging LEFT produces positive cab `steer_axis`
+    //    (matching retail Left arrow sign) without enabling analog pedal mode.
+    let steer_btn = find_db(openkor_ui::TouchDrawerButton::SteerMode);
+    tap(
+        &mut live,
+        8,
+        steer_btn.x + steer_btn.w * 0.5,
+        steer_btn.y + steer_btn.h * 0.5,
+    );
+    assert_eq!(
+        live.ui.options.touch_hud.steer_mode,
+        openkor_ui::TouchSteerMode::Slider
+    );
+    let half = openkor_ui::touch_slider_half_travel(1280.0, 720.0);
+    live.handle_touch(TouchEvent {
+        id: 9,
+        phase: AppTouchPhase::Started,
+        x: 240.0,
+        y: 520.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 9,
+        phase: AppTouchPhase::Moved,
+        x: 240.0 - half * 0.5,
+        y: 520.0,
+    });
+    assert!(live.touch_analog_steer_active);
+    assert!(live.host.world.core.player_view.engine_key_cruise_6d2060);
+    assert!(!live.host.world.core.player_view.engine_key_auto_6d205c);
+    assert!(
+        live.host.env.input.steer_axis > 0.4,
+        "dragging slider left must set positive steer_axis (retail left turn), got {}",
+        live.host.env.input.steer_axis
+    );
+    assert_eq!(live.host.env.input.action_pressed(1), 0);
+    assert_eq!(live.host.env.input.action_pressed(2), 0);
+
+    // Release slider -> resets steer_axis to 0 and disables cruise analog mode.
+    live.handle_touch(TouchEvent {
+        id: 9,
+        phase: AppTouchPhase::Ended,
+        x: 240.0,
+        y: 520.0,
+    });
+    assert!(!live.touch_analog_steer_active);
+    assert!(!live.host.world.core.player_view.engine_key_cruise_6d2060);
+    assert_eq!(live.host.env.input.steer_axis, 0.0);
+
+    // 4. Returning to MainMenu while slider steering is held resets analog steering,
+    //    `engine_key_cruise_6d2060`, latched handbrake, and drawer cleanly.
+    live.handle_touch(TouchEvent {
+        id: 10,
+        phase: AppTouchPhase::Started,
+        x: 240.0,
+        y: 520.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 10,
+        phase: AppTouchPhase::Moved,
+        x: 240.0 - half * 0.5,
+        y: 520.0,
+    });
+    assert!(live.touch_analog_steer_active);
+    assert!(live.host.world.core.player_view.engine_key_cruise_6d2060);
+    live.execute_ui_actions(vec![UiAction::ReturnToMainMenu]);
+    assert!(!live.ui.touch.handbrake_latched);
+    assert!(!live.ui.touch.drawer_open);
+    assert!(!live.touch_analog_steer_active);
+    assert!(!live.host.world.core.player_view.engine_key_cruise_6d2060);
+    assert_eq!(live.host.env.input.steer_axis, 0.0);
+    assert_eq!(live.host.env.input.action_pressed(22), 0);
 }

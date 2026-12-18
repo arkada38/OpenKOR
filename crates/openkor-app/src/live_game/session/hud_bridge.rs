@@ -315,6 +315,9 @@ impl LiveGameSession {
 
             if let Some(v) = self.host.world.core.vehicles.get(pcar) {
                 snap.headlights_on = v.sync.flags_20920 != 0;
+                snap.engine_state = v.engine_state_21012;
+                snap.wipers_on = self.windscreen.wipers_off == 0;
+                snap.handbrake_on = self.host.env.input.action_pressed(22) != 0;
                 snap.trailer_hitched = v.hitch_partner.is_some();
                 snap.trailer_state = if snap.trailer_hitched {
                     1
@@ -338,6 +341,38 @@ impl LiveGameSession {
                     snap.player_pos = [m.m[9], m.m[10], m.m[11]];
                     snap.player_forward = [m.m[3], m.m[4], m.m[5]];
                     snap.player_yaw = extract_camera_yaw(Vec3::new(m.m[3], m.m[4], m.m[5]));
+                }
+                if v.kind == openkor_world::vehicle::VehicleKind::Tractor
+                    && v.hitch_partner.is_none()
+                {
+                    let ppos = snap.player_pos;
+                    snap.nearby_trailer_attachable =
+                        self.host.world.core.vehicles.iter_active().any(|tid| {
+                            if tid == pcar {
+                                return false;
+                            }
+                            let Some(tl) = self.host.world.core.vehicles.get(tid) else {
+                                return false;
+                            };
+                            if tl.kind != openkor_world::vehicle::VehicleKind::Trailer
+                                || tl.hitch_partner.is_some()
+                            {
+                                return false;
+                            }
+                            let near = self.host.world.core.fleet.get(tl.body).is_some_and(|tb| {
+                                let tm = tb.active_matrix();
+                                let dx = tm.m[9] - ppos[0];
+                                let dy = tm.m[10] - ppos[1];
+                                let dz = tm.m[11] - ppos[2];
+                                dx * dx + dy * dy + dz * dz <= 22.0 * 22.0
+                            });
+                            near || self.host.world.core.vehicles.trailer_hitch_check(
+                                pcar,
+                                tid,
+                                &self.host.world.core.fleet,
+                                &self.host.world.core.catalog,
+                            ) == 0
+                        });
                 }
             }
             let ws = self.host.world.vehicle_water_snapshot(pcar);

@@ -981,6 +981,8 @@ fn draw_hud_with_gap_splits_between_trailer_and_fuel_with_contiguous_tiles() {
         TouchDriveState::default(),
         false,
         cfg,
+        crate::input::TouchHudConfig::default(),
+        false,
     );
 
     let tablo_slices: Vec<(f32, f32)> = dl
@@ -1071,6 +1073,8 @@ fn pause_and_bottom_notice_ignore_top_gap_and_clamp_text_to_strip_width() {
             gap_px: 400,
             scale_pct: 100,
         },
+        crate::input::TouchHudConfig::default(),
+        false,
     );
     let pause_scale = dl_pause
         .commands
@@ -1103,6 +1107,8 @@ fn pause_and_bottom_notice_ignore_top_gap_and_clamp_text_to_strip_width() {
             gap_px: 300,
             scale_pct: 50,
         },
+        crate::input::TouchHudConfig::default(),
+        false,
     );
     let (strip_w, text_max_w) = (
         dl_notice

@@ -672,6 +672,16 @@ impl NativeWorldHost {
             .apply_engine_keys(&self.world.core.vehicles, &mut self.world.core.cabs);
     }
 
+    /// Enables or disables analog steering (`engine_key_cruise_6d2060`) for touch slider mode
+    /// without altering digital pedal mode (`engine_key_auto_6d205c`).
+    pub fn set_touch_analog_steer_enabled(&mut self, enabled: bool) {
+        self.world.core.player_view.engine_key_cruise_6d2060 = enabled;
+        self.world
+            .core
+            .player_view
+            .apply_engine_keys(&self.world.core.vehicles, &mut self.world.core.cabs);
+    }
+
     /// Starts a fresh single-player game (`Game_StartWorld` with `saved = nullptr`),
     /// preserving exact headless Oracle v2 default settings (`jeep_mode: false`).
     pub fn start_new_game(&mut self, driver_name: &str) -> Result<(), NativeHostError> {

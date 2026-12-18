@@ -27,6 +27,26 @@ use super::hud_bridge::map_exchange_screen;
 use super::loading::PendingWorldLoadKind;
 
 impl LiveGameSession {
+    /// Releases touch slider analog steering (`engine_key_cruise_6d2060` + `steer_axis`)
+    /// without disturbing an actively used gamepad/wheel.
+    pub(in crate::live_game) fn release_touch_analog_steer(&mut self) {
+        if self.touch_analog_steer_active {
+            self.touch_analog_steer_active = false;
+            if !self.gamepad_analog_active {
+                self.host.set_touch_analog_steer_enabled(false);
+                self.host.env.input.set_touch_steer_axis(0.0);
+            }
+        }
+    }
+
+    /// Full touchscreen session reset (clears touches, Cab Drawer, latched handbrake, and
+    /// touch slider analog steering) when starting, restarting, loading, or leaving a world.
+    pub(in crate::live_game) fn reset_touch_input_session(&mut self) {
+        self.ui.reset_touch_session();
+        self.host.env.input.clear_touch_driving();
+        self.release_touch_analog_steer();
+    }
+
     pub(in crate::live_game) fn execute_ui_actions(&mut self, actions: Vec<UiAction>) {
         for act in actions {
             match act {
@@ -52,6 +72,11 @@ impl LiveGameSession {
                 UiAction::ToggleCameraMode
                 | UiAction::ToggleHeadlights
                 | UiAction::ToggleHitch
+                | UiAction::GearUp
+                | UiAction::GearDown
+                | UiAction::ToggleIgnition
+                | UiAction::ToggleWipers
+                | UiAction::CyclePager
                 | UiAction::Call911Recovery
                 | UiAction::CallHelpers
                 | UiAction::CallMafia
@@ -118,24 +143,50 @@ impl LiveGameSession {
 
                 UiAction::TouchDrive(td) => {
                     if td.active {
-                        // Route touch driving through retail keyboard actions (`Up`/`Left`/`Right`/
-                        // `Down`/`Ctrl`) for exact 85% normal gas, 100% boosted gas, and speed-
-                        // sensitive self-centering steering without clobbering physical keyboards.
-                        self.host.env.input.set_touch_driving(
-                            td.steer < -0.1,
-                            td.steer > 0.1,
-                            td.gas > 0.1,
-                            td.brake > 0.1,
-                            td.boost,
-                        );
+                        if td.analog_steer {
+                            // Floating slider mode uses retail analog steering (`cruise_9990`,
+                            // where positive `steer_axis` turns left) while preserving digital
+                            // 85% / 100%-boosted pedals (`engine_key_auto_6d205c` untouched).
+                            self.host.env.input.set_touch_driving(
+                                false,
+                                false,
+                                td.gas > 0.1,
+                                td.brake > 0.1,
+                                td.boost,
+                                td.horn,
+                                td.handbrake,
+                            );
+                            if !self.touch_analog_steer_active {
+                                self.touch_analog_steer_active = true;
+                                self.host.set_touch_analog_steer_enabled(true);
+                            }
+                            self.host.env.input.set_touch_steer_axis(-td.steer);
+                        } else {
+                            self.release_touch_analog_steer();
+                            // Route touch driving through retail keyboard actions (`Up`/`Left`/
+                            // `Right`/`Down`/`Ctrl`/`Horn`/`Handbrake`) for exact 85% normal gas,
+                            // 100% boosted gas, and speed-sensitive self-centering steering
+                            // without clobbering physical keyboards.
+                            self.host.env.input.set_touch_driving(
+                                td.steer < -0.1,
+                                td.steer > 0.1,
+                                td.gas > 0.1,
+                                td.brake > 0.1,
+                                td.boost,
+                                td.horn,
+                                td.handbrake,
+                            );
+                        }
                     } else {
                         self.host.env.input.clear_touch_driving();
+                        self.release_touch_analog_steer();
                     }
                 }
             }
         }
         if !self.ui.touch_drive.active {
             self.host.env.input.clear_touch_driving();
+            self.release_touch_analog_steer();
         }
     }
 
@@ -147,6 +198,7 @@ impl LiveGameSession {
             } => {
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.reset_touch_input_session();
                 self.ui.options.mp.arcade = options.arcade;
                 self.config.driver_name = driver_name.clone();
                 let kind = PendingWorldLoadKind::NewGame {
@@ -170,6 +222,7 @@ impl LiveGameSession {
             UiAction::RestartGame => {
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.reset_touch_input_session();
                 let drv = self.ui.active_driver.clone();
                 let sp = self.ui.options.sp;
                 self.enqueue_world_load(PendingWorldLoadKind::NewGame {
@@ -183,6 +236,7 @@ impl LiveGameSession {
             } => {
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.reset_touch_input_session();
                 self.config.quicksave_profile = profile_path.clone();
                 self.enqueue_world_load(PendingWorldLoadKind::LoadSave {
                     profile_path,
@@ -557,8 +611,8 @@ impl LiveGameSession {
                 // to the front-end Main Menu and resumes only when world simulation starts.
                 self.audio.stop_music();
                 self.audio.update(None, &WorldAudioFrameInput::default());
-                self.ui.clear_touches();
-                self.host.env.input.clear_touch_driving();
+                self.reset_touch_input_session();
+                self.host.env.input.clear_keys();
             }
             UiAction::QuitApp => {
                 if self.world_loaded
@@ -630,17 +684,34 @@ impl LiveGameSession {
     fn exec_gameplay_economy_action(&mut self, act: UiAction) {
         match act {
             UiAction::ToggleCameraMode => {
-                if let Some(vk) = self.host.env.input.resolve_vk_for_action(20) {
-                    let vk_usize = usize::from(vk);
-                    self.host.env.input.set_key(vk_usize, true);
-                    self.pending_one_frame_vks.push(vk_usize);
-                }
+                self.pending_replay_edges |= 1 << 4;
+                self.host.env.input.pulse_touch_action(20);
             }
             UiAction::ToggleHeadlights => {
+                self.pending_replay_edges |= 1 << 0;
                 self.toggle_headlights(false);
             }
             UiAction::ToggleHitch => {
+                self.pending_replay_edges |= 1 << 2;
                 self.toggle_hitch();
+            }
+            UiAction::GearUp => {
+                self.host.env.input.pulse_touch_action(5);
+            }
+            UiAction::GearDown => {
+                self.host.env.input.pulse_touch_action(6);
+            }
+            UiAction::ToggleIgnition => {
+                self.check_ignition_out_of_fuel_prompt();
+                self.host.env.input.pulse_touch_action(41);
+            }
+            UiAction::ToggleWipers => {
+                self.pending_replay_edges |= 1 << 3;
+                self.windscreen.toggle_wipers();
+                self.host.env.input.pulse_touch_action(38);
+            }
+            UiAction::CyclePager => {
+                self.cycle_radio_pager();
             }
             UiAction::Call911Recovery => {
                 if self.world_loaded {

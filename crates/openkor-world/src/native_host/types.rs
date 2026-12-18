@@ -196,7 +196,8 @@ impl SimClock {
     }
 }
 
-/// Digital touchscreen driving overlay state OR'd with physical keyboard actions `0..=4`.
+/// Digital touchscreen driving overlay state OR'd with physical keyboard actions without
+/// clobbering `keys_down` or depending on user key rebinds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TouchDrivingKeys {
     pub left: bool,
@@ -204,6 +205,14 @@ pub struct TouchDrivingKeys {
     pub gas: bool,
     pub brake: bool,
     pub boost: bool,
+    pub horn: bool,
+    pub handbrake: bool,
+    /// Single-sim-tick rising pulses consumed after one fixed simulation frame executes.
+    pub pulse_gear_up: bool,
+    pub pulse_gear_down: bool,
+    pub pulse_camera: bool,
+    pub pulse_wipers: bool,
+    pub pulse_ignition: bool,
 }
 
 /// Keyboard / control profile input state (`g_6d1948` + `KeyBindings376`).
@@ -348,8 +357,9 @@ impl KeyInputState {
         self.touch_driving = TouchDrivingKeys::default();
     }
 
-    /// Updates digital touchscreen driving actions (`Up`/`Left`/`Right`/`Down`/`Ctrl`) without
-    /// modifying physical `keys_down` state.
+    /// Updates all continuous touchscreen driving actions (`Up`/`Left`/`Right`/`Down`/`Ctrl`/
+    /// `Horn`/`Handbrake`) without clobbering physical `keys_down` or pending 1-frame touch pulses.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_touch_driving(
         &mut self,
         left: bool,
@@ -357,19 +367,60 @@ impl KeyInputState {
         gas: bool,
         brake: bool,
         boost: bool,
+        horn: bool,
+        handbrake: bool,
     ) {
-        self.touch_driving = TouchDrivingKeys {
-            left,
-            right,
-            gas,
-            brake,
-            boost,
-        };
+        self.touch_driving.left = left;
+        self.touch_driving.right = right;
+        self.touch_driving.gas = gas;
+        self.touch_driving.brake = brake;
+        self.touch_driving.boost = boost;
+        self.touch_driving.horn = horn;
+        self.touch_driving.handbrake = handbrake;
     }
 
-    /// Releases all virtual touchscreen driving actions.
+    /// Queues a 1-sim-frame touch action pulse (`5`=gear up, `6`=gear down, `20`=camera,
+    /// `38`=wipers, `41`=ignition) independent of keyboard bindings.
+    pub fn pulse_touch_action(&mut self, action_id: i32) {
+        match action_id {
+            5 => self.touch_driving.pulse_gear_up = true,
+            6 => self.touch_driving.pulse_gear_down = true,
+            20 => self.touch_driving.pulse_camera = true,
+            38 => self.touch_driving.pulse_wipers = true,
+            41 => self.touch_driving.pulse_ignition = true,
+            _ => {}
+        }
+    }
+
+    /// Clears all pending 1-sim-frame touch action pulses after a simulation tick consumes them.
+    pub fn consume_touch_pulses(&mut self) {
+        self.touch_driving.pulse_gear_up = false;
+        self.touch_driving.pulse_gear_down = false;
+        self.touch_driving.pulse_camera = false;
+        self.touch_driving.pulse_wipers = false;
+        self.touch_driving.pulse_ignition = false;
+    }
+
+    /// Releases continuous virtual touchscreen driving actions while preserving any pending
+    /// 1-sim-frame tap pulses queued in the same event batch.
     pub fn clear_touch_driving(&mut self) {
-        self.touch_driving = TouchDrivingKeys::default();
+        self.touch_driving.left = false;
+        self.touch_driving.right = false;
+        self.touch_driving.gas = false;
+        self.touch_driving.brake = false;
+        self.touch_driving.boost = false;
+        self.touch_driving.horn = false;
+        self.touch_driving.handbrake = false;
+    }
+
+    /// Updates only the analog steering axis (`[-1.0, 1.0]`, `NaN` -> `0.0`) for touch slider
+    /// steering without modifying pedal axes or `split_pedals`.
+    pub fn set_touch_steer_axis(&mut self, steer: f32) {
+        self.steer_axis = if steer.is_finite() {
+            steer.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Updates analog driving axes with finite clamping to `[-1.0, 1.0]` (`NaN` -> `0.0`).
@@ -417,6 +468,13 @@ impl KeyInputState {
             2 => self.touch_driving.right,
             3 => self.touch_driving.brake,
             4 => self.touch_driving.boost,
+            5 => self.touch_driving.pulse_gear_up,
+            6 => self.touch_driving.pulse_gear_down,
+            20 => self.touch_driving.pulse_camera,
+            21 => self.touch_driving.horn,
+            22 => self.touch_driving.handbrake,
+            38 => self.touch_driving.pulse_wipers,
+            41 => self.touch_driving.pulse_ignition,
             _ => false,
         };
         i32::from(p1 || p2 || touch)
