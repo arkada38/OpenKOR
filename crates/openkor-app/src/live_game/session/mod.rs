@@ -29,7 +29,6 @@ use openkor_world::pl1_save::{THUMB_HEIGHT, THUMB_WIDTH};
 use openkor_world::player_view::GameInputEvent;
 use openkor_world::scenario_runner::{HeadlessMenuShell, ScenarioRunner};
 use openkor_world::tr_replay::{MAX_REPLAY_FRAMES, TrReplay, TrReplayFrame, sanitize_replay_name};
-use openkor_world::ui_hooks::{UiContextPanelData, UiWarehouseInteractOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -1755,6 +1754,19 @@ impl LiveGameSession {
             }
         }
 
+        // Retail `Game_PlayerMessage` case 17 (`sub % 100 == 0`): crossing a destination
+        // warehouse unload bay delivers matching cargo immediately at any speed — run before
+        // draining `pending_notices`/`pending_movies` so delivery receipts (`mess4.msk`) and
+        // license awards (`mess1/2.msk`, `trw.bne`) present on the very same tick and the
+        // empty `WarehouseUnload` panel is never shown.
+        if self.ui.screen == UiScreen::InGame
+            && self.ui.economy.is_none()
+            && self.host.ui_try_auto_unload_warehouse()
+        {
+            self.audio.trigger_event(WorldAudioEvent::OrderLoaded);
+            self.ui.hud.trigger_f3_peek();
+        }
+
         // Drain presentation-only retail UI events (notices, radio commands, end-game).
         let notices = std::mem::take(&mut self.host.env.ui_events.pending_notices);
         for ev in notices {
@@ -1908,18 +1920,6 @@ impl LiveGameSession {
                 }
             }
             let ctx = self.host.ui_scan_context_panel();
-            // Auto-unload when pulling into an Unload bay with matching cargo (`helicopter.cpp:4975`)
-            if let Some(UiContextPanelData::WarehouseUnload {
-                town_sort_key,
-                has_order_for_town: true,
-            }) = &ctx
-                && self.host.ui_player_speed_mps() < 2.0
-                && self.host.ui_interact_warehouse_bay(*town_sort_key, 0, true)
-                    == UiWarehouseInteractOutcome::Unloaded
-            {
-                self.audio.trigger_event(WorldAudioEvent::OrderLoaded);
-                self.ui.hud.trigger_f3_peek();
-            }
             self.cached_context_panel = ctx.map(map_context_panel);
         } else {
             self.cached_context_panel = None;

@@ -1255,7 +1255,33 @@ impl NativeWorldHost {
         };
         let mut qty = if unload { -10.0 } else { 10.0 };
         let mut out_order_id = -1;
-        let order_idx = if unload { 0 } else { bay };
+        let order_idx = if unload {
+            let has_order = self.world.with_ai(&mut self.env, |ai, ah| {
+                ai.has_order_for_town(pid, town_sort_key, ah)
+            });
+            if !has_order {
+                return UiWarehouseInteractOutcome::None;
+            }
+            if let Some(ti) = self
+                .world
+                .ai
+                .towns
+                .iter()
+                .position(|t| t.sort_key == town_sort_key)
+            {
+                if self.world.ai.town_entry_is_delivery(ti, bay) {
+                    bay
+                } else {
+                    (0..self.world.ai.town_entry_count(ti))
+                        .find(|&oi| self.world.ai.town_entry_is_delivery(ti, oi))
+                        .unwrap_or(0)
+                }
+            } else {
+                0
+            }
+        } else {
+            bay
+        };
         let rc = self.world.with_ai(&mut self.env, |ai, ah| {
             ai.load_order(
                 pid,
@@ -1277,6 +1303,41 @@ impl NativeWorldHost {
         } else {
             UiWarehouseInteractOutcome::None
         }
+    }
+
+    /// Auto-unloads any matching player cargo orders when an active `WarehouseBay` unload trigger
+    /// (`ev.a == 17`, `sub % 100 == 0` or a delivery bay) fires — immediately on the first
+    /// boundary crossing at any vehicle speed, matching retail `Game_PlayerMessage` case `17`.
+    pub fn ui_try_auto_unload_warehouse(&mut self) -> bool {
+        if self.env.ui_events.active_triggers.is_empty() {
+            return false;
+        }
+        let triggers = self.env.ui_events.active_triggers.clone();
+        let mut unloaded = false;
+        for trig in triggers {
+            if trig.kind != UiTriggerKind::WarehouseBay {
+                continue;
+            }
+            let town_sort_key = trig.sub / 100;
+            let bay = (trig.sub % 100).max(0) as usize;
+            let is_unload_bay = bay == 0
+                || self
+                    .world
+                    .ai
+                    .towns
+                    .iter()
+                    .position(|t| t.sort_key == town_sort_key)
+                    .is_some_and(|ti| self.world.ai.town_entry_is_delivery(ti, bay));
+            if !is_unload_bay {
+                continue;
+            }
+            if self.ui_interact_warehouse_bay(town_sort_key, bay, true)
+                == UiWarehouseInteractOutcome::Unloaded
+            {
+                unloaded = true;
+            }
+        }
+        unloaded
     }
 
     /// Loads a roadside cargo/trailer present (`AiWorld::load_present` + `apply_cargo`).
@@ -2768,5 +2829,189 @@ mod tests {
             ai.get_order_info(Some(pid), town_sk, bay, ah)
         });
         assert!(oi_fallback.load_weight > 0.0 && oi_fallback.load_volume > 0.0);
+    }
+
+    #[test]
+    fn auto_unload_warehouse_delivers_on_first_crossing_at_high_speed_and_overlapping_triggers() {
+        use crate::fleet::{MoverKind, SpawnMoverParams};
+        use crate::host::HostNodeHandle;
+        use crate::native_host::{UiActiveTrigger, UiNoticeCardEvent};
+        use crate::vehicle::{CabDispatchKind, SpawnVehicleParams, VehicleKind};
+        use openkor_ai::ids::PlayerId;
+        use openkor_ai::world::types::{
+            DriverVehicle, Merchandise, Player, PlayerOrder, Town, TownEntry,
+        };
+        use openkor_math::Mat3x4;
+        use openkor_road::PositionId;
+        use std::sync::Arc;
+
+        let vfs: Arc<dyn openkor_vfs::Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+        let mut host = NativeWorldHost::new(vfs);
+
+        // Spawn a player truck moving at 25 m/s (90 km/h) — well above the old buggy 2.0 m/s cap.
+        let body = host.world.core.spawn_mover(
+            &SpawnMoverParams {
+                kind: MoverKind::VehicleBody,
+                host_node: HostNodeHandle::NULL,
+                room: HostNodeHandle::NULL,
+                parent_mat: Mat3x4::IDENTITY,
+                local_mat: Mat3x4::IDENTITY,
+                scale: 1.0,
+                net_id: 0,
+                resource_id: 100,
+                preallocated_object_id: None,
+                node_name: "player_truck".to_owned(),
+                resource_cluster_name: String::new(),
+            },
+            &mut host.env,
+        );
+        host.world.core.fleet.get_mut(body).unwrap().item.vel = [25.0, 0.0, 0.0];
+        let pcar = host.world.core.vehicles.spawn_vehicle(SpawnVehicleParams {
+            kind: VehicleKind::Standard,
+            body,
+            cab: None,
+            cab_dispatch: CabDispatchKind::PhysicsOnly,
+            car_type: 0,
+            resource_id: 100,
+        });
+        let pid = PlayerId::from_raw(1).unwrap();
+        host.world.core.vehicles.get_mut(pcar).unwrap().player = Some(pid);
+        host.world.core.player_view.player_car = Some(pcar);
+        host.env.res_to_car.insert(100, pcar);
+
+        host.world.ai.merchandise.push(Merchandise {
+            id: "CARGO_A".to_owned(),
+            display_name: "Cargo A".to_owned(),
+            weight_per_unit: 100.0,
+            volume_per_unit: 1.0,
+            max_price: 500.0,
+            flags: 0,
+            ..Merchandise::default()
+        });
+        host.world.ai.towns = vec![
+            Town {
+                name: "SRC".to_owned(),
+                title: "Origin".to_owned(),
+                sort_key: 10,
+                unload_node: 0,
+                primary_node: 0,
+                town_costs: vec![0.0, 100.0],
+                entries: vec![TownEntry {
+                    node_id: 0,
+                    flags: 1,
+                    slot0: None,
+                    slot1: None,
+                }],
+                merchandise_ids: vec![0],
+                ..Town::default()
+            },
+            Town {
+                name: "DST".to_owned(),
+                title: "Dest".to_owned(),
+                sort_key: 20,
+                unload_node: 1,
+                primary_node: 1,
+                town_costs: vec![100.0, 0.0],
+                entries: vec![
+                    TownEntry {
+                        node_id: 1,
+                        flags: 1, // unload bay (bay == 0)
+                        slot0: None,
+                        slot1: None,
+                    },
+                    TownEntry {
+                        node_id: 2,
+                        flags: 0, // loading bay (bay == 1)
+                        slot0: None,
+                        slot1: None,
+                    },
+                ],
+                merchandise_ids: vec![0],
+                ..Town::default()
+            },
+        ];
+
+        let mut player = Player::new(pid, "Driver");
+        player.kind = 1;
+        player.b792 = true;
+        player.vr_id = 100;
+        player.money = 1_000.0;
+        let mut drv = DriverVehicle {
+            vehicle_descr_idx: 0,
+            ..Default::default()
+        };
+        drv.orders.push(PlayerOrder {
+            cargo_id: 0,
+            dest_town: 1,
+            src_town: 0,
+            pos: PositionId::nowhere(),
+            quantity: 5.0,
+            price: 100.0,
+            remaining_fraction: 1.0,
+            deadline: 600.0,
+            created: 0.0,
+            route_duration: 600.0,
+            order_kind: 1,
+            route_cost: 100.0,
+            player_refs: Vec::new(),
+            ref_count: 0,
+            slot_a: -1,
+            slot_b: -1,
+            seen_flag: -1,
+        });
+        player.primary_vehicle = Some(drv);
+        host.world.ai.players.insert(pid, player);
+
+        // Overlapping triggers: loading bay 1 appears BEFORE unload bay 0, and speed is 25 m/s.
+        host.env.ui_events.active_triggers = vec![
+            UiActiveTrigger {
+                kind: UiTriggerKind::WarehouseBay,
+                sub: 20 * 100 + 1,
+            },
+            UiActiveTrigger {
+                kind: UiTriggerKind::WarehouseBay,
+                sub: 20 * 100,
+            },
+        ];
+        assert!(host.ui_player_speed_mps() > 20.0);
+
+        // First crossing MUST immediately deliver the order without showing WarehouseUnload.
+        assert!(
+            host.ui_try_auto_unload_warehouse(),
+            "first crossing of destination unload bay must deliver cargo immediately at any speed"
+        );
+        assert!(
+            host.world.ai.players[&pid]
+                .primary_vehicle
+                .as_ref()
+                .unwrap()
+                .orders
+                .is_empty(),
+            "delivered order must be removed on first crossing"
+        );
+        assert!(
+            host.world.ai.players[&pid].money > 1_000.0,
+            "player must be paid on first crossing"
+        );
+        assert!(
+            host.env
+                .ui_events
+                .pending_notices
+                .iter()
+                .any(|n| matches!(n, UiNoticeCardEvent::DeliveryOrLicense { .. })),
+            "delivery receipt notice must be queued immediately"
+        );
+        assert!(
+            !matches!(
+                host.ui_scan_context_panel(),
+                Some(UiContextPanelData::WarehouseUnload { .. })
+            ),
+            "empty WarehouseUnload panel must never show after auto-unload"
+        );
+
+        // Subsequent tick inside the same trigger zone must be a no-op (no double pay).
+        let money_after = host.world.ai.players[&pid].money;
+        assert!(!host.ui_try_auto_unload_warehouse());
+        assert_eq!(host.world.ai.players[&pid].money, money_after);
     }
 }

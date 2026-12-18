@@ -6383,3 +6383,211 @@ fn granular_loading_almazny_aa_warmup_skips_terrain_solid_trees_and_suspend_resu
         "live MSAA toggling and rendering must leave Oracle snapshot bit-identical"
     );
 }
+
+#[test]
+fn live_session_auto_unloads_cargo_on_first_high_speed_crossing_without_empty_panel() {
+    use openkor_ai::world::types::{DriverVehicle, Merchandise, PlayerOrder, Town, TownEntry};
+    use openkor_formats::b3d::B3dInts3;
+    use openkor_math::{Mat3x4, Vec3};
+    use openkor_road::PositionId;
+    use openkor_scene::{BoundingSphere, ClusterId, NodeId, SceneNode, SceneNodeKind, SceneShape};
+    use openkor_ui::NoticeCardSnapshot;
+    use openkor_world::fleet::{MoverKind, SpawnMoverParams};
+    use openkor_world::host::HostNodeHandle;
+    use openkor_world::native_scene::NativeSceneAdapter;
+    use openkor_world::vehicle::{CabDispatchKind, SpawnVehicleParams, VehicleKind};
+
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(vfs);
+    host.env.world_loaded = true;
+    host.env.queue_tick = 1;
+
+    // Create a room with an `ev.a == 17, ev.b == 20 * 100` (town 20 unload bay) trigger volume.
+    let cluster = ClusterId(0);
+    let room_id = host.env.scene.graph.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster,
+        alive: true,
+        name: "room_base".to_owned(),
+        raw_kind: 19,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 100.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::Room {
+            ways: Vec::new(),
+            env_params: None,
+            env_mat_table: Vec::new(),
+        },
+    });
+    let trig_id = host.env.scene.graph.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster,
+        alive: true,
+        name: "unload_trigger".to_owned(),
+        raw_kind: 23,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 50.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::Trigger {
+            info: B3dInts3 {
+                a: 17,
+                b: 20 * 100,
+                values: Vec::new(),
+            },
+            shape: SceneShape::SphereInside {
+                center: Vec3::ZERO,
+                radius: 50.0,
+            },
+        },
+    });
+    host.env.scene.graph.attach_child(room_id, 0, trig_id);
+    let room_handle = NativeSceneAdapter::encode_node(room_id);
+
+    let body = host.world.core.spawn_mover(
+        &SpawnMoverParams {
+            kind: MoverKind::VehicleBody,
+            host_node: HostNodeHandle::NULL,
+            room: room_handle,
+            parent_mat: Mat3x4::IDENTITY,
+            local_mat: Mat3x4::IDENTITY,
+            scale: 1.0,
+            net_id: 0,
+            resource_id: 100,
+            preallocated_object_id: None,
+            node_name: "player_truck".to_owned(),
+            resource_cluster_name: String::new(),
+        },
+        &mut host.env,
+    );
+    host.world.core.fleet.get_mut(body).unwrap().item.vel = [25.0, 0.0, 0.0];
+    let pcar = host.world.core.vehicles.spawn_vehicle(SpawnVehicleParams {
+        kind: VehicleKind::Standard,
+        body,
+        cab: None,
+        cab_dispatch: CabDispatchKind::PhysicsOnly,
+        car_type: 0,
+        resource_id: 100,
+    });
+    let pid = host.world.ai.add_player("Driver");
+    host.world.core.vehicles.get_mut(pcar).unwrap().player = Some(pid);
+    host.world.core.player_view.player_car = Some(pcar);
+    host.env.res_to_car.insert(100, pcar);
+
+    host.world.ai.merchandise.push(Merchandise {
+        id: "CARGO_A".to_owned(),
+        display_name: "Cargo A".to_owned(),
+        weight_per_unit: 100.0,
+        volume_per_unit: 1.0,
+        max_price: 500.0,
+        flags: 0,
+        ..Merchandise::default()
+    });
+    host.world.ai.towns = vec![
+        Town {
+            name: "SRC".to_owned(),
+            title: "Origin".to_owned(),
+            sort_key: 10,
+            unload_node: 0,
+            primary_node: 0,
+            town_costs: vec![0.0, 100.0],
+            entries: vec![TownEntry {
+                node_id: 0,
+                flags: 1,
+                slot0: None,
+                slot1: None,
+            }],
+            merchandise_ids: vec![0],
+            ..Town::default()
+        },
+        Town {
+            name: "DST".to_owned(),
+            title: "Dest".to_owned(),
+            sort_key: 20,
+            unload_node: 1,
+            primary_node: 1,
+            town_costs: vec![100.0, 0.0],
+            entries: vec![TownEntry {
+                node_id: 1,
+                flags: 1,
+                slot0: None,
+                slot1: None,
+            }],
+            merchandise_ids: vec![0],
+            ..Town::default()
+        },
+    ];
+    let player = host.world.ai.players.get_mut(&pid).unwrap();
+    player.kind = 1;
+    player.b792 = true;
+    player.vr_id = 100;
+    player.money = 1_000.0;
+    let mut drv = DriverVehicle {
+        vehicle_descr_idx: 0,
+        ..Default::default()
+    };
+    drv.orders.push(PlayerOrder {
+        cargo_id: 0,
+        dest_town: 1,
+        src_town: 0,
+        pos: PositionId::nowhere(),
+        quantity: 5.0,
+        price: 100.0,
+        remaining_fraction: 1.0,
+        deadline: 600.0,
+        created: 0.0,
+        route_duration: 600.0,
+        order_kind: 1,
+        route_cost: 100.0,
+        player_refs: Vec::new(),
+        ref_count: 0,
+        slot_a: -1,
+        slot_b: -1,
+        seen_flag: -1,
+    });
+    player.primary_vehicle = Some(drv);
+
+    let mut ui = UiController::new(false, "TEST.pl1");
+    ui.screen = UiScreen::InGame;
+    let mut live = test_live_session(host, ui, LiveGameConfig::default(), true);
+    live.world_loaded = true;
+
+    // Single fixed step at 25 m/s across the unload trigger must complete the delivery immediately,
+    // surface the receipt card on the same tick, and never show the empty WarehouseUnload panel.
+    live.step_one_fixed_frame();
+
+    assert!(
+        live.host.world.ai.players[&pid]
+            .primary_vehicle
+            .as_ref()
+            .unwrap()
+            .orders
+            .is_empty(),
+        "cargo order must complete on the very first unload-trigger crossing at driving speed"
+    );
+    assert!(
+        live.host.world.ai.players[&pid].money > 1_000.0,
+        "delivery payout must be credited on the first crossing"
+    );
+    assert!(
+        matches!(
+            live.active_notice_card,
+            Some((NoticeCardSnapshot::DeliveryOrLicense { .. }, _))
+        ),
+        "delivery receipt card must be shown on the very same tick, got {:?}",
+        live.active_notice_card
+    );
+    assert!(
+        !matches!(
+            live.cached_context_panel,
+            Some(ContextPanelSnapshot::WarehouseUnload { .. })
+        ),
+        "empty WarehouseUnload panel must not appear on first crossing, got {:?}",
+        live.cached_context_panel
+    );
+    assert!(
+        live.ui.hud.f3_peek_timer_ms > 0,
+        "F3 cargo peek must trigger upon delivery"
+    );
+}
