@@ -185,13 +185,13 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 *Add full sun/moon and vehicle/spotlight shadows with clean, shimmer-free edges and zero simulation side effects. Delivered in two sequential shippable OpenSpec milestones (4.1 CSM & Shadow Infrastructure, then 4.2 Headlight & Spotlight Shadow Atlas).*
 
 - **Vulkan 1.1 Binding & Bias Constraints**
-  - Because fragment `@group(0)` already consumes both allowed storage buffers (`lights` + `cluster_data`), all CSM cascade matrices, split depths, and shadow-atlas slot metadata MUST be passed via a dedicated **`ShadowUniforms` uniform buffer** (and/or aligned fields inside `GpuLight`) plus `texture_depth_2d_array` / `texture_depth_2d` and `sampler_comparison` — **never** a third fragment SSBO.
+  - Because fragment `@group(0)` already consumes both allowed storage buffers (`lights` + `cluster_data`), all CSM cascade matrices, split depths, and shadow-atlas slot metadata MUST be passed via dedicated uniform buffers (`@binding(3)` `ShadowUniforms` for CSM; `@binding(7)` `SpotShadowUniforms` `<= 2 KiB` for atlas matrices & UV rects, well within the mobile `16 KiB` UBO floor) plus `t_csm_shadow: texture_depth_2d_array` (`@binding(4)`), shared `s_shadow_cmp: sampler_comparison` (`@binding(5)`), and `t_spot_shadow_atlas: texture_depth_2d` (`@binding(6)`), storing per-light `shadow_slot` + `shadow_strength` inside aligned `GpuLight` fields — **never** a third fragment SSBO.
   - Apply texel-scaled **normal-offset bias** + slope depth bias carefully on `IS_FOLIAGE` and `TWO_SIDED` geometry (single-plane forest walls, fences, and foliage) using reduced/clamped normal offset so shadows stay anchored without peter-panning.
 
-- **Milestone 4.1 — Shadow Infrastructure & Sun/Moon Cascaded Shadow Maps (CSM)**
+- **Milestone 4.1 — Shadow Infrastructure & Sun/Moon Cascaded Shadow Maps (CSM)** *(Done)*
   - **Side-Effect-Free Shadow Traversal via `PreparedRenderFrame`**:
     - Split `TerrainRenderer` into once-per-frame `update_main_camera_foliage()` (which feeds `last_solid_trees` to physics) and read-only `render_terrain_and_foliage(view)` so shadow views **never** mutate physics colliders or Oracle determinism.
-    - Render shadow views strictly via read-only traversal over `(&SceneGraph, &PreparedRenderFrame)`: **portal-free room traversal** (visit every room whose sphere intersects the shadow volume so one-way portals never drop shadow casters), **main-camera LOD matching** (evaluate LOD distances from the main camera so silhouettes match on-screen geometry), and **two-sided depth rendering** for single-plane forest walls, fences, and foliage (using fragment `discard` on cutouts at `sample_count = 1`, handling `$$People` cutouts cleanly, and suppressing phantom shadows from portal-culled trees inside the main frustum).
+    - Render shadow views strictly via read-only traversal over `(&SceneGraph, &PreparedRenderFrame)`: **portal-free room traversal** (reusing cached conservative `room_caster_spheres` in `O(1)` so one-way portals never drop shadow casters and distant rooms are rejected cheaply), **main-camera LOD matching** (evaluate LOD distances from the main camera so silhouettes match on-screen geometry), and **two-sided depth rendering** for single-plane forest walls, fences, and foliage (using fragment `discard` on cutouts at `sample_count = 1`, handling `$$People` cutouts cleanly, and suppressing phantom shadows from portal-culled trees inside the main frustum).
   - **Sun & Moon CSM**:
     - Single active directional shadow caster handing off smoothly between antipodal sun and moon via horizon fade.
     - **Texel-snapped cascade bounds** (player-centered or frustum-sliced) to prevent edge swimming during motion.
@@ -203,10 +203,10 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 - **Milestone 4.2 — Headlight & Spotlight Shadow Atlas + Transparent Reception**
   - **Headlight & Spotlight Shadow Atlas**:
-    - Shared shadow atlas with reserved per-frame slots for the player's headlights and dynamically allocated slots for AI headlights and street spotlights.
-    - Priority selection with **hysteresis and smooth shadow-strength fade** to prevent popping; **static spotlight caching** that only re-renders when a vehicle enters the light cone.
+    - Shared `Depth32Float` `texture_depth_2d` shadow atlas (`@binding(6)` + `@binding(7)` `SpotShadowUniforms` + aligned `GpuLight` slot/strength fields, reusing `@binding(5)` `s_shadow_cmp` and cached `room_caster_spheres` for fast perspective frustum culling) with **1 merged virtual shadow projector per vehicle headlight pair** (avoiding doubled shadow passes and split near-field edges from closely spaced left/right lamps while still respecting broken-lamp origin shifts), scaling slot budgets by `ShadowQuality`: `Off` → 0, `Low` → 1 (player headlights, `512²`), `Medium` → up to 4 (`1024²`), `High` → up to 8 (`2048²`), `Ultra` → up to 12–16 (`2048²`).
+    - Priority selection with **hysteresis and smooth shadow-strength fade** to prevent popping; **static spotlight caching** that only re-renders when a dynamic mover enters the light cone (or on world load/reset).
   - **Transparent Reception & Debug View**:
-    - **Shadow reception on water & glass**: dim sky reflections on water under bridges and shadow lit transparent surfaces using the same CSM + atlas maps.
+    - **Shadow reception on water & glass**: because retail water (`mat_water`, `mat_river_*`, `MarineRenderer`, `IS_WATER`) is largely unlit or driven by static sky reflections, attenuate `IS_WATER` sky reflection / surface brightness directly via CSM shadow coverage under bridges and trees, and shadow lit translucent glass surfaces using the same CSM + spot-atlas maps.
     - Add **Shadow Atlas Preview** debug view to `F11`.
 
 ---
