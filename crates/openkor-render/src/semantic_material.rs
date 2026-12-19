@@ -510,13 +510,27 @@ pub(crate) fn classify_retail_material(
             SurfaceFlags::REFLECTIVE | SurfaceFlags::WET_SURFACE | SurfaceFlags::RECEIVES_SHADOW,
         )
     } else if has_any(&["glass", "windshield", "window", "steklo"]) {
-        SemanticMaterial::from_class(
-            SurfaceClass::Glass,
-            SurfaceFlags::REFRACTIVE_GLASS | SurfaceFlags::REFLECTIVE,
-        )
+        let mut flags = SurfaceFlags::REFRACTIVE_GLASS | SurfaceFlags::REFLECTIVE;
+        // Opaque building window facades (`MaterialSpec::alpha <= 0.01`, non-translucent texture)
+        // cast and receive directional shadows while translucent glass stays excluded.
+        if alpha_kind != Some(TextureAlphaKind::SoftTranslucent) && spec.alpha <= 0.01 {
+            flags |= SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
+        }
+        SemanticMaterial::from_class(SurfaceClass::Glass, flags)
     } else if has_any(&[
-        "tree", "leaf", "bush", "grass", "for22", "krona", "derev", "branch",
-    ]) {
+        "tree",
+        "kust",
+        "leaf",
+        "bush",
+        "vetk",
+        "mat_forest",
+        "for22",
+        "krona",
+        "derev",
+        "branch",
+    ]) || matches!(n.as_str(), "aa2" | "aa3")
+        || matches!(t.as_str(), "aa2" | "aa3")
+    {
         let mut flags = SurfaceFlags::CASTS_SHADOW
             | SurfaceFlags::RECEIVES_SHADOW
             | SurfaceFlags::DOUBLE_SIDED
@@ -548,13 +562,16 @@ pub(crate) fn classify_retail_material(
         "road",
         "highway",
     ]) {
-        let mut flags = SurfaceFlags::RECEIVES_SHADOW;
+        let mut flags = SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
         if spec.reflect > 0.0 || (spec.flags & 0x2000) != 0 {
             flags |= SurfaceFlags::WET_SURFACE | SurfaceFlags::REFLECTIVE;
         }
         SemanticMaterial::from_class(SurfaceClass::Asphalt, flags)
     } else if has_any(&["dirt", "gravel", "sand", "mud", "grunt", "pesok", "snow"]) {
-        SemanticMaterial::from_class(SurfaceClass::Dirt, SurfaceFlags::RECEIVES_SHADOW)
+        SemanticMaterial::from_class(
+            SurfaceClass::Dirt,
+            SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW,
+        )
     } else if has_any(&["chrome", "hrom", "bumper", "metal", "steel", "rim"]) {
         SemanticMaterial::from_class(
             SurfaceClass::Chrome,
@@ -573,9 +590,13 @@ pub(crate) fn classify_retail_material(
         }
         SemanticMaterial::from_class(SurfaceClass::CarPaint, flags)
     } else if has_any(&[
-        "terr", "ground", "field", "rock", "cliff", "hill", "mountain", "zeml", "trava",
+        "terr", "ter0", "ter1", "grass", "ground", "field", "rock", "cliff", "hill", "mountain",
+        "zeml", "trava",
     ]) {
-        SemanticMaterial::from_class(SurfaceClass::Terrain, SurfaceFlags::RECEIVES_SHADOW)
+        SemanticMaterial::from_class(
+            SurfaceClass::Terrain,
+            SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW,
+        )
     } else {
         let mut flags = SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
         if alpha_kind == Some(TextureAlphaKind::OpaqueCutout) {
@@ -744,5 +765,70 @@ is_foliage = false
         let cloud = classify_retail_material("sky_cloud_01", None, &spec, None, &ov3);
         assert!((cloud.flags & SurfaceFlags::IS_SKY) != 0);
         assert_eq!(cloud.flags & SurfaceFlags::IS_FOLIAGE, 0);
+    }
+
+    #[test]
+    fn phase4_shadow_and_foliage_classification_invariants() {
+        let empty = MaterialOverrides::new();
+        let opaque_spec = MaterialSpec::default();
+        let trans_spec = MaterialSpec {
+            alpha: 0.5,
+            ..MaterialSpec::default()
+        };
+
+        // Bridges/overpasses (Asphalt), Dirt, Terrain (ter000/ter100/mat_grass_1) cast & receive shadows.
+        let road = classify_retail_material("mat_road", None, &opaque_spec, None, &empty);
+        assert_eq!(road.class, SurfaceClass::Asphalt);
+        assert_ne!(road.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        assert_ne!(road.flags & SurfaceFlags::RECEIVES_SHADOW, 0);
+
+        let ter100 = classify_retail_material("ter100", None, &opaque_spec, None, &empty);
+        assert_eq!(ter100.class, SurfaceClass::Terrain);
+        assert_ne!(ter100.flags & SurfaceFlags::CASTS_SHADOW, 0);
+
+        // Flat ground mat_grass* must be Terrain (NOT IS_FOLIAGE) so hills keep full shadow bias.
+        let grass = classify_retail_material("mat_grass_1", None, &opaque_spec, None, &empty);
+        assert_eq!(grass.class, SurfaceClass::Terrain);
+        assert_ne!(grass.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        assert_eq!(grass.flags & SurfaceFlags::IS_FOLIAGE, 0);
+
+        // mat_forest* and exact-stem aa2/aa3 classify as Foliage (IS_FOLIAGE | DOUBLE_SIDED | CASTS_SHADOW).
+        for name in ["mat_forest1", "aa2", "aa3", "kust"] {
+            let f = classify_retail_material(
+                name,
+                None,
+                &opaque_spec,
+                Some(TextureAlphaKind::OpaqueCutout),
+                &empty,
+            );
+            assert_eq!(
+                f.class,
+                SurfaceClass::Foliage,
+                "expected Foliage for {name}"
+            );
+            assert_ne!(f.flags & SurfaceFlags::IS_FOLIAGE, 0);
+            assert_ne!(f.flags & SurfaceFlags::DOUBLE_SIDED, 0);
+            assert_ne!(f.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        }
+        // Non-exact substring "baa20" must NOT falsely match exact-stem "aa2".
+        let baa20 = classify_retail_material("baa20", None, &opaque_spec, None, &empty);
+        assert_ne!(baa20.class, SurfaceClass::Foliage);
+
+        // Opaque building window facade casts & receives shadows; translucent glass does not.
+        let op_win = classify_retail_material("mat_window", None, &opaque_spec, None, &empty);
+        assert_eq!(op_win.class, SurfaceClass::Glass);
+        assert_ne!(op_win.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        assert_ne!(op_win.flags & SurfaceFlags::RECEIVES_SHADOW, 0);
+
+        let tr_win = classify_retail_material(
+            "cab_glass",
+            None,
+            &opaque_spec,
+            Some(TextureAlphaKind::SoftTranslucent),
+            &empty,
+        );
+        assert_eq!(tr_win.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        let tr_spec_win = classify_retail_material("mat_window", None, &trans_spec, None, &empty);
+        assert_eq!(tr_spec_win.flags & SurfaceFlags::CASTS_SHADOW, 0);
     }
 }

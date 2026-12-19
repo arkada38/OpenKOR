@@ -2189,6 +2189,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_pacing_update: None,
         pending_msaa_update: None,
         pending_render_scale_update: None,
+        pending_shadow_quality_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -3714,6 +3715,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_pacing_update: None,
         pending_msaa_update: None,
         pending_render_scale_update: None,
+        pending_shadow_quality_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -3984,7 +3986,7 @@ fn review_regressions_ini_faza8_shadow_quad_and_race_notices() {
         [1.0, 2.0, 5.0],
         [-1.0, 2.0, 5.0],
     ];
-    let verts = parked_shadow_quad_vertices(sq, 3.08);
+    let verts = parked_shadow_quad_vertices(sq, 3.08, 1.0);
     assert!(verts.iter().all(|v| (v.pos[2] - 3.08).abs() < 1e-6));
     let tri_area = |a: Vertex3D, b: Vertex3D, c: Vertex3D| -> f32 {
         ((b.pos[0] - a.pos[0]) * (c.pos[1] - a.pos[1])
@@ -5231,6 +5233,7 @@ fn test_live_session(
         pending_pacing_update: None,
         pending_msaa_update: None,
         pending_render_scale_update: None,
+        pending_shadow_quality_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -6900,6 +6903,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         no_lod: true,
         draw_distance_scale: 1.5,
         clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::Ultra,
     }]);
     assert!(live.needs_scene_grab);
     assert!((live.renderer.draw_distance_scale - 1.5).abs() < 1e-4);
@@ -6939,6 +6943,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::Low,
     }]);
     let _ = live.render(&mut engine, 1.0).expect("render at 0.50x");
     assert_eq!(engine.hdr_size(), (640, 360));
@@ -7308,6 +7313,7 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::High,
     }]);
     assert!(live.renderer.clustered_lighting);
 
@@ -7351,6 +7357,9 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             openkor_ui::RenderDebugView::LinearDepth => {
                 openkor_render::RenderDebugView::LinearDepth
             }
+            openkor_ui::RenderDebugView::ShadowCascades => {
+                openkor_render::RenderDebugView::ShadowCascades
+            }
         };
         assert_eq!(engine.render_debug_view(), expected_engine_dbg);
 
@@ -7371,6 +7380,7 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
+            shadows: openkor_ui::ShadowQuality::Off,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7438,4 +7448,163 @@ fn phase3_clustered_local_light_priority_sorts_deterministically_and_caps_at_512
     for w in lights.windows(2) {
         assert!(w[0].position[1] <= w[1].position[1] + 1e-4);
     }
+}
+
+#[test]
+fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
+    use openkor_render::{RenderConfig, ShadowQuality};
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            shadows_override: Some(openkor_ui::ShadowQuality::High),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session with --shadows high");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    assert_eq!(live.renderer.shadow_quality, ShadowQuality::High);
+    assert_eq!(
+        live.ui.options.openkor.shadows,
+        openkor_ui::ShadowQuality::High
+    );
+
+    // 1. Render daytime frames with High CSM (3 cascades) + ShadowCascades debug view.
+    live.host.world.core.weather.dev_set_hour(12.0);
+    headless.host.world.core.weather.dev_set_hour(12.0);
+    live.execute_ui_actions(vec![UiAction::SetRenderDebugView(
+        openkor_ui::RenderDebugView::ShadowCascades,
+    )]);
+
+    for step in 0..3 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let batches = live
+            .render(&mut engine, 1.0)
+            .expect("Phase 4 CSM live world render");
+        assert!(batches > 0);
+        let _ = engine.present();
+        live.renderer.sync_pass_timings(&engine);
+
+        assert_eq!(engine.shadow_quality(), ShadowQuality::High);
+        assert_eq!(
+            engine.render_debug_view(),
+            openkor_render::RenderDebugView::ShadowCascades
+        );
+        let csm_entries: Vec<_> = live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .filter(|p| p.label == "ShadowCSM")
+            .collect();
+        assert_eq!(
+            csm_entries.len(),
+            1,
+            "PassProfiler must emit exactly one aggregated ShadowCSM entry, got {:?}",
+            live.renderer.last_pass_timings
+        );
+        assert!(csm_entries[0].cpu_ms >= 0.0);
+
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "Phase 4 CSM rendering must remain 100% Oracle bit-exact on frame {step}"
+        );
+    }
+
+    // 2. Switch live to ShadowQuality::Off (Classic) and verify ShadowCSM disappears.
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Classic,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: false,
+            shadows: openkor_ui::ShadowQuality::Off,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
+    ]);
+    assert_eq!(live.renderer.shadow_quality, ShadowQuality::Off);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_off = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 4 CSM Off render");
+    assert!(batches_off > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+
+    assert_eq!(engine.shadow_quality(), ShadowQuality::Off);
+    assert!(
+        !live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "ShadowCSM"),
+        "ShadowQuality::Off must not emit ShadowCSM timings, got {:?}",
+        live.renderer.last_pass_timings
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Phase 4 CSM Off toggle must remain 100% Oracle bit-exact"
+    );
+
+    // 3. Switch live to Ultra (4 cascades) and verify clean reallocation & Oracle invariance.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Ultra,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::Ultra,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_ultra = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 4 CSM Ultra render");
+    assert!(batches_ultra > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert_eq!(engine.shadow_quality(), ShadowQuality::Ultra);
+    assert!(
+        live.renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "ShadowCSM"),
+        "ShadowQuality::Ultra must record ShadowCSM timings"
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Phase 4 CSM Ultra must remain 100% Oracle bit-exact"
+    );
 }

@@ -253,6 +253,24 @@ where
             }
             "--no-lod" => opts.live.no_lod_override = Some(true),
             "--lod" => opts.live.no_lod_override = Some(false),
+            "--shadows" => {
+                let v = args.next().ok_or_else(|| {
+                    "--shadows requires one of: off, low, medium, high, ultra".to_owned()
+                })?;
+                let parsed = match v.trim().to_ascii_lowercase().as_str() {
+                    "off" => openkor_ui::ShadowQuality::Off,
+                    "low" => openkor_ui::ShadowQuality::Low,
+                    "medium" => openkor_ui::ShadowQuality::Medium,
+                    "high" => openkor_ui::ShadowQuality::High,
+                    "ultra" => openkor_ui::ShadowQuality::Ultra,
+                    _ => {
+                        return Err(format!(
+                            "invalid --shadows: {v} (expected off, low, medium, high, or ultra)"
+                        ));
+                    }
+                };
+                opts.live.shadows_override = Some(parsed);
+            }
             "--chase" => opts.live.start_chase_camera = true,
             "--skip-menu" => opts.skip_menu = true,
             "--no-mirror" => opts.live.show_mirror = false,
@@ -301,7 +319,7 @@ where
             "-h" | "--help" => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
+                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
                 );
                 return Err(String::new());
             }
@@ -676,5 +694,23 @@ mod tests {
         assert!(parse(&["--msaa", "3"]).is_err());
         assert!(parse(&["--msaa", "8"]).is_err());
         assert!(parse(&["--msaa", "abc"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_validates_shadows_flag() {
+        assert_eq!(parse(&[]).expect("default").live.shadows_override, None);
+        for (arg, expected) in [
+            ("off", openkor_ui::ShadowQuality::Off),
+            ("low", openkor_ui::ShadowQuality::Low),
+            ("MEDIUM", openkor_ui::ShadowQuality::Medium),
+            ("High", openkor_ui::ShadowQuality::High),
+            ("ultra", openkor_ui::ShadowQuality::Ultra),
+        ] {
+            let parsed = parse(&["--shadows", arg]).expect("valid --shadows");
+            assert_eq!(parsed.live.shadows_override, Some(expected));
+        }
+        assert!(parse(&["--shadows"]).is_err());
+        assert!(parse(&["--shadows", "extreme"]).is_err());
+        assert!(parse(&["--shadows", "1"]).is_err());
     }
 }

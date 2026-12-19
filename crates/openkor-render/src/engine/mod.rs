@@ -9,11 +9,14 @@ use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
     FRAME_UNIFORMS_SIZE, GlassRefractMode, MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms,
-    pack_blit_uniforms_hdr_passthrough, pack_blit_uniforms_mode,
+    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, pack_blit_uniforms_hdr_passthrough,
+    pack_blit_uniforms_mode, pack_shadow_uniforms,
 };
+use crate::shadows::CsmShadowUniforms;
 use crate::types::{
     AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, RenderConfig, RenderDebugView,
-    RenderError, ScissorRect, StageState, StaticBufferId, TextureId, sanitize_render_scale,
+    RenderError, ScissorRect, ShadowQuality, StageState, StaticBufferId, TextureId,
+    sanitize_render_scale,
 };
 
 mod init;
@@ -144,6 +147,19 @@ enum PendingOp {
     CullClusteredView {
         cull_uniform_offset: u32,
     },
+    BeginShadowCascade {
+        layer: u8,
+        clear: bool,
+        pass_ub_off: u32,
+    },
+    DrawShadow {
+        cutout: bool,
+        cull_cw: bool,
+        tex_bg_key: Option<TexBindGroupKey>,
+        object_index: u32,
+        geometry: DrawGeometrySource,
+    },
+    EndShadowCascade,
     DrawScene {
         pipeline_key: ScenePipelineKey,
         tex_bg_key: TexBindGroupKey,
@@ -226,6 +242,50 @@ struct ForwardHemiLightingState {
     staged: bool,
 }
 
+struct ActiveShadowCascade {
+    layer: u8,
+    light_view_proj: [f32; 16],
+    staged: bool,
+    needs_clear: bool,
+}
+
+struct ShadowTargets {
+    _dummy_tex: wgpu::Texture,
+    dummy_view: wgpu::TextureView,
+    active: Option<ActiveShadowArray>,
+}
+
+struct ActiveShadowArray {
+    _tex: wgpu::Texture,
+    array_view: wgpu::TextureView,
+    layer_views: Vec<wgpu::TextureView>,
+    resolution: u32,
+    layers: u32,
+}
+
+impl ShadowTargets {
+    fn sampling_view(&self) -> &wgpu::TextureView {
+        match &self.active {
+            Some(a) => &a.array_view,
+            None => &self.dummy_view,
+        }
+    }
+
+    fn layer_view(&self, layer: u8) -> Option<(&wgpu::TextureView, u32)> {
+        let a = self.active.as_ref()?;
+        let view = a.layer_views.get(usize::from(layer))?;
+        Some((view, a.resolution))
+    }
+
+    fn active_layers(&self) -> u32 {
+        self.active.as_ref().map_or(0, |a| a.layers)
+    }
+
+    fn active_resolution(&self) -> u32 {
+        self.active.as_ref().map_or(0, |a| a.resolution)
+    }
+}
+
 enum ActiveLightingView {
     Clustered(ClusteredLightingState),
     ForwardHemi(ForwardHemiLightingState),
@@ -238,6 +298,7 @@ struct StagingArenas {
     ui_2d_verts: Vec<u32>,
     frame_uniforms: Vec<u32>,
     cull_uniforms: Vec<u32>,
+    shadow_pass_uniforms: Vec<u32>,
     mat_uniforms: Vec<u32>,
     objects: Vec<u32>,
     lights: Vec<u32>,
@@ -255,6 +316,7 @@ impl StagingArenas {
         self.ui_2d_verts.clear();
         self.frame_uniforms.clear();
         self.cull_uniforms.clear();
+        self.shadow_pass_uniforms.clear();
         self.mat_uniforms.clear();
         self.objects.clear();
         self.lights.clear();
@@ -271,6 +333,7 @@ impl StagingArenas {
             + self.ui_2d_verts.len()
             + self.frame_uniforms.len()
             + self.cull_uniforms.len()
+            + self.shadow_pass_uniforms.len()
             + self.mat_uniforms.len()
             + self.objects.len()
             + self.lights.len()
@@ -297,6 +360,8 @@ struct GpuBuffers {
     objects_sb: Option<(wgpu::Buffer, usize)>,
     mat_ub: Option<(wgpu::Buffer, usize)>,
     obj_mat_bg: Option<wgpu::BindGroup>,
+    shadow_pass_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
+    shadow_obj_bg: Option<wgpu::BindGroup>,
     ui_2d_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
     clear_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
     blit_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
@@ -321,6 +386,8 @@ impl GpuBuffers {
             objects_sb: None,
             mat_ub: None,
             obj_mat_bg: None,
+            shadow_pass_ub: None,
+            shadow_obj_bg: None,
             ui_2d_ub: None,
             clear_ub: None,
             blit_ub: None,
@@ -341,6 +408,7 @@ pub struct RenderEngine {
     vsync: bool,
     frame_uniform_stride_words: usize,
     cull_uniform_stride_words: usize,
+    shadow_pass_uniform_stride_words: usize,
     mat_uniform_stride_words: usize,
     small_uniform_stride_words: usize,
 
@@ -348,6 +416,11 @@ pub struct RenderEngine {
     splash: Option<SplashSurface>,
 
     targets: FrameTargets,
+    shadow_targets: ShadowTargets,
+    shadow_cmp_sampler: wgpu::Sampler,
+    shadow_ub: wgpu::Buffer,
+    shadow_quality: ShadowQuality,
+    active_shadow_cascade: Option<ActiveShadowCascade>,
     pipeline: FramePipeline,
     profiler: PassProfiler,
 
@@ -516,6 +589,8 @@ impl RenderEngine {
         let frame_uniform_stride_words =
             (align_up_u64(FRAME_UNIFORMS_SIZE, min_align) / 4) as usize;
         let cull_uniform_stride_words = (align_up_u64(CULL_UNIFORMS_SIZE, min_align) / 4) as usize;
+        let shadow_pass_uniform_stride_words =
+            (align_up_u64(SHADOW_PASS_UNIFORMS_SIZE, min_align) / 4) as usize;
         let mat_uniform_stride_words =
             (align_up_u64(MATERIAL_UNIFORMS_SIZE, min_align) / 4) as usize;
         let small_uniform_stride_words =
@@ -558,7 +633,31 @@ impl RenderEngine {
         );
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let pipeline = FramePipeline::new(&device, msaa_samples);
+        let pipeline = FramePipeline::new(
+            &device,
+            msaa_samples,
+            adapter_info.supports_depth_clip_control,
+        );
+        let shadow_cmp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("openkor-shadow-cmp-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-csm-shadow-ub"),
+            size: SHADOW_UNIFORMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let default_shadow_words = pack_shadow_uniforms(&CsmShadowUniforms::default());
+        queue.write_buffer(&shadow_ub, 0, bytemuck::cast_slice(&default_shadow_words));
+        let shadow_targets = create_dummy_shadow_targets(&device, &queue);
         let blit_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("openkor-blit-linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -655,11 +754,17 @@ impl RenderEngine {
             vsync: config.vsync,
             frame_uniform_stride_words,
             cull_uniform_stride_words,
+            shadow_pass_uniform_stride_words,
             mat_uniform_stride_words,
             small_uniform_stride_words,
             surface,
             splash: None,
             targets,
+            shadow_targets,
+            shadow_cmp_sampler,
+            shadow_ub,
+            shadow_quality: ShadowQuality::Off,
+            active_shadow_cascade: None,
             pipeline,
             profiler,
             hdr_dirty: false,
@@ -770,6 +875,51 @@ impl RenderEngine {
     /// Returns the active effective scene MSAA sample count (`1`, `2`, or `4`).
     pub fn msaa_samples(&self) -> u32 {
         self.targets.msaa_samples
+    }
+
+    /// Returns the active Cascaded Shadow Map quality preset.
+    #[must_use]
+    pub const fn shadow_quality(&self) -> ShadowQuality {
+        self.shadow_quality
+    }
+
+    /// Returns the active clamped per-cascade CSM depth resolution (`0` when `ShadowQuality::Off`).
+    #[must_use]
+    pub fn effective_shadow_resolution(&self) -> u32 {
+        self.shadow_targets.active_resolution()
+    }
+
+    /// Updates the Cascaded Shadow Map quality preset, reallocating the `Depth32Float`
+    /// `Texture2DArray` target (clamped to `max_texture_dimension_2d`) and invalidating `@group(0)`
+    /// `frame_bg` without touching `scene_hdr`, `scene_ldr`, or MSAA pipelines.
+    pub fn set_shadow_quality(&mut self, quality: ShadowQuality) {
+        let req_layers = quality.cascade_count();
+        let req_res = quality
+            .resolution()
+            .min(self.adapter_info.max_texture_dimension_2d.max(1));
+        if self.shadow_quality == quality
+            && self.shadow_targets.active_layers() == req_layers
+            && self.shadow_targets.active_resolution() == req_res
+        {
+            return;
+        }
+        self.active_shadow_cascade = None;
+        self.flush();
+        self.shadow_quality = quality;
+        if req_layers == 0 || req_res == 0 {
+            self.shadow_targets.active = None;
+            let default_words = pack_shadow_uniforms(&CsmShadowUniforms::default());
+            self.queue
+                .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&default_words));
+        } else {
+            self.shadow_targets.active = Some(create_active_shadow_array(
+                &self.device,
+                &self.queue,
+                req_res,
+                req_layers,
+            ));
+        }
+        self.buffers.frame_bg = None;
     }
 
     /// Pre-compiles core 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
@@ -1116,6 +1266,7 @@ impl RenderEngine {
             return;
         }
 
+        self.active_shadow_cascade = None;
         self.flush();
         self.targets.resize(
             &self.device,
@@ -1133,6 +1284,7 @@ impl RenderEngine {
     /// Drops the active window surface (e.g. Android `Suspended`) while preserving the `Device`,
     /// `Queue`, offscreen targets, textures, and cached pipelines.
     pub fn suspend_surface(&mut self) {
+        self.active_shadow_cascade = None;
         self.flush();
         self.surface = None;
     }
@@ -1167,5 +1319,133 @@ impl RenderEngine {
             self.resize(w, h);
         }
         Ok(())
+    }
+}
+
+fn create_dummy_shadow_targets(device: &wgpu::Device, queue: &wgpu::Queue) -> ShadowTargets {
+    let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-csm-dummy-1x1x1"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    let dummy_layer_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-csm-dummy-layer0"),
+        format: Some(SCENE_DEPTH_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-csm-dummy-d2array"),
+        format: Some(SCENE_DEPTH_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    // `queue.write_texture` is forbidden for `Depth32Float`; clear via a one-time empty RenderPass.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("openkor-csm-dummy-clear-enc"),
+    });
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-csm-dummy-clear-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &dummy_layer_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit(core::iter::once(encoder.finish()));
+    ShadowTargets {
+        _dummy_tex: dummy_tex,
+        dummy_view,
+        active: None,
+    }
+}
+
+fn create_active_shadow_array(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    resolution: u32,
+    layers: u32,
+) -> ActiveShadowArray {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-csm-depth-array"),
+        size: wgpu::Extent3d {
+            width: resolution,
+            height: resolution,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-csm-depth-array-view"),
+        format: Some(SCENE_DEPTH_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(layers),
+        ..Default::default()
+    });
+    let mut layer_views = Vec::with_capacity(layers as usize);
+    for layer in 0..layers {
+        layer_views.push(tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("openkor-csm-layer-d2-view"),
+            format: Some(SCENE_DEPTH_FORMAT),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        }));
+    }
+    // Clear every freshly allocated cascade layer to 1.0 so unrendered/staggered layers stay valid.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("openkor-csm-init-clear-enc"),
+    });
+    for lv in &layer_views {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-csm-init-clear-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: lv,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit(core::iter::once(encoder.finish()));
+    ActiveShadowArray {
+        _tex: tex,
+        array_view,
+        layer_views,
+        resolution,
+        layers,
     }
 }

@@ -1916,8 +1916,8 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
     assert_eq!(opts.openkor.draw_distance_pct, 150);
     assert!(vfs.stat(OPENKOR_INI_PATH).is_ok());
 
-    // Move down through all 10 rows (scrolling past visible 7) to row 9 (Interpolation) and toggle.
-    for _ in 0..10 {
+    // Move down through all 11 rows (scrolling past visible 7) to row 10 (Interpolation) and toggle.
+    for _ in 0..11 {
         let _ = screen.handle_nav(
             Some(UiKey::Down),
             0,
@@ -1935,8 +1935,8 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
     assert!(matches!(
         screen,
         UiScreen::GraphicsOptions {
-            selected: 10,
-            scroll: 3,
+            selected: 11,
+            scroll: 4,
             ..
         }
     ));
@@ -2050,12 +2050,13 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
     );
     let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
-    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 3, .. }));
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 4, .. }));
     let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
     assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
 
     // Row 4 ("Освещение: Классика / Кластерное") toggles clustered_lighting and switches preset to Custom.
     assert!(opts.openkor.clustered_lighting);
+    assert_eq!(opts.openkor.shadows, crate::ShadowQuality::Low);
     let (_, _, _, r4_right) = layout.row_rects(4);
     let r4_acts = esc.handle_pointer_press(
         r4_right.x + r4_right.w * 0.5,
@@ -2073,9 +2074,33 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         [UiAction::SetOpenKorGraphics {
             preset: GraphicsPreset::Custom,
             clustered_lighting: false,
+            shadows: crate::ShadowQuality::Low,
             ..
         }]
     ));
+
+    // Row 5 ("Тени") steps ShadowQuality (Low -> Medium), switches preset to Custom, emits atomic SetOpenKorGraphics, and never writes TRUCK.INI.
+    let (_, _, _, r5_right) = layout.row_rects(5);
+    let r5_acts = esc.handle_pointer_press(
+        r5_right.x + r5_right.w * 0.5,
+        r5_right.y + r5_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.shadows, crate::ShadowQuality::Medium);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::Custom);
+    assert!(matches!(
+        r5_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            preset: GraphicsPreset::Custom,
+            shadows: crate::ShadowQuality::Medium,
+            ..
+        }]
+    ));
+    assert!(vfs.stat("TRUCK.INI").is_err());
     let _ = esc.handle_pointer_release(
         tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof, &mut k,
         &mut ak,

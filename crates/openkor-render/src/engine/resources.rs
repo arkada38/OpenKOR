@@ -9,8 +9,9 @@ use crate::pixels::{
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CLUSTER_DATA_BUFFER_BYTES,
     CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE, GlassRefractMode,
-    MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE,
-    VERTEX_3D_WORDS, pack_blit_uniforms, pack_blit_uniforms_mode, push_vertex_3d,
+    MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE, SHADOW_PASS_UNIFORMS_SIZE,
+    SHADOW_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE, VERTEX_3D_WORDS, pack_blit_uniforms,
+    pack_blit_uniforms_mode, push_vertex_3d,
 };
 use crate::types::{
     ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect, StaticBufferId,
@@ -1269,6 +1270,24 @@ impl RenderEngine {
                         binding: 2,
                         resource: self.buffers.cluster_data_sb.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.shadow_ub,
+                            offset: 0,
+                            size: NonZeroU64::new(SHADOW_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.shadow_targets.sampling_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.shadow_cmp_sampler),
+                    },
                 ],
             });
             self.buffers.frame_bg = Some(bg);
@@ -1276,7 +1295,7 @@ impl RenderEngine {
     }
 
     /// Grows `objects_sb` and/or `mat_ub` independently and recreates `@group(2)` `obj_mat_bg`
-    /// whenever either member buffer grows or is not yet bound.
+    /// (and `@group(1)` `shadow_obj_bg` whenever `objects_sb` grows) when needed.
     pub(super) fn ensure_obj_mat_buffers_and_bg(&mut self, objects_bytes: usize, mat_bytes: usize) {
         let obj_grew = ensure_raw_buffer_grown(
             &self.device,
@@ -1286,6 +1305,9 @@ impl RenderEngine {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             "openkor-objects-sb",
         );
+        if obj_grew {
+            self.buffers.shadow_obj_bg = None;
+        }
         let mat_grew = ensure_raw_buffer_grown(
             &self.device,
             &mut self.buffers.mat_ub,
@@ -1321,6 +1343,51 @@ impl RenderEngine {
             });
             self.buffers.obj_mat_bg = Some(bg);
         }
+    }
+
+    /// Ensures `objects_sb` and `@group(1)` `shadow_obj_bg` exist for shadow depth passes
+    /// (invalidating `obj_mat_bg` as well whenever `objects_sb` reallocates).
+    pub(super) fn ensure_shadow_obj_bg(&mut self, objects_bytes: usize) {
+        let obj_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.objects_sb,
+            objects_bytes.max(OBJECT_INSTANCE_SIZE as usize),
+            64 * 1024,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "openkor-objects-sb",
+        );
+        if obj_grew {
+            self.buffers.obj_mat_bg = None;
+            self.buffers.shadow_obj_bg = None;
+        }
+        if self.buffers.shadow_obj_bg.is_none() {
+            let (obj_buf, _) = self
+                .buffers
+                .objects_sb
+                .as_ref()
+                .expect("objects_sb allocated");
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-shadow-obj-bg"),
+                layout: &self.pipeline.shadow_obj_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: obj_buf.as_entire_binding(),
+                }],
+            });
+            self.buffers.shadow_obj_bg = Some(bg);
+        }
+    }
+
+    pub(super) fn ensure_shadow_pass_ub(&mut self, needed: usize) {
+        ensure_uniform_buffer(
+            &self.device,
+            &mut self.buffers.shadow_pass_ub,
+            &self.pipeline.shadow_pass_bgl,
+            needed,
+            4096,
+            SHADOW_PASS_UNIFORMS_SIZE,
+            "openkor-shadow-pass-ub",
+        );
     }
 
     pub(super) fn ensure_clear_ub(&mut self, needed: usize) {

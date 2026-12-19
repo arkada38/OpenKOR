@@ -1451,6 +1451,7 @@ impl LiveGameSession {
                 no_lod,
                 draw_distance_scale,
                 clustered_lighting,
+                shadows,
             } => {
                 let norm_msaa = openkor_ui::normalize_msaa_samples(msaa_samples);
                 let clamped_scale = openkor_render::sanitize_render_scale(render_scale);
@@ -1473,12 +1474,19 @@ impl LiveGameSession {
                         openkor_ui::DRAW_DISTANCE_PCT_MAX,
                     );
                 self.ui.options.openkor.clustered_lighting = clustered_lighting;
+                self.ui.options.openkor.shadows = shadows;
                 self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 self.renderer.no_lod = no_lod;
                 self.renderer.draw_distance_scale = clamped_dd;
                 self.renderer.clustered_lighting = clustered_lighting;
+                let render_sq = super::map_ui_shadow_quality(shadows);
+                if self.renderer.shadow_quality != render_sq {
+                    self.renderer.csm_cache.invalidate();
+                }
+                self.renderer.shadow_quality = render_sq;
                 self.pending_msaa_update = Some(norm_msaa);
                 self.pending_render_scale_update = Some(clamped_scale);
+                self.pending_shadow_quality_update = Some(render_sq);
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }
@@ -1492,6 +1500,9 @@ impl LiveGameSession {
                     }
                     openkor_ui::RenderDebugView::LinearDepth => {
                         openkor_render::RenderDebugView::LinearDepth
+                    }
+                    openkor_ui::RenderDebugView::ShadowCascades => {
+                        openkor_render::RenderDebugView::ShadowCascades
                     }
                 });
                 if self.was_frozen_backdrop {

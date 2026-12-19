@@ -1,12 +1,13 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
-    CabDashboardParts, ChasePanelParts, ClearFlags, ClusteredViewDesc, EffectsQualityTable,
-    FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES, MarineRenderer, PixelViewport,
-    PrecipitationLiveInput, PrecipitationVisuals, RenderEngine, RenderError, SceneAssetBank,
-    SceneSubmitter, ScissorRect, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer, VehicleCarParts,
-    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
-    WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera,
-    WorldVehicleRenderDesc, build_mirror_camera, build_perspective_proj, map_scene_light,
+    CabDashboardParts, ChasePanelParts, ClearFlags, ClusteredViewDesc, CsmCascadeCache,
+    EffectsQualityTable, FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES,
+    MarineRenderer, PixelViewport, PrecipitationLiveInput, PrecipitationVisuals, RenderEngine,
+    RenderError, SceneAssetBank, SceneSubmitter, ScissorRect, ShadowQuality, TERRAIN_GRID_BOUNDS,
+    TerrainRenderer, UiRenderer, VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
+    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
+    WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
+    build_mirror_camera, build_perspective_proj, compute_csm_strength, map_scene_light,
     room_geometry_bounds,
 };
 use openkor_scene::{
@@ -15,7 +16,7 @@ use openkor_scene::{
     VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
     collect_cluster_lights_in_frustum, collect_visible_interpolated_with_overrides,
     compile_fog_ambient, compile_procedural_tree_batch, compile_scene_draws_with_overrides,
-    compute_backdrop_strips, view_sphere_clip,
+    compute_backdrop_strips, compute_conservative_room_caster_sphere, view_sphere_clip,
 };
 use openkor_ui::{DevLightInspectRow, PassTimingEntry, SideMirrorOverlay, UiRect};
 use openkor_world::decals::{DecalVertex, SurfaceRecord, build_object_decal};
@@ -138,6 +139,10 @@ pub struct LiveWorldRenderer {
     pub draw_distance_scale: f32,
     /// Deviation DEV-034: when `true`, renders main world, mirrors, and cab via Clustered Forward+.
     pub clustered_lighting: bool,
+    /// Deviation DEV-035: Sun/Moon Cascaded Shadow Maps quality tier (`Off` disables CSM passes).
+    pub shadow_quality: ShadowQuality,
+    /// Staggered far-cascade CSM matrix & split cache (invalidated on world load, teleport, or quality change).
+    pub(in crate::live_game) csm_cache: CsmCascadeCache,
     /// Retail Cab-view `xpyramid` FOV scale (`1.2..=2.0`, adjusted with `Home`/`End`).
     pub cab_xpyramid: f32,
     /// Exact column-major 4×4 `(view_4x4, proj_4x4)` from the last main 3D render pass
@@ -184,6 +189,9 @@ pub struct LiveWorldRenderer {
     /// so we avoid scanning tens of thousands of scene nodes every render frame.
     faza8_cached_nodes: Vec<NodeId>,
     faza8_cache_sig: (usize, usize, u64),
+    /// Cached conservative world-space shadow caster bounds per mounted room (rebuilt only when
+    /// `faza8_cache_sig` changes so distant rooms reject in O(1) across every CSM cascade).
+    pub(in crate::live_game) room_caster_spheres: BTreeMap<NodeId, BoundingSphere>,
     /// Last `frame_time` when `$$WeldingSparkles` emitted sparks (prevents flood while paused).
     last_welding_spark_time: f64,
     /// B3D Kind 25 ambient sound sources (`wa_fallSound`, `applauseSound`) collected in the
@@ -262,6 +270,8 @@ impl LiveWorldRenderer {
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
+            shadow_quality: ShadowQuality::Off,
+            csm_cache: CsmCascadeCache::default(),
             cab_xpyramid: 2.0,
             last_main_view_proj: None,
             last_top_mirror_rect: None,
@@ -289,6 +299,7 @@ impl LiveWorldRenderer {
             sky_fun: 0.997,
             faza8_cached_nodes: Vec::new(),
             faza8_cache_sig: (0, 0, 0),
+            room_caster_spheres: BTreeMap::new(),
             last_welding_spark_time: -1.0,
             last_visible_sound_sources: Vec::new(),
             skidmark_quads: VecDeque::new(),
@@ -331,6 +342,7 @@ impl LiveWorldRenderer {
         self.pending_blow_sounds.clear();
         self.faza8_cached_nodes.clear();
         self.faza8_cache_sig = (0, 0, 0);
+        self.room_caster_spheres.clear();
         self.tree_shadow_ground_cache.clear();
         self.veh_glow_table.clear();
         self.tree_springs.clear();
@@ -356,6 +368,7 @@ impl LiveWorldRenderer {
         self.precipitation.reset();
         self.wind_particles.reset();
         self.last_precip_time = None;
+        self.csm_cache.invalidate();
         self.interp.clear();
     }
 
@@ -686,6 +699,7 @@ impl LiveWorldRenderer {
             wireframe: self.wireframe,
             fog_override_disabled: self.fog_disabled,
             is_sky_pass: false,
+            disable_shadows: false,
         };
         let mirror_compile_opts = DrawCompileOptions {
             frame_time,
@@ -828,13 +842,14 @@ impl LiveWorldRenderer {
                             mirror_seen_rooms.contains(&rid) || all_seen_rooms.contains(&rid)
                         });
                 if terrain_visible {
-                    let tris = terrain.render(
+                    let tris = terrain.render_terrain_and_foliage(
                         engine,
                         &mut self.assets,
                         &host.env.scene.graph,
                         terrain_clu,
                         &mirror_emit_ctx,
                         true,
+                        false,
                         Some(vfs),
                     )?;
                     if tris > 0 {
@@ -1171,6 +1186,17 @@ impl LiveWorldRenderer {
         let fx_q = EffectsQualityTable::from_settings(self.quality_level, self.detail_level);
         live_weather.wave_value = weather_wave;
         live_weather.reflections_enabled = fx_q.reflections;
+        // Deviation DEV-035: compute effective Sun/Moon CSM strength right after live weather params
+        // so live/parked `effect_Shadow` decals and Pass 5.1c tree blobs attenuate smoothly (`blobShadows=auto`).
+        let csm_strength = if self.shadow_quality != ShadowQuality::Off {
+            compute_csm_strength(
+                live_weather.sun_dir,
+                live_weather.is_night,
+                live_weather.stillness,
+            )
+        } else {
+            0.0
+        };
         // Mountain sky dome switch (`SkyDomeKey = 1` `gr_mount`): combine `weather.state.fog_flag`
         // (`skyIdx76`), active room `.ovl` backdrop override, and mountain altitude (`z >= 350 m`).
         let fog_flag = host.world.core.weather.state.fog_flag;
@@ -1226,8 +1252,15 @@ impl LiveWorldRenderer {
         }
 
         // 3. Snapshot all active `TruckCarId` vehicles and player cab/gauge state.
-        let veh_snap =
-            self.snapshot_live_vehicles(host, dt_f32, eff_alpha, cam_pos, &live_weather, fx_q);
+        let veh_snap = self.snapshot_live_vehicles(
+            host,
+            dt_f32,
+            eff_alpha,
+            cam_pos,
+            &live_weather,
+            fx_q,
+            csm_strength,
+        );
         let curr_wiper_rot_y = windscreen.as_deref().map_or(0.0, |ws| ws.wiper_rot_y());
         let cab_snap =
             self.snapshot_player_cab(host, &veh_snap, curr_wiper_rot_y, eff_alpha, cab_look_delta);
@@ -1283,6 +1316,13 @@ impl LiveWorldRenderer {
                         && n.name.eq_ignore_ascii_case("Faza8Key"))
                     .then_some(n.id)
                 }));
+            self.room_caster_spheres.clear();
+            for &rid in host.env.scene.graph.rooms() {
+                if host.env.scene.graph.node(rid).is_some_and(|n| n.alive) {
+                    let sph = compute_conservative_room_caster_sphere(&host.env.scene.graph, rid);
+                    self.room_caster_spheres.insert(rid, sph);
+                }
+            }
         }
         for &nid in &self.faza8_cached_nodes {
             base_overrides.set_switch(&host.env.scene.graph, nid, faza_phase);
@@ -1310,13 +1350,6 @@ impl LiveWorldRenderer {
             let vfs = vfs_arc.as_ref();
             let frame_time = render_frame_time;
             let common_cluster = host.env.scene.common_cluster_id("common");
-
-            engine.clear(
-                ClearFlags::COLOR_AND_DEPTH,
-                weather_out.sky_clear_color,
-                1.0,
-                None,
-            );
 
             let dtl_frac = f64::from(self.detail_level.clamp(0, 100)) / 100.0;
             let dd_scale = if self.draw_distance_scale.is_finite() {
@@ -1358,6 +1391,7 @@ impl LiveWorldRenderer {
                 wireframe: self.wireframe,
                 fog_override_disabled: self.fog_disabled,
                 is_sky_pass: false,
+                disable_shadows: false,
             };
             let compile_opts = DrawCompileOptions {
                 frame_time,
@@ -1387,6 +1421,7 @@ impl LiveWorldRenderer {
                 weather_wave,
                 under_roof,
                 rain_wind_y,
+                csm_strength,
                 live_weather: &live_weather,
                 weather_out,
                 base_overrides: &prepared.base_overrides,
@@ -1396,6 +1431,150 @@ impl LiveWorldRenderer {
                 compile_opts: &compile_opts,
                 vfs,
             };
+
+            let base_layered = LayeredOverrides::single(&prepared.base_overrides);
+            let main_mvp = main_cam.view_mat.mul_mat(&main_cam.proj_mat);
+            let main_root_view = PortalViewState::from_camera(&main_cam);
+            let main_dev_vp = main_root_view.to_device_viewport(&main_root_view, params.win_rect);
+            let (main_view_4x4, _) = build_d3d_camera_matrices(
+                &main_root_view.cam_view_mat,
+                &main_root_view.proj_mat,
+                main_root_view.near_z,
+                None,
+            );
+            self.last_main_view_proj = Some((main_view_4x4, main_dev_vp.proj_4x4));
+            engine.set_primary_camera_matrices(&main_view_4x4, &main_dev_vp.proj_4x4);
+
+            // Pass 4a (CPU-only, strictly before `engine.clear()` and CSM passes):
+            // Collect visible room graphs across active roots so `all_seen_rooms` and
+            // `main_visible_trees` are available for both CSM phantom-tree suppression and
+            // once-per-frame terrain foliage preparation without splitting the main `ScenePass`.
+            let active_roots = select_live_roots(
+                host,
+                cam_pos,
+                in_free_cam,
+                &main_mvp,
+                main_cam.near_z,
+                main_cam.far_z,
+            );
+            let mut visited_full_rooms: BTreeSet<NodeId> = BTreeSet::new();
+            let mut all_seen_rooms: BTreeSet<NodeId> = BTreeSet::new();
+            let mut main_visible_trees: BTreeSet<NodeId> = BTreeSet::new();
+            let mut seen_sound_nodes: BTreeSet<NodeId> = BTreeSet::new();
+            self.last_visible_sound_sources.clear();
+            let welding_tick = sim_game_time > self.last_welding_spark_time;
+            let mut collected_vis: Vec<VisibilityFrame> = Vec::with_capacity(active_roots.len());
+            for &root in &active_roots {
+                if !visited_full_rooms.insert(root) {
+                    continue;
+                }
+                all_seen_rooms.insert(root);
+                let vis = collect_visible_interpolated_with_overrides(
+                    &host.env.scene.graph,
+                    base_layered,
+                    root,
+                    &main_cam,
+                    eff_alpha,
+                );
+                for &rid in &vis.visited_rooms {
+                    all_seen_rooms.insert(rid);
+                }
+                for ss in &vis.sound_sources {
+                    if seen_sound_nodes.insert(ss.node) {
+                        self.last_visible_sound_sources.push(ss.clone());
+                    }
+                }
+                // Retail `$$WeldingSparkles` (`Fx_ScrapeSpark`): 40% burst on advancing sim frames.
+                if welding_tick {
+                    for w in &vis.welding_emitters {
+                        if Self::next_fx_unit(&mut self.bullet_fx_rng) > 0.6 {
+                            let scale =
+                                16.0 * (0.2 + Self::next_fx_unit(&mut self.bullet_fx_rng) * 0.4);
+                            self.push_skid_sparks(
+                                SkidFxVisualEvent {
+                                    point: w.world_pos,
+                                    vel: w.dir * scale,
+                                },
+                                frame_time,
+                            );
+                        }
+                    }
+                }
+                for pkt in &vis.packets {
+                    if pkt.kind == openkor_scene::DrawPacketKind::ProceduralTree {
+                        main_visible_trees.insert(pkt.node);
+                    }
+                    let r = host.env.scene.graph.node_root(pkt.node);
+                    all_seen_rooms.insert(r);
+                    if pkt.view_idx == 0 {
+                        visited_full_rooms.insert(r);
+                    }
+                }
+                if !vis.packets.is_empty() {
+                    collected_vis.push(vis);
+                }
+            }
+            if welding_tick {
+                self.last_welding_spark_time = sim_game_time;
+            }
+
+            // Prepare `TerrainRenderer` GPU slab and main-camera foliage strictly once per frame
+            // before CSM passes run (honoring `skip_terrain_solid_trees` during warmup).
+            let mut terrain_active_cluster: Option<ClusterId> = None;
+            let mut terrain_solid_trees_sync: Option<Vec<[f32; 6]>> = None;
+            if self.show_world_emitters
+                && let Some((terrain_clu, terrain_room)) = Self::active_terrain_target(host)
+                && let Some(terrain) = self.terrain.as_mut()
+            {
+                let terrain_room_visible = host
+                    .env
+                    .scene
+                    .graph
+                    .find_by_name(terrain_room)
+                    .is_none_or(|rid| all_seen_rooms.contains(&rid));
+                let near_plateau = in_free_cam
+                    && cam_pos.x >= TERRAIN_GRID_BOUNDS.origin_x - 500.0
+                    && cam_pos.x <= TERRAIN_GRID_BOUNDS.max_x + 500.0
+                    && cam_pos.y >= TERRAIN_GRID_BOUNDS.origin_y - 500.0
+                    && cam_pos.y <= TERRAIN_GRID_BOUNDS.max_y + 500.0;
+                if terrain_room_visible || near_plateau {
+                    terrain.foliage_detail =
+                        (f32::from(self.detail_level) / 100.0).clamp(0.25, 1.0);
+                    terrain.ensure_gpu_slab(engine)?;
+                    terrain.update_main_camera_foliage(
+                        cam_pos,
+                        cam_yaw,
+                        scaled_fog_scope.ambient,
+                        !skip_terrain_solid_trees,
+                    );
+                    terrain_solid_trees_sync = Some(terrain.last_solid_trees.clone());
+                    terrain_active_cluster = Some(terrain_clu);
+                }
+            }
+            if !skip_terrain_solid_trees && let Some(ref trees) = terrain_solid_trees_sync {
+                host.env.scene.sync_terrain_solid_trees(trees);
+            }
+
+            // Deviation DEV-035: Sun/Moon Cascaded Shadow Map passes execute strictly BEFORE
+            // `engine.clear()` and Pass 0.5/1/3 so the main HDR `ScenePass` remains one unbroken
+            // render pass with zero mid-frame color/depth reload on mobile TBDR GPUs.
+            self.render_csm_shadow_passes(
+                engine,
+                host,
+                &frame_ctx,
+                &main_dev_vp.proj_4x4,
+                &main_mvp,
+                &main_visible_trees,
+                terrain_active_cluster,
+                &vehicle_items,
+            )?;
+
+            engine.clear(
+                ClearFlags::COLOR_AND_DEPTH,
+                weather_out.sky_clear_color,
+                1.0,
+                None,
+            );
 
             // Pass 0.5: Retail `BACKFILES` horizon backdrop strips (`Backdrop_Place` / `Backdrop_Draw`)
             // when no opaque 3D sky dome (`sky_root`) covers the frame and the cluster supplies `BACKFILES[sky_idx]`.
@@ -1454,7 +1633,6 @@ impl LiveWorldRenderer {
             }
 
             // Pass 1: Sky dome (read-only `&SceneGraph` via `SceneOverrides`).
-            let base_layered = LayeredOverrides::single(&prepared.base_overrides);
             if let Some(sky_root) = self.sky_root {
                 let stats = self.submitter.render_sky_pass_with_overrides(
                     engine,
@@ -1478,18 +1656,6 @@ impl LiveWorldRenderer {
             }
 
             // Pass 2: Gather external lights (Classic 8-light path vs Clustered Forward+ DEV-034).
-            let main_mvp = main_cam.view_mat.mul_mat(&main_cam.proj_mat);
-            let main_root_view = PortalViewState::from_camera(&main_cam);
-            let main_dev_vp = main_root_view.to_device_viewport(&main_root_view, params.win_rect);
-            let (main_view_4x4, _) = build_d3d_camera_matrices(
-                &main_root_view.cam_view_mat,
-                &main_root_view.proj_mat,
-                main_root_view.near_z,
-                None,
-            );
-            self.last_main_view_proj = Some((main_view_4x4, main_dev_vp.proj_4x4));
-            engine.set_primary_camera_matrices(&main_view_4x4, &main_dev_vp.proj_4x4);
-
             let (extra_lights, clustered_frame, main_scene_lamps) = if self.clustered_lighting {
                 let clustered =
                     self.gather_clustered_frame_lights(host, &frame_ctx, &vehicle_items);
@@ -1575,12 +1741,7 @@ impl LiveWorldRenderer {
                 (classic_lights, None, Vec::new())
             };
 
-            struct MainWorldPassOut {
-                active_roots: Vec<NodeId>,
-                all_seen_rooms: BTreeSet<NodeId>,
-                frame_precip_in: Option<PrecipitationLiveInput>,
-            }
-            let main_world_res = (|| -> Result<MainWorldPassOut, RenderError> {
+            let main_world_res = (|| -> Result<Option<PrecipitationLiveInput>, RenderError> {
                 // Pass 3: Storm lightning backdrop (`m_528` drawn before rooms, matching retail
                 //         `View_PrepareOverlay`; `TerrainRenderer` and `MarineRenderer` run with/after
                 //         Pass 4 rooms so opaque roads and tunnels populate depth first).
@@ -1614,121 +1775,25 @@ impl LiveWorldRenderer {
                     }
                 }
 
-                // Pass 4: Streamed map rooms (camera room first, plus frustum-filtered nearby rooms
-                //         for Free Cam). Track `visited_full_rooms` ONLY for full-viewport roots
-                //         (`view_idx == 0`) so a room merely glimpsed through a narrow portal never
-                //         suppresses rendering that room at full viewport (eliminates vertical cuts
-                //         and height-dependent holes when moving vertically in Free Cam).
-                let active_roots = select_live_roots(
-                    host,
-                    cam_pos,
-                    in_free_cam,
-                    &main_mvp,
-                    main_cam.near_z,
-                    main_cam.far_z,
-                );
-                // Pass 4a: Collect visible room graphs across active roots first so `all_seen_rooms`
-                //          tracks `vis.visited_rooms` (including `room_aa_000` even when no localized
-                //          B3D tree/lake mesh is in frustum, since `AATerrain` emits 0 `DrawPacket`s).
-                let mut visited_full_rooms: BTreeSet<NodeId> = BTreeSet::new();
-                let mut all_seen_rooms: BTreeSet<NodeId> = BTreeSet::new();
-                let mut seen_sound_nodes: BTreeSet<NodeId> = BTreeSet::new();
-                self.last_visible_sound_sources.clear();
-                let welding_tick = sim_game_time > self.last_welding_spark_time;
-                let mut collected_vis: Vec<VisibilityFrame> =
-                    Vec::with_capacity(active_roots.len());
-                for &root in &active_roots {
-                    if !visited_full_rooms.insert(root) {
-                        continue;
-                    }
-                    all_seen_rooms.insert(root);
-                    let vis = collect_visible_interpolated_with_overrides(
-                        &host.env.scene.graph,
-                        base_layered,
-                        root,
-                        &main_cam,
-                        eff_alpha,
-                    );
-                    for &rid in &vis.visited_rooms {
-                        all_seen_rooms.insert(rid);
-                    }
-                    for ss in &vis.sound_sources {
-                        if seen_sound_nodes.insert(ss.node) {
-                            self.last_visible_sound_sources.push(ss.clone());
-                        }
-                    }
-                    // Retail `$$WeldingSparkles` (`Fx_ScrapeSpark`): 40% burst on advancing sim frames.
-                    if welding_tick {
-                        for w in &vis.welding_emitters {
-                            if Self::next_fx_unit(&mut self.bullet_fx_rng) > 0.6 {
-                                let scale = 16.0
-                                    * (0.2 + Self::next_fx_unit(&mut self.bullet_fx_rng) * 0.4);
-                                self.push_skid_sparks(
-                                    SkidFxVisualEvent {
-                                        point: w.world_pos,
-                                        vel: w.dir * scale,
-                                    },
-                                    frame_time,
-                                );
-                            }
-                        }
-                    }
-                    for pkt in &vis.packets {
-                        let r = host.env.scene.graph.node_root(pkt.node);
-                        all_seen_rooms.insert(r);
-                        if pkt.view_idx == 0 {
-                            visited_full_rooms.insert(r);
-                        }
-                    }
-                    if !vis.packets.is_empty() {
-                        collected_vis.push(vis);
-                    }
-                }
-                if welding_tick {
-                    self.last_welding_spark_time = sim_game_time;
-                }
-
                 // Pass 4b: Heightfield terrain (`aa` in SP or `tr` in MP Trial / `terrain0..2.raw`),
-                //          drawn BEFORE Pass 4c room geometry whenever `room_aa_000`/`room_tr_000` is
-                //          visited (or Free Cam is near the plateau) so `mat_water` lakes blend over
-                //          the terrain lakebed instead of Z-occluding it, while staying hidden inside
-                //          `da` tunnels where `room_aa_000` is not visited.
-                let mut terrain_solid_trees_sync: Option<Vec<[f32; 6]>> = None;
-                if self.show_world_emitters
-                    && let Some((terrain_clu, terrain_room)) = Self::active_terrain_target(host)
+                //          drawn BEFORE Pass 4c room geometry using the once-per-frame cached main
+                //          camera foliage prepared above.
+                if let Some(terrain_clu) = terrain_active_cluster
                     && let Some(terrain) = self.terrain.as_mut()
                 {
-                    let terrain_room_visible = host
-                        .env
-                        .scene
-                        .graph
-                        .find_by_name(terrain_room)
-                        .is_none_or(|rid| all_seen_rooms.contains(&rid));
-                    let near_plateau = in_free_cam
-                        && cam_pos.x >= TERRAIN_GRID_BOUNDS.origin_x - 500.0
-                        && cam_pos.x <= TERRAIN_GRID_BOUNDS.max_x + 500.0
-                        && cam_pos.y >= TERRAIN_GRID_BOUNDS.origin_y - 500.0
-                        && cam_pos.y <= TERRAIN_GRID_BOUNDS.max_y + 500.0;
-                    if terrain_room_visible || near_plateau {
-                        terrain.foliage_detail =
-                            (f32::from(self.detail_level) / 100.0).clamp(0.25, 1.0);
-                        let tris = terrain.render(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            terrain_clu,
-                            &emit_ctx,
-                            true,
-                            Some(vfs),
-                        )?;
-                        if tris > 0 {
-                            total_batches += 1;
-                        }
-                        terrain_solid_trees_sync = Some(terrain.last_solid_trees.clone());
+                    let tris = terrain.render_terrain_and_foliage(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        terrain_clu,
+                        &emit_ctx,
+                        true,
+                        true,
+                        Some(vfs),
+                    )?;
+                    if tris > 0 {
+                        total_batches += 1;
                     }
-                }
-                if !skip_terrain_solid_trees && let Some(ref trees) = terrain_solid_trees_sync {
-                    host.env.scene.sync_terrain_solid_trees(trees);
                 }
 
                 // Pass 4c: Compile and submit visible room geometry. Retail never attaches synthetic
@@ -1885,20 +1950,12 @@ impl LiveWorldRenderer {
                         self.render_fx_overlay(engine, host, common_clu, &emit_ctx, vfs, true)?;
                 }
 
-                Ok(MainWorldPassOut {
-                    active_roots,
-                    all_seen_rooms,
-                    frame_precip_in,
-                })
+                Ok(frame_precip_in)
             })();
             if clustered_frame.is_some() {
                 engine.end_clustered_view();
             }
-            let MainWorldPassOut {
-                active_roots,
-                all_seen_rooms,
-                frame_precip_in,
-            } = main_world_res?;
+            let frame_precip_in = main_world_res?;
 
             // Pass 5.26: Foreground sun/lens flare rings.
             total_batches += self.render_foreground_lens_flare_pass(engine, host, &frame_ctx)?;
@@ -2200,8 +2257,12 @@ pub(super) fn faza8_phase_for_time(frame_time: f64) -> i32 {
 /// Triangulates a Z-strip ordered `parked_car_shadow_quad` (`c0, c1, c2, c3`) into two
 /// non-overlapping triangles on the ground contact plane `ground_z`.
 #[must_use]
-pub(super) fn parked_shadow_quad_vertices(corners: [[f32; 3]; 4], ground_z: f32) -> [Vertex3D; 6] {
-    let col = [0.0, 0.0, 0.0, 0.55];
+pub(super) fn parked_shadow_quad_vertices(
+    corners: [[f32; 3]; 4],
+    ground_z: f32,
+    alpha_scale: f32,
+) -> [Vertex3D; 6] {
+    let col = [0.0, 0.0, 0.0, (0.55 * alpha_scale).clamp(0.0, 1.0)];
     let mk = |pt: [f32; 3], uv: [f32; 2]| {
         Vertex3D::from_f32_color([pt[0], pt[1], ground_z], [0.0, 0.0, 1.0], col, uv, uv)
     };

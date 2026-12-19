@@ -9,21 +9,24 @@ use openkor_scene::{
     LayeredOverrides, MatrixApplyMode, NodeId, PortalViewState, SceneAddressMode,
     SceneBatchGeometry, SceneCompareFunc, SceneCullMode, SceneDrawBatch, SceneFilterMode,
     SceneGraph, SceneLightDesc, SceneLightType, SceneNodeKind, ScenePrimitive, SceneStageOp,
-    SceneVertex3D, ScopedFogAmbient, StageTextureSource, VisibilityCamera, VisibilityFrame,
-    build_d3d_camera_matrices, collect_visible, collect_visible_interpolated_with_overrides,
-    compile_scene_draws_with_lights, compile_scene_draws_with_overrides, compile_static_mesh_into,
-    compute_sky_placement, sphere_merge,
+    SceneVertex3D, ScopedFogAmbient, ShadowCasterPacket, StageTextureSource, VisibilityCamera,
+    VisibilityFrame, build_d3d_camera_matrices, collect_visible,
+    collect_visible_interpolated_with_overrides, compile_scene_draws_with_lights,
+    compile_scene_draws_with_overrides, compile_static_mesh_into, compute_sky_placement,
+    sphere_merge,
 };
 use openkor_vfs::Vfs;
 
 use crate::engine::RenderEngine;
 use crate::formats_upload::{SceneAssetBank, TextureAlphaKind};
 use crate::pixels::unpack_d3d_argb;
+use crate::semantic_material::{SurfaceClass, SurfaceFlags};
+use crate::shadows::light_horizontal_right;
 use crate::types::{
     BlendFactor, ClearFlags, CompareFunc, CullMode, Draw2DBatchDesc, Draw3DState, FillMode,
     FilterMode, LightDesc, LightType, LogicalViewport, MAX_SHADER_LIGHTS, MaterialDesc,
-    PixelViewport, PrimitiveType, Quad2DSource, RenderError, ScissorRect, StageState, TexAddress,
-    TextureId, Vertex2D, Vertex3D,
+    PixelViewport, PrimitiveType, Quad2DSource, RenderError, ScissorRect, ShadowDrawDesc,
+    StageState, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
 /// Converts an `openkor-math` [`Mat3x4`] into a D3D7 / WGSL column-major 4×4 matrix
@@ -114,6 +117,10 @@ pub struct FrameRenderParams {
     /// Stamps [`crate::semantic_material::SurfaceFlags::IS_SKY`] on all submitted draws so
     /// sky-dome / celestial / horizon-dome passes stay isolated from world clustered lighting.
     pub is_sky_pass: bool,
+    /// Strips [`crate::semantic_material::SurfaceFlags::RECEIVES_SHADOW`] on all submitted draws
+    /// (used by camera/cab-local 3D passes like the interior cabin and chase-cam mini-panel so
+    /// world-space CSM maps near `(0, 0, 0)` never project onto local-space geometry).
+    pub disable_shadows: bool,
 }
 
 impl FrameRenderParams {
@@ -125,6 +132,7 @@ impl FrameRenderParams {
             wireframe: false,
             fog_override_disabled: false,
             is_sky_pass: false,
+            disable_shadows: false,
         }
     }
 }
@@ -289,6 +297,144 @@ impl SceneSubmitter {
         }
 
         Ok(stats)
+    }
+
+    /// Submits all shadow-casting 3D triangle batches in `frame` into the active CSM shadow cascade
+    /// started by [`RenderEngine::begin_shadow_cascade`].
+    ///
+    /// Skips non-Z-buffered overlays, sky/decal/non-casting semantic materials, and soft-translucent
+    /// materials while preserving opaque geometry, solid high-alpha facades, color-key/alpha-cutout
+    /// foliage/fences, and `$$People` cutouts. Static meshes use zero-copy
+    /// [`RenderEngine::draw_shadow_3d_static`].
+    pub fn submit_compiled_shadow_frame(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        frame: &CompiledSceneFrame,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        let mut batches_submitted = 0usize;
+        for batch in &frame.batches {
+            if batch.is_empty()
+                || batch.primitive != ScenePrimitive::TriangleList
+                || !batch.material.z_enable
+            {
+                continue;
+            }
+            let sem = assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
+            if (sem.flags & SurfaceFlags::CASTS_SHADOW) == 0
+                || (sem.flags & (SurfaceFlags::IS_SKY | SurfaceFlags::IS_DECAL)) != 0
+            {
+                continue;
+            }
+
+            let is_people = is_people_billboard_batch(graph, batch);
+            let is_foliage = sem.class == SurfaceClass::Foliage;
+            let has_color_key = matches!(
+                batch.material.stages[0].source,
+                StageTextureSource::ClusterTexture {
+                    color_key: Some(_),
+                    ..
+                }
+            );
+            let stage0_alpha_kind = match batch.material.stages[0].source {
+                StageTextureSource::ClusterTexture { tex_idx, .. } => {
+                    Some(assets.tex_alpha_kind(batch.cluster, tex_idx))
+                }
+                _ => None,
+            };
+
+            let needs_cutout = if is_translucent_pass_batch(assets, graph, batch) {
+                if is_people || is_foliage {
+                    true
+                } else if batch.material.z_write_enable
+                    && batch.material.diffuse[3] >= 0.99
+                    && stage0_alpha_kind == Some(TextureAlphaKind::SolidHighAlpha)
+                {
+                    false
+                } else {
+                    continue;
+                }
+            } else {
+                has_color_key || is_opaque_cutout_batch(assets, graph, batch)
+            };
+
+            let cutout_texture = if needs_cutout {
+                let tid = resolve_stage_texture(
+                    engine,
+                    assets,
+                    graph,
+                    batch.cluster,
+                    batch.material.stages[0].source,
+                    vfs,
+                );
+                (tid != TextureId::INVALID).then_some(tid)
+            } else {
+                None
+            };
+
+            let desc = ShadowDrawDesc {
+                world_matrix: mat3x4_to_col_major_4x4(&batch.world_mat),
+                cull_mode: map_cull(batch.cull_mode),
+                cutout_texture,
+                address_u: map_address(batch.material.stages[0].address_mode_u),
+                address_v: map_address(batch.material.stages[0].address_mode_v),
+                ..ShadowDrawDesc::default()
+            };
+
+            match &batch.geometry {
+                SceneBatchGeometry::Dynamic { vertices, indices } => {
+                    self.scratch_verts.clear();
+                    self.scratch_verts.reserve(vertices.len());
+                    for v in vertices {
+                        self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                            v.pos, v.normal, v.color, v.uv0, v.uv1,
+                        ));
+                    }
+                    let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
+                    engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
+                    batches_submitted += 1;
+                }
+                SceneBatchGeometry::Static(key) => {
+                    #[cfg(test)]
+                    let skip_static = self.force_dynamic_static_meshes;
+                    #[cfg(not(test))]
+                    let skip_static = false;
+
+                    if !skip_static
+                        && let Some((buf, first_index, index_count)) =
+                            assets.lookup_or_bake_static_mesh(engine, graph, *key)
+                    {
+                        engine.draw_shadow_3d_static(&desc, buf, first_index, index_count)?;
+                        batches_submitted += 1;
+                    } else {
+                        let palette = assets.palette_for_cluster(key.cluster);
+                        if !compile_static_mesh_into(
+                            graph,
+                            *key,
+                            &palette,
+                            &mut self.scratch_scene_verts,
+                            &mut self.scratch_indices,
+                        ) {
+                            continue;
+                        }
+                        self.scratch_verts.clear();
+                        self.scratch_verts.reserve(self.scratch_scene_verts.len());
+                        for v in &self.scratch_scene_verts {
+                            self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                                v.pos, v.normal, v.color, v.uv0, v.uv1,
+                            ));
+                        }
+                        let idx_opt = (!self.scratch_indices.is_empty())
+                            .then_some(self.scratch_indices.as_slice());
+                        engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
+                        batches_submitted += 1;
+                    }
+                }
+            }
+        }
+        Ok(batches_submitted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,7 +653,10 @@ impl SceneSubmitter {
                 let mut sem =
                     assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
                 if params.is_sky_pass {
-                    sem.flags |= crate::semantic_material::SurfaceFlags::IS_SKY;
+                    sem.flags |= SurfaceFlags::IS_SKY;
+                }
+                if params.disable_shadows {
+                    sem.flags &= !SurfaceFlags::RECEIVES_SHADOW;
                 }
                 sem
             },
@@ -917,9 +1066,74 @@ impl SceneSubmitter {
             wireframe,
             fog_override_disabled,
             is_sky_pass: false,
+            disable_shadows: false,
         };
         self.submit_compiled_frame(engine, assets, graph, &vis, &compiled, &params, vfs)
     }
+}
+
+/// Builds a synthetic upright [`PortalViewState`] facing the horizontal projection of `light_dir`
+/// so upright billboard shadow casters (`$$TreeGenerator1` crowns and `$$People`) orient their
+/// planes perpendicular to the horizontal light ray instead of edge-on to the sun.
+#[must_use]
+pub fn build_light_aligned_view_state(light_dir: Vec3) -> PortalViewState {
+    let right = light_horizontal_right(light_dir);
+    let fwd_raw = Vec3::new(light_dir.x, light_dir.y, 0.0);
+    let fwd = if fwd_raw.length_sq() > 1e-6 {
+        fwd_raw.normalized()
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let cam_view_mat = Mat3x4::from_array([
+        right.x, fwd.x, 0.0, //
+        right.y, fwd.y, 0.0, //
+        0.0, 0.0, 1.0, //
+        0.0, 0.0, 0.0,
+    ]);
+    PortalViewState::from_camera(&VisibilityCamera {
+        view_mat: cam_view_mat,
+        ..VisibilityCamera::default()
+    })
+}
+
+/// Converts a slice of [`ShadowCasterPacket`]s into a [`VisibilityFrame`] keyed to `light_view`
+/// so [`compile_scene_draws_with_overrides`] can compile opaque meshes, static slabs, and
+/// light-aligned `$$TreeGenerator1` / `$$People` cutouts for a CSM shadow cascade.
+#[must_use]
+pub fn shadow_casters_to_visibility_frame(
+    packets: &[ShadowCasterPacket],
+    light_view: PortalViewState,
+) -> VisibilityFrame {
+    let mut vis = VisibilityFrame {
+        packets: Vec::with_capacity(packets.len()),
+        views: vec![light_view],
+        fog_scopes: vec![ScopedFogAmbient {
+            fog_start: 1000.0,
+            fog_end: 2000.0,
+            fog_palette_idx: -1,
+            ambient: [1.0, 1.0, 1.0],
+        }],
+        ..VisibilityFrame::default()
+    };
+    for pkt in packets {
+        vis.packets.push(openkor_scene::DrawPacket {
+            node: pkt.node,
+            cluster: pkt.cluster,
+            kind: pkt.kind,
+            world_mat: pkt.world_mat,
+            clip_flags: openkor_scene::FrustumClipFlags::INSIDE,
+            alpha: 255,
+            mirror_parity: false,
+            active_vertex_group: pkt.active_vertex_group,
+            view_idx: 0,
+            fog_idx: 0,
+            noz_override: false,
+            room_env_idx: None,
+            local_light_indices: [0; openkor_scene::MAX_SCOPED_PACKET_LIGHTS],
+            local_light_count: 0,
+        });
+    }
+    vis
 }
 
 /// Read-only tight geometry bounding sphere of a room/subtree, merging only visible

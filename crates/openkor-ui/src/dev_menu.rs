@@ -28,17 +28,19 @@ pub enum RenderDebugView {
     Off = 0,
     LightClusterHeatmap = 1,
     LinearDepth = 2,
+    ShadowCascades = 3,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Off => Self::LightClusterHeatmap,
             Self::LightClusterHeatmap => Self::LinearDepth,
-            Self::LinearDepth => Self::Off,
+            Self::LinearDepth => Self::ShadowCascades,
+            Self::ShadowCascades => Self::Off,
         }
     }
 
@@ -50,6 +52,7 @@ impl RenderDebugView {
             Self::Off => "Выкл",
             Self::LightClusterHeatmap => "Кластеры",
             Self::LinearDepth => "Глубина",
+            Self::ShadowCascades => "Каскады",
         }
     }
 }
@@ -3449,7 +3452,7 @@ mod tests {
             dm.open = false;
         }
 
-        // Verify clicking Render Debug View cycles Off -> LightClusterHeatmap -> LinearDepth -> Off
+        // Verify clicking Render Debug View cycles Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> Off
         // and NEVER persists to dev_menu.ini or openkor.ini.
         let vfs = MemoryVfs::new();
         let mut dm = DevMenuState {
@@ -3465,6 +3468,7 @@ mod tests {
         for exp in [
             RenderDebugView::LightClusterHeatmap,
             RenderDebugView::LinearDepth,
+            RenderDebugView::ShadowCascades,
             RenderDebugView::Off,
         ] {
             let acts = dm.handle_click(
@@ -3479,6 +3483,7 @@ mod tests {
             assert_eq!(dm.render_debug_view, exp);
             assert_eq!(acts, vec![UiAction::SetRenderDebugView(exp)]);
         }
+        assert_eq!(RenderDebugView::ShadowCascades.label(), "Каскады");
         assert!(vfs.stat("dev_menu.ini").is_err());
         assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
     }

@@ -3,6 +3,7 @@
 
 use crate::math::camera_world_pos_from_view;
 use crate::pixels::srgb_rgba_to_linear;
+use crate::shadows::CsmShadowUniforms;
 use crate::types::{
     BlendFactor, Draw3DState, LightDesc, LightType, OverlayVertex, RenderDebugView, Vertex2D,
     Vertex3D,
@@ -71,12 +72,21 @@ pub const BLIT_UNIFORMS_SIZE: u64 = (BLIT_UNIFORMS_WORDS * 4) as u64;
 pub const OVERLAY_UNIFORMS_WORDS: usize = 4;
 pub const OVERLAY_UNIFORMS_SIZE: u64 = (OVERLAY_UNIFORMS_WORDS * 4) as u64;
 
+/// Word count (`u32`) of WGSL `ShadowUniforms` (`80 * 4 = 320` bytes, 16-byte aligned).
+pub const SHADOW_UNIFORMS_WORDS: usize = 80;
+pub const SHADOW_UNIFORMS_SIZE: u64 = (SHADOW_UNIFORMS_WORDS * 4) as u64;
+
+/// Word count (`u32`) of WGSL `ShadowPassUniforms` (`20 * 4 = 80` bytes, 16-byte aligned).
+pub const SHADOW_PASS_UNIFORMS_WORDS: usize = 20;
+pub const SHADOW_PASS_UNIFORMS_SIZE: u64 = (SHADOW_PASS_UNIFORMS_WORDS * 4) as u64;
+
 const COMMON_COLOR_WGSL: &str = include_str!("../shaders/common_color.wgsl");
 const COMMON_COTANGENT_WGSL: &str = include_str!("../shaders/common_cotangent.wgsl");
 const COMMON_LIGHTS_WGSL: &str = include_str!("../shaders/common_lights.wgsl");
 const COMMON_FRAME_WGSL: &str = include_str!("../shaders/common_frame.wgsl");
 const LIGHT_CULL_SRC_WGSL: &str = include_str!("../shaders/light_cull.wgsl");
 const SCENE_3D_SRC_WGSL: &str = include_str!("../shaders/scene_3d.wgsl");
+const SHADOW_DEPTH_SRC_WGSL: &str = include_str!("../shaders/shadow_depth.wgsl");
 const UI_2D_SRC_WGSL: &str = include_str!("../shaders/ui_2d.wgsl");
 const CLEAR_SRC_WGSL: &str = include_str!("../shaders/clear.wgsl");
 const RESOLVE_BLIT_SRC_WGSL: &str = include_str!("../shaders/resolve_blit.wgsl");
@@ -136,6 +146,61 @@ pub fn resolve_blit_wgsl() -> String {
 #[must_use]
 pub const fn overlay_wgsl() -> &'static str {
     OVERLAY_SRC_WGSL
+}
+
+/// Depth-only Cascaded Shadow Map pass shader (`shadow_depth.wgsl`).
+#[must_use]
+pub const fn shadow_depth_wgsl() -> &'static str {
+    SHADOW_DEPTH_SRC_WGSL
+}
+
+/// Packs [`CsmShadowUniforms`] into `80` `u32` words (`320` bytes) matching `common_frame.wgsl`.
+#[must_use]
+pub fn pack_shadow_uniforms(u: &CsmShadowUniforms) -> [u32; SHADOW_UNIFORMS_WORDS] {
+    let mut out = [0u32; SHADOW_UNIFORMS_WORDS];
+    let mut w = 0usize;
+    for mat in &u.light_view_proj {
+        for &f in mat {
+            out[w] = f.to_bits();
+            w += 1;
+        }
+    }
+    for &f in &u.cascade_texel_size {
+        out[w] = f.to_bits();
+        w += 1;
+    }
+    for &f in &u.shadow_cam_pos {
+        out[w] = f.to_bits();
+        w += 1;
+    }
+    for &f in &u.shadow_params {
+        out[w] = f.to_bits();
+        w += 1;
+    }
+    for &v in &u.shadow_meta {
+        out[w] = v;
+        w += 1;
+    }
+    debug_assert_eq!(w, SHADOW_UNIFORMS_WORDS);
+    out
+}
+
+/// Packs `ShadowPassUniforms` into `20` `u32` words (`80` bytes) matching `shadow_depth.wgsl`.
+#[must_use]
+pub fn pack_shadow_pass_uniforms(
+    light_view_proj: &[f32; 16],
+    alpha_ref: f32,
+    clamp_near_in_vs: bool,
+) -> [u32; SHADOW_PASS_UNIFORMS_WORDS] {
+    let mut out = [0u32; SHADOW_PASS_UNIFORMS_WORDS];
+    for (i, &f) in light_view_proj.iter().enumerate() {
+        out[i] = f.to_bits();
+    }
+    out[16] = alpha_ref.to_bits();
+    out[17] = (if clamp_near_in_vs { 1.0_f32 } else { 0.0_f32 }).to_bits();
+    out[18] = 0;
+    out[19] = 0;
+    out
 }
 
 /// Quantizes a 3D normal vector into `Snorm8x4` (`[-127, 127]` so `0.0` is exact) packed as LE `u32`.
@@ -1095,7 +1160,19 @@ mod tests {
         assert!(s3d.contains("override ALPHA_TO_COVERAGE"));
         assert!(s3d.contains("@group(0) @binding(1) var<storage, read> lights"));
         assert!(s3d.contains("@group(0) @binding(2) var<storage, read> cluster_data"));
+        assert!(s3d.contains("@group(0) @binding(3) var<uniform> shadow: ShadowUniforms"));
+        assert!(s3d.contains("@group(0) @binding(4) var t_csm_shadow: texture_depth_2d_array"));
+        assert!(s3d.contains("@group(0) @binding(5) var s_shadow_cmp: sampler_comparison"));
+        assert!(s3d.contains("textureSampleCompareLevel("));
         assert!(s3d.contains("@group(2) @binding(0) var<storage, read> objects"));
+
+        let sd = shadow_depth_wgsl();
+        assert!(sd.contains("fn vs_opaque("));
+        assert!(sd.contains("fn vs_cutout("));
+        assert!(sd.contains("fn fs_cutout("));
+        assert!(sd.contains("@group(1) @binding(0) var<storage, read> objects"));
+        assert_eq!(SHADOW_UNIFORMS_SIZE, 320);
+        assert_eq!(SHADOW_PASS_UNIFORMS_SIZE, 80);
 
         let lc = light_cull_wgsl();
         assert!(lc.contains("@compute @workgroup_size(4, 4, 4)"));
@@ -1147,8 +1224,9 @@ mod tests {
         else {
             return;
         };
-        let modules: [(&str, String); 6] = [
+        let modules: [(&str, String); 7] = [
             ("scene_3d", scene_3d_wgsl()),
+            ("shadow_depth", shadow_depth_wgsl().to_string()),
             ("light_cull", light_cull_wgsl()),
             ("ui_2d", ui_2d_wgsl()),
             ("clear", clear_wgsl().to_string()),

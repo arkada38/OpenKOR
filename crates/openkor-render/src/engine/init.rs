@@ -49,6 +49,8 @@ pub(super) fn request_adapter_and_device(
         let supports_adapter_format_features =
             adapter_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
         let supports_timestamp_query = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        let supports_depth_clip_control =
+            adapter_features.contains(wgpu::Features::DEPTH_CLIP_CONTROL);
         let mut required_features = wgpu::Features::empty();
         if supports_wireframe {
             required_features |= wgpu::Features::POLYGON_MODE_LINE;
@@ -58,6 +60,9 @@ pub(super) fn request_adapter_and_device(
         }
         if supports_timestamp_query {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        if supports_depth_clip_control {
+            required_features |= wgpu::Features::DEPTH_CLIP_CONTROL;
         }
         // Request Vulkan-1.1-safe modern limits clamped to adapter capabilities (strictly <= 2
         // storage buffers per shader stage: 1 in VERTEX, 2 in FRAGMENT, 2 in COMPUTE, and
@@ -75,9 +80,10 @@ pub(super) fn request_adapter_and_device(
             || adapter_limits.max_compute_workgroup_size_z < 4
             || adapter_limits.max_compute_workgroups_per_dimension < 64
             || adapter_limits.max_storage_buffer_binding_size < CLUSTER_DATA_BUFFER_BYTES
+            || adapter_limits.max_texture_array_layers < 4
         {
             return Err(RenderError::DeviceRequest(format!(
-                "adapter '{}' lacks required storage/compute limits (ssbo={}/{}/{}, wg_inv={}, wg_xyz={}/{}/{}, dispatch={}, ssbo_bind={}; need >= 2/1/2, 64, 4/4/4, 64, {CLUSTER_DATA_BUFFER_BYTES})",
+                "adapter '{}' lacks required storage/compute/array limits (ssbo={}/{}/{}, wg_inv={}, wg_xyz={}/{}/{}, dispatch={}, ssbo_bind={}, array_layers={}; need >= 2/1/2, 64, 4/4/4, 64, {CLUSTER_DATA_BUFFER_BYTES}, 4)",
                 info.name,
                 adapter_limits.max_storage_buffers_per_shader_stage,
                 adapter_limits.max_storage_buffers_in_vertex_stage,
@@ -88,6 +94,7 @@ pub(super) fn request_adapter_and_device(
                 adapter_limits.max_compute_workgroup_size_z,
                 adapter_limits.max_compute_workgroups_per_dimension,
                 adapter_limits.max_storage_buffer_binding_size,
+                adapter_limits.max_texture_array_layers,
             )));
         }
         let mut base_limits = wgpu::Limits::downlevel_defaults();
@@ -151,6 +158,7 @@ pub(super) fn request_adapter_and_device(
             max_buffer_size,
             supports_wireframe,
             supports_timestamp_query,
+            supports_depth_clip_control,
             supported_msaa_mask,
         };
         Ok((adapter, device, queue, adapter_info))

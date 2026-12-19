@@ -6,7 +6,7 @@
 //! flags) and uses local per-frame visited sets so it is reentrant and ready
 //! for Stage 4c-3 direct `openkor-render` submission.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use openkor_math::{Mat3x4, Plane, Vec3};
 
@@ -2275,6 +2275,926 @@ impl ClusterLightWalk<'_> {
     }
 }
 
+/// Shadow-safe distance-LOD slot selection (`mode == 0` and `mode == 1`).
+///
+/// Uses unsigned Euclidean world distance `(world_center - lod_cam_world_pos).length()` for both
+/// `mode == 0` and `mode == 1` so casters behind the main camera are never culled by `mode == 1`'s
+/// `dist + q <= 1.0` guard or forced to slot `0` by negative camera-forward depth. Always selects
+/// a single `primary_slot` (never a cross-fade `fade_neighbor`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn select_lod_slot_for_shadow(
+    mode: u8,
+    center: Vec3,
+    radius: f32,
+    dists: &[f32],
+    model_mat: &Mat3x4,
+    lod_cam_world_pos: Vec3,
+    proj_mat: &Mat3x4,
+    cfg: LodConfig,
+) -> Option<usize> {
+    let n = dists.len();
+    if n == 0 {
+        return None;
+    }
+    let world_center = center.transform_point(model_mat);
+    let dist_f64 = (world_center - lod_cam_world_pos).length();
+    if !dist_f64.is_finite() {
+        return None;
+    }
+    if mode == 1 {
+        if cfg.no_lod {
+            return Some(n - 1);
+        }
+        let pm = &proj_mat.m;
+        let m = f64::from(pm[0]).max(f64::from(pm[4]));
+        let q = f64::from(100 - cfg.detail_setting) * f64::from(radius) * m * 0.01;
+        if dist_f64 < 0.01 {
+            return Some(n - 1);
+        }
+        let mut half = cfg.render_level / 2;
+        if let Some(draw_h) = cfg.hidpi_drawable_height {
+            let native_half = ((draw_h as i32) * 2) / 3;
+            if native_half > half {
+                half = native_half;
+            }
+        }
+        let r = (f64::from(half) * ((q + q) / dist_f64)) as f32;
+        for i in (0..n).rev() {
+            if dists[i] < r {
+                return Some(i);
+            }
+        }
+        None
+    } else {
+        if cfg.no_lod {
+            return Some(0);
+        }
+        let lod_scale = match cfg.hidpi_drawable_height {
+            Some(draw_h) if draw_h > 480 => 480.0 / f64::from(draw_h),
+            _ => 1.0,
+        };
+        let r = (f64::from(100 - cfg.detail_setting) * dist_f64 * 0.01 * lod_scale) as f32;
+        for (i, &d_i) in dists.iter().enumerate() {
+            if d_i > r {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+/// Tests whether `sphere` intersects a 6-plane orthographic frustum using inward-facing normals
+/// (`plane.normal.dot(sphere.center) + plane.d >= -sphere.radius` for all 6 planes).
+///
+/// Zero-radius spheres pass conservatively (matching `FrustumClipFlags::ZERO_RADIUS`).
+#[must_use]
+pub fn sphere_intersects_ortho_planes(ortho_planes: &[Plane; 6], sphere: BoundingSphere) -> bool {
+    if sphere.radius <= 0.0 {
+        return true;
+    }
+    let neg_r = -f64::from(sphere.radius);
+    for p in ortho_planes {
+        if plane_dist(*p, sphere.center) < neg_r {
+            return false;
+        }
+    }
+    true
+}
+
+/// Conservatively transforms a local [`BoundingSphere`] by `mat` (scaling radius by max basis norm).
+#[must_use]
+pub fn transform_bounding_sphere(sphere: BoundingSphere, mat: &Mat3x4) -> BoundingSphere {
+    let center = sphere.center.transform_point(mat);
+    if sphere.radius <= 0.0 {
+        return BoundingSphere::new(center, 0.0);
+    }
+    let a = &mat.m;
+    let sx = f64::from(a[0]) * f64::from(a[0])
+        + f64::from(a[1]) * f64::from(a[1])
+        + f64::from(a[2]) * f64::from(a[2]);
+    let sy = f64::from(a[3]) * f64::from(a[3])
+        + f64::from(a[4]) * f64::from(a[4])
+        + f64::from(a[5]) * f64::from(a[5]);
+    let sz = f64::from(a[6]) * f64::from(a[6])
+        + f64::from(a[7]) * f64::from(a[7])
+        + f64::from(a[8]) * f64::from(a[8]);
+    let max_scale = openkor_math::safe_sqrt(sx.max(sy).max(sz)) as f32;
+    BoundingSphere::new(center, sphere.radius * max_scale)
+}
+
+/// Computes a conservative world-space shadow caster bounding sphere for `room_id`, unioning
+/// static geometry bounds with transformed `Instance` target spheres, `TransformGroup`/`Matrix`
+/// subtrees, `ProceduralTree` (`$$TreeGenerator1`), and `People` (`$$People`) callbacks.
+#[must_use]
+pub fn compute_room_caster_sphere(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    room_id: NodeId,
+    pose_alpha: f32,
+) -> BoundingSphere {
+    let mut acc = graph.node_visual_sphere(room_id);
+    accumulate_room_caster_sphere(
+        graph,
+        overrides,
+        room_id,
+        &Mat3x4::IDENTITY,
+        None,
+        pose_alpha,
+        false,
+        0,
+        &mut acc,
+    );
+    acc
+}
+
+/// Computes an override-independent conservative world-space shadow caster bounding sphere for
+/// `room_id`, unioning ALL `Switch` slots and ignoring child hidden flags so the result can be
+/// cached per mounted cluster topology and reused in O(1) across every cascade and frame.
+#[must_use]
+pub fn compute_conservative_room_caster_sphere(
+    graph: &SceneGraph,
+    room_id: NodeId,
+) -> BoundingSphere {
+    let mut acc = graph.node_visual_sphere(room_id);
+    accumulate_room_caster_sphere(
+        graph,
+        LayeredOverrides::empty(),
+        room_id,
+        &Mat3x4::IDENTITY,
+        None,
+        1.0,
+        true,
+        0,
+        &mut acc,
+    );
+    acc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_room_caster_sphere(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    node_id: NodeId,
+    model_mat: &Mat3x4,
+    switch_inst: Option<NodeId>,
+    pose_alpha: f32,
+    conservative_all_slots: bool,
+    depth: usize,
+    acc: &mut BoundingSphere,
+) {
+    if depth >= 64 {
+        return;
+    }
+    let Some(node) = graph.node(node_id) else {
+        return;
+    };
+    if !conservative_all_slots
+        && overrides
+            .hidden(node_id)
+            .unwrap_or_else(|| node.is_hidden())
+    {
+        return;
+    }
+    match &node.kind {
+        SceneNodeKind::Portal(_)
+        | SceneNodeKind::Trigger { .. }
+        | SceneNodeKind::SoundSource { .. } => {}
+        SceneNodeKind::Light { global_pass, .. } => {
+            if !*global_pass {
+                for &cid in node.slots.first().into_iter().flatten() {
+                    accumulate_room_caster_sphere(
+                        graph,
+                        overrides,
+                        cid,
+                        model_mat,
+                        switch_inst,
+                        pose_alpha,
+                        conservative_all_slots,
+                        depth + 1,
+                        acc,
+                    );
+                }
+            }
+        }
+        SceneNodeKind::Matrix { .. } => {
+            let (w, mode) = node_world_matrix_with_overrides(graph, overrides, node_id, pose_alpha);
+            let next_mat = push_model_mat(model_mat, &w, mode);
+            for &cid in node.slots.first().into_iter().flatten() {
+                accumulate_room_caster_sphere(
+                    graph,
+                    overrides,
+                    cid,
+                    &next_mat,
+                    switch_inst,
+                    pose_alpha,
+                    conservative_all_slots,
+                    depth + 1,
+                    acc,
+                );
+            }
+        }
+        SceneNodeKind::TransformGroup { world_node, .. }
+        | SceneNodeKind::VertexGroup2 { world_node, .. } => {
+            let next_mat = match *world_node {
+                Some(xid) => {
+                    let (w, mode) =
+                        node_world_matrix_with_overrides(graph, overrides, xid, pose_alpha);
+                    push_model_mat(model_mat, &w, mode)
+                }
+                None => *model_mat,
+            };
+            let s = transform_bounding_sphere(graph.node_visual_sphere(node_id), &next_mat);
+            if s.radius > 0.0 {
+                *acc = exact_sphere_union(*acc, s);
+            }
+            for &cid in node.slots.first().into_iter().flatten() {
+                accumulate_room_caster_sphere(
+                    graph,
+                    overrides,
+                    cid,
+                    &next_mat,
+                    switch_inst,
+                    pose_alpha,
+                    conservative_all_slots,
+                    depth + 1,
+                    acc,
+                );
+            }
+        }
+        SceneNodeKind::Instance {
+            transform_node,
+            target_node,
+            switch_overrides,
+            ..
+        } => {
+            let Some(target) = *target_node else {
+                return;
+            };
+            let next_mat = match *transform_node {
+                Some(xid) => {
+                    let (w, mode) =
+                        node_world_matrix_with_overrides(graph, overrides, xid, pose_alpha);
+                    push_model_mat(model_mat, &w, mode)
+                }
+                None => *model_mat,
+            };
+            let local_union = exact_sphere_union(
+                graph.node_visual_sphere(node_id),
+                graph.node_visual_sphere(target),
+            );
+            if local_union.radius > 0.0 {
+                *acc = exact_sphere_union(*acc, transform_bounding_sphere(local_union, &next_mat));
+            } else {
+                let next_inst = if switch_overrides.is_empty() {
+                    switch_inst
+                } else {
+                    Some(node_id)
+                };
+                accumulate_room_caster_sphere(
+                    graph,
+                    overrides,
+                    target,
+                    &next_mat,
+                    next_inst,
+                    pose_alpha,
+                    conservative_all_slots,
+                    depth + 1,
+                    acc,
+                );
+            }
+        }
+        SceneNodeKind::Switch {
+            active_slot,
+            refer_node,
+            ..
+        } => {
+            if conservative_all_slots {
+                for slot in &node.slots {
+                    for &cid in slot {
+                        accumulate_room_caster_sphere(
+                            graph,
+                            overrides,
+                            cid,
+                            model_mat,
+                            switch_inst,
+                            pose_alpha,
+                            conservative_all_slots,
+                            depth + 1,
+                            acc,
+                        );
+                    }
+                }
+            } else {
+                let idx = overrides.resolve_switch_slot(
+                    graph,
+                    switch_inst,
+                    node_id,
+                    *active_slot,
+                    *refer_node,
+                );
+                if idx >= 0 {
+                    for &cid in node.slots.get(idx as usize).into_iter().flatten() {
+                        accumulate_room_caster_sphere(
+                            graph,
+                            overrides,
+                            cid,
+                            model_mat,
+                            switch_inst,
+                            pose_alpha,
+                            conservative_all_slots,
+                            depth + 1,
+                            acc,
+                        );
+                    }
+                }
+            }
+        }
+        SceneNodeKind::Callback { test_fn, .. } if test_fn == "$$TreeGenerator1" => {
+            let base = node.sphere.center;
+            let height = node.sphere.radius;
+            if height > 0.05 {
+                let tree_sph = BoundingSphere::new(
+                    Vec3::new(base.x, base.y, base.z + height * 0.5),
+                    height * 0.75,
+                );
+                *acc = exact_sphere_union(*acc, transform_bounding_sphere(tree_sph, model_mat));
+            }
+        }
+        SceneNodeKind::Callback { test_fn, info, .. } if test_fn == "$$People" => {
+            if info.values.len() == 22 {
+                let sph = if node.sphere.radius > 0.01 {
+                    node.sphere
+                } else {
+                    BoundingSphere::new(node.sphere.center, 2.5)
+                };
+                *acc = exact_sphere_union(*acc, transform_bounding_sphere(sph, model_mat));
+            }
+        }
+        SceneNodeKind::Mesh { .. } | SceneNodeKind::FlatFaceChain { .. } => {
+            let s = transform_bounding_sphere(graph.node_visual_sphere(node_id), model_mat);
+            if s.radius > 0.0 {
+                *acc = exact_sphere_union(*acc, s);
+            }
+        }
+        SceneNodeKind::Room { .. }
+        | SceneNodeKind::SortedGroup
+        | SceneNodeKind::NamedGroup { .. }
+        | SceneNodeKind::MidGroup { .. }
+        | SceneNodeKind::EnvFog { .. }
+        | SceneNodeKind::VertexGroup1 { .. }
+        | SceneNodeKind::PlaneOrder { .. }
+        | SceneNodeKind::Lod { .. }
+        | SceneNodeKind::VolumeSplit { .. } => {
+            for slot in &node.slots {
+                for &cid in slot {
+                    accumulate_room_caster_sphere(
+                        graph,
+                        overrides,
+                        cid,
+                        model_mat,
+                        switch_inst,
+                        pose_alpha,
+                        conservative_all_slots,
+                        depth + 1,
+                        acc,
+                    );
+                }
+            }
+        }
+        SceneNodeKind::Billboard { .. }
+        | SceneNodeKind::SpriteLod { .. }
+        | SceneNodeKind::PointCloud { .. }
+        | SceneNodeKind::Callback { .. } => {}
+    }
+}
+
+fn push_model_mat(cur: &Mat3x4, world_mat: &Mat3x4, mode: MatrixMode) -> Mat3x4 {
+    match mode {
+        MatrixMode::Local => world_mat.mul_mat(cur),
+        MatrixMode::WorldOnly | MatrixMode::ParentComposed => *world_mat,
+    }
+}
+
+/// Pure, immutable shadow-caster packet produced by [`collect_shadow_casters_with_overrides`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowCasterPacket {
+    pub node: NodeId,
+    pub cluster: ClusterId,
+    pub kind: DrawPacketKind,
+    pub world_mat: Mat3x4,
+    pub active_vertex_group: Option<NodeId>,
+    /// World-space bounding sphere of this shadow caster.
+    pub world_sphere: BoundingSphere,
+}
+
+/// Output of a read-only, portal-free shadow caster traversal.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShadowCasterFrame {
+    pub packets: Vec<ShadowCasterPacket>,
+    pub visited_rooms: Vec<NodeId>,
+}
+
+/// Performs read-only, portal-free shadow caster traversal across all loaded rooms in `graph`
+/// (excluding rooms in `exclude_clusters`) whose conservative world-space caster bounds intersect
+/// `ortho_planes`, evaluating LODs against `lod_cam` via shadow-safe Euclidean distance
+/// (`primary_slot` only, never culling behind-camera `mode == 1` casters), honoring
+/// [`LayeredOverrides`] without mutating [`SceneGraph`].
+#[must_use]
+pub fn collect_shadow_casters_with_overrides(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    exclude_clusters: &[ClusterId],
+    ortho_planes: &[Plane; 6],
+    lod_cam: &VisibilityCamera,
+    pose_alpha: f32,
+) -> ShadowCasterFrame {
+    collect_shadow_casters_with_room_bounds(
+        graph,
+        overrides,
+        exclude_clusters,
+        ortho_planes,
+        lod_cam,
+        pose_alpha,
+        None,
+    )
+}
+
+/// Like [`collect_shadow_casters_with_overrides`], optionally consulting precomputed conservative
+/// room caster spheres (`cached_room_bounds`, from [`compute_conservative_room_caster_sphere`])
+/// so distant rooms are rejected in O(1) without walking their subtrees on every cascade.
+#[must_use]
+pub fn collect_shadow_casters_with_room_bounds(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    exclude_clusters: &[ClusterId],
+    ortho_planes: &[Plane; 6],
+    lod_cam: &VisibilityCamera,
+    pose_alpha: f32,
+    cached_room_bounds: Option<&BTreeMap<NodeId, BoundingSphere>>,
+) -> ShadowCasterFrame {
+    let root_view = PortalViewState::from_camera(lod_cam);
+    let lod_cam_world_pos = root_view.eye_local();
+    let mut frame = ShadowCasterFrame::default();
+    let mut visited_rooms: BTreeSet<NodeId> = BTreeSet::new();
+
+    let mut walker = ShadowCasterWalk {
+        graph,
+        overrides,
+        ortho_planes,
+        lod_cam_world_pos,
+        lod_proj_mat: lod_cam.proj_mat,
+        lod_cfg: lod_cam.lod_config,
+        pose_alpha,
+        frame: &mut frame,
+    };
+
+    for &room_id in graph.rooms() {
+        let Some(room_node) = graph.node(room_id) else {
+            continue;
+        };
+        if exclude_clusters.contains(&room_node.cluster) {
+            continue;
+        }
+        if overrides
+            .hidden(room_id)
+            .unwrap_or_else(|| room_node.is_hidden())
+        {
+            continue;
+        }
+        if !visited_rooms.insert(room_id) {
+            continue;
+        }
+
+        // Fast path: O(1) cached conservative room caster sphere (or static visual sphere).
+        let intersects = if let Some(&cached) = cached_room_bounds.and_then(|m| m.get(&room_id)) {
+            cached.radius > 0.0 && sphere_intersects_ortho_planes(ortho_planes, cached)
+        } else {
+            let base_sphere = graph.node_visual_sphere(room_id);
+            if base_sphere.radius > 0.0 && sphere_intersects_ortho_planes(ortho_planes, base_sphere)
+            {
+                true
+            } else {
+                let full_sphere = compute_room_caster_sphere(graph, overrides, room_id, pose_alpha);
+                full_sphere.radius > 0.0
+                    && sphere_intersects_ortho_planes(ortho_planes, full_sphere)
+            }
+        };
+        if !intersects {
+            continue;
+        }
+
+        walker.frame.visited_rooms.push(room_id);
+        walker.visit_slot(room_id, 0, &root_view, None, None, 1);
+    }
+
+    frame
+}
+
+/// Transforms a world-space inward-normal plane into the local space of a rigid `instance_world`
+/// transform (`p_world = p_local * instance_world`).
+#[inline]
+fn world_plane_to_local(p: Plane, m: &Mat3x4) -> Plane {
+    let a = &m.m;
+    let nx = f64::from(p.normal.x) * f64::from(a[0])
+        + f64::from(p.normal.y) * f64::from(a[1])
+        + f64::from(p.normal.z) * f64::from(a[2]);
+    let ny = f64::from(p.normal.x) * f64::from(a[3])
+        + f64::from(p.normal.y) * f64::from(a[4])
+        + f64::from(p.normal.z) * f64::from(a[5]);
+    let nz = f64::from(p.normal.x) * f64::from(a[6])
+        + f64::from(p.normal.y) * f64::from(a[7])
+        + f64::from(p.normal.z) * f64::from(a[8]);
+    let d = f64::from(p.normal.x) * f64::from(a[9])
+        + f64::from(p.normal.y) * f64::from(a[10])
+        + f64::from(p.normal.z) * f64::from(a[11])
+        + f64::from(p.d);
+    let len = openkor_math::safe_sqrt(nx * nx + ny * ny + nz * nz);
+    if len > 1e-6 {
+        let inv = 1.0 / len;
+        Plane {
+            normal: Vec3::new((nx * inv) as f32, (ny * inv) as f32, (nz * inv) as f32),
+            d: (d * inv) as f32,
+        }
+    } else {
+        Plane {
+            normal: Vec3::ZERO,
+            d: 1.0e9,
+        }
+    }
+}
+
+/// Performs read-only shadow caster traversal starting from an arbitrary subtree root (e.g. a
+/// `COMMON/TRUCKS.B3D` vehicle/trailer template instantiated at `instance_world`), culling against
+/// `ortho_planes` and evaluating LODs against `lod_cam` via shadow-safe Euclidean distance without
+/// mutating [`SceneGraph`].
+#[must_use]
+pub fn collect_subtree_shadow_casters_with_overrides(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    root: NodeId,
+    instance_world: &Mat3x4,
+    ortho_planes: &[Plane; 6],
+    lod_cam: &VisibilityCamera,
+    pose_alpha: f32,
+) -> ShadowCasterFrame {
+    let mut local_cam = *lod_cam;
+    local_cam.view_mat = instance_world.mul_mat(&lod_cam.view_mat);
+    let root_view = PortalViewState::from_camera(&local_cam);
+    let lod_cam_world_pos = root_view.eye_local();
+    let local_planes =
+        core::array::from_fn(|i| world_plane_to_local(ortho_planes[i], instance_world));
+    let mut frame = ShadowCasterFrame::default();
+    let mut walker = ShadowCasterWalk {
+        graph,
+        overrides,
+        ortho_planes: &local_planes,
+        lod_cam_world_pos,
+        lod_proj_mat: local_cam.proj_mat,
+        lod_cfg: local_cam.lod_config,
+        pose_alpha,
+        frame: &mut frame,
+    };
+    walker.visit_node(root, &root_view, None, None, 0);
+    for pkt in &mut frame.packets {
+        pkt.world_mat = pkt.world_mat.mul_mat(instance_world);
+        pkt.world_sphere = transform_bounding_sphere(pkt.world_sphere, instance_world);
+    }
+    frame
+}
+
+struct ShadowCasterWalk<'a> {
+    graph: &'a SceneGraph,
+    overrides: LayeredOverrides<'a>,
+    ortho_planes: &'a [Plane; 6],
+    lod_cam_world_pos: Vec3,
+    lod_proj_mat: Mat3x4,
+    lod_cfg: LodConfig,
+    pose_alpha: f32,
+    frame: &'a mut ShadowCasterFrame,
+}
+
+impl ShadowCasterWalk<'_> {
+    fn visit_slot(
+        &mut self,
+        node_id: NodeId,
+        slot_idx: usize,
+        state: &PortalViewState,
+        vertex_group: Option<NodeId>,
+        switch_inst: Option<NodeId>,
+        depth: usize,
+    ) {
+        let Some(children) = self.graph.node(node_id).and_then(|n| n.slots.get(slot_idx)) else {
+            return;
+        };
+        for &child in children {
+            self.visit_node(child, state, vertex_group, switch_inst, depth);
+        }
+    }
+
+    fn visit_node(
+        &mut self,
+        node_id: NodeId,
+        state: &PortalViewState,
+        vertex_group: Option<NodeId>,
+        switch_inst: Option<NodeId>,
+        depth: usize,
+    ) {
+        if depth >= 64 {
+            return;
+        }
+        let graph = self.graph;
+        let overrides = self.overrides;
+        let Some(node) = graph.node(node_id) else {
+            return;
+        };
+        if overrides
+            .hidden(node_id)
+            .unwrap_or_else(|| node.is_hidden())
+        {
+            return;
+        }
+
+        match &node.kind {
+            // Portal-free traversal: every intersecting room is entered directly at top level.
+            SceneNodeKind::Portal(_)
+            | SceneNodeKind::Trigger { .. }
+            | SceneNodeKind::SoundSource { .. }
+            | SceneNodeKind::Billboard { .. }
+            | SceneNodeKind::SpriteLod { .. }
+            | SceneNodeKind::PointCloud { .. } => {}
+            SceneNodeKind::Room { .. } => {
+                self.visit_slot(node_id, 0, state, vertex_group, switch_inst, depth + 1);
+            }
+            SceneNodeKind::Light { global_pass, .. } => {
+                if !*global_pass {
+                    self.visit_slot(node_id, 0, state, vertex_group, switch_inst, depth + 1);
+                }
+            }
+            SceneNodeKind::EnvFog { .. }
+            | SceneNodeKind::SortedGroup
+            | SceneNodeKind::NamedGroup { .. }
+            | SceneNodeKind::MidGroup { .. } => {
+                let ws =
+                    transform_bounding_sphere(graph.node_visual_sphere(node_id), &state.model_mat);
+                if !sphere_intersects_ortho_planes(self.ortho_planes, ws)
+                    && !has_transformed_instance_child(graph, node_id)
+                {
+                    return;
+                }
+                self.visit_slot(node_id, 0, state, vertex_group, switch_inst, depth + 1);
+            }
+            SceneNodeKind::PlaneOrder { .. } => {
+                for slot in [0usize, 2, 1] {
+                    self.visit_slot(node_id, slot, state, vertex_group, switch_inst, depth + 1);
+                }
+            }
+            SceneNodeKind::Matrix { .. } => {
+                let (w, mode) =
+                    node_world_matrix_with_overrides(graph, overrides, node_id, self.pose_alpha);
+                let next_state = state.push_model(&w, mode);
+                self.visit_slot(
+                    node_id,
+                    0,
+                    &next_state,
+                    vertex_group,
+                    switch_inst,
+                    depth + 1,
+                );
+            }
+            SceneNodeKind::TransformGroup { world_node, .. } => {
+                let next_state = match *world_node {
+                    Some(xid) => {
+                        let (w, mode) = node_world_matrix_with_overrides(
+                            graph,
+                            overrides,
+                            xid,
+                            self.pose_alpha,
+                        );
+                        state.push_model(&w, mode)
+                    }
+                    None => *state,
+                };
+                let ws = transform_bounding_sphere(
+                    graph.node_visual_sphere(node_id),
+                    &next_state.model_mat,
+                );
+                if !sphere_intersects_ortho_planes(self.ortho_planes, ws)
+                    && !has_transformed_instance_child(graph, node_id)
+                {
+                    return;
+                }
+                self.visit_slot(
+                    node_id,
+                    0,
+                    &next_state,
+                    vertex_group,
+                    switch_inst,
+                    depth + 1,
+                );
+            }
+            SceneNodeKind::VertexGroup2 { world_node, .. } => {
+                let next_state = match *world_node {
+                    Some(xid) => {
+                        let (w, mode) = node_world_matrix_with_overrides(
+                            graph,
+                            overrides,
+                            xid,
+                            self.pose_alpha,
+                        );
+                        state.push_model(&w, mode)
+                    }
+                    None => *state,
+                };
+                let ws = transform_bounding_sphere(
+                    graph.node_visual_sphere(node_id),
+                    &next_state.model_mat,
+                );
+                if !sphere_intersects_ortho_planes(self.ortho_planes, ws)
+                    && !has_transformed_instance_child(graph, node_id)
+                {
+                    return;
+                }
+                self.visit_slot(
+                    node_id,
+                    0,
+                    &next_state,
+                    Some(node_id),
+                    switch_inst,
+                    depth + 1,
+                );
+            }
+            SceneNodeKind::VertexGroup1 { .. } => {
+                let ws =
+                    transform_bounding_sphere(graph.node_visual_sphere(node_id), &state.model_mat);
+                if !sphere_intersects_ortho_planes(self.ortho_planes, ws) {
+                    return;
+                }
+                self.visit_slot(node_id, 0, state, Some(node_id), switch_inst, depth + 1);
+            }
+            SceneNodeKind::Instance {
+                transform_node,
+                target_node,
+                switch_overrides,
+                ..
+            } => {
+                let Some(target) = *target_node else {
+                    return;
+                };
+                let next_state = match *transform_node {
+                    Some(xid) => {
+                        let (w, mode) = node_world_matrix_with_overrides(
+                            graph,
+                            overrides,
+                            xid,
+                            self.pose_alpha,
+                        );
+                        state.push_model(&w, mode)
+                    }
+                    None => *state,
+                };
+                let next_inst = if switch_overrides.is_empty() {
+                    switch_inst
+                } else {
+                    Some(node_id)
+                };
+                self.visit_node(target, &next_state, vertex_group, next_inst, depth + 1);
+            }
+            SceneNodeKind::Switch {
+                active_slot,
+                refer_node,
+                ..
+            } => {
+                let idx = overrides.resolve_switch_slot(
+                    graph,
+                    switch_inst,
+                    node_id,
+                    *active_slot,
+                    *refer_node,
+                );
+                if idx >= 0 {
+                    self.visit_slot(
+                        node_id,
+                        idx as usize,
+                        state,
+                        vertex_group,
+                        switch_inst,
+                        depth + 1,
+                    );
+                }
+            }
+            SceneNodeKind::VolumeSplit { shape } => {
+                let eye = state.eye_local();
+                let cluster_name = graph.cluster(node.cluster).map(|c| c.name.as_str());
+                let has_slot0 = node.slots.first().is_some_and(|s| !s.is_empty());
+                let slot = select_volume_lod(
+                    shape,
+                    eye,
+                    node.name.is_empty(),
+                    has_slot0,
+                    cluster_name,
+                    self.lod_cfg,
+                );
+                self.visit_slot(node_id, slot, state, vertex_group, switch_inst, depth + 1);
+            }
+            SceneNodeKind::Lod {
+                mode,
+                center,
+                radius,
+                dists,
+                ..
+            } => {
+                let Some(primary_slot) = select_lod_slot_for_shadow(
+                    *mode,
+                    *center,
+                    *radius,
+                    dists,
+                    &state.model_mat,
+                    self.lod_cam_world_pos,
+                    &self.lod_proj_mat,
+                    self.lod_cfg,
+                ) else {
+                    return;
+                };
+                self.visit_slot(
+                    node_id,
+                    primary_slot,
+                    state,
+                    vertex_group,
+                    switch_inst,
+                    depth + 1,
+                );
+            }
+            SceneNodeKind::Mesh { .. } | SceneNodeKind::FlatFaceChain { .. } => {
+                let world_sphere =
+                    transform_bounding_sphere(graph.node_visual_sphere(node_id), &state.model_mat);
+                if !sphere_intersects_ortho_planes(self.ortho_planes, world_sphere) {
+                    return;
+                }
+                let kind = match node.kind {
+                    SceneNodeKind::Mesh { .. } => DrawPacketKind::Mesh,
+                    SceneNodeKind::FlatFaceChain { .. } => DrawPacketKind::FlatFaceChain,
+                    _ => unreachable!(),
+                };
+                self.frame.packets.push(ShadowCasterPacket {
+                    node: node_id,
+                    cluster: node.cluster,
+                    kind,
+                    world_mat: state.model_mat,
+                    active_vertex_group: vertex_group,
+                    world_sphere,
+                });
+            }
+            SceneNodeKind::Callback { test_fn, .. } if test_fn == "$$TreeGenerator1" => {
+                let base = node.sphere.center;
+                let height = node.sphere.radius;
+                if height <= 0.05 {
+                    return;
+                }
+                let tree_sph = BoundingSphere::new(
+                    Vec3::new(base.x, base.y, base.z + height * 0.5),
+                    height * 0.75,
+                );
+                let world_sphere = transform_bounding_sphere(tree_sph, &state.model_mat);
+                if !sphere_intersects_ortho_planes(self.ortho_planes, world_sphere) {
+                    return;
+                }
+                self.frame.packets.push(ShadowCasterPacket {
+                    node: node_id,
+                    cluster: node.cluster,
+                    kind: DrawPacketKind::ProceduralTree,
+                    world_mat: state.model_mat,
+                    active_vertex_group: None,
+                    world_sphere,
+                });
+            }
+            SceneNodeKind::Callback { test_fn, info, .. } if test_fn == "$$People" => {
+                if info.values.len() != 22 {
+                    return;
+                }
+                let sph = if node.sphere.radius > 0.01 {
+                    node.sphere
+                } else {
+                    BoundingSphere::new(node.sphere.center, 2.5)
+                };
+                let world_sphere = transform_bounding_sphere(sph, &state.model_mat);
+                if !sphere_intersects_ortho_planes(self.ortho_planes, world_sphere) {
+                    return;
+                }
+                self.frame.packets.push(ShadowCasterPacket {
+                    node: node_id,
+                    cluster: node.cluster,
+                    kind: DrawPacketKind::PeopleBillboard,
+                    world_mat: state.model_mat,
+                    active_vertex_group: None,
+                    world_sphere,
+                });
+            }
+            SceneNodeKind::Callback { .. } => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3205,5 +4125,454 @@ mod tests {
             "dynamically inserted Instance targeting light prototype must be found immediately"
         );
         let _ = xform;
+    }
+
+    fn ortho_box_planes(min: Vec3, max: Vec3) -> [Plane; 6] {
+        [
+            Plane::new(Vec3::new(1.0, 0.0, 0.0), -min.x),
+            Plane::new(Vec3::new(-1.0, 0.0, 0.0), max.x),
+            Plane::new(Vec3::new(0.0, 1.0, 0.0), -min.y),
+            Plane::new(Vec3::new(0.0, -1.0, 0.0), max.y),
+            Plane::new(Vec3::new(0.0, 0.0, 1.0), -min.z),
+            Plane::new(Vec3::new(0.0, 0.0, -1.0), max.z),
+        ]
+    }
+
+    #[test]
+    fn select_lod_slot_for_shadow_handles_behind_camera_mode0_and_mode1() {
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::IDENTITY, // eye at origin, looking +Y
+            proj_mat: Mat3x4::IDENTITY,
+            ..VisibilityCamera::default()
+        };
+        let state = PortalViewState::from_camera(&cam);
+        let cfg = LodConfig {
+            detail_setting: 0,
+            render_level: 480,
+            hidpi_drawable_height: None,
+            no_lod: false,
+        };
+
+        // Mode 1 building strictly behind the main camera (y = -30, radius = 10).
+        // Retail `select_lod_slot` culls it (`dist + q = -30 + 10 = -20 <= 1.0`).
+        let dists_m1 = [5.0_f32, 30.0, 120.0];
+        let retail_m1 = select_lod_slot(
+            1,
+            true,
+            Vec3::new(0.0, -30.0, 0.0),
+            10.0,
+            &dists_m1,
+            &state,
+            cfg,
+        );
+        assert!(
+            retail_m1.is_none(),
+            "retail mode==1 must cull behind camera"
+        );
+        let shadow_m1 = select_lod_slot_for_shadow(
+            1,
+            Vec3::new(0.0, -30.0, 0.0),
+            10.0,
+            &dists_m1,
+            &Mat3x4::IDENTITY,
+            Vec3::ZERO,
+            &cam.proj_mat,
+            cfg,
+        );
+        assert_eq!(
+            shadow_m1,
+            Some(2),
+            "shadow mode==1 must use unsigned Euclidean distance (r=160 > 120 -> slot 2)"
+        );
+
+        // Mode 0 building 80 m behind the camera: retail negative dist gives slot 0,
+        // whereas shadow Euclidean distance 80 m picks slot 1 (`dists = [50, 150, 400]`).
+        let dists_m0 = [50.0_f32, 150.0, 400.0];
+        let shadow_m0 = select_lod_slot_for_shadow(
+            0,
+            Vec3::new(0.0, -80.0, 0.0),
+            5.0,
+            &dists_m0,
+            &Mat3x4::IDENTITY,
+            Vec3::ZERO,
+            &cam.proj_mat,
+            cfg,
+        );
+        assert_eq!(
+            shadow_m0,
+            Some(1),
+            "shadow mode==0 must use unsigned Euclidean distance (80 m -> slot 1, not slot 0)"
+        );
+    }
+
+    #[test]
+    fn collect_shadow_casters_portal_free_lods_instances_trees_people_and_overrides() {
+        use crate::overrides::SceneOverrides;
+        use openkor_formats::b3d::B3dInts3;
+
+        let mut g = SceneGraph::new();
+        let common_clu = g.add_empty_cluster("COMMON");
+        let map_clu = g.add_empty_cluster("MAP");
+
+        // Excluded COMMON sky dome room (inside ortho frustum, must be skipped).
+        let sky_room = g.insert_node(mk_node(
+            common_clu,
+            "sky_room",
+            BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 500.0),
+            SceneNodeKind::Room {
+                ways: Vec::new(),
+                env_params: None,
+                env_mat_table: Vec::new(),
+            },
+        ));
+        let sky_mesh = g.insert_node(mk_node(
+            common_clu,
+            "sky_mesh",
+            BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 100.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        g.attach_child(sky_room, 0, sky_mesh);
+
+        // Prototype building inside COMMON (instanced from MAP room 2).
+        let proto_bldg = g.insert_node(mk_node(
+            common_clu,
+            "proto_bldg",
+            BoundingSphere::new(Vec3::ZERO, 8.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+
+        // MAP Room 1 (contains a back-facing one-way portal to Room 2, behind-camera mode==1 LOD,
+        // and cross-fading mode==0 LOD).
+        let room1 = g.insert_node(mk_node(
+            map_clu,
+            "room1",
+            BoundingSphere::new(Vec3::new(0.0, 0.0, 0.0), 80.0),
+            SceneNodeKind::Room {
+                ways: Vec::new(),
+                env_params: None,
+                env_mat_table: Vec::new(),
+            },
+        ));
+        let behind_lod_lo = g.insert_node(mk_node(
+            map_clu,
+            "behind_lod_lo",
+            BoundingSphere::new(Vec3::new(0.0, -25.0, 0.0), 8.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        let behind_lod_hi = g.insert_node(mk_node(
+            map_clu,
+            "behind_lod_hi",
+            BoundingSphere::new(Vec3::new(0.0, -25.0, 0.0), 8.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        let mut behind_lod_node = mk_node(
+            map_clu,
+            "behind_lod",
+            BoundingSphere::new(Vec3::new(0.0, -25.0, 0.0), 10.0),
+            SceneNodeKind::Lod {
+                mode: 1,
+                fade: true,
+                center: Vec3::new(0.0, -25.0, 0.0),
+                radius: 10.0,
+                dists: vec![10.0, 80.0],
+            },
+        );
+        behind_lod_node.slots = vec![Vec::new(), Vec::new()];
+        let behind_lod = g.insert_node(behind_lod_node);
+        g.attach_child(behind_lod, 0, behind_lod_lo);
+        g.attach_child(behind_lod, 1, behind_lod_hi);
+        g.attach_child(room1, 0, behind_lod);
+
+        // Cross-fading mode == 0 LOD (must emit ONLY primary_slot, never fade_neighbor).
+        let fade_slot0 = g.insert_node(mk_node(
+            map_clu,
+            "fade_slot0",
+            BoundingSphere::new(Vec3::new(0.0, 45.0, 0.0), 4.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        let fade_slot1 = g.insert_node(mk_node(
+            map_clu,
+            "fade_slot1",
+            BoundingSphere::new(Vec3::new(0.0, 45.0, 0.0), 4.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        let mut fade_lod_node = mk_node(
+            map_clu,
+            "fade_lod",
+            BoundingSphere::new(Vec3::new(0.0, 45.0, 0.0), 4.0),
+            SceneNodeKind::Lod {
+                mode: 0,
+                fade: true,
+                center: Vec3::new(0.0, 45.0, 0.0),
+                radius: 4.0,
+                dists: vec![50.0, 150.0],
+            },
+        );
+        fade_lod_node.slots = vec![Vec::new(), Vec::new()];
+        let fade_lod = g.insert_node(fade_lod_node);
+        g.attach_child(fade_lod, 0, fade_slot0);
+        g.attach_child(fade_lod, 1, fade_slot1);
+        g.attach_child(room1, 0, fade_lod);
+
+        // MAP Room 2: zero static visual sphere, contains ONLY a transformed Instance,
+        // a $$TreeGenerator1, a $$People, and a dynamic Switch overridden via SceneOverrides.
+        let room2 = g.insert_node(mk_node(
+            map_clu,
+            "room2_inst_tree_only",
+            BoundingSphere::new(Vec3::ZERO, 0.0),
+            SceneNodeKind::Room {
+                ways: Vec::new(),
+                env_params: None,
+                env_mat_table: Vec::new(),
+            },
+        ));
+        // Back-facing one-way portal from room1 -> room2 (main view would not traverse it).
+        let portal = g.insert_node(mk_node(
+            map_clu,
+            "back_portal",
+            BoundingSphere::new(Vec3::new(0.0, 10.0, 0.0), 5.0),
+            SceneNodeKind::Portal(PortalGeometry {
+                target_room: Some("room2_inst_tree_only".into()),
+                target_obj: String::new(),
+                resolved_target: Some(room2),
+                mirror: false,
+                corners: [
+                    Vec3::new(-5.0, 10.0, -5.0),
+                    Vec3::new(5.0, 10.0, -5.0),
+                    Vec3::new(5.0, 10.0, 5.0),
+                    Vec3::new(-5.0, 10.0, 5.0),
+                ],
+                normal: Vec3::new(0.0, -1.0, 0.0), // back-facing from origin
+            }),
+        ));
+        g.attach_child(room1, 0, portal);
+
+        let xform_id = g.insert_node(mk_node(
+            map_clu,
+            "inst_xform",
+            BoundingSphere::default(),
+            SceneNodeKind::Matrix {
+                pose: DynamicPoseSlot::snapped(Mat3x4::translation(Vec3::new(20.0, 20.0, 0.0))),
+                mode: MatrixMode::WorldOnly,
+            },
+        ));
+        let inst_node = g.insert_node(mk_node(
+            map_clu,
+            "bldg_inst",
+            BoundingSphere::default(),
+            SceneNodeKind::Instance {
+                transform_ref: "inst_xform".into(),
+                target_ref: "proto_bldg".into(),
+                transform_node: Some(xform_id),
+                target_node: Some(proto_bldg),
+                owner_tag: None,
+                hit_switch: None,
+                switch_overrides: Vec::new(),
+                split_piece: false,
+                split_sibling: None,
+                clip_plane: None,
+            },
+        ));
+        let tree_node = g.insert_node(mk_node(
+            map_clu,
+            "road_tree",
+            BoundingSphere::new(Vec3::new(-15.0, 25.0, 0.0), 12.0),
+            SceneNodeKind::Callback {
+                event_fn: None,
+                target_ref: None,
+                target_node: None,
+                test_fn: "$$TreeGenerator1".into(),
+                info: B3dInts3 {
+                    a: 0,
+                    b: 0,
+                    values: Vec::new(),
+                },
+            },
+        ));
+        let people_node = g.insert_node(mk_node(
+            map_clu,
+            "pedestrian",
+            BoundingSphere::new(Vec3::new(5.0, 15.0, 0.0), 0.0),
+            SceneNodeKind::Callback {
+                event_fn: None,
+                target_ref: None,
+                target_node: None,
+                test_fn: "$$People".into(),
+                info: B3dInts3 {
+                    a: 0,
+                    b: 0,
+                    values: vec![0; 22],
+                },
+            },
+        ));
+        let sw_mesh_off = g.insert_node(mk_node(
+            map_clu,
+            "sw_off",
+            BoundingSphere::new(Vec3::new(10.0, 10.0, 0.0), 2.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        let sw_mesh_on = g.insert_node(mk_node(
+            map_clu,
+            "sw_on",
+            BoundingSphere::new(Vec3::new(10.0, 10.0, 0.0), 2.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        let mut sw_node = mk_node(
+            map_clu,
+            "dyn_sw",
+            BoundingSphere::new(Vec3::new(10.0, 10.0, 0.0), 3.0),
+            SceneNodeKind::Switch {
+                active_slot: 0,
+                refer_target: None,
+                refer_node: None,
+            },
+        );
+        sw_node.slots = vec![Vec::new(), Vec::new()];
+        let sw_id = g.insert_node(sw_node);
+        g.attach_child(sw_id, 0, sw_mesh_off);
+        g.attach_child(sw_id, 1, sw_mesh_on);
+        g.attach_child(room2, 0, inst_node);
+        g.attach_child(room2, 0, tree_node);
+        g.attach_child(room2, 0, people_node);
+        g.attach_child(room2, 0, sw_id);
+
+        // MAP Room 3: strictly outside the ortho box (must NOT be visited).
+        let room3_far = g.insert_node(mk_node(
+            map_clu,
+            "room3_far",
+            BoundingSphere::new(Vec3::new(500.0, 500.0, 0.0), 10.0),
+            SceneNodeKind::Room {
+                ways: Vec::new(),
+                env_params: None,
+                env_mat_table: Vec::new(),
+            },
+        ));
+        let far_mesh = g.insert_node(mk_node(
+            map_clu,
+            "far_mesh",
+            BoundingSphere::new(Vec3::new(500.0, 500.0, 0.0), 5.0),
+            SceneNodeKind::Mesh {
+                mesh_kind: 8,
+                mat_idx: 0,
+                faces: B3dMeshFaces::Triangles(Vec::new()),
+            },
+        ));
+        g.attach_child(room3_far, 0, far_mesh);
+
+        // Apply SceneOverrides: move `inst_xform` to (25, 30, 0) and flip `dyn_sw` to slot 1.
+        let mut ov = SceneOverrides::default();
+        ov.set_matrix(
+            &g,
+            xform_id,
+            Mat3x4::translation(Vec3::new(25.0, 30.0, 0.0)),
+        );
+        ov.set_switch(&g, sw_id, 1);
+
+        let cam = VisibilityCamera::default();
+        let ortho = ortho_box_planes(Vec3::new(-60.0, -60.0, -40.0), Vec3::new(60.0, 60.0, 40.0));
+
+        let f1 = collect_shadow_casters_with_overrides(
+            &g,
+            LayeredOverrides::single(&ov),
+            &[common_clu],
+            &ortho,
+            &cam,
+            1.0,
+        );
+        let f2 = collect_shadow_casters_with_overrides(
+            &g,
+            LayeredOverrides::single(&ov),
+            &[common_clu],
+            &ortho,
+            &cam,
+            1.0,
+        );
+        assert_eq!(
+            f1, f2,
+            "shadow caster traversal must be strictly deterministic"
+        );
+
+        // Rooms visited: room1 and room2 (NOT sky_room, NOT room3_far).
+        assert_eq!(f1.visited_rooms, vec![room1, room2]);
+
+        let nodes: Vec<NodeId> = f1.packets.iter().map(|p| p.node).collect();
+        assert!(
+            !nodes.contains(&sky_mesh),
+            "excluded COMMON sky must not cast"
+        );
+        assert!(
+            !nodes.contains(&far_mesh),
+            "outside ortho room must be culled"
+        );
+        assert!(
+            nodes.contains(&behind_lod_hi),
+            "behind-camera mode==1 LOD must select slot 1, not be culled"
+        );
+        assert!(!nodes.contains(&behind_lod_lo));
+        assert!(
+            nodes.contains(&fade_slot0) && !nodes.contains(&fade_slot1),
+            "cross-fading LOD must emit primary_slot only (no fade_neighbor)"
+        );
+        assert!(
+            nodes.contains(&tree_node),
+            "ProceduralTree must be collected"
+        );
+        assert!(
+            nodes.contains(&people_node),
+            "PeopleBillboard must be collected"
+        );
+        assert!(
+            nodes.contains(&sw_mesh_on) && !nodes.contains(&sw_mesh_off),
+            "SceneOverrides switch slot must apply cleanly"
+        );
+        let inst_pkt = f1
+            .packets
+            .iter()
+            .find(|p| p.node == proto_bldg)
+            .expect("instanced building from COMMON prototype must be collected");
+        assert!(
+            (inst_pkt.world_mat.m[9] - 25.0).abs() < 1e-4
+                && (inst_pkt.world_mat.m[10] - 30.0).abs() < 1e-4,
+            "SceneOverrides matrix must apply to Instance transform"
+        );
+        // Verify zero SceneGraph mutation: base node still has original switch slot 0 and matrix x=20.
+        if let SceneNodeKind::Switch { active_slot, .. } = g.node(sw_id).unwrap().kind {
+            assert_eq!(active_slot, 0);
+        }
+        if let SceneNodeKind::Matrix { pose, .. } = &g.node(xform_id).unwrap().kind {
+            assert!((pose.curr.m[9] - 20.0).abs() < 1e-4);
+        }
     }
 }

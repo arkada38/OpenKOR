@@ -176,6 +176,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_msaa_update: Option<u32>,
     /// Pending decoupled 3D render-scale change emitted by Graphics UI.
     pub(in crate::live_game) pending_render_scale_update: Option<f32>,
+    /// Pending CSM shadow quality change applied on next `render()` to allocate/release shadow targets.
+    pub(in crate::live_game) pending_shadow_quality_update: Option<openkor_render::ShadowQuality>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
@@ -299,10 +301,17 @@ impl LiveGameSession {
                 .openkor_cli_shadow
                 .override_no_lod(&mut ui.options.openkor, no_lod);
         }
+        if let Some(shadows) = config.shadows_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_shadows(&mut ui.options.openkor, shadows);
+        }
         ui.dev_menu.sync_from_openkor(&ui.options);
         renderer.no_lod = ui.options.openkor.no_lod;
         renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
         renderer.clustered_lighting = ui.options.openkor.clustered_lighting;
+        let init_shadow_quality = map_ui_shadow_quality(ui.options.openkor.shadows);
+        renderer.shadow_quality = init_shadow_quality;
         let pacing = PresentationPacing {
             vsync: ui.options.openkor.vsync,
             max_fps: ui.options.openkor.max_fps.min(1000),
@@ -465,6 +474,7 @@ impl LiveGameSession {
             pending_pacing_update: None,
             pending_msaa_update: None,
             pending_render_scale_update: None,
+            pending_shadow_quality_update: Some(init_shadow_quality),
             pending_render_debug_view: None,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
@@ -953,6 +963,7 @@ impl LiveGameSession {
     /// teleports, vehicle swaps, or world loads take effect immediately without visual stretch.
     fn snap_interp_after_mutation(&mut self) {
         self.renderer.clear_interp_poses();
+        self.renderer.csm_cache.invalidate();
         self.host.env.scene.graph.snap_dynamic_poses();
         self.last_render_alpha = 1.0;
     }
@@ -1996,6 +2007,14 @@ impl LiveGameSession {
                 self.needs_scene_grab = true;
             }
         }
+        if let Some(req_sq) = self.pending_shadow_quality_update.take() {
+            engine.set_shadow_quality(req_sq);
+            self.renderer.shadow_quality = req_sq;
+            self.renderer.csm_cache.invalidate();
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
         if let Some(dbg_view) = self.pending_render_debug_view.take() {
             engine.set_render_debug_view(dbg_view);
             if self.was_frozen_backdrop {
@@ -2900,6 +2919,18 @@ impl Default for MpLiveRuntime {
 impl Drop for MpLiveRuntime {
     fn drop(&mut self) {
         self.session.destroy(self.transport.as_mut());
+    }
+}
+
+pub(in crate::live_game) const fn map_ui_shadow_quality(
+    q: openkor_ui::ShadowQuality,
+) -> openkor_render::ShadowQuality {
+    match q {
+        openkor_ui::ShadowQuality::Off => openkor_render::ShadowQuality::Off,
+        openkor_ui::ShadowQuality::Low => openkor_render::ShadowQuality::Low,
+        openkor_ui::ShadowQuality::Medium => openkor_render::ShadowQuality::Medium,
+        openkor_ui::ShadowQuality::High => openkor_render::ShadowQuality::High,
+        openkor_ui::ShadowQuality::Ultra => openkor_render::ShadowQuality::Ultra,
     }
 }
 

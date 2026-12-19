@@ -1,17 +1,20 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::scene_submit::{FrameRenderParams, SceneSubmitStats, SceneSubmitter, map_scene_light};
+use crate::scene_submit::{
+    FrameRenderParams, SceneSubmitStats, SceneSubmitter, map_scene_light,
+    shadow_casters_to_visibility_frame,
+};
 use crate::types::{
     BlendFactor, CullMode, LightDesc, LightType, RenderError, TexAddress, Vertex3D,
 };
-use openkor_math::{Mat3x4, Vec3};
+use openkor_math::{Mat3x4, Plane, Vec3};
 use openkor_scene::{
     BoundingSphere, ClusterId, DrawCompileOptions, GlareEmitterDesc, LayeredOverrides,
     MatrixApplyMode, NodeId, PortalViewState, SceneGraph, SceneLightDesc, SceneLightType,
     SceneOverrides, ScopedFogAmbient, ScopedLightInstance, VisibilityCamera,
-    build_d3d_camera_matrices, collect_visible, collect_visible_interpolated_with_overrides,
-    compile_fog_ambient, compile_scene_draws_with_lights, compile_scene_draws_with_overrides,
-    compile_scene_light,
+    build_d3d_camera_matrices, collect_subtree_shadow_casters_with_overrides, collect_visible,
+    collect_visible_interpolated_with_overrides, compile_fog_ambient,
+    compile_scene_draws_with_lights, compile_scene_draws_with_overrides, compile_scene_light,
 };
 use openkor_vfs::Vfs;
 
@@ -2090,6 +2093,99 @@ impl VehicleVisuals {
         )
     }
 
+    /// Read-only CSM shadow-caster twin of [`Self::render_world_vehicle_with_overrides`]: applies
+    /// the vehicle's wheel/cab/switch/hidden overrides via [`LayeredOverrides`], traverses the
+    /// vehicle subtree with shadow-safe Euclidean LODs against `ortho_planes` (including the
+    /// player's truck in interior cab view), and submits shadow batches into the active cascade.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_vehicle_shadow_with_overrides(
+        &self,
+        submitter: &mut SceneSubmitter,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: &SceneOverrides,
+        desc: &WorldVehicleRenderDesc<'_>,
+        ortho_planes: &[Plane; 6],
+        lod_cam: &VisibilityCamera,
+        light_view: PortalViewState,
+        opts: &DrawCompileOptions,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        let model = desc.model_idx.and_then(|idx| self.models.get(idx));
+        let mut veh_ov = SceneOverrides::default();
+
+        if !desc.is_copter {
+            let n_wheels = desc
+                .wheel_count
+                .min(desc.wheel_nodes.len())
+                .min(desc.wheel_mats.len());
+            for i in 0..n_wheels {
+                veh_ov.set_matrix(graph, desc.wheel_nodes[i], desc.wheel_mats[i]);
+            }
+            if let Some((cid, rest)) = desc.cab_node.or_else(|| model.and_then(|m| m.cab_node)) {
+                let rock = Mat3x4::rotation_x(desc.rock_x)
+                    .mul_mat(&Mat3x4::rotation_y(desc.rock_y))
+                    .mul_mat(&rest);
+                veh_ov.set_matrix(graph, cid, rock);
+            }
+            if desc.switch_overrides.is_empty()
+                && let Some(m) = model
+            {
+                for &sid in &m.headlight_switches {
+                    veh_ov.set_switch(graph, sid, i32::from(desc.headlights_on));
+                }
+                for &sid in &m.brake_switches {
+                    veh_ov.set_switch(graph, sid, i32::from(desc.brakes_on));
+                }
+            }
+        }
+        for &(raw_sid, slot) in desc.switch_overrides {
+            veh_ov.set_switch(graph, raw_sid, slot);
+        }
+        for &(nid, hidden) in desc.hidden_overrides {
+            veh_ov.set_hidden(nid, hidden);
+        }
+        for &(nid, mat) in desc.matrix_overrides {
+            veh_ov.set_matrix(graph, nid, mat);
+        }
+
+        let mut veh_opts = *opts;
+        veh_opts.material_caps.quality_level = usize::try_from(desc.sub_model).unwrap_or(0);
+        let layered = LayeredOverrides {
+            base: base_overrides,
+            top: Some(&veh_ov),
+        };
+        let casters = collect_subtree_shadow_casters_with_overrides(
+            graph,
+            layered,
+            desc.body_node,
+            &desc.visual_world_mat,
+            ortho_planes,
+            lod_cam,
+            1.0,
+        );
+        if casters.packets.is_empty() {
+            return Ok(0);
+        }
+        let vis = shadow_casters_to_visibility_frame(&casters.packets, light_view);
+        let compiled = compile_scene_draws_with_overrides(
+            graph,
+            layered,
+            &vis,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &veh_opts,
+            |c| assets.palette_for_cluster(c),
+            |c, idx| assets.tex_meta(c, idx),
+            |c, idx| assets.mask_dims(c, idx),
+        );
+        submitter.submit_compiled_shadow_frame(engine, assets, graph, &compiled, vfs)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_vehicle_subtree_and_shadow(
         &self,
@@ -2353,18 +2449,19 @@ pub fn project_vehicle_shadow_quad(
     ]
 }
 
-/// Retail `Med_Sound_PlayAt` (`src/engine/media.cpp:2695-2716`):
-/// maps procedural tree `flags` (`k = (flags >> 8) & 15`) to `(use_shadtree1, height_scale)`.
+/// Retail `TreeRender` / `Med_Sound_PlayAt` (`src/engine/media.cpp:2695-2716`):
+/// maps procedural tree `flags` (`k = (flags >> 8) & 15`) to `(use_shadtree1, height_scale)`
+/// (`0, 4 => shadtree0 (false)`; `1, 2, 3, 5, 6+ => shadtree1 (true)`).
 #[must_use]
 pub const fn retail_tree_shadow_spec(tree_flags: u32) -> (bool, f32) {
     match (tree_flags >> 8) & 15 {
-        0 => (true, 0.50),
-        1 => (false, 0.75),
-        2 => (false, 2.0 / 3.0),
-        3 => (false, 0.80),
-        4 => (true, 0.80),
-        5 => (false, 0.55),
-        _ => (false, 1.00),
+        0 => (false, 0.50),
+        1 => (true, 0.75),
+        2 => (true, 2.0 / 3.0),
+        3 => (true, 0.80),
+        4 => (false, 0.80),
+        5 => (true, 0.55),
+        _ => (true, 1.00),
     }
 }
 

@@ -609,9 +609,14 @@ fn weather_apply_live_updates_and_restores_palette4_road_refl_and_cab_helpers() 
     assert_eq!(g.cluster(clu).unwrap().materials[0].spec.flags & 0x2000, 0);
     assert_eq!(g.cluster(clu).unwrap().materials[1].spec.color, 6);
 
-    // Retail tree shadow specs & quad generation (`shadtree0`/`shadtree1`).
-    assert_eq!(retail_tree_shadow_spec(0 << 8), (true, 0.50));
-    assert_eq!(retail_tree_shadow_spec(1 << 8), (false, 0.75));
+    // Retail tree shadow specs & quad generation (`shadtree0` for 0/4, `shadtree1` for 1/2/3/5/6).
+    assert_eq!(retail_tree_shadow_spec(0 << 8), (false, 0.50));
+    assert_eq!(retail_tree_shadow_spec(1 << 8), (true, 0.75));
+    assert_eq!(retail_tree_shadow_spec(2 << 8), (true, 2.0 / 3.0));
+    assert_eq!(retail_tree_shadow_spec(3 << 8), (true, 0.80));
+    assert_eq!(retail_tree_shadow_spec(4 << 8), (false, 0.80));
+    assert_eq!(retail_tree_shadow_spec(5 << 8), (true, 0.55));
+    assert_eq!(retail_tree_shadow_spec(6 << 8), (true, 1.00));
     let mut tshad = Vec::new();
     append_tree_shadow_quad(
         &mut tshad,
@@ -1742,5 +1747,107 @@ fn phase3_clustered_vehicle_lights_hemisphere_ambient_and_downward_lightning() {
         bolt.direction[2] < -0.25,
         "lightning must point downward (z < 0): {:?}",
         bolt.direction
+    );
+}
+
+#[test]
+fn terrain_renderer_shadow_and_mirror_preserve_last_solid_trees() {
+    let mut tiles = [
+        alloc_terrain_tile(),
+        alloc_terrain_tile(),
+        alloc_terrain_tile(),
+    ];
+    for tile in &mut tiles {
+        for cell in tile.iter_mut() {
+            cell.height = 480.0; // above tree_min_height = 467.0
+        }
+    }
+    let mut terrain = TerrainRenderer::from_decoded_tiles(tiles, TERRAIN_GRID_BOUNDS);
+    let cam_pos = Vec3::new(3550.0, -4480.0, 485.0);
+
+    // 1. Warmup guard (`update_solid_trees = false`) leaves `last_solid_trees` empty.
+    terrain.update_main_camera_foliage(cam_pos, 0.0, [0.8, 0.8, 0.8], false);
+    assert!(
+        terrain.last_solid_trees.is_empty(),
+        "warmup update_solid_trees=false must not populate last_solid_trees"
+    );
+
+    // 2. Main-camera foliage update (`update_solid_trees = true`) populates `last_solid_trees`.
+    terrain.update_main_camera_foliage(cam_pos, 0.0, [0.8, 0.8, 0.8], true);
+    let baseline = terrain.last_solid_trees.clone();
+    assert!(
+        !baseline.is_empty(),
+        "main-camera foliage update on forested plateau must populate last_solid_trees"
+    );
+
+    // 3. Subsequent GPU shadow pass and mirror pass (at a completely different pose!) must NOT mutate `last_solid_trees`.
+    let _guard = crate::LIB_GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(mut engine) = RenderEngine::new_offscreen(crate::RenderConfig {
+        width: 64,
+        height: 64,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+    }) else {
+        return;
+    };
+    engine.set_shadow_quality(crate::ShadowQuality::Low);
+    let mut g = SceneGraph::new();
+    let clu = g.add_empty_cluster("aa");
+    let mut assets = SceneAssetBank::new();
+
+    let id = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    engine.begin_shadow_cascade(0, &id);
+    let shadow_tris = terrain
+        .render_shadow_casters(
+            &mut engine,
+            &mut assets,
+            &g,
+            clu,
+            Vec3::new(3800.0, -4200.0, 485.0),
+            1.2,
+            0.5,
+            true,
+            None,
+        )
+        .expect("terrain shadow casters must render");
+    engine.end_shadow_cascade();
+    assert!(
+        shadow_tris > 0,
+        "terrain shadow casters must emit triangles"
+    );
+    assert_eq!(
+        terrain.last_solid_trees, baseline,
+        "render_shadow_casters must never mutate last_solid_trees"
+    );
+
+    // Mirror pass (`use_cached_main_foliage = false`, shifted pose) must also leave `last_solid_trees` untouched.
+    let mut mirror_cam = VisibilityCamera::default();
+    mirror_cam.proj_mat.m[0] = -1.0;
+    let ctx = WorldEmitterCamera {
+        camera: &mirror_cam,
+        camera_world_pos: Vec3::new(3900.0, -4100.0, 485.0),
+        camera_yaw: 2.4,
+        fog_scope: ScopedFogAmbient {
+            fog_start: 100.0,
+            fog_end: 500.0,
+            fog_palette_idx: -1,
+            ambient: [0.8, 0.8, 0.8],
+        },
+        global_lights: &[],
+        frame_time_secs: 0.0,
+        params: FrameRenderParams::full_target(64, 64),
+    };
+    terrain
+        .render_terrain_and_foliage(&mut engine, &mut assets, &g, clu, &ctx, true, false, None)
+        .expect("mirror terrain render");
+    assert_eq!(
+        terrain.last_solid_trees, baseline,
+        "mirror render_terrain_and_foliage must never mutate last_solid_trees"
     );
 }

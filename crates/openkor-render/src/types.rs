@@ -118,6 +118,81 @@ pub fn sanitize_render_scale(scale: f32) -> f32 {
     }
 }
 
+/// Dynamic sun/moon Cascaded Shadow Map quality preset (`openkor.ini` `[GRAPHICS] shadows`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ShadowQuality {
+    #[default]
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl ShadowQuality {
+    /// Number of CSM cascades (`0` when `Off`, `2..=4` when active).
+    #[inline]
+    #[must_use]
+    pub const fn cascade_count(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 2,
+            Self::Medium | Self::High => 3,
+            Self::Ultra => 4,
+        }
+    }
+
+    /// Per-cascade square depth map resolution in texels (`0` when `Off`).
+    #[inline]
+    #[must_use]
+    pub const fn resolution(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low | Self::Medium => 1024,
+            Self::High | Self::Ultra => 2048,
+        }
+    }
+
+    /// Maximum world-space shadow reach in meters (`0.0` when `Off`).
+    #[inline]
+    #[must_use]
+    pub const fn max_distance(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Low => 120.0,
+            Self::Medium => 200.0,
+            Self::High => 260.0,
+            Self::Ultra => 360.0,
+        }
+    }
+
+    /// WGSL shadow filter mode (`0` = 4-tap PCF, `1` = 9-tap IGN Poisson, `2` = 12-tap IGN Poisson).
+    #[inline]
+    #[must_use]
+    pub const fn filter_mode(self) -> u32 {
+        match self {
+            Self::Off | Self::Low | Self::Medium => 0,
+            Self::High => 1,
+            Self::Ultra => 2,
+        }
+    }
+
+    /// Whether the farthest cascade updates on alternating frames (caching its last `view_proj`).
+    #[inline]
+    #[must_use]
+    pub const fn stagger_last_cascade(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Returns `true` when dynamic CSM shadows are enabled.
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Configuration for creating a [`crate::RenderEngine`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderConfig {
@@ -159,6 +234,8 @@ pub struct AdapterInfo {
     pub supports_wireframe: bool,
     /// `true` when the adapter supports `wgpu::Features::TIMESTAMP_QUERY` for GPU pass timings.
     pub supports_timestamp_query: bool,
+    /// `true` when the adapter supports `wgpu::Features::DEPTH_CLIP_CONTROL` for hardware shadow depth clamping.
+    pub supports_depth_clip_control: bool,
     /// Bitmask of supported scene MSAA sample counts (`MSAA_MASK_1X | MSAA_MASK_2X | MSAA_MASK_4X`).
     pub supported_msaa_mask: u8,
 }
@@ -818,17 +895,19 @@ pub enum RenderDebugView {
     Off = 0,
     LightClusterHeatmap = 1,
     LinearDepth = 2,
+    ShadowCascades = 3,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Off => Self::LightClusterHeatmap,
             Self::LightClusterHeatmap => Self::LinearDepth,
-            Self::LinearDepth => Self::Off,
+            Self::LinearDepth => Self::ShadowCascades,
+            Self::ShadowCascades => Self::Off,
         }
     }
 }
@@ -1122,4 +1201,30 @@ pub struct TextureUploadDesc<'a> {
     pub palette: Option<&'a [[u8; 4]; 256]>,
     pub generate_mipmaps: bool,
     pub color_space: TextureColorSpace,
+}
+
+/// Draw descriptor for depth-only shadow caster submission (`draw_shadow_3d` / `draw_shadow_3d_static`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowDrawDesc {
+    /// Column-major 4×4 model-to-world matrix.
+    pub world_matrix: [f32; 16],
+    pub primitive: PrimitiveType,
+    pub cull_mode: CullMode,
+    /// When `Some`, runs the cutout `fs_cutout` alpha-test (`alpha <= 15/255` discard) against this texture.
+    pub cutout_texture: Option<TextureId>,
+    pub address_u: TexAddress,
+    pub address_v: TexAddress,
+}
+
+impl Default for ShadowDrawDesc {
+    fn default() -> Self {
+        Self {
+            world_matrix: StageState::identity_matrix(),
+            primitive: PrimitiveType::TriangleList,
+            cull_mode: CullMode::None,
+            cutout_texture: None,
+            address_u: TexAddress::Wrap,
+            address_v: TexAddress::Wrap,
+        }
+    }
 }

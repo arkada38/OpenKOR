@@ -1,20 +1,24 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
-    ClearFlags, EffectsQualityTable, ForwardHemiViewDesc, FrameRenderParams, LightDesc, LightType,
-    PrecipitationLiveInput, RenderEngine, RenderError, ScissorRect, UiRenderer,
-    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
-    WeatherLiveParams, WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc,
-    append_tree_shadow_quad, build_storm_lightning_directional_light,
+    ClearFlags, CsmCameraBasis, CsmPlanInput, EffectsQualityTable, ForwardHemiViewDesc,
+    FrameRenderParams, LightDesc, LightType, PrecipitationLiveInput, RenderEngine, RenderError,
+    ScissorRect, ShadowQuality, UiRenderer, VehicleLampGeometry, VehicleVisuals, Vertex3D,
+    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WindParticlesLiveInput,
+    WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
+    build_light_aligned_view_state, build_storm_lightning_directional_light,
     compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
     map_scene_light, project_vehicle_shadow_quad, resolve_cab_dashboard_parts,
     resolve_chase_panel_parts, retail_cab_daylight_scale, retail_tree_shadow_spec,
+    shadow_casters_to_visibility_frame,
 };
 use openkor_scene::{
-    BoundingSphere, ClusterId, DrawCompileOptions, FrustumClipFlags, GlowConeMode,
-    LayeredOverrides, NodeId, PortalViewState, SceneLightDesc, SceneLightType, SceneOverrides,
-    ScopedLightInstance, VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
-    collect_visible_interpolated_with_overrides, compile_scene_draws_with_overrides,
-    compile_scene_light, view_sphere_clip,
+    BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, DrawPacketKind,
+    FrustumClipFlags, GlowConeMode, LayeredOverrides, NodeId, PortalViewState, SceneLightDesc,
+    SceneLightType, SceneOverrides, ScopedLightInstance, VisibilityCamera, VisibilityFrame,
+    build_d3d_camera_matrices, collect_shadow_casters_with_room_bounds,
+    collect_visible_interpolated_with_overrides, compile_fog_ambient,
+    compile_procedural_tree_batch, compile_scene_draws_with_overrides, compile_scene_light,
+    sphere_intersects_ortho_planes, view_sphere_clip,
 };
 use openkor_ui::{LogicalCanvas, SideMirrorOverlay, UiColor, UiDrawList, UiImageRef, UiRect};
 use openkor_vfs::Vfs;
@@ -25,6 +29,7 @@ use openkor_world::native_host::NativeWorldHost;
 use openkor_world::native_scene::NativeSceneAdapter;
 use std::collections::BTreeSet;
 
+use super::super::config::extract_camera_yaw;
 use super::super::interp::{PrevCabState, PrevVehiclePose, beacon_angle_from_phase};
 use super::super::windscreen::WindscreenRainState;
 use super::{
@@ -126,6 +131,7 @@ pub(super) struct RenderFrameCtx<'a> {
     pub(super) weather_wave: f32,
     pub(super) under_roof: bool,
     pub(super) rain_wind_y: f32,
+    pub(super) csm_strength: f32,
     pub(super) live_weather: &'a WeatherLiveParams,
     pub(super) weather_out: &'a RenderWeatherFrameOutput,
     pub(super) base_overrides: &'a SceneOverrides,
@@ -150,6 +156,7 @@ pub(super) struct MirrorPassCtx<'a> {
 impl LiveWorldRenderer {
     /// Phase 3: Snapshot all active `TruckCarId` vehicles (exact visual origin `mat692 * mat500`,
     /// body-local `wheel_mats_9652`, cab rock, lights, and `hidden_flag_9616`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn snapshot_live_vehicles(
         &mut self,
         host: &NativeWorldHost,
@@ -158,6 +165,7 @@ impl LiveWorldRenderer {
         cam_pos: Vec3,
         live_weather: &WeatherLiveParams,
         fx_q: EffectsQualityTable,
+        csm_strength: f32,
     ) -> VehicleSnapshotResult {
         let player_car = host
             .world
@@ -618,7 +626,11 @@ impl LiveWorldRenderer {
                         };
                         let overcast_fade = 1.0 - 0.30 * (live_weather.stillness.clamp(0.0, 1.0));
                         let night_fade = if live_weather.is_night { 0.72 } else { 1.0 };
-                        let shadow_alpha = (0.68 * overcast_fade * night_fade).clamp(0.32, 0.72);
+                        // Deviation DEV-035: `blobShadows=auto` attenuates under-body `effect_Shadow`
+                        // to a soft contact-AO floor (`42%`) when CSM shadows are strong.
+                        let blob_scale = (1.0 - 0.58 * csm_strength).clamp(0.42, 1.0);
+                        let shadow_alpha =
+                            (0.68 * overcast_fade * night_fade * blob_scale).clamp(0.14, 0.72);
                         let terrain_room_id = host
                             .env
                             .scene
@@ -1645,8 +1657,14 @@ impl LiveWorldRenderer {
                     (sq.corners[0][2] + sq.corners[1][2] + sq.corners[2][2] + sq.corners[3][2])
                         * 0.25;
                 let ground_z = mid_z - half_z + 0.08;
+                // Deviation DEV-035: `blobShadows=auto` keeps soft contact-AO under parked cars.
+                let parked_blob_scale = (1.0 - 0.58 * ctx.csm_strength).clamp(0.42, 1.0);
                 self.scratch_parked_shadows
-                    .extend_from_slice(&parked_shadow_quad_vertices(sq.corners, ground_z));
+                    .extend_from_slice(&parked_shadow_quad_vertices(
+                        sq.corners,
+                        ground_z,
+                        parked_blob_scale,
+                    ));
             }
             if !self.scratch_parked_shadows.is_empty() {
                 total_batches += self.vehicles.render_shadow_quads(
@@ -1662,13 +1680,19 @@ impl LiveWorldRenderer {
 
             // Pass 5.1c: Retail procedural tree ground shadows (`shadtree0` / `shadtree1`,
             // `Med_Sound_PlayAt` + `Obj_BillboardDraw`).
-            if let Some(common_clu) = ctx.common_cluster {
+            // Deviation DEV-035: `blobShadows=auto` scales tree blobs by `(1.0 - csm_strength)`
+            // so real CSM canopy shadows replace flat circles in clear sun while retaining retail
+            // blobs in overcast/horizon/Off modes.
+            let tree_blob_scale = (1.0 - ctx.csm_strength).clamp(0.0, 1.0);
+            if tree_blob_scale > 0.02
+                && let Some(common_clu) = ctx.common_cluster
+            {
                 self.scratch_tree_shadows_0.clear();
                 self.scratch_tree_shadows_1.clear();
                 let sky_rgb = [
-                    ctx.weather_out.sky_clear_color[0],
-                    ctx.weather_out.sky_clear_color[1],
-                    ctx.weather_out.sky_clear_color[2],
+                    ctx.weather_out.sky_clear_color[0] * tree_blob_scale,
+                    ctx.weather_out.sky_clear_color[1] * tree_blob_scale,
+                    ctx.weather_out.sky_clear_color[2] * tree_blob_scale,
                 ];
                 let tree_bright = host
                     .env
@@ -2334,6 +2358,7 @@ impl LiveWorldRenderer {
         compiled.batches.reverse();
         let cab_params = FrameRenderParams {
             fog_override_disabled: true,
+            disable_shadows: true,
             ..ctx.params
         };
         let stats = if let Some((cl, main_scene_lamps)) = clustered {
@@ -2555,6 +2580,7 @@ impl LiveWorldRenderer {
                     );
                     let panel_params = FrameRenderParams {
                         fog_override_disabled: true,
+                        disable_shadows: true,
                         ..ctx.params
                     };
                     let stats = self.submitter.submit_compiled_frame(
@@ -2632,6 +2658,268 @@ impl LiveWorldRenderer {
         }
 
         Ok(total_batches)
+    }
+
+    /// Deviation DEV-035: Plans and renders active Sun/Moon Cascaded Shadow Map depth cascades
+    /// strictly before `engine.clear()` and uploads [`openkor_render::CsmShadowUniforms`] for the
+    /// upcoming main `ScenePass`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_csm_shadow_passes(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_proj_4x4: &[f32; 16],
+        main_mvp: &Mat3x4,
+        main_visible_trees: &BTreeSet<NodeId>,
+        terrain_active_cluster: Option<ClusterId>,
+        vehicle_items: &[VehicleRenderItem],
+    ) -> Result<(), RenderError> {
+        let light_dir = ctx.weather_out.directional_light.direction;
+        let cam_basis = CsmCameraBasis::from_scene_camera(&ctx.main_cam.view_mat, main_proj_4x4);
+        let plan = self.csm_cache.plan_frame(&CsmPlanInput {
+            quality: self.shadow_quality,
+            map_resolution: engine.effective_shadow_resolution(),
+            camera: cam_basis,
+            light_dir,
+            is_night: ctx.live_weather.is_night,
+            strength: ctx.csm_strength,
+            fog_end: ctx.main_cam.fog_end as f32,
+        });
+
+        if self.shadow_quality == ShadowQuality::Off || plan.uniforms.shadow_meta[2] == 0 {
+            engine.set_csm_shadow_uniforms(&plan.uniforms);
+            return Ok(());
+        }
+
+        let map_cids: BTreeSet<ClusterId> = host
+            .env
+            .scene
+            .mounted_map_clusters()
+            .into_iter()
+            .map(|(_, cid)| cid)
+            .collect();
+        let exclude_clusters: Vec<ClusterId> = host
+            .env
+            .scene
+            .graph
+            .clusters()
+            .iter()
+            .filter(|c| c.alive && !map_cids.contains(&c.id))
+            .map(|c| c.id)
+            .collect();
+
+        let base_layered = LayeredOverrides::single(ctx.base_overrides);
+        let light_view = build_light_aligned_view_state(light_dir);
+        let horiz_light = Vec3::new(light_dir.x, light_dir.y, 0.0);
+        let light_yaw = if horiz_light.length_sq() > 1e-6 {
+            extract_camera_yaw(horiz_light.normalized())
+        } else {
+            0.0
+        };
+        let tree_sway_arg = (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
+
+        // Prepare light-aligned `ENV/aa` foliage shadow geometry and cutout textures once per
+        // frame (before the cascade loop) instead of re-running `place_plants_nearest` per cascade.
+        let any_cascade_renders = plan
+            .cascades
+            .iter()
+            .take(plan.active_cascades)
+            .any(|t| t.render_this_frame);
+        if any_cascade_renders
+            && let Some(terrain_clu) = terrain_active_cluster
+            && let Some(terrain) = self.terrain.as_mut()
+        {
+            terrain.prepare_shadow_foliage(
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                terrain_clu,
+                ctx.cam_pos,
+                ctx.cam_yaw,
+                light_yaw,
+                Some(ctx.vfs),
+            );
+        }
+
+        for task in &plan.cascades {
+            if !task.render_this_frame {
+                continue;
+            }
+            engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+
+            // 1. Static/instanced rooms + light-aligned `$$TreeGenerator1` & `$$People` cutouts.
+            let mut casters = collect_shadow_casters_with_room_bounds(
+                &host.env.scene.graph,
+                base_layered,
+                &exclude_clusters,
+                &task.ortho_planes,
+                ctx.main_cam,
+                ctx.eff_alpha,
+                Some(&self.room_caster_spheres),
+            );
+            // Suppress phantom trees inside the main frustum that were not visible in Pass 4a
+            // (e.g. behind portal walls or knocked-down trees), while keeping behind/off-screen trees.
+            casters.packets.retain(|pkt| {
+                if pkt.kind == DrawPacketKind::ProceduralTree
+                    && view_sphere_clip(
+                        main_mvp,
+                        ctx.main_cam.near_z,
+                        ctx.main_cam.far_z,
+                        true,
+                        pkt.world_sphere,
+                    ) == FrustumClipFlags::INSIDE
+                {
+                    main_visible_trees.contains(&pkt.node)
+                } else {
+                    true
+                }
+            });
+            if !casters.packets.is_empty() {
+                let shadow_vis = shadow_casters_to_visibility_frame(&casters.packets, light_view);
+                let compiled = compile_scene_draws_with_overrides(
+                    &host.env.scene.graph,
+                    base_layered,
+                    &shadow_vis,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    tree_sway_arg,
+                    ctx.compile_opts,
+                    |c| self.assets.palette_for_cluster(c),
+                    |c, idx| self.assets.tex_meta(c, idx),
+                    |c, idx| self.assets.mask_dims(c, idx),
+                );
+                let _ = self.submitter.submit_compiled_shadow_frame(
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    &compiled,
+                    Some(ctx.vfs),
+                )?;
+            }
+
+            // 2. Heightfield terrain (single merged static draw) + prebuilt light-aligned foliage.
+            if terrain_active_cluster.is_some()
+                && let Some(terrain) = self.terrain.as_mut()
+            {
+                let _ = terrain.render_shadow_casters_prepared(engine, true)?;
+            }
+
+            // 3. Live vehicles, trailers, police, helicopters, AND cab-view player truck
+            //    (intentionally ignores `item.hidden_in_retail_cam` so the player's tractor casts
+            //    its shadow onto the road even from interior cab view).
+            for item in vehicle_items {
+                let vpos = Vec3::new(
+                    item.visual_world_mat.m[9],
+                    item.visual_world_mat.m[10],
+                    item.visual_world_mat.m[11],
+                );
+                if !sphere_intersects_ortho_planes(
+                    &task.ortho_planes,
+                    BoundingSphere::new(vpos, 18.0),
+                ) {
+                    continue;
+                }
+                let parts = self.car_parts_cache.get(&item.car_type);
+                let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
+                let cab_node = parts.and_then(|p| p.cab_node);
+                let desc = WorldVehicleRenderDesc {
+                    body_node: item.body_node,
+                    model_idx: item.model_idx,
+                    sub_model: item.sub_model,
+                    visual_world_mat: item.visual_world_mat,
+                    wheel_nodes,
+                    wheel_mats: &item.wheel_mats,
+                    wheel_count: item.wheel_count,
+                    cab_node,
+                    rock_x: item.rock_x,
+                    rock_y: item.rock_y,
+                    headlights_on: item.headlights_on,
+                    brakes_on: item.brakes_on,
+                    is_copter: item.is_copter,
+                    draw_shadow: false,
+                    shadow_z_local: None,
+                    shadow_ground_plane: None,
+                    switch_overrides: &item.switch_overrides,
+                    hidden_overrides: &item.hidden_overrides,
+                    matrix_overrides: &item.matrix_overrides,
+                    shadow_mesh_verts: None,
+                };
+                let _ = self.vehicles.render_world_vehicle_shadow_with_overrides(
+                    &mut self.submitter,
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    ctx.base_overrides,
+                    &desc,
+                    &task.ortho_planes,
+                    ctx.main_cam,
+                    light_view,
+                    ctx.compile_opts,
+                    Some(ctx.vfs),
+                )?;
+            }
+
+            // 4. Physical `MoverKind::FallingTree` bodies.
+            if !host.env.falling_trees.is_empty() {
+                let mut tree_frame = CompiledSceneFrame::default();
+                for (&mover_id, ft) in &host.env.falling_trees {
+                    let Some(body) = host.world.core.fleet.get(mover_id) else {
+                        continue;
+                    };
+                    let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
+                    let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
+                    if !sphere_intersects_ortho_planes(
+                        &task.ortho_planes,
+                        BoundingSphere::new(tree_pos, (ft.height * 0.85).max(4.0)),
+                    ) {
+                        continue;
+                    }
+                    let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
+                        continue;
+                    };
+                    let pal = self.assets.palette_for_cluster(ft.cluster);
+                    let fog_ambient = compile_fog_ambient(&ctx.weather_out.fog_scope, &pal);
+                    if let Some(batch) = compile_procedural_tree_batch(
+                        ft.cluster,
+                        ft.tree_node,
+                        0,
+                        world_mat,
+                        Vec3::ZERO,
+                        ft.height,
+                        ft.flags,
+                        true,
+                        255,
+                        false,
+                        &cl.materials,
+                        &light_view,
+                        &pal,
+                        &fog_ambient,
+                        &[],
+                        ctx.compile_opts,
+                        |idx| self.assets.tex_meta(ft.cluster, idx),
+                    ) {
+                        tree_frame.batches.push(batch);
+                    }
+                }
+                if !tree_frame.batches.is_empty() {
+                    let _ = self.submitter.submit_compiled_shadow_frame(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &tree_frame,
+                        Some(ctx.vfs),
+                    )?;
+                }
+            }
+
+            engine.end_shadow_cascade();
+        }
+
+        engine.set_csm_shadow_uniforms(&plan.uniforms);
+        Ok(())
     }
 }
 

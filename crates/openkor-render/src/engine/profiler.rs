@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Maximum passes profiled per flush/frame (bounded for `dev_menu` Tab 5 and query set size).
-pub const MAX_PROFILED_PASSES: usize = 16;
+pub const MAX_PROFILED_PASSES: usize = 32;
+
+/// Pass label whose per-cascade CPU and GPU durations are aggregated into a single row.
+pub(crate) const SHADOW_CSM_PASS_LABEL: &str = "ShadowCSM";
 
 /// Number of `MAP_READ | COPY_DST` timestamp readback ring slots to survive multi-flush frames.
 const TIMESTAMP_RING_SLOTS: usize = 3;
@@ -275,8 +278,32 @@ impl PassProfiler {
         }
 
         // Pair each CPU pass with the most recently completed GPU sample sharing its label (in order).
+        // Aggregate repeated `"ShadowCSM"` cascades (and mid-frame shadow flushes) into one row.
         let mut gpu_used = [false; MAX_PROFILED_PASSES];
         for &(label, cpu_ms) in &self.flush_cpu {
+            if label == SHADOW_CSM_PASS_LABEL
+                && let Some(existing) = self
+                    .last_timings
+                    .iter_mut()
+                    .find(|s| s.label == SHADOW_CSM_PASS_LABEL)
+            {
+                existing.cpu_ms += cpu_ms;
+                if existing.gpu_ms.is_none()
+                    && let Some((idx, &(_, ms))) =
+                        self.last_gpu_samples
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, (g_label, _))| {
+                                *idx < MAX_PROFILED_PASSES
+                                    && !gpu_used[*idx]
+                                    && *g_label == SHADOW_CSM_PASS_LABEL
+                            })
+                {
+                    gpu_used[idx] = true;
+                    existing.gpu_ms = Some(ms);
+                }
+                continue;
+            }
             if self.last_timings.len() >= MAX_PROFILED_PASSES {
                 break;
             }
@@ -351,7 +378,15 @@ impl PassProfiler {
                             let ms =
                                 ((end - start) as f64) * self.timestamp_period_ns / 1_000_000.0;
                             if ms.is_finite() && (0.0..=10_000.0).contains(&ms) {
-                                parsed.push((*label, ms as f32));
+                                let ms_f32 = ms as f32;
+                                if *label == SHADOW_CSM_PASS_LABEL
+                                    && let Some((_, acc)) =
+                                        parsed.iter_mut().find(|(l, _)| *l == SHADOW_CSM_PASS_LABEL)
+                                {
+                                    *acc += ms_f32;
+                                } else {
+                                    parsed.push((*label, ms_f32));
+                                }
                             }
                         }
                     }

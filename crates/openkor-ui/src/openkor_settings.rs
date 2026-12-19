@@ -198,6 +198,88 @@ impl GraphicsPreset {
     }
 }
 
+/// Dynamic sun/moon Cascaded Shadow Map quality (`openkor.ini` `[GRAPHICS] shadows`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ShadowQuality {
+    #[default]
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl ShadowQuality {
+    /// Parses a case-insensitive INI/CLI token (`off`/`low`/`medium`/`high`/`ultra`).
+    #[must_use]
+    pub fn from_ini_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Some(Self::Off),
+            "low" | "1" => Some(Self::Low),
+            "medium" | "med" | "2" => Some(Self::Medium),
+            "high" | "3" => Some(Self::High),
+            "ultra" | "4" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase ASCII INI token written to `openkor.ini`.
+    #[must_use]
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    /// Russian UI label for Graphics Settings screen.
+    #[must_use]
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл",
+            Self::Low => "Низкие",
+            Self::Medium => "Средние",
+            Self::High => "Высокие",
+            Self::Ultra => "Ультра",
+        }
+    }
+
+    /// Preset-derived default shadow quality (used by `apply_preset` and pre-Phase-4 INI upgrade).
+    #[must_use]
+    pub const fn default_for_preset(preset: GraphicsPreset) -> Self {
+        match preset {
+            GraphicsPreset::Classic | GraphicsPreset::Custom => Self::Off,
+            GraphicsPreset::Low => Self::Low,
+            GraphicsPreset::Medium => Self::Medium,
+            GraphicsPreset::High => Self::High,
+            GraphicsPreset::Ultra => Self::Ultra,
+        }
+    }
+
+    /// Steps through `Off -> Low -> Medium -> High -> Ultra` (wrapping).
+    #[must_use]
+    pub const fn step(self, dir: i32) -> Self {
+        const ORDER: [ShadowQuality; 5] = [
+            ShadowQuality::Off,
+            ShadowQuality::Low,
+            ShadowQuality::Medium,
+            ShadowQuality::High,
+            ShadowQuality::Ultra,
+        ];
+        let idx = self as usize;
+        let next = if dir >= 0 {
+            (idx + 1) % ORDER.len()
+        } else {
+            (idx + ORDER.len() - 1) % ORDER.len()
+        };
+        ORDER[next]
+    }
+}
+
 /// Unified OpenKOR user-facing preferences persisted in `openkor.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenKorSettings {
@@ -208,6 +290,7 @@ pub struct OpenKorSettings {
     pub no_lod: bool,
     pub draw_distance_pct: u32,
     pub clustered_lighting: bool,
+    pub shadows: ShadowQuality,
     // [DISPLAY]
     pub vsync: bool,
     pub max_fps: u32,
@@ -227,6 +310,7 @@ impl Default for OpenKorSettings {
             no_lod: false,
             draw_distance_pct: 100,
             clustered_lighting: false,
+            shadows: ShadowQuality::Off,
             vsync: true,
             max_fps: 0,
             render_interpolation: true,
@@ -270,6 +354,7 @@ impl OpenKorSettings {
                 self.no_lod = false;
                 self.draw_distance_pct = 100;
                 self.clustered_lighting = false;
+                self.shadows = ShadowQuality::Off;
             }
             GraphicsPreset::Low => {
                 self.msaa_samples = 1;
@@ -277,6 +362,7 @@ impl OpenKorSettings {
                 self.no_lod = false;
                 self.draw_distance_pct = 100;
                 self.clustered_lighting = true;
+                self.shadows = ShadowQuality::Low;
             }
             GraphicsPreset::Medium => {
                 self.msaa_samples = clamp_msaa_to_supported(2, supported_msaa_mask);
@@ -284,6 +370,7 @@ impl OpenKorSettings {
                 self.no_lod = false;
                 self.draw_distance_pct = 125;
                 self.clustered_lighting = true;
+                self.shadows = ShadowQuality::Medium;
             }
             GraphicsPreset::High => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
@@ -291,6 +378,7 @@ impl OpenKorSettings {
                 self.no_lod = true;
                 self.draw_distance_pct = 150;
                 self.clustered_lighting = true;
+                self.shadows = ShadowQuality::High;
             }
             GraphicsPreset::Ultra => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
@@ -298,6 +386,7 @@ impl OpenKorSettings {
                 self.no_lod = true;
                 self.draw_distance_pct = 200;
                 self.clustered_lighting = true;
+                self.shadows = ShadowQuality::Ultra;
             }
             GraphicsPreset::Custom => {}
         }
@@ -314,8 +403,7 @@ impl OpenKorSettings {
 
         if let Some(v) = doc.get_utf8("GRAPHICS", "preset") {
             s.preset = GraphicsPreset::from_ini_str(&v);
-            // Preset default for pre-Phase 3 INI files lacking `clustered_lighting`:
-            // `false` on `Classic`/`Custom`, `true` on `Low`/`Medium`/`High`/`Ultra`.
+            // Preset defaults for pre-Phase 3/4 INI files lacking explicit `clustered_lighting` or `shadows`:
             s.clustered_lighting = matches!(
                 s.preset,
                 GraphicsPreset::Low
@@ -323,6 +411,7 @@ impl OpenKorSettings {
                     | GraphicsPreset::High
                     | GraphicsPreset::Ultra
             );
+            s.shadows = ShadowQuality::default_for_preset(s.preset);
         }
         if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "msaa") {
             s.msaa_samples = normalize_msaa_samples(v);
@@ -338,6 +427,11 @@ impl OpenKorSettings {
         }
         if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "clustered_lighting") {
             s.clustered_lighting = v;
+        }
+        if let Some(v) = doc.get_utf8("GRAPHICS", "shadows")
+            && let Some(q) = ShadowQuality::from_ini_str(&v)
+        {
+            s.shadows = q;
         }
 
         if let Some(v) = parse_bool_field(&doc, "DISPLAY", "vsync") {
@@ -445,6 +539,7 @@ impl OpenKorSettings {
             "clustered_lighting={}\r\n",
             i32::from(self.clustered_lighting)
         ));
+        out.push_str(&format!("shadows={}\r\n", self.shadows.as_ini_str()));
         out.push_str("\r\n[DISPLAY]\r\n");
         out.push_str(&format!("vsync={}\r\n", i32::from(self.vsync)));
         out.push_str(&format!("max_fps={}\r\n", self.max_fps.min(1000)));
@@ -489,6 +584,7 @@ pub struct OpenKorCliShadow {
     pub msaa_samples: Option<u32>,
     pub render_scale_pct: Option<u32>,
     pub no_lod: Option<bool>,
+    pub shadows: Option<ShadowQuality>,
     pub vsync: Option<bool>,
     pub max_fps: Option<u32>,
     pub render_interpolation: Option<bool>,
@@ -555,12 +651,22 @@ impl OpenKorCliShadow {
         }
     }
 
+    /// Applies a CLI `--shadows` override without clobbering disk `shadows` or `preset`.
+    pub fn override_shadows(&mut self, active: &mut OpenKorSettings, shadows: ShadowQuality) {
+        if active.shadows != shadows {
+            self.preset.get_or_insert(active.preset);
+            self.shadows.get_or_insert(active.shadows);
+            active.shadows = shadows;
+        }
+    }
+
     /// Clears all graphics CLI shadows when the user explicitly selects a [`GraphicsPreset`] in UI.
     pub fn clear_graphics_shadows(&mut self) {
         self.preset = None;
         self.msaa_samples = None;
         self.render_scale_pct = None;
         self.no_lod = None;
+        self.shadows = None;
     }
 
     /// Produces the [`OpenKorSettings`] snapshot to write to `openkor.ini`, preserving any active
@@ -579,6 +685,9 @@ impl OpenKorCliShadow {
         }
         if let Some(nl) = self.no_lod {
             out.no_lod = nl;
+        }
+        if let Some(sh) = self.shadows {
+            out.shadows = sh;
         }
         if let Some(v) = self.vsync {
             out.vsync = v;
@@ -663,8 +772,10 @@ mod tests {
 
         s.apply_preset(GraphicsPreset::Low, 0b111);
         assert!(s.clustered_lighting);
+        assert_eq!(s.shadows, ShadowQuality::Low);
         s.apply_preset(GraphicsPreset::Classic, 0b111);
         assert!(!s.clustered_lighting);
+        assert_eq!(s.shadows, ShadowQuality::Off);
 
         s.apply_preset(GraphicsPreset::High, 0b111);
         assert_eq!(s.preset, GraphicsPreset::High);
@@ -673,23 +784,28 @@ mod tests {
         assert!(s.no_lod);
         assert_eq!(s.draw_distance_pct, 150);
         assert!(s.clustered_lighting);
+        assert_eq!(s.shadows, ShadowQuality::High);
 
         s.apply_preset(GraphicsPreset::Ultra, 0b011); // adapter only supports 1x/2x
         assert_eq!(s.msaa_samples, 2);
         assert_eq!(s.render_scale_pct, 125);
         assert_eq!(s.draw_distance_pct, 200);
         assert!(s.clustered_lighting);
+        assert_eq!(s.shadows, ShadowQuality::Ultra);
 
         let encoded = s.encode_ini();
         assert!(encoded.contains("clustered_lighting=1"));
+        assert!(encoded.contains("shadows=ultra"));
         let parsed = OpenKorSettings::parse_openkor_ini(encoded.as_bytes());
         assert_eq!(parsed, s);
 
-        // Legacy INI files without `clustered_lighting` default `false` on Custom/Classic and `true` on High.
+        // Legacy pre-Phase-4 INI files without `shadows=` derive default cleanly from `preset`.
         let legacy_custom = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=Custom\r\n");
         assert!(!legacy_custom.clustered_lighting);
+        assert_eq!(legacy_custom.shadows, ShadowQuality::Off);
         let legacy_high = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=High\r\n");
         assert!(legacy_high.clustered_lighting);
+        assert_eq!(legacy_high.shadows, ShadowQuality::High);
 
         // Malformed integers and unknown future keys must keep safe defaults, never clamp 0.
         let malformed = concat!(
@@ -765,16 +881,18 @@ mod tests {
         active.apply_preset(GraphicsPreset::High, 0b111);
         let mut shadow = OpenKorCliShadow::default();
 
-        // CLI overrides --no-vsync, --render-scale 0.75, --msaa 1, --lod
+        // CLI overrides --no-vsync, --render-scale 0.75, --msaa 1, --lod, --shadows low
         shadow.override_vsync(&mut active, false);
         shadow.override_render_scale(&mut active, 0.75);
         shadow.override_msaa(&mut active, 1);
         shadow.override_no_lod(&mut active, false);
+        shadow.override_shadows(&mut active, ShadowQuality::Low);
 
         assert!(!active.vsync);
         assert_eq!(active.render_scale_pct, 75);
         assert_eq!(active.msaa_samples, 1);
         assert!(!active.no_lod);
+        assert_eq!(active.shadows, ShadowQuality::Low);
         assert_eq!(active.preset, GraphicsPreset::High);
 
         // Changing max_fps in UI must NOT clobber --no-vsync or graphics overrides on disk.
@@ -790,6 +908,7 @@ mod tests {
         assert_eq!(disk.msaa_samples, 4);
         assert_eq!(disk.render_scale_pct, 100);
         assert!(disk.no_lod);
+        assert_eq!(disk.shadows, ShadowQuality::High);
 
         // Explicitly choosing a preset clears graphics shadows while keeping --no-vsync shadow.
         active.apply_preset(GraphicsPreset::Medium, 0b111);
@@ -799,6 +918,7 @@ mod tests {
         assert_eq!(disk2.msaa_samples, 2);
         assert_eq!(disk2.render_scale_pct, 100);
         assert!(!disk2.no_lod);
+        assert_eq!(disk2.shadows, ShadowQuality::Medium);
         assert!(disk2.vsync, "unrelated --no-vsync shadow remains intact");
     }
 }

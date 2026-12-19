@@ -3,8 +3,10 @@
 // - VERTEX stage:   1 SSBO (`objects` at @group(2) @binding(0))
 // - FRAGMENT stage: 2 SSBOs (`lights` at @group(0) @binding(1), `cluster_data` at @group(0) @binding(2))
 
-const SURFACE_IS_FOLIAGE: u32 = 512u; // 1 << 9
-const SURFACE_IS_SKY: u32 = 1024u;    // 1 << 10
+const SURFACE_DOUBLE_SIDED: u32 = 4u;     // 1 << 2
+const SURFACE_RECEIVES_SHADOW: u32 = 16u; // 1 << 4
+const SURFACE_IS_FOLIAGE: u32 = 512u;     // 1 << 9
+const SURFACE_IS_SKY: u32 = 1024u;        // 1 << 10
 
 const CLUSTER_DIM_X: u32 = 16u;
 const CLUSTER_DIM_Y: u32 = 8u;
@@ -56,9 +58,20 @@ struct MaterialUniforms {
     flags2: vec4<u32>,             // offset 160 (has_tex0, has_tex1, alpha_test_func_packed, surface_flags)
 };
 
+struct ShadowUniforms {
+    light_view_proj: array<mat4x4<f32>, 4>, // offset 0   (256 bytes)
+    cascade_texel_size: vec4<f32>,          // offset 256 (16 bytes)
+    shadow_cam_pos: vec4<f32>,              // offset 272 (16 bytes: xyz = main_cam_world_pos, w = fade_start)
+    shadow_params: vec4<f32>,               // offset 288 (16 bytes: strength, fade_end, normal_bias_scale, foliage_bias_scale)
+    shadow_meta: vec4<u32>,                 // offset 304 (16 bytes: cascade_count, filter_mode, csm_enabled, pad)
+};
+
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(2) var<storage, read> cluster_data: array<u32>;
+@group(0) @binding(3) var<uniform> shadow: ShadowUniforms;
+@group(0) @binding(4) var t_csm_shadow: texture_depth_2d_array;
+@group(0) @binding(5) var s_shadow_cmp: sampler_comparison;
 
 @group(1) @binding(0) var t_tex0: texture_2d<f32>;
 @group(1) @binding(1) var s_tex0: sampler;

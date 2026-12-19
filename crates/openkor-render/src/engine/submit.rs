@@ -9,22 +9,24 @@ use crate::shaders::{
     GPU_LIGHT_WORDS, MAX_CLUSTERED_VIEWS_PER_FLUSH, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS,
     PackedFrameUniforms, PackedMaterialUniforms, VERTEX_2D_WORDS, VERTEX_3D_WORDS,
     pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms, pack_overlay_uniforms,
-    pack_ui_2d_uniforms, push_gpu_light, push_object_instance, push_overlay_vertices,
-    push_vertex_2d, push_vertex_3d,
+    pack_shadow_pass_uniforms, pack_shadow_uniforms, pack_ui_2d_uniforms, push_gpu_light,
+    push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
 };
+use crate::shadows::CsmShadowUniforms;
 use crate::types::{
-    ClearFlags, ClusteredViewDesc, Draw2DBatchDesc, Draw3DState, FilterMode, ForwardHemiViewDesc,
-    MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats, PixelFormat, PrimitiveType, Quad2DSource,
-    RenderDebugView, RenderError, ScissorRect, StaticBufferId, TexAddress, TextureId, Vertex2D,
-    Vertex3D,
+    ClearFlags, ClusteredViewDesc, CullMode, Draw2DBatchDesc, Draw3DState, FilterMode,
+    ForwardHemiViewDesc, MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats, PixelFormat,
+    PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect, ShadowDrawDesc,
+    StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
+use super::profiler::SHADOW_CSM_PASS_LABEL;
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
-    ActiveLightingView, ClusteredLightingState, DrawGeometrySource, ForwardHemiLightingState,
-    GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR, RenderEngine,
-    SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
+    ActiveLightingView, ActiveShadowCascade, ClusteredLightingState, DrawGeometrySource,
+    ForwardHemiLightingState, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp,
+    REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
 };
 
 impl RenderEngine {
@@ -199,6 +201,317 @@ impl RenderEngine {
         }
         state.dir_light_offset = dir_offset;
         state.local_light_offset = local_offset;
+    }
+
+    /// Uploads the frame's `320`-byte Cascaded Shadow Map uniform block (`@group(0) @binding(3)`).
+    ///
+    /// Flushes first if `pending_ops` already contains `DrawScene` ops so earlier scene passes
+    /// never read overwritten shadow matrices.
+    pub fn set_csm_shadow_uniforms(&mut self, uniforms: &CsmShadowUniforms) {
+        if self
+            .pending_ops
+            .iter()
+            .any(|op| matches!(op, PendingOp::DrawScene { .. }))
+        {
+            self.flush_internal(false);
+        }
+        let packed = pack_shadow_uniforms(uniforms);
+        self.queue
+            .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&packed));
+    }
+
+    /// Opens depth-only shadow rendering for CSM cascade `layer` (`0..active_layers`).
+    ///
+    /// Clears the target layer to `1.0` on initial entry; if a mid-frame staging or bind-group
+    /// flush occurs while the cascade is open, subsequent draws automatically resume the same
+    /// layer with `LoadOp::Load` (`clear = false`) so earlier casters are never erased.
+    pub fn begin_shadow_cascade(&mut self, layer: u8, light_view_proj: &[f32; 16]) {
+        if u32::from(layer) >= self.shadow_targets.active_layers() {
+            self.active_shadow_cascade = None;
+            return;
+        }
+        self.end_shadow_cascade();
+        // Flush before opening the new cascade if staging is nearly full so `flush_internal`
+        // never clears `needs_clear` on an unstaged cascade.
+        let needed_bytes = self.shadow_pass_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.active_shadow_cascade = Some(ActiveShadowCascade {
+            layer,
+            light_view_proj: *light_view_proj,
+            staged: false,
+            needs_clear: true,
+        });
+        // Stage immediately so even an empty cascade clears its depth layer to 1.0 cleanly.
+        self.ensure_active_shadow_cascade_staged();
+    }
+
+    /// Closes the currently open CSM shadow cascade pass (if any).
+    pub fn end_shadow_cascade(&mut self) {
+        if let Some(active) = self.active_shadow_cascade.take()
+            && active.staged
+        {
+            self.pending_ops.push(PendingOp::EndShadowCascade);
+        }
+    }
+
+    /// Ensures the open shadow cascade's `BeginShadowCascade` op and `ShadowPassUniforms` are
+    /// staged in the current flush arena. Call strictly AFTER both `maybe_flush_for_staging` and
+    /// `ensure_tex_bind_group` so mid-frame flushes resume with `clear = false` (`LoadOp::Load`).
+    fn ensure_active_shadow_cascade_staged(&mut self) {
+        let Some(active) = &mut self.active_shadow_cascade else {
+            return;
+        };
+        if active.staged {
+            return;
+        }
+        let layer = active.layer;
+        let clear = active.needs_clear;
+        let clamp_near_in_vs = !self.adapter_info.supports_depth_clip_control;
+        let words =
+            pack_shadow_pass_uniforms(&active.light_view_proj, 15.0 / 255.0, clamp_near_in_vs);
+        let pass_ub_off = push_aligned_uniform(
+            &mut self.staging.shadow_pass_uniforms,
+            self.shadow_pass_uniform_stride_words,
+            &words,
+        );
+        active.staged = true;
+        active.needs_clear = false;
+        self.pending_ops.push(PendingOp::BeginShadowCascade {
+            layer,
+            clear,
+            pass_ub_off,
+        });
+    }
+
+    fn resolve_shadow_cutout_bg(
+        &mut self,
+        desc: &ShadowDrawDesc,
+    ) -> (bool, Option<TexBindGroupKey>) {
+        let Some(tex_id) = desc.cutout_texture else {
+            return (false, None);
+        };
+        let (target, ok, _, _) = self.resolve_stage_texture(tex_id);
+        if !ok {
+            return (false, None);
+        }
+        let s0_key = SamplerKey::new(
+            true,
+            true,
+            false,
+            false,
+            desc.address_u,
+            desc.address_v,
+            false,
+        );
+        let s1_key = SamplerKey::new(
+            false,
+            false,
+            false,
+            false,
+            TexAddress::Clamp,
+            TexAddress::Clamp,
+            false,
+        );
+        let key = TexBindGroupKey {
+            t0: target,
+            s0: s0_key,
+            t1: TexBindTarget::White,
+            s1: s1_key,
+        };
+        self.ensure_tex_bind_group(key);
+        (true, Some(key))
+    }
+
+    /// Submits dynamic 3D triangle geometry into the currently open CSM shadow cascade.
+    pub fn draw_shadow_3d(
+        &mut self,
+        desc: &ShadowDrawDesc,
+        vertices: &[Vertex3D],
+        indices: Option<&[u32]>,
+    ) {
+        if self.active_shadow_cascade.is_none() || vertices.len() < 3 {
+            return;
+        }
+        let tri_indices: Option<Vec<u32>> = match desc.primitive {
+            PrimitiveType::TriangleList => indices.map(|ix| ix.to_vec()),
+            PrimitiveType::TriangleStrip => {
+                let mut out = Vec::new();
+                if let Some(ix) = indices {
+                    if ix.len() < 3 {
+                        return;
+                    }
+                    out.reserve((ix.len() - 2) * 3);
+                    for i in 0..(ix.len() - 2) {
+                        if (i & 1) == 0 {
+                            out.extend_from_slice(&[ix[i], ix[i + 1], ix[i + 2]]);
+                        } else {
+                            out.extend_from_slice(&[ix[i + 1], ix[i], ix[i + 2]]);
+                        }
+                    }
+                } else {
+                    out.reserve((vertices.len() - 2) * 3);
+                    for i in 0..(vertices.len() - 2) {
+                        let a = i as u32;
+                        if (i & 1) == 0 {
+                            out.extend_from_slice(&[a, a + 1, a + 2]);
+                        } else {
+                            out.extend_from_slice(&[a + 1, a, a + 2]);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            PrimitiveType::TriangleFan => {
+                let mut fan = Vec::new();
+                match indices {
+                    Some(ix) => {
+                        if triangulate_fan_indexed(ix, vertices.len(), 0, &mut fan).is_none() {
+                            return;
+                        }
+                    }
+                    None => {
+                        triangulate_fan_non_indexed(vertices.len(), 0, &mut fan);
+                    }
+                }
+                if fan.len() < 3 {
+                    return;
+                }
+                Some(fan)
+            }
+            PrimitiveType::PointList | PrimitiveType::LineList | PrimitiveType::LineStrip => {
+                return;
+            }
+        };
+        let idx_count = tri_indices.as_ref().map_or(0, Vec::len);
+        if tri_indices.is_some() && idx_count < 3 {
+            return;
+        }
+
+        let needed_bytes = (vertices.len() * VERTEX_3D_WORDS
+            + idx_count
+            + OBJECT_INSTANCE_WORDS
+            + self.shadow_pass_uniform_stride_words)
+            * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
+        // Strictly AFTER both `maybe_flush_for_staging` and `ensure_tex_bind_group`.
+        self.ensure_active_shadow_cascade_staged();
+        if cutout && let Some(tex_id) = desc.cutout_texture {
+            self.mark_texture_used_in_epoch(tex_id);
+        }
+
+        let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
+        push_object_instance(
+            &desc.world_matrix,
+            [1.0, 1.0, 1.0, 1.0],
+            0,
+            0,
+            0,
+            &mut self.staging.objects,
+        );
+        let first_vertex = (self.staging.scene_verts.len() / VERTEX_3D_WORDS) as u32;
+        push_vertex_3d(vertices, &mut self.staging.scene_verts);
+        let index_range = if let Some(ix) = tri_indices {
+            let first_idx = self.staging.scene_indices.len() as u32;
+            let count = (ix.len() / 3 * 3) as u32;
+            for &raw_i in &ix[..count as usize] {
+                self.staging
+                    .scene_indices
+                    .push(first_vertex.saturating_add(raw_i));
+            }
+            Some((first_idx, count))
+        } else {
+            None
+        };
+        let vertex_count = (vertices.len() / 3 * 3) as u32;
+        self.pending_ops.push(PendingOp::DrawShadow {
+            cutout,
+            cull_cw: matches!(desc.cull_mode, CullMode::Cw),
+            tex_bg_key,
+            object_index,
+            geometry: DrawGeometrySource::Staging {
+                first_vertex,
+                vertex_count,
+                index_range,
+            },
+        });
+    }
+
+    /// Submits a GPU-resident static slab slice into the currently open CSM shadow cascade.
+    pub fn draw_shadow_3d_static(
+        &mut self,
+        desc: &ShadowDrawDesc,
+        buffer: StaticBufferId,
+        first_index: u32,
+        index_count: u32,
+    ) -> Result<(), RenderError> {
+        if self.active_shadow_cascade.is_none() {
+            return Ok(());
+        }
+        if !matches!(desc.primitive, PrimitiveType::TriangleList) {
+            return Err(RenderError::InvalidInput(
+                "draw_shadow_3d_static requires TriangleList topology".into(),
+            ));
+        }
+        let (slot_idx, generation) = buffer
+            .parts()
+            .ok_or_else(|| RenderError::ResourceUnavailable("invalid StaticBufferId".into()))?;
+        let total_indices = self
+            .static_buffers
+            .get(slot_idx)
+            .filter(|s| s.generation == generation)
+            .and_then(|s| s.entry.as_ref())
+            .map(|b| (b.vertex_count, b.index_count))
+            .ok_or_else(|| RenderError::ResourceUnavailable("stale StaticBufferId".into()))?;
+        let end_index = first_index
+            .checked_add(index_count)
+            .ok_or_else(|| RenderError::InvalidInput("static index range overflow".into()))?;
+        if end_index > total_indices.1 {
+            return Err(RenderError::InvalidInput(format!(
+                "static index range {first_index}..{end_index} exceeds index_count={}",
+                total_indices.1
+            )));
+        }
+        if total_indices.0 == 0 || index_count < 3 {
+            return Ok(());
+        }
+
+        let needed_bytes = (OBJECT_INSTANCE_WORDS + self.shadow_pass_uniform_stride_words) * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
+        // Strictly AFTER both `maybe_flush_for_staging` and `ensure_tex_bind_group`.
+        self.ensure_active_shadow_cascade_staged();
+        if cutout && let Some(tex_id) = desc.cutout_texture {
+            self.mark_texture_used_in_epoch(tex_id);
+        }
+        if let Some(slot) = self.static_buffers.get_mut(slot_idx)
+            && slot.generation == generation
+            && let Some(entry) = slot.entry.as_mut()
+        {
+            entry.used_in_epoch = self.submit_epoch;
+        }
+
+        let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
+        push_object_instance(
+            &desc.world_matrix,
+            [1.0, 1.0, 1.0, 1.0],
+            0,
+            0,
+            0,
+            &mut self.staging.objects,
+        );
+        self.pending_ops.push(PendingOp::DrawShadow {
+            cutout,
+            cull_cw: matches!(desc.cull_mode, CullMode::Cw),
+            tex_bg_key,
+            object_index,
+            geometry: DrawGeometrySource::Static {
+                buffer,
+                first_index,
+                index_count,
+            },
+        });
+        Ok(())
     }
 
     /// Clears either the entire scene target (`rect == None`) or a scissored sub-rectangle
@@ -1105,10 +1418,26 @@ impl RenderEngine {
                     .write_buffer(buf, 0, bytemuck::cast_slice(&self.staging.lights));
             }
         }
+        if !self.staging.shadow_pass_uniforms.is_empty() {
+            let byte_len = self.staging.shadow_pass_uniforms.len() * core::mem::size_of::<u32>();
+            self.ensure_shadow_pass_ub(byte_len);
+            if let Some((buf, _, _)) = &self.buffers.shadow_pass_ub {
+                self.queue.write_buffer(
+                    buf,
+                    0,
+                    bytemuck::cast_slice(&self.staging.shadow_pass_uniforms),
+                );
+            }
+        }
         if !self.staging.objects.is_empty() || !self.staging.mat_uniforms.is_empty() {
             let obj_bytes = self.staging.objects.len() * core::mem::size_of::<u32>();
             let mat_bytes = self.staging.mat_uniforms.len() * core::mem::size_of::<u32>();
-            self.ensure_obj_mat_buffers_and_bg(obj_bytes, mat_bytes);
+            if !self.staging.mat_uniforms.is_empty() {
+                self.ensure_obj_mat_buffers_and_bg(obj_bytes, mat_bytes);
+            }
+            if !self.staging.shadow_pass_uniforms.is_empty() {
+                self.ensure_shadow_obj_bg(obj_bytes);
+            }
             if !self.staging.objects.is_empty()
                 && let Some((buf, _)) = &self.buffers.objects_sb
             {
@@ -1159,6 +1488,13 @@ impl RenderEngine {
         }
 
         enum PlannedSegment {
+            ShadowCascadePass {
+                layer: u8,
+                clear: bool,
+                pass_ub_off: u32,
+                start: usize,
+                end: usize,
+            },
             SnapshotScene,
             CaptureGlassRefraction {
                 target: TextureId,
@@ -1199,7 +1535,40 @@ impl RenderEngine {
         let mut idx = 0usize;
         while idx < ops.len() {
             match &ops[idx] {
-                PendingOp::CullClusteredView { .. } => {
+                PendingOp::CullClusteredView { .. } | PendingOp::EndShadowCascade => {
+                    idx += 1;
+                }
+                PendingOp::BeginShadowCascade {
+                    layer,
+                    clear,
+                    pass_ub_off,
+                } => {
+                    let layer = *layer;
+                    let clear = *clear;
+                    let pass_ub_off = *pass_ub_off;
+                    idx += 1;
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::DrawShadow { .. } | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let end = idx;
+                    if idx < ops.len() && matches!(ops[idx], PendingOp::EndShadowCascade) {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::ShadowCascadePass {
+                        layer,
+                        clear,
+                        pass_ub_off,
+                        start,
+                        end,
+                    });
+                }
+                PendingOp::DrawShadow { .. } => {
                     idx += 1;
                 }
                 PendingOp::SnapshotScene => {
@@ -1364,6 +1733,26 @@ impl RenderEngine {
         let has_msaa = self.targets.scene_hdr_msaa.is_some();
         for seg_idx in 0..segments.len() {
             match segments[seg_idx] {
+                PlannedSegment::ShadowCascadePass {
+                    layer,
+                    clear,
+                    pass_ub_off,
+                    start,
+                    end,
+                } => {
+                    let ts_token = self.profiler.reserve_pass_timestamps(SHADOW_CSM_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_shadow_cascade_pass(
+                        &mut encoder,
+                        layer,
+                        clear,
+                        pass_ub_off,
+                        &ops[start..end],
+                        ts_token,
+                    );
+                    self.profiler
+                        .record_cpu_pass(SHADOW_CSM_PASS_LABEL, cpu_start.elapsed());
+                }
                 PlannedSegment::SnapshotScene => {
                     if let Some((grab_tex, _, gw, gh, _)) = &self.targets.grabbed_scene
                         && *gw == self.targets.scene_width
@@ -1614,14 +2003,23 @@ impl RenderEngine {
         self.submit_epoch = self.submit_epoch.wrapping_add(1).max(1);
         self.last_flush_stats = stats;
 
-        // Mid-frame flush recovery: mark any open Clustered or ForwardHemi view unstaged so the
-        // next actual draw re-stages it lazily (zero orphaned compute culls if no more draws follow).
+        // Mid-frame flush recovery: mark any open Clustered/ForwardHemi view or shadow cascade
+        // unstaged so the next draw resumes cleanly (shadow cascades resume with LoadOp::Load).
         if discard_transient_end {
             self.active_lighting_view = None;
-        } else if let Some(active) = &mut self.active_lighting_view {
-            match active {
-                ActiveLightingView::Clustered(c) => c.staged = false,
-                ActiveLightingView::ForwardHemi(f) => f.staged = false,
+            self.active_shadow_cascade = None;
+        } else {
+            if let Some(active) = &mut self.active_lighting_view {
+                match active {
+                    ActiveLightingView::Clustered(c) => c.staged = false,
+                    ActiveLightingView::ForwardHemi(f) => f.staged = false,
+                }
+            }
+            if let Some(cascade) = &mut self.active_shadow_cascade
+                && cascade.staged
+            {
+                cascade.staged = false;
+                cascade.needs_clear = false;
             }
         }
     }
@@ -1634,6 +2032,7 @@ impl RenderEngine {
     /// returns `Ok(())`.
     pub fn present(&mut self) -> Result<(), RenderError> {
         self.active_lighting_view = None;
+        self.active_shadow_cascade = None;
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
@@ -2055,6 +2454,9 @@ impl RenderEngine {
                 }
                 PendingOp::ClearFull { .. }
                 | PendingOp::CullClusteredView { .. }
+                | PendingOp::BeginShadowCascade { .. }
+                | PendingOp::DrawShadow { .. }
+                | PendingOp::EndShadowCascade
                 | PendingOp::ResolveHdrToLdr { .. }
                 | PendingOp::ClearLdr { .. }
                 | PendingOp::DrawLdr2D { .. }
@@ -2062,6 +2464,155 @@ impl RenderEngine {
                 | PendingOp::DrawOverlay { .. }
                 | PendingOp::SnapshotScene
                 | PendingOp::CaptureGlassRefraction { .. } => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_shadow_cascade_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: u8,
+        clear: bool,
+        pass_ub_off: u32,
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some((layer_view, res)) = self.shadow_targets.layer_view(layer) else {
+            return;
+        };
+        let depth_load = if clear {
+            wgpu::LoadOp::Clear(1.0)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-csm-shadow-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: layer_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        let (Some((_, _, pass_bg)), Some(obj_bg)) =
+            (&self.buffers.shadow_pass_ub, &self.buffers.shadow_obj_bg)
+        else {
+            return;
+        };
+        pass.set_viewport(0.0, 0.0, res as f32, res as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, res, res);
+        pass.set_bind_group(0, pass_bg, &[pass_ub_off]);
+        pass.set_bind_group(1, obj_bg, &[]);
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ShadowBufTag {
+            Staging,
+            Static(StaticBufferId),
+        }
+
+        let mut last_pso: Option<(bool, bool)> = None;
+        let mut last_tex_bg: Option<TexBindGroupKey> = None;
+        let mut last_vb: Option<ShadowBufTag> = None;
+        let mut last_ib: Option<ShadowBufTag> = None;
+
+        for op in ops {
+            let PendingOp::DrawShadow {
+                cutout,
+                cull_cw,
+                tex_bg_key,
+                object_index,
+                geometry,
+            } = op
+            else {
+                continue;
+            };
+
+            let (vb_buf, vb_tag, ib_info, draw_range) = match *geometry {
+                DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                } => {
+                    let Some((vb, _)) = &self.buffers.scene_vb else {
+                        continue;
+                    };
+                    let ib = if let Some((first_idx, idx_count)) = index_range {
+                        let Some((ib, _)) = &self.buffers.scene_ib else {
+                            continue;
+                        };
+                        Some((ib, ShadowBufTag::Staging, first_idx, idx_count))
+                    } else {
+                        None
+                    };
+                    (vb, ShadowBufTag::Staging, ib, (first_vertex, vertex_count))
+                }
+                DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                } => {
+                    let Some(sb) = self.get_static_buffer(buffer) else {
+                        continue;
+                    };
+                    (
+                        &sb.vertex_buffer,
+                        ShadowBufTag::Static(buffer),
+                        Some((
+                            &sb.index_buffer,
+                            ShadowBufTag::Static(buffer),
+                            first_index,
+                            index_count,
+                        )),
+                        (0, 0),
+                    )
+                }
+            };
+
+            let eff_cutout = *cutout
+                && tex_bg_key
+                    .and_then(|k| self.tex_bind_groups.get(&k))
+                    .is_some();
+            let pso_key = (eff_cutout, *cull_cw);
+            if last_pso != Some(pso_key) {
+                let pl = match pso_key {
+                    (false, false) => &self.pipeline.shadow_opaque_none,
+                    (false, true) => &self.pipeline.shadow_opaque_cw,
+                    (true, false) => &self.pipeline.shadow_cutout_none,
+                    (true, true) => &self.pipeline.shadow_cutout_cw,
+                };
+                pass.set_pipeline(pl);
+                last_pso = Some(pso_key);
+            }
+            if eff_cutout
+                && let Some(k) = *tex_bg_key
+                && last_tex_bg != Some(k)
+                && let Some(tbg) = self.tex_bind_groups.get(&k)
+            {
+                pass.set_bind_group(2, tbg, &[]);
+                last_tex_bg = Some(k);
+            }
+            if last_vb != Some(vb_tag) {
+                pass.set_vertex_buffer(0, vb_buf.slice(..));
+                last_vb = Some(vb_tag);
+            }
+            let inst = *object_index..(*object_index + 1);
+            if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
+                if last_ib != Some(ib_tag) {
+                    pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    last_ib = Some(ib_tag);
+                }
+                pass.draw_indexed(first_idx..(first_idx + idx_count), 0, inst);
+            } else {
+                let (first_vertex, vertex_count) = draw_range;
+                pass.draw(first_vertex..(first_vertex + vertex_count), inst);
             }
         }
     }
@@ -2238,6 +2789,9 @@ impl RenderEngine {
                 PendingOp::ClearFull { .. }
                 | PendingOp::ClearSubRect { .. }
                 | PendingOp::CullClusteredView { .. }
+                | PendingOp::BeginShadowCascade { .. }
+                | PendingOp::DrawShadow { .. }
+                | PendingOp::EndShadowCascade
                 | PendingOp::DrawScene { .. }
                 | PendingOp::DrawHdr2D { .. }
                 | PendingOp::ClearLdr { .. }

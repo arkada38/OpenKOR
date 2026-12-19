@@ -4199,3 +4199,378 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         engine.last_pass_timings()
     );
 }
+
+#[test]
+fn phase4_csm_opaque_cutout_mid_flush_classic_mirror_isolation_and_debug_view() {
+    use openkor_math::Vec3;
+    use openkor_render::{
+        CsmCameraBasis, CsmCascadeCache, CsmPlanInput, Rgba8MipLevel, ShadowDrawDesc,
+        ShadowQuality, TextureColorSpace,
+    };
+
+    let mut engine = new_test_engine_msaa(128, 128, 1);
+    engine.set_shadow_quality(ShadowQuality::High);
+    assert_eq!(engine.shadow_quality(), ShadowQuality::High);
+    assert!(engine.effective_shadow_resolution() > 0);
+
+    // Top-down camera at (0, 0, 20) looking straight down -Z_world (+Z_view = -Z_world, +X = +X, +Y = +Y).
+    let view_mat: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, // col 0
+        0.0, 1.0, 0.0, 0.0, // col 1
+        0.0, 0.0, -1.0, 0.0, // col 2
+        0.0, 0.0, 20.0, 1.0, // col 3
+    ];
+    // Perspective projection mapping +/-10 at z_view=20 to NDC +/-1.0 (`sx = sy = 2.0`).
+    let near_z = 1.0_f32;
+    let far_z = 200.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_mat: [f32; 16] = [
+        2.0,
+        0.0,
+        0.0,
+        0.0, // col 0
+        0.0,
+        2.0,
+        0.0,
+        0.0, // col 1
+        0.0,
+        0.0,
+        q,
+        1.0, // col 2
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0, // col 3
+    ];
+
+    let cam_basis = CsmCameraBasis {
+        world_pos: Vec3::new(0.0, 0.0, 20.0),
+        right: Vec3::new(1.0, 0.0, 0.0),
+        forward: Vec3::new(0.0, 0.0, -1.0),
+        up: Vec3::new(0.0, 1.0, 0.0),
+        tan_half_x: 0.5,
+        tan_half_y: 0.5,
+    };
+    let sun_dir = Vec3::new(0.0, 0.0, -1.0);
+
+    // Helper: horizontal XY quad at height z with normal +Z.
+    let mk_xy_quad = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| -> [Vertex3D; 6] {
+        let v = |x: f32, y: f32, u: f32, vv: f32| Vertex3D {
+            pos: [x, y, z],
+            normal: [0.0, 0.0, 1.0],
+            color: [255, 255, 255, 255],
+            uv0: [u, vv],
+            uv1: [0.0, 0.0],
+        };
+        [
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y0, 1.0, 0.0),
+            v(x1, y1, 1.0, 1.0),
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y1, 1.0, 1.0),
+            v(x0, y1, 0.0, 1.0),
+        ]
+    };
+
+    // 4x4 cutout texture: left half (u < 0.5) opaque white, right half (u >= 0.5) alpha=0 transparent.
+    let mut cutout_rgba = vec![0u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            let idx = (y * 4 + x) * 4;
+            if x < 2 {
+                cutout_rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                cutout_rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 0]);
+            }
+        }
+    }
+    let cutout_tex = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[Rgba8MipLevel {
+                width: 4,
+                height: 4,
+                data: &cutout_rgba,
+            }],
+            true,
+            false,
+            TextureColorSpace::Srgb,
+        )
+        .expect("cutout tex upload");
+
+    let floor_verts = mk_xy_quad(-12.0, 12.0, -12.0, 12.0, 0.0);
+    let occ_opaque = mk_xy_quad(-7.0, -3.0, -2.0, 2.0, 5.0);
+    let occ_cutout = mk_xy_quad(3.0, 7.0, -2.0, 2.0, 5.0);
+    let occ_tall = mk_xy_quad(-2.0, 2.0, 3.0, 7.0, 350.0);
+
+    let sun_light = LightDesc {
+        kind: LightType::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, -1.0],
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 0.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    };
+    let green_local = LightDesc {
+        kind: LightType::Point,
+        position: [-5.0, 0.0, 2.0],
+        direction: [0.0, 0.0, -1.0],
+        diffuse: [0.0, 0.75, 0.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 6.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    };
+
+    let mut base_state = Draw3DState {
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        cull_mode: CullMode::None,
+        has_normal: true,
+        lighting_enable: true,
+        color_vertex: false,
+        global_ambient: [0.12, 0.12, 0.12, 1.0],
+        ..Draw3DState::default()
+    };
+    base_state.material.diffuse = [1.0, 1.0, 1.0, 1.0];
+    base_state.material.ambient = [1.0, 1.0, 1.0, 1.0];
+    base_state.semantic_material.flags = SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
+
+    let mut cache = CsmCascadeCache::new();
+    let plan = cache.plan_frame(&CsmPlanInput {
+        quality: ShadowQuality::High,
+        map_resolution: engine.effective_shadow_resolution(),
+        camera: cam_basis,
+        light_dir: sun_dir,
+        is_night: false,
+        strength: 1.0,
+        fog_end: 500.0,
+    });
+    assert!(plan.is_enabled());
+
+    // Render all 3 cascades, forcing a mid-frame `flush()` right in the middle of cascade 0!
+    let render_csm_and_clustered = |engine: &mut RenderEngine| -> Vec<u8> {
+        for (c, &task) in plan.cascades.iter().enumerate().take(plan.active_cascades) {
+            engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+            engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_opaque, None);
+            if c == 0 {
+                // Mid-frame flush must NOT erase `occ_opaque`; subsequent draws resume with LoadOp::Load!
+                engine.flush();
+            }
+            engine.draw_shadow_3d(
+                &ShadowDrawDesc {
+                    cutout_texture: Some(cutout_tex),
+                    address_u: TexAddress::Clamp,
+                    address_v: TexAddress::Clamp,
+                    ..ShadowDrawDesc::default()
+                },
+                &occ_cutout,
+                None,
+            );
+            engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_tall, None);
+            engine.end_shadow_cascade();
+        }
+        engine.set_csm_shadow_uniforms(&plan.uniforms);
+
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.begin_clustered_view(&ClusteredViewDesc {
+            view_matrix: view_mat,
+            proj_matrix: proj_mat,
+            pixel_viewport: PixelViewport::full(128, 128),
+            near_z,
+            far_z,
+            sky_ambient: [0.12, 0.12, 0.12, 1.0],
+            ground_ambient: [0.12, 0.12, 0.12, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[sun_light],
+            local_lights: &[green_local],
+        });
+        engine.draw_3d(&base_state, &floor_verts, None).unwrap();
+        engine.end_clustered_view();
+        engine.present().unwrap();
+        read_rgba(engine, ReadbackSource::Scene)
+    };
+
+    let fb1 = render_csm_and_clustered(&mut engine);
+    let flush_stats = engine.last_flush_stats();
+    let timings = engine.last_pass_timings().to_vec();
+    let fb2 = render_csm_and_clustered(&mut engine);
+    assert_eq!(
+        fb1, fb2,
+        "CSM offscreen rendering must be byte-identical across repeated runs"
+    );
+
+    // Verify PassProfiler aggregates all 3 cascades + mid-frame flush into ONE "ShadowCSM" row,
+    // and main ScenePass stays unbroken with TBDR StoreOp::Discard!
+    let csm_rows = timings.iter().filter(|t| t.label == "ShadowCSM").count();
+    assert_eq!(
+        csm_rows, 1,
+        "PassProfiler must aggregate all CSM cascades + mid-frame flush into one ShadowCSM row: {timings:?}"
+    );
+    assert_eq!(
+        flush_stats.scene_passes, 1,
+        "main ScenePass must remain a single unbroken pass: {flush_stats:?}"
+    );
+    assert!(
+        flush_stats.depth_discards >= 1,
+        "main ScenePass must preserve TBDR depth StoreOp::Discard: {flush_stats:?}"
+    );
+
+    // Map world (x, y) at z=0 to 128x128 pixel coordinates: x in [-10, 10] -> px [0, 128], y in [-10, 10] -> py [128, 0].
+    let sample_world = |fb: &[u8], wx: f32, wy: f32| -> [u8; 4] {
+        let px = (((wx / 10.0) * 0.5 + 0.5) * 128.0).clamp(0.0, 127.0) as u32;
+        let py = ((0.5 - (wy / 10.0) * 0.5) * 128.0).clamp(0.0, 127.0) as u32;
+        px_rgba(fb, 128, px, py)
+    };
+
+    let p_lit = sample_world(&fb1, 0.0, -5.0);
+    let p_opaque = sample_world(&fb1, -5.0, 0.0);
+    let p_cutout_solid = sample_world(&fb1, 4.0, 0.0);
+    let p_cutout_hole = sample_world(&fb1, 6.0, 0.0);
+    let p_tall = sample_world(&fb1, 0.0, 5.0);
+
+    assert!(
+        p_lit[0] > 180 && p_lit[1] > 180 && p_lit[2] > 180,
+        "unshadowed sunlit floor must be bright white: {p_lit:?}"
+    );
+    assert!(
+        p_opaque[0] < 120 && p_opaque[1] > p_opaque[0] + 40,
+        "opaque caster before mid-frame flush must darken sun diffuse while keeping green local light + ambient: {p_opaque:?}"
+    );
+    assert!(
+        p_cutout_solid[0] < 120 && p_cutout_hole[0] > 180,
+        "cutout occluder must shadow solid half ({p_cutout_solid:?}) and pass light through transparent half ({p_cutout_hole:?})"
+    );
+    assert!(
+        p_tall[0] < 120,
+        "tall 350 m upwind caster must stamp valid depth without clipping/warping: {p_tall:?}"
+    );
+
+    // Classic mode (`end_clustered_view`, directional sun in `state.lights[0]`): must ALSO receive CSM shadow!
+    let mut classic_st = base_state.clone();
+    classic_st.light_count = 1;
+    classic_st.lights[0] = sun_light;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&classic_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_classic = read_rgba(&mut engine, ReadbackSource::Scene);
+    let c_lit = sample_world(&fb_classic, 0.0, -5.0);
+    let c_sh = sample_world(&fb_classic, -5.0, 0.0);
+    assert!(
+        c_lit[0] > 180 && c_sh[0] < 120,
+        "Classic lighting mode with CSM enabled must darken directional shadow (lit={c_lit:?}, sh={c_sh:?})"
+    );
+
+    // ForwardHemi (cab interior) and IS_SKY must remain UNSHADOWED!
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.12; 4],
+        ground_ambient: [0.12; 4],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[sun_light],
+        local_lights: &[],
+    });
+    engine.draw_3d(&base_state, &floor_verts, None).unwrap();
+    engine.end_forward_hemi_view();
+    engine.present().unwrap();
+    let fb_hemi = read_rgba(&mut engine, ReadbackSource::Scene);
+    let h_under_occ = sample_world(&fb_hemi, -5.0, 0.0);
+    assert!(
+        h_under_occ[0] > 180,
+        "ForwardHemi cab interior must remain unshadowed by world CSM: {h_under_occ:?}"
+    );
+
+    let mut sky_st = classic_st.clone();
+    sky_st.semantic_material.flags |= SurfaceFlags::IS_SKY;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&sky_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_sky = read_rgba(&mut engine, ReadbackSource::Scene);
+    let s_under_occ = sample_world(&fb_sky, -5.0, 0.0);
+    assert!(
+        s_under_occ[0] > 180,
+        "IS_SKY must remain unshadowed by world CSM: {s_under_occ:?}"
+    );
+
+    // Mirror subview (negated X projection): world-space UV selection must still shadow (-5, 0) cleanly!
+    let mut mirror_proj = proj_mat;
+    mirror_proj[0] = -mirror_proj[0];
+    let mut mirror_st = classic_st.clone();
+    mirror_st.proj_matrix = mirror_proj;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&mirror_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_mirror = read_rgba(&mut engine, ReadbackSource::Scene);
+    // Because X is mirrored, world (-5, 0) appears at +5 on screen!
+    let m_sh = sample_world(&fb_mirror, 5.0, 0.0);
+    let m_lit = sample_world(&fb_mirror, 0.0, -5.0);
+    assert!(
+        m_lit[0] > 180 && m_sh[0] < 120,
+        "mirrored subview must receive accurate world-space CSM shadow (lit={m_lit:?}, sh={m_sh:?})"
+    );
+
+    // ShadowCascades debug view (`RenderDebugView::ShadowCascades`): cascade 0 tints green on
+    // shadow-receiving world geometry, while non-shadow-receiving surfaces (cab / chase panel)
+    // remain un-tinted!
+    engine.set_render_debug_view(RenderDebugView::ShadowCascades);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&classic_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_dbg = read_rgba(&mut engine, ReadbackSource::Scene);
+    let dbg_px = sample_world(&fb_dbg, 0.0, 0.0);
+    assert!(
+        dbg_px[1] > dbg_px[0] + 40 && dbg_px[1] > dbg_px[2] + 40,
+        "ShadowCascades debug view must tint cascade 0 green: {dbg_px:?}"
+    );
+
+    let mut no_recv_st = classic_st.clone();
+    no_recv_st.semantic_material.flags &= !SurfaceFlags::RECEIVES_SHADOW;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&no_recv_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_no_recv_dbg = read_rgba(&mut engine, ReadbackSource::Scene);
+    let no_recv_dbg_px = sample_world(&fb_no_recv_dbg, -5.0, 0.0);
+    engine.set_render_debug_view(RenderDebugView::Off);
+    assert!(
+        no_recv_dbg_px[0] > 180 && (no_recv_dbg_px[1] as i32 - no_recv_dbg_px[0] as i32).abs() < 15,
+        "surfaces without RECEIVES_SHADOW (cab/HUD) must stay untinted in ShadowCascades debug view: {no_recv_dbg_px:?}"
+    );
+
+    // Re-opening cascade 0 as empty MUST clear prior depth (1.0) so old frame shadows never ghost!
+    for &task in plan.cascades.iter().take(plan.active_cascades) {
+        engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+        engine.end_shadow_cascade();
+    }
+    engine.set_csm_shadow_uniforms(&plan.uniforms);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&classic_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_cleared = read_rgba(&mut engine, ReadbackSource::Scene);
+    let cleared_px = sample_world(&fb_cleared, -5.0, 0.0);
+    assert!(
+        cleared_px[0] > 180,
+        "re-opening empty cascades must clear prior depth to 1.0 (no ghost shadows): {cleared_px:?}"
+    );
+
+    // ShadowQuality::Off restores full unshadowed brightness!
+    engine.set_shadow_quality(ShadowQuality::Off);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&classic_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_off = read_rgba(&mut engine, ReadbackSource::Scene);
+    let off_px = sample_world(&fb_off, -5.0, 0.0);
+    assert!(
+        off_px[0] > 180,
+        "ShadowQuality::Off must match unshadowed output: {off_px:?}"
+    );
+}

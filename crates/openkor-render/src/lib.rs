@@ -14,6 +14,7 @@ pub mod pixels;
 pub mod scene_submit;
 pub mod semantic_material;
 pub mod shaders;
+pub mod shadows;
 pub mod types;
 pub mod ui_renderer;
 pub mod world_emitters;
@@ -24,13 +25,19 @@ pub use formats_upload::{
     upload_msk_with_space, upload_sft_atlas, upload_txr, upload_txr_with_space,
 };
 pub use scene_submit::{
-    FrameRenderParams, SceneSubmitStats, SceneSubmitter, build_mirror_camera,
-    build_perspective_proj, find_best_rooms_for_point, map_scene_light, mat3x4_to_col_major_4x4,
-    room_geometry_bounds,
+    FrameRenderParams, SceneSubmitStats, SceneSubmitter, build_light_aligned_view_state,
+    build_mirror_camera, build_perspective_proj, find_best_rooms_for_point, map_scene_light,
+    mat3x4_to_col_major_4x4, room_geometry_bounds, shadow_casters_to_visibility_frame,
 };
 pub use semantic_material::{
     MaterialOverrideRule, MaterialOverrides, SemanticMaterial, SurfaceClass, SurfaceFlags,
     is_retail_decal_name,
+};
+pub use shadows::{
+    BuiltCascade, CsmCameraBasis, CsmCascadeCache, CsmCascadeTask, CsmFramePlan, CsmPlanInput,
+    CsmShadowUniforms, MAX_CSM_CASCADES, build_texel_snapped_cascade, compute_csm_strength,
+    compute_practical_splits, extract_ortho_frustum_planes, light_horizontal_right,
+    light_view_basis,
 };
 pub use types::*;
 pub use ui_renderer::UiRenderer;
