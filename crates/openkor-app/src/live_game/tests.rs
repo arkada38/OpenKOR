@@ -2189,6 +2189,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_pacing_update: None,
         pending_msaa_update: None,
         pending_render_scale_update: None,
+        pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -3713,6 +3714,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_pacing_update: None,
         pending_msaa_update: None,
         pending_render_scale_update: None,
+        pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -5229,6 +5231,7 @@ fn test_live_session(
         pending_pacing_update: None,
         pending_msaa_update: None,
         pending_render_scale_update: None,
+        pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -6896,6 +6899,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         render_scale: 1.25,
         no_lod: true,
         draw_distance_scale: 1.5,
+        clustered_lighting: true,
     }]);
     assert!(live.needs_scene_grab);
     assert!((live.renderer.draw_distance_scale - 1.5).abs() < 1e-4);
@@ -6934,6 +6938,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         render_scale: 0.50,
         no_lod: false,
         draw_distance_scale: 1.0,
+        clustered_lighting: true,
     }]);
     let _ = live.render(&mut engine, 1.0).expect("render at 0.50x");
     assert_eq!(engine.hdr_size(), (640, 360));
@@ -7256,4 +7261,181 @@ fn phase2_immutable_scene_graph_during_live_render_and_dev_menu_pass_timings() {
         headless.host.oracle_frame_snapshot(0, false),
         "Phase 2 rendering must remain 100% Oracle bit-exact"
     );
+}
+
+#[test]
+fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
+    use openkor_render::RenderConfig;
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    // 1. Switch to High preset (clustered_lighting = true) and render in cab view with mirrors.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::High,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: true,
+    }]);
+    assert!(live.renderer.clustered_lighting);
+
+    for step in 0..3 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let dbg_action = match step {
+            0 => openkor_ui::RenderDebugView::Off,
+            1 => openkor_ui::RenderDebugView::LightClusterHeatmap,
+            _ => openkor_ui::RenderDebugView::LinearDepth,
+        };
+        live.execute_ui_actions(vec![UiAction::SetRenderDebugView(dbg_action)]);
+        let batches = live
+            .render(&mut engine, 1.0)
+            .expect("Phase 3 clustered multi-view render");
+        assert!(batches > 0);
+        let _ = engine.present();
+        live.renderer.sync_pass_timings(&engine);
+        assert!(
+            live.renderer
+                .last_pass_timings
+                .iter()
+                .any(|p| p.label == "LightCull"),
+            "Clustered Forward+ frame must record a LightCull pass timing entry, got {:?}",
+            live.renderer.last_pass_timings
+        );
+        assert!(live.renderer.last_active_lights_count >= 1);
+        assert!(live.renderer.last_lights.len() <= 32);
+
+        live.ui.dev_menu.open = true;
+        let hud_snap = live.build_hud_snapshot();
+        assert_eq!(
+            hud_snap.active_lights_count,
+            live.renderer.last_active_lights_count
+        );
+        let expected_engine_dbg = match dbg_action {
+            openkor_ui::RenderDebugView::Off => openkor_render::RenderDebugView::Off,
+            openkor_ui::RenderDebugView::LightClusterHeatmap => {
+                openkor_render::RenderDebugView::LightClusterHeatmap
+            }
+            openkor_ui::RenderDebugView::LinearDepth => {
+                openkor_render::RenderDebugView::LinearDepth
+            }
+        };
+        assert_eq!(engine.render_debug_view(), expected_engine_dbg);
+
+        // Bit-exact Oracle invariance across clustered world, mirrors, cab, and debug views.
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "Phase 3 Clustered Forward+ must remain 100% Oracle bit-exact on frame {step}"
+        );
+    }
+
+    // 2. Toggle back to Classic preset (clustered_lighting = false) + reset debug view.
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Classic,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: false,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
+    ]);
+    assert!(!live.renderer.clustered_lighting);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_classic = live
+        .render(&mut engine, 1.0)
+        .expect("Classic fallback render");
+    assert!(batches_classic > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(
+        !live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "LightCull"),
+        "Classic mode must not dispatch LightCull compute pass, got {:?}",
+        live.renderer.last_pass_timings
+    );
+    assert_eq!(
+        engine.render_debug_view(),
+        openkor_render::RenderDebugView::Off
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Classic toggle after Clustered Forward+ must remain 100% Oracle bit-exact"
+    );
+}
+
+#[test]
+fn phase3_clustered_local_light_priority_sorts_deterministically_and_caps_at_512() {
+    use openkor_render::{LightDesc, LightType};
+
+    let cam = Vec3::new(10.0, 20.0, 0.0);
+    let mut lights: Vec<LightDesc> = (0..640usize)
+        .map(|i| {
+            // Reverse distances so later lights are closer, with ties on adjacent pairs (638 & 639 -> dist=1.0).
+            let dist = ((639 - i) / 2) as f32 * 2.0 + 1.0;
+            LightDesc {
+                kind: LightType::Point,
+                position: [cam.x, cam.y + dist, cam.z],
+                direction: [0.0, 0.0, -1.0],
+                diffuse: [i as f32, 0.0, 0.0, 1.0],
+                ambient: [0.0; 4],
+                attenuation: [1.0, 0.05, 0.01],
+                range: 30.0,
+                theta: 0.0,
+                phi: 0.0,
+                falloff: 1.0,
+                grazing_lift: 0.0,
+            }
+        })
+        .collect();
+
+    super::renderer::prioritize_clustered_local_lights(&mut lights, cam);
+    assert_eq!(lights.len(), super::renderer::MAX_CLUSTERED_LOCAL_LIGHTS);
+    // Closest pair (original indices 638 and 639, dist = 1.0) must come first in original tie order.
+    assert!((lights[0].position[1] - (cam.y + 1.0)).abs() < 1e-4);
+    assert_eq!(lights[0].diffuse[0], 638.0);
+    assert_eq!(lights[1].diffuse[0], 639.0);
+    // Monotonically non-decreasing distance across all 512 kept lights.
+    for w in lights.windows(2) {
+        assert!(w[0].position[1] <= w[1].position[1] + 1e-4);
+    }
 }

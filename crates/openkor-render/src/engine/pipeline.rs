@@ -6,9 +6,10 @@ use std::num::NonZeroU64;
 
 use crate::math::{GpuTopology, NormBlendFactor, ScenePipelineKey};
 use crate::shaders::{
-    BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE,
-    MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE,
-    clear_wgsl, overlay_wgsl, resolve_blit_wgsl, scene_3d_wgsl, ui_2d_wgsl,
+    BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE,
+    GPU_LIGHT_SIZE, MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE,
+    UI_2D_UNIFORMS_SIZE, clear_wgsl, light_cull_wgsl, overlay_wgsl, resolve_blit_wgsl,
+    scene_3d_wgsl, ui_2d_wgsl,
 };
 use crate::types::CompareFunc;
 
@@ -26,6 +27,9 @@ pub(crate) struct FramePipeline {
     pub(crate) scene_obj_mat_bgl: wgpu::BindGroupLayout,
     pub(crate) scene_pipeline_layout: wgpu::PipelineLayout,
     pub(crate) scene_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
+
+    pub(crate) light_cull_bgl: wgpu::BindGroupLayout,
+    pub(crate) light_cull_pipeline: wgpu::ComputePipeline,
 
     pub(crate) ui_2d_shader: wgpu::ShaderModule,
     pub(crate) ui_2d_uniform_bgl: wgpu::BindGroupLayout,
@@ -170,6 +174,62 @@ impl FramePipeline {
                     Some(&scene_obj_mat_bgl),
                 ],
                 immediate_size: 0,
+            });
+
+        // 1b. Analytical 3D cluster light-culling compute shader & COMPUTE-only bind group layout.
+        let light_cull_src = light_cull_wgsl();
+        let light_cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-light-cull-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(light_cull_src.into()),
+        });
+        let light_cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-light-cull-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(CULL_UNIFORMS_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(GPU_LIGHT_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(4),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let light_cull_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("openkor-light-cull-pl"),
+            bind_group_layouts: &[Some(&light_cull_bgl)],
+            immediate_size: 0,
+        });
+        let light_cull_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("openkor-light-cull-pipeline"),
+                layout: Some(&light_cull_pl),
+                module: &light_cull_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
             });
 
         // 2. Dedicated 2D UI / HUD / sprite shader & dual HDR/LDR pipelines.
@@ -407,6 +467,8 @@ impl FramePipeline {
             scene_obj_mat_bgl,
             scene_pipeline_layout,
             scene_pipelines: BTreeMap::new(),
+            light_cull_bgl,
+            light_cull_pipeline,
             ui_2d_shader,
             ui_2d_uniform_bgl,
             ui_2d_pipeline_layout,

@@ -3,32 +3,37 @@
 // - VERTEX stage:   1 SSBO (`objects` at @group(2) @binding(0))
 // - FRAGMENT stage: 2 SSBOs (`lights` at @group(0) @binding(1), `cluster_data` at @group(0) @binding(2))
 
-struct GpuLight {
-    pos_dir: vec4<f32>,       // offset 0
-    diffuse: vec4<f32>,       // offset 16 (linear RGB)
-    ambient: vec4<f32>,       // offset 32 (linear RGB)
-    atten_range: vec4<f32>,   // offset 48 (c, l, q, range)
-    spot_dir_type: vec4<f32>, // offset 64 (nx, ny, nz, light_type)
-    spot_params: vec4<f32>,   // offset 80 (cos_half_theta, cos_half_phi, falloff, pad)
-};
+const SURFACE_IS_FOLIAGE: u32 = 512u; // 1 << 9
+const SURFACE_IS_SKY: u32 = 1024u;    // 1 << 10
+
+const CLUSTER_DIM_X: u32 = 16u;
+const CLUSTER_DIM_Y: u32 = 8u;
+const CLUSTER_DIM_Z: u32 = 24u;
+const CLUSTER_STRIDE_WORDS: u32 = 64u;
+const CLUSTER_MAX_LIGHTS: u32 = 63u;
 
 struct FrameUniforms {
-    view: mat4x4<f32>,           // offset 0
-    proj: mat4x4<f32>,           // offset 64 (Reversed-Z)
-    view_proj: mat4x4<f32>,      // offset 128
-    prev_view_proj: mat4x4<f32>, // offset 192
-    tex_mat0: mat4x4<f32>,       // offset 256
-    tex_mat1: mat4x4<f32>,       // offset 320
-    cam_world_pos: vec4<f32>,    // offset 384
-    viewport: vec4<f32>,         // offset 400 (logical x, y, w, h)
-    vp_remap: vec4<f32>,         // offset 416 (sx, sy, ox, oy)
-    fog_color: vec4<f32>,        // offset 432 (linear RGB, 1.0)
-    fog_params: vec4<f32>,       // offset 448 (start, end, density, pad)
-    ambient_color: vec4<f32>,    // offset 464 (linear global ambient RGB, 1.0)
-    frame_meta: vec4<f32>,       // offset 480 (time, wetness, exposure, pad)
-    hud_xform_x: vec4<f32>,      // offset 496 (src_anchor, scale, dst_anchor, pad)
-    hud_xform_y: vec4<f32>,      // offset 512 (src_anchor, scale, dst_anchor, pad)
-    frame_flags: vec4<u32>,      // offset 528 (frame_index, fog_enable, fog_mode, pad)
+    view: mat4x4<f32>,              // offset 0
+    proj: mat4x4<f32>,              // offset 64 (Reversed-Z)
+    view_proj: mat4x4<f32>,         // offset 128
+    prev_view_proj: mat4x4<f32>,    // offset 192
+    tex_mat0: mat4x4<f32>,          // offset 256
+    tex_mat1: mat4x4<f32>,          // offset 320
+    cam_world_pos: vec4<f32>,       // offset 384
+    viewport: vec4<f32>,            // offset 400 (logical x, y, w, h)
+    vp_remap: vec4<f32>,            // offset 416 (sx, sy, ox, oy)
+    fog_color: vec4<f32>,           // offset 432 (linear RGB, 1.0)
+    fog_params: vec4<f32>,          // offset 448 (start, end, density, pad)
+    ambient_color: vec4<f32>,       // offset 464 (linear sky/global ambient RGB, 1.0)
+    frame_meta: vec4<f32>,          // offset 480 (time, wetness, exposure, pad)
+    hud_xform_x: vec4<f32>,         // offset 496 (src_anchor, scale, dst_anchor, pad)
+    hud_xform_y: vec4<f32>,         // offset 512 (src_anchor, scale, dst_anchor, pad)
+    frame_flags: vec4<u32>,         // offset 528 (frame_index, fog_enable, fog_mode, mode | (debug << 8))
+    ground_ambient: vec4<f32>,      // offset 544 (linear ground/nadir ambient RGB, 1.0)
+    hemi_up: vec4<f32>,             // offset 560 (world-up dir in active shading space)
+    cluster_view_rect: vec4<f32>,   // offset 576 (clamped view x, y, w, h in HDR pixels)
+    cluster_z_params: vec4<f32>,    // offset 592 (z_near, z_far, z_scale, z_bias)
+    cluster_meta: vec4<u32>,        // offset 608 (cluster_base_word or forward_local_count, dir_off, dir_cnt, local_off)
 };
 
 struct ObjectInstance {

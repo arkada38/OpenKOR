@@ -1,5 +1,7 @@
 use crate::block_on::block_on;
-use crate::shaders::{OVERLAY_VERTEX_STRIDE, VERTEX_2D_STRIDE, VERTEX_3D_STRIDE};
+use crate::shaders::{
+    CLUSTER_DATA_BUFFER_BYTES, OVERLAY_VERTEX_STRIDE, VERTEX_2D_STRIDE, VERTEX_3D_STRIDE,
+};
 use crate::types::{AdapterInfo, MSAA_MASK_1X, MSAA_MASK_2X, MSAA_MASK_4X, RenderError};
 
 use super::{SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
@@ -58,19 +60,34 @@ pub(super) fn request_adapter_and_device(
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
         // Request Vulkan-1.1-safe modern limits clamped to adapter capabilities (strictly <= 2
-        // storage buffers per shader stage: 1 in VERTEX, 2 in FRAGMENT). Zero all three
-        // `max_storage_textures_*` fields since `wgpu-core` takes the max across them.
+        // storage buffers per shader stage: 1 in VERTEX, 2 in FRAGMENT, 2 in COMPUTE, and
+        // 4x4x4 = 64 <= 128 compute workgroup invocations with zero workgroup shared memory).
+        // Zero all three `max_storage_textures_*` fields since `wgpu-core` takes the max across them.
+        // Leave `base_limits.max_storage_buffer_binding_size` at `downlevel_defaults()` (128 MiB)
+        // clamped via `or_worse_values_from` so we never cap it artificially low.
         let adapter_limits = adapter.limits();
         if adapter_limits.max_storage_buffers_per_shader_stage < 2
             || adapter_limits.max_storage_buffers_in_vertex_stage < 1
             || adapter_limits.max_storage_buffers_in_fragment_stage < 2
+            || adapter_limits.max_compute_invocations_per_workgroup < 64
+            || adapter_limits.max_compute_workgroup_size_x < 4
+            || adapter_limits.max_compute_workgroup_size_y < 4
+            || adapter_limits.max_compute_workgroup_size_z < 4
+            || adapter_limits.max_compute_workgroups_per_dimension < 64
+            || adapter_limits.max_storage_buffer_binding_size < CLUSTER_DATA_BUFFER_BYTES
         {
             return Err(RenderError::DeviceRequest(format!(
-                "adapter '{}' lacks required storage-buffer limits (per_stage={}, vertex={}, fragment={}; need >= 2/1/2)",
+                "adapter '{}' lacks required storage/compute limits (ssbo={}/{}/{}, wg_inv={}, wg_xyz={}/{}/{}, dispatch={}, ssbo_bind={}; need >= 2/1/2, 64, 4/4/4, 64, {CLUSTER_DATA_BUFFER_BYTES})",
                 info.name,
                 adapter_limits.max_storage_buffers_per_shader_stage,
                 adapter_limits.max_storage_buffers_in_vertex_stage,
                 adapter_limits.max_storage_buffers_in_fragment_stage,
+                adapter_limits.max_compute_invocations_per_workgroup,
+                adapter_limits.max_compute_workgroup_size_x,
+                adapter_limits.max_compute_workgroup_size_y,
+                adapter_limits.max_compute_workgroup_size_z,
+                adapter_limits.max_compute_workgroups_per_dimension,
+                adapter_limits.max_storage_buffer_binding_size,
             )));
         }
         let mut base_limits = wgpu::Limits::downlevel_defaults();
@@ -80,6 +97,12 @@ pub(super) fn request_adapter_and_device(
         base_limits.max_storage_textures_per_shader_stage = 0;
         base_limits.max_storage_textures_in_vertex_stage = 0;
         base_limits.max_storage_textures_in_fragment_stage = 0;
+        base_limits.max_compute_invocations_per_workgroup = 128;
+        base_limits.max_compute_workgroup_size_x = 128;
+        base_limits.max_compute_workgroup_size_y = 128;
+        base_limits.max_compute_workgroup_size_z = 64;
+        base_limits.max_compute_workgroup_storage_size = 0;
+        base_limits.max_compute_workgroups_per_dimension = 65535;
         let required_limits = base_limits
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits.clone())

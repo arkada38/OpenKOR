@@ -4,7 +4,8 @@
 use crate::math::camera_world_pos_from_view;
 use crate::pixels::srgb_rgba_to_linear;
 use crate::types::{
-    BlendFactor, Draw3DState, LightDesc, LightType, OverlayVertex, Vertex2D, Vertex3D,
+    BlendFactor, Draw3DState, LightDesc, LightType, OverlayVertex, RenderDebugView, Vertex2D,
+    Vertex3D,
 };
 
 /// Word count (`u32`) of [`Vertex3D`] (`9 * 4 = 36` bytes).
@@ -19,9 +20,28 @@ pub const VERTEX_2D_STRIDE: u64 = (VERTEX_2D_WORDS * 4) as u64;
 pub const OVERLAY_VERTEX_WORDS: usize = 5;
 pub const OVERLAY_VERTEX_STRIDE: u64 = (OVERLAY_VERTEX_WORDS * 4) as u64;
 
-/// Word count (`u32`) of WGSL `FrameUniforms` (`136 * 4 = 544` bytes, 16-byte aligned).
-pub const FRAME_UNIFORMS_WORDS: usize = 136;
+/// Word count (`u32`) of WGSL `FrameUniforms` (`156 * 4 = 624` bytes, 16-byte aligned).
+pub const FRAME_UNIFORMS_WORDS: usize = 156;
 pub const FRAME_UNIFORMS_SIZE: u64 = (FRAME_UNIFORMS_WORDS * 4) as u64;
+
+/// Word count (`u32`) of WGSL `ClusterCullUniforms` (`28 * 4 = 112` bytes, 16-byte aligned).
+pub const CULL_UNIFORMS_WORDS: usize = 28;
+pub const CULL_UNIFORMS_SIZE: u64 = (CULL_UNIFORMS_WORDS * 4) as u64;
+
+/// Clustered Forward+ 3D frustum grid dimensions (`16 × 8 × 24 = 3,072` clusters per view).
+pub const CLUSTER_DIM_X: u32 = 16;
+pub const CLUSTER_DIM_Y: u32 = 8;
+pub const CLUSTER_DIM_Z: u32 = 24;
+pub const CLUSTER_COUNT: u32 = CLUSTER_DIM_X * CLUSTER_DIM_Y * CLUSTER_DIM_Z;
+/// Fixed stride in `u32` words per cluster (`[count, idx0..idx62]` = `64` words = `256` bytes).
+pub const CLUSTER_STRIDE_WORDS: u32 = 64;
+/// Total `u32` words in `cluster_data` per clustered camera view (`3,072 * 64 = 196,608` = `768 KiB`).
+pub const CLUSTER_VIEW_WORDS: u32 = CLUSTER_COUNT * CLUSTER_STRIDE_WORDS;
+/// Maximum independent clustered camera views (main + mirrors) per single GPU flush.
+pub const MAX_CLUSTERED_VIEWS_PER_FLUSH: usize = 8;
+/// Exact `cluster_data` SSBO byte size (`8 × 768 KiB = 6,291,456` bytes = `6 MiB`).
+pub const CLUSTER_DATA_BUFFER_BYTES: u64 =
+    (MAX_CLUSTERED_VIEWS_PER_FLUSH as u64) * (CLUSTER_VIEW_WORDS as u64) * 4;
 
 /// Word count (`u32`) of WGSL `GpuLight` (`24 * 4 = 96` bytes, 16-byte aligned).
 pub const GPU_LIGHT_WORDS: usize = 24;
@@ -53,7 +73,9 @@ pub const OVERLAY_UNIFORMS_SIZE: u64 = (OVERLAY_UNIFORMS_WORDS * 4) as u64;
 
 const COMMON_COLOR_WGSL: &str = include_str!("../shaders/common_color.wgsl");
 const COMMON_COTANGENT_WGSL: &str = include_str!("../shaders/common_cotangent.wgsl");
+const COMMON_LIGHTS_WGSL: &str = include_str!("../shaders/common_lights.wgsl");
 const COMMON_FRAME_WGSL: &str = include_str!("../shaders/common_frame.wgsl");
+const LIGHT_CULL_SRC_WGSL: &str = include_str!("../shaders/light_cull.wgsl");
 const SCENE_3D_SRC_WGSL: &str = include_str!("../shaders/scene_3d.wgsl");
 const UI_2D_SRC_WGSL: &str = include_str!("../shaders/ui_2d.wgsl");
 const CLEAR_SRC_WGSL: &str = include_str!("../shaders/clear.wgsl");
@@ -74,15 +96,22 @@ pub fn compose_wgsl(parts: &[&str]) -> String {
     out
 }
 
-/// Composed 3D linear-HDR scene shader (`common_color` + `common_cotangent` + `common_frame` + `scene_3d`).
+/// Composed 3D linear-HDR scene shader (`common_color` + `common_cotangent` + `common_lights` + `common_frame` + `scene_3d`).
 #[must_use]
 pub fn scene_3d_wgsl() -> String {
     compose_wgsl(&[
         COMMON_COLOR_WGSL,
         COMMON_COTANGENT_WGSL,
+        COMMON_LIGHTS_WGSL,
         COMMON_FRAME_WGSL,
         SCENE_3D_SRC_WGSL,
     ])
+}
+
+/// Composed GPU frustum-cluster light culling compute shader (`common_lights` + `light_cull`).
+#[must_use]
+pub fn light_cull_wgsl() -> String {
+    compose_wgsl(&[COMMON_LIGHTS_WGSL, LIGHT_CULL_SRC_WGSL])
 }
 
 /// Composed dedicated 2D UI / HUD / sprite quad shader (`common_color` + `ui_2d`).
@@ -218,21 +247,80 @@ pub fn mul_mat4_col_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     out
 }
 
-/// Packed `@group(0) @binding(0)` `FrameUniforms` (`544` bytes, deduplicated across draws).
+/// Computes sanitized logarithmic cluster depth-slice parameters `(z_near, z_far, z_scale, z_bias, log_ratio)`
+/// shared identically between [`pack_cluster_cull_uniforms`] and [`PackedFrameUniforms`].
+#[must_use]
+pub fn compute_cluster_z_params(near_z: f32, far_z: f32) -> (f32, f32, f32, f32, f32) {
+    let z_near = if near_z.is_finite() {
+        near_z.max(0.05)
+    } else {
+        0.05
+    };
+    let z_far = if far_z.is_finite() {
+        far_z.max(z_near + 1.0)
+    } else {
+        (z_near + 2200.0).max(2200.0)
+    };
+    let log_ratio = (z_far / z_near).ln().max(1e-4);
+    let z_scale = (CLUSTER_DIM_Z as f32) / log_ratio;
+    let z_bias = -z_near.ln() * z_scale;
+    (z_near, z_far, z_scale, z_bias, log_ratio)
+}
+
+/// Per-view lighting mode, hemisphere ambient, and cluster metadata packed into [`PackedFrameUniforms`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameLightingPack {
+    /// `0 = Classic`, `1 = ClusteredForward`, `2 = ForwardHemi`.
+    pub lighting_mode: u32,
+    pub debug_view: RenderDebugView,
+    /// Optional sRGB zenith/sky ambient override (when `None`, uses `Draw3DState::global_ambient`).
+    pub sky_ambient: Option<[f32; 4]>,
+    /// sRGB nadir/ground hemisphere ambient color.
+    pub ground_ambient: [f32; 4],
+    /// Unit up direction in active shading space (`[0, 0, 1]` for world Z-up).
+    pub hemi_up: [f32; 3],
+    /// Clamped viewport rectangle `[x, y, width, height]` in HDR pixels for cluster XY mapping.
+    pub cluster_view_rect: [f32; 4],
+    pub near_z: f32,
+    pub far_z: f32,
+    /// `[cluster_base_word_or_forward_local_count, dir_light_offset, dir_light_count, local_light_offset]`.
+    pub cluster_meta: [u32; 4],
+}
+
+impl FrameLightingPack {
+    /// Classic per-draw lighting (`lighting_mode = 0`) with valid default depth range for `LinearDepth`.
+    #[must_use]
+    pub const fn classic(debug_view: RenderDebugView) -> Self {
+        Self {
+            lighting_mode: 0,
+            debug_view,
+            sky_ambient: None,
+            ground_ambient: [0.0, 0.0, 0.0, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            cluster_view_rect: [0.0, 0.0, 1.0, 1.0],
+            near_z: 0.25,
+            far_z: 2200.0,
+            cluster_meta: [0, 0, 0, 0],
+        }
+    }
+}
+
+/// Packed `@group(0) @binding(0)` `FrameUniforms` (`624` bytes, deduplicated across draws).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedFrameUniforms {
     pub words: [u32; FRAME_UNIFORMS_WORDS],
 }
 
 impl PackedFrameUniforms {
-    /// Packs view/projection/fog/ambient/HUD-xform fields from [`Draw3DState`], converting
-    /// `fog_color` and `global_ambient` from sRGB to linear light.
+    /// Packs view/projection/fog/ambient/HUD-xform/cluster fields from [`Draw3DState`], converting
+    /// `fog_color`, `global_ambient`, and `ground_ambient` from sRGB to linear light.
     #[must_use]
     pub fn from_draw_3d(
         state: &Draw3DState,
         clip_remap: [f32; 4],
         prev_view_proj: &[f32; 16],
         frame_index: u32,
+        lighting: &FrameLightingPack,
     ) -> (Self, [f32; 16]) {
         let mut words = [0u32; FRAME_UNIFORMS_WORDS];
         let mut cur = 0usize;
@@ -295,12 +383,9 @@ impl PackedFrameUniforms {
             [state.fog_start, state.fog_end, state.fog_density, 0.0],
         );
 
-        // 116..120: ambient_color (linear global ambient RGB)
-        push_f4(
-            &mut words,
-            &mut cur,
-            srgb_rgba_to_linear(state.global_ambient),
-        );
+        // 116..120: ambient_color (linear sky/global ambient RGB)
+        let sky_amb = lighting.sky_ambient.unwrap_or(state.global_ambient);
+        push_f4(&mut words, &mut cur, srgb_rgba_to_linear(sky_amb));
 
         // 120..124: frame_meta (time, wetness, exposure, pad)
         push_f4(&mut words, &mut cur, [0.0, 0.0, 1.0, 0.0]);
@@ -332,16 +417,94 @@ impl PackedFrameUniforms {
             push_f4(&mut words, &mut cur, [0.0, 1.0, 0.0, 0.0]);
         }
 
-        // 132..136: frame_flags (frame_index, fog_enable, fog_mode, pad)
+        // 132..136: frame_flags (frame_index, fog_enable, fog_mode, lighting_mode | (debug << 8))
+        let mode_debug = (lighting.lighting_mode & 0xFF) | ((lighting.debug_view as u32) << 8);
         push_u4(
             &mut words,
             &mut cur,
-            [frame_index, u32::from(state.fog_enable), state.fog_mode, 0],
+            [
+                frame_index,
+                u32::from(state.fog_enable),
+                state.fog_mode,
+                mode_debug,
+            ],
         );
+
+        // 136..140: ground_ambient (linear ground/nadir ambient RGB)
+        push_f4(
+            &mut words,
+            &mut cur,
+            srgb_rgba_to_linear(lighting.ground_ambient),
+        );
+
+        // 140..144: hemi_up (normalized world-up direction in active shading space)
+        let hu = lighting.hemi_up;
+        let hu_len =
+            openkor_math::safe_sqrt(f64::from(hu[0] * hu[0] + hu[1] * hu[1] + hu[2] * hu[2]))
+                as f32;
+        let hemi_up_n = if hu_len > 1e-6 {
+            [hu[0] / hu_len, hu[1] / hu_len, hu[2] / hu_len, 0.0]
+        } else {
+            [0.0, 0.0, 1.0, 0.0]
+        };
+        push_f4(&mut words, &mut cur, hemi_up_n);
+
+        // 144..148: cluster_view_rect (clamped HDR pixel x, y, w, h)
+        push_f4(&mut words, &mut cur, lighting.cluster_view_rect);
+
+        // 148..152: cluster_z_params (z_near, z_far, z_scale, z_bias)
+        let (z_near, z_far, z_scale, z_bias, _) =
+            compute_cluster_z_params(lighting.near_z, lighting.far_z);
+        push_f4(&mut words, &mut cur, [z_near, z_far, z_scale, z_bias]);
+
+        // 152..156: cluster_meta
+        push_u4(&mut words, &mut cur, lighting.cluster_meta);
 
         debug_assert_eq!(cur, FRAME_UNIFORMS_WORDS);
         (Self { words }, view_proj)
     }
+}
+
+/// Packs `ClusterCullUniforms` (`112` bytes) for `light_cull.wgsl`, folding `clip_remap`
+/// (`[sx, sy, ox, oy]`) directly into `proj_xy` so overhanging viewports and negative-X mirrors
+/// align 1:1 with `scene_3d.wgsl` cluster lookup.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn pack_cluster_cull_uniforms(
+    view: &[f32; 16],
+    proj: &[f32; 16],
+    clip_remap: [f32; 4],
+    near_z: f32,
+    far_z: f32,
+    local_light_offset: u32,
+    local_light_count: u32,
+    cluster_base_word: u32,
+) -> [u32; CULL_UNIFORMS_WORDS] {
+    let mut words = [0u32; CULL_UNIFORMS_WORDS];
+    for (i, &f) in view.iter().enumerate() {
+        words[i] = f.to_bits();
+    }
+    let eff_p00 = proj[0] * clip_remap[0];
+    let eff_p11 = proj[5] * clip_remap[1];
+    let eff_p20 = proj[8] * clip_remap[0] + clip_remap[2];
+    let eff_p21 = proj[9] * clip_remap[1] + clip_remap[3];
+    words[16] = eff_p00.to_bits();
+    words[17] = eff_p11.to_bits();
+    words[18] = eff_p20.to_bits();
+    words[19] = eff_p21.to_bits();
+
+    let (z_near, z_far, _, _, log_ratio) = compute_cluster_z_params(near_z, far_z);
+    let inv_cluster_z = 1.0 / (CLUSTER_DIM_Z as f32);
+    words[20] = z_near.to_bits();
+    words[21] = z_far.to_bits();
+    words[22] = inv_cluster_z.to_bits();
+    words[23] = log_ratio.to_bits();
+
+    words[24] = local_light_offset;
+    words[25] = local_light_count;
+    words[26] = cluster_base_word;
+    words[27] = 0;
+    words
 }
 
 /// Appends one 96-byte (`24 × u32`) `GpuLight` into `@group(0) @binding(1)` `lights` staging,
@@ -390,6 +553,11 @@ pub fn push_gpu_light(l: &LightDesc, out: &mut Vec<u32>) {
         ],
     );
 
+    let grazing = if l.grazing_lift.is_finite() {
+        l.grazing_lift.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if matches!(l.kind, LightType::Spot) {
         let (dx, dy, dz) = (l.direction[0], l.direction[1], l.direction[2]);
         let len = openkor_math::safe_sqrt(f64::from(dx * dx + dy * dy + dz * dz)) as f32;
@@ -414,10 +582,18 @@ pub fn push_gpu_light(l: &LightDesc, out: &mut Vec<u32>) {
             0.0
         };
         push_f4(out, [nx, ny, nz, lt]);
-        push_f4(out, [(theta * 0.5).cos(), (phi * 0.5).cos(), falloff, 0.0]);
+        push_f4(
+            out,
+            [(theta * 0.5).cos(), (phi * 0.5).cos(), falloff, grazing],
+        );
     } else {
         push_f4(out, [0.0, 0.0, 1.0, lt]);
-        push_f4(out, [1.0, 1.0, 0.0, 0.0]);
+        let pt_grazing = if matches!(l.kind, LightType::Point) {
+            grazing
+        } else {
+            0.0
+        };
+        push_f4(out, [1.0, 1.0, 0.0, pt_grazing]);
     }
 }
 
@@ -747,8 +923,11 @@ mod tests {
         assert_eq!(VERTEX_3D_STRIDE, 36);
         assert_eq!(VERTEX_2D_STRIDE, 28);
         assert_eq!(OVERLAY_VERTEX_STRIDE, 20);
-        assert_eq!(FRAME_UNIFORMS_SIZE, 544);
+        assert_eq!(FRAME_UNIFORMS_SIZE, 624);
         assert_eq!(FRAME_UNIFORMS_SIZE % 16, 0);
+        assert_eq!(CULL_UNIFORMS_SIZE, 112);
+        assert_eq!(CULL_UNIFORMS_SIZE % 16, 0);
+        assert_eq!(CLUSTER_DATA_BUFFER_BYTES, 6_291_456);
         assert_eq!(GPU_LIGHT_SIZE, 96);
         assert_eq!(GPU_LIGHT_SIZE % 16, 0);
         assert_eq!(OBJECT_INSTANCE_SIZE, 96);
@@ -820,7 +999,19 @@ mod tests {
         };
 
         let id = crate::types::StageState::identity_matrix();
-        let (frame, _vp) = PackedFrameUniforms::from_draw_3d(&st, [1.5, 2.0, -0.5, 0.25], &id, 7);
+        let lighting = FrameLightingPack {
+            lighting_mode: 1,
+            debug_view: RenderDebugView::LightClusterHeatmap,
+            sky_ambient: None,
+            ground_ambient: [0.25, 0.25, 0.25, 1.0],
+            hemi_up: [0.0, 0.0, 2.0],
+            cluster_view_rect: [10.0, 20.0, 320.0, 200.0],
+            near_z: 0.5,
+            far_z: 1000.0,
+            cluster_meta: [196_608, 2, 1, 3],
+        };
+        let (frame, _vp) =
+            PackedFrameUniforms::from_draw_3d(&st, [1.5, 2.0, -0.5, 0.25], &id, 7, &lighting);
         assert_eq!(f32::from_bits(frame.words[104]), 1.5);
         assert_eq!(f32::from_bits(frame.words[107]), 0.25);
         assert_eq!(f32::from_bits(frame.words[112]), 10.0);
@@ -829,6 +1020,33 @@ mod tests {
         assert_eq!(frame.words[132], 7); // frame_index
         assert_eq!(frame.words[133], 1); // fog_enable
         assert_eq!(frame.words[134], 3); // fog_mode
+        assert_eq!(frame.words[135], 1 | (1 << 8)); // lighting_mode | (debug_view << 8)
+        assert!((f32::from_bits(frame.words[142]) - 1.0).abs() < 1e-6); // normalized hemi_up.z
+        assert_eq!(f32::from_bits(frame.words[144]), 10.0); // cluster_view_rect.x
+        assert_eq!(f32::from_bits(frame.words[148]), 0.5); // z_near
+        assert_eq!(f32::from_bits(frame.words[149]), 1000.0); // z_far
+        assert_eq!(frame.words[152], 196_608); // cluster_meta.x
+        assert_eq!(frame.words[153], 2); // dir_off
+        assert_eq!(frame.words[154], 1); // dir_cnt
+        assert_eq!(frame.words[155], 3); // local_off
+
+        let cull = pack_cluster_cull_uniforms(
+            &id,
+            &id,
+            [1.5, 2.0, -0.5, 0.25],
+            0.5,
+            1000.0,
+            3,
+            12,
+            196_608,
+        );
+        assert_eq!(f32::from_bits(cull[16]), 1.5);
+        assert_eq!(f32::from_bits(cull[17]), 2.0);
+        assert_eq!(f32::from_bits(cull[18]), -0.5);
+        assert_eq!(f32::from_bits(cull[19]), 0.25);
+        assert_eq!(cull[24], 3);
+        assert_eq!(cull[25], 12);
+        assert_eq!(cull[26], 196_608);
 
         let mat = PackedMaterialUniforms::from_draw_3d(&st, true, false, false, false);
         assert!((f32::from_bits(mat.words[19]) - (128.0 / 255.0)).abs() < 1e-6);
@@ -860,6 +1078,7 @@ mod tests {
             falloff: f32::NAN,
             theta: f32::NAN,
             phi: f32::NAN,
+            grazing_lift: f32::NAN,
         };
         let mut out = Vec::new();
         push_gpu_light(&light, &mut out);
@@ -877,6 +1096,11 @@ mod tests {
         assert!(s3d.contains("@group(0) @binding(1) var<storage, read> lights"));
         assert!(s3d.contains("@group(0) @binding(2) var<storage, read> cluster_data"));
         assert!(s3d.contains("@group(2) @binding(0) var<storage, read> objects"));
+
+        let lc = light_cull_wgsl();
+        assert!(lc.contains("@compute @workgroup_size(4, 4, 4)"));
+        assert!(lc.contains("fn cs_main("));
+        assert!(lc.contains("struct GpuLight"));
 
         let u2d = ui_2d_wgsl();
         assert!(u2d.contains("override TARGET_IS_HDR"));
@@ -923,8 +1147,9 @@ mod tests {
         else {
             return;
         };
-        let modules: [(&str, String); 5] = [
+        let modules: [(&str, String); 6] = [
             ("scene_3d", scene_3d_wgsl()),
+            ("light_cull", light_cull_wgsl()),
             ("ui_2d", ui_2d_wgsl()),
             ("clear", clear_wgsl().to_string()),
             ("resolve_blit", resolve_blit_wgsl()),

@@ -523,6 +523,9 @@ pub struct SceneGraph {
     /// on-disk spheres and exact sphere unions so frustum culling never drops oversized children
     /// while preserving `SceneNode::sphere` bit-for-bit for physics/Oracle broadphase parity.
     pub(crate) visual_spheres: Vec<BoundingSphere>,
+    /// Per-node light-presence flag (parallel to `nodes`): `true` when this node is a `Light`
+    /// or has any `Light` reachable through child slots or `Instance -> target_node` links.
+    pub(crate) has_light_in_subtree: Vec<bool>,
     /// Global object name registry (`NameHash`: first live match wins; ignores `""`,
     /// space-only strings, and `"nil"`). Keeps duplicate entries in insertion order
     /// so unmounting a cluster restores visibility of surviving identically named nodes.
@@ -784,8 +787,34 @@ impl SceneGraph {
         let cluster = node.cluster;
         let is_room = matches!(node.kind, SceneNodeKind::Room { .. });
         let is_portal = matches!(node.kind, SceneNodeKind::Portal(_));
+        let mut has_light = matches!(node.kind, SceneNodeKind::Light { .. });
+        if !has_light
+            && let SceneNodeKind::Instance {
+                target_node: Some(target),
+                ..
+            } = node.kind
+        {
+            has_light = self
+                .has_light_in_subtree
+                .get(target.0 as usize)
+                .copied()
+                .unwrap_or(false);
+        }
+        if !has_light {
+            has_light = node.slots.iter().flatten().any(|&cid| {
+                self.has_light_in_subtree
+                    .get(cid.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            });
+        }
+        let initial_parent = node.parent;
         self.nodes.push(node);
         self.visual_spheres.push(self.nodes[id.0 as usize].sphere);
+        self.has_light_in_subtree.push(has_light);
+        if has_light && let Some(p) = initial_parent {
+            self.mark_ancestors_have_light(p);
+        }
         if let Some(cl) = self.clusters.get_mut(cluster.0 as usize) {
             cl.node_ids.push(id);
         }
@@ -1094,6 +1123,87 @@ impl SceneGraph {
             }
             for desc in &mut cl.room_descs {
                 desc.room_node = live_names.get(&desc.room_name).copied();
+            }
+        }
+        self.recompute_has_light_in_subtree();
+    }
+
+    /// Returns `true` if `id` is a `Light` node or has a reachable `Light` in its subtree
+    /// (including across resolved `Instance -> target_node` links).
+    #[inline]
+    #[must_use]
+    pub fn node_has_light_in_subtree(&self, id: NodeId) -> bool {
+        self.has_light_in_subtree
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Propagates `has_light_in_subtree = true` up the parent chain starting at `id`.
+    pub(crate) fn mark_ancestors_have_light(&mut self, mut id: NodeId) {
+        for _ in 0..128 {
+            let idx = id.0 as usize;
+            if idx >= self.has_light_in_subtree.len() || self.has_light_in_subtree[idx] {
+                break;
+            }
+            self.has_light_in_subtree[idx] = true;
+            match self.nodes.get(idx).and_then(|n| n.parent) {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+    }
+
+    /// Recomputes `has_light_in_subtree` across all live nodes to a fixed point, propagating
+    /// through child slots and multi-hop `Instance -> target_node` chains.
+    pub fn recompute_has_light_in_subtree(&mut self) {
+        let len = self.nodes.len();
+        self.has_light_in_subtree.resize(len, false);
+        for (i, node) in self.nodes.iter().enumerate() {
+            self.has_light_in_subtree[i] =
+                node.alive && matches!(node.kind, SceneNodeKind::Light { .. });
+        }
+        for _ in 0..64 {
+            let mut changed = false;
+            for (i, node) in self.nodes.iter().enumerate() {
+                if !node.alive || self.has_light_in_subtree[i] {
+                    continue;
+                }
+                let mut found = false;
+                if let SceneNodeKind::Instance {
+                    target_node: Some(target),
+                    ..
+                } = node.kind
+                    && self
+                        .has_light_in_subtree
+                        .get(target.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    found = true;
+                }
+                if !found {
+                    'slots: for slot in &node.slots {
+                        for &cid in slot {
+                            if self
+                                .has_light_in_subtree
+                                .get(cid.0 as usize)
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                found = true;
+                                break 'slots;
+                            }
+                        }
+                    }
+                }
+                if found {
+                    self.has_light_in_subtree[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }

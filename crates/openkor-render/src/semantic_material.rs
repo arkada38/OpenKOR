@@ -90,6 +90,10 @@ impl SurfaceFlags {
     pub const REFLECTIVE: u32 = 1 << 6;
     pub const EMISSIVE: u32 = 1 << 7;
     pub const REFRACTIVE_GLASS: u32 = 1 << 8;
+    /// Foliage/vegetation surface receiving soft wrap diffuse lighting in modern modes.
+    pub const IS_FOLIAGE: u32 = 1 << 9;
+    /// Sky-dome / celestial / horizon-dome surface isolated from world clustered lights.
+    pub const IS_SKY: u32 = 1 << 10;
 }
 
 /// Resolved presentation/material semantics attached to a cluster material slot.
@@ -166,6 +170,9 @@ impl MaterialOverrideRule {
             }
             if cls == SurfaceClass::Emissive {
                 mat.flags |= SurfaceFlags::EMISSIVE;
+            }
+            if cls == SurfaceClass::Foliage {
+                mat.flags |= SurfaceFlags::IS_FOLIAGE;
             }
         }
         if let Some(r) = self.roughness {
@@ -357,6 +364,22 @@ impl MaterialOverrides {
                         &mut rule,
                         &mut any_valid,
                     ),
+                    "is_foliage" => apply_flag_key(
+                        sec_trimmed,
+                        &key,
+                        val,
+                        SurfaceFlags::IS_FOLIAGE,
+                        &mut rule,
+                        &mut any_valid,
+                    ),
+                    "is_sky" => apply_flag_key(
+                        sec_trimmed,
+                        &key,
+                        val,
+                        SurfaceFlags::IS_SKY,
+                        &mut rule,
+                        &mut any_valid,
+                    ),
                     _ => {
                         log::warn!("materials.ini [{sec_trimmed}]: unknown key '{key}'");
                     }
@@ -494,8 +517,10 @@ pub(crate) fn classify_retail_material(
     } else if has_any(&[
         "tree", "leaf", "bush", "grass", "for22", "krona", "derev", "branch",
     ]) {
-        let mut flags =
-            SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW | SurfaceFlags::DOUBLE_SIDED;
+        let mut flags = SurfaceFlags::CASTS_SHADOW
+            | SurfaceFlags::RECEIVES_SHADOW
+            | SurfaceFlags::DOUBLE_SIDED
+            | SurfaceFlags::IS_FOLIAGE;
         if alpha_kind == Some(TextureAlphaKind::OpaqueCutout) {
             flags |= SurfaceFlags::ALPHA_TO_COVERAGE;
         }
@@ -643,7 +668,7 @@ mod tests {
         assert_eq!(glass.class, SurfaceClass::Glass);
         assert!(!glass.is_decal());
 
-        // OpaqueCutout foliage/fences get ALPHA_TO_COVERAGE.
+        // OpaqueCutout foliage/fences get ALPHA_TO_COVERAGE, and Foliage sets IS_FOLIAGE.
         let foliage = classify_retail_material(
             "For22_01",
             None,
@@ -653,6 +678,7 @@ mod tests {
         );
         assert_eq!(foliage.class, SurfaceClass::Foliage);
         assert!(foliage.wants_alpha_to_coverage());
+        assert!((foliage.flags & SurfaceFlags::IS_FOLIAGE) != 0);
         assert!(!foliage.is_decal());
 
         let fence = classify_retail_material(
@@ -701,5 +727,22 @@ unknown_key = 42
         // Malformed section falls back cleanly without panicking
         let broken = classify_retail_material("broken_mat", None, &spec, None, &ov);
         assert_eq!(broken, SemanticMaterial::default());
+
+        // `is_foliage` and `is_sky` boolean overrides and `class = foliage` propagation
+        let phase3_ini = br"
+[custom_bush]
+class = foliage
+
+[sky_cloud*]
+is_sky = true
+is_foliage = false
+";
+        let ov3 = MaterialOverrides::parse_ini(phase3_ini);
+        let bush = classify_retail_material("custom_bush", None, &spec, None, &ov3);
+        assert_eq!(bush.class, SurfaceClass::Foliage);
+        assert!((bush.flags & SurfaceFlags::IS_FOLIAGE) != 0);
+        let cloud = classify_retail_material("sky_cloud_01", None, &spec, None, &ov3);
+        assert!((cloud.flags & SurfaceFlags::IS_SKY) != 0);
+        assert_eq!(cloud.flags & SurfaceFlags::IS_FOLIAGE, 0);
     }
 }

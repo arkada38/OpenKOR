@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::dev_menu::RenderDebugView;
 use crate::draw_list::UiRect;
 use crate::hud::{
     ContextPanelSnapshot, HudSnapshot, MapMode, TopHudConfig, top_dash_bar_layout_ex,
@@ -349,6 +350,7 @@ impl UiOptions {
             render_scale: self.openkor.render_scale(),
             no_lod: self.openkor.no_lod,
             draw_distance_scale: self.openkor.draw_distance_scale(),
+            clustered_lighting: self.openkor.clustered_lighting,
         }
     }
 
@@ -662,7 +664,10 @@ pub enum UiAction {
         render_scale: f32,
         no_lod: bool,
         draw_distance_scale: f32,
+        clustered_lighting: bool,
     },
+    /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
+    SetRenderDebugView(RenderDebugView),
     /// Run a `.scn` scenario file inside the live session (`dev_menu` Tab 6).
     DevRunScenarioFile { path: String },
     /// Stop any running live `.scn` scenario (`dev_menu` Tab 6).

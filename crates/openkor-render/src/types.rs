@@ -775,7 +775,7 @@ pub struct OverlayVertex {
     pub rgba: u32,
 }
 
-/// Active D3D7 fixed-function light description.
+/// Active D3D7 fixed-function / Phase 3 clustered light description.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightDesc {
     pub kind: LightType,
@@ -788,6 +788,8 @@ pub struct LightDesc {
     pub falloff: f32,
     pub theta: f32,
     pub phi: f32,
+    /// Grazing-angle `N·L` lift (`0.0` = standard Lambert; `> 0.0` = `BeamShape` headlight/siren lift).
+    pub grazing_lift: f32,
 }
 
 impl Default for LightDesc {
@@ -803,8 +805,75 @@ impl Default for LightDesc {
             falloff: 1.0,
             theta: 0.0,
             phi: 0.0,
+            grazing_lift: 0.0,
         }
     }
+}
+
+/// Transient in-shader diagnostic visualization mode controlled from `F11` `dev_menu` Tab 5.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum RenderDebugView {
+    #[default]
+    Off = 0,
+    LightClusterHeatmap = 1,
+    LinearDepth = 2,
+}
+
+impl RenderDebugView {
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> Off`.
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::LightClusterHeatmap,
+            Self::LightClusterHeatmap => Self::LinearDepth,
+            Self::LinearDepth => Self::Off,
+        }
+    }
+}
+
+/// Parameters for [`crate::RenderEngine::begin_clustered_view`], defining one Clustered Forward+
+/// camera frustum (main world view or rear-view mirror) whose local lights are culled on GPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusteredViewDesc<'a> {
+    /// Column-major 4×4 view matrix matching subsequent `Draw3DState::view_matrix`.
+    pub view_matrix: [f32; 16],
+    /// Column-major 4×4 D3D7 `[0, 1]` projection matrix matching subsequent `Draw3DState::proj_matrix`.
+    pub proj_matrix: [f32; 16],
+    /// Target viewport in HDR pixels (may overhang screen edges, clamped identically to `draw_3d`).
+    pub pixel_viewport: PixelViewport,
+    /// Camera near clip plane in meters (`> 0.0`, floored internally to `0.05`).
+    pub near_z: f32,
+    /// Camera far clip plane in meters (`> near_z`).
+    pub far_z: f32,
+    /// World-space zenith/sky hemisphere ambient color (sRGB `[r, g, b, 1]`).
+    pub sky_ambient: [f32; 4],
+    /// World-space nadir/ground hemisphere ambient color (sRGB `[r, g, b, 1]`).
+    pub ground_ambient: [f32; 4],
+    /// Unit up direction in the active shading space (`[0, 0, 1]` for world Z-up).
+    pub hemi_up: [f32; 3],
+    /// Global directional lights (sun, moon, storm lightning; up to 8).
+    pub directional_lights: &'a [LightDesc],
+    /// Frustum-relevant local point/spot lights culled into the `16×8×24` cluster grid.
+    pub local_lights: &'a [LightDesc],
+}
+
+/// Parameters for [`crate::RenderEngine::begin_forward_hemi_view`], providing hemisphere ambient
+/// plus view-scoped directional and up to 16 local lights without compute cluster culling
+/// (used for `CABINES.B3D` 3D cabin interior `Pass 5.5` in cab-local space).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForwardHemiViewDesc<'a> {
+    /// Zenith/sky hemisphere ambient color (sRGB `[r, g, b, 1]`).
+    pub sky_ambient: [f32; 4],
+    /// Nadir/ground hemisphere ambient color (sRGB `[r, g, b, 1]`).
+    pub ground_ambient: [f32; 4],
+    /// Unit world-up direction expressed in the active shading space (e.g. cab-local space).
+    pub hemi_up: [f32; 3],
+    /// Global directional lights transformed into the active shading space (up to 8).
+    pub directional_lights: &'a [LightDesc],
+    /// Nearest local point/spot lights transformed into the active shading space (up to 16).
+    pub local_lights: &'a [LightDesc],
 }
 
 /// D3D7 material color coefficients.

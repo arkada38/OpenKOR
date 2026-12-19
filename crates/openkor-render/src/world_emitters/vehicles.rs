@@ -1,7 +1,9 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::scene_submit::{FrameRenderParams, SceneSubmitStats, SceneSubmitter};
-use crate::types::{BlendFactor, CullMode, RenderError, TexAddress, Vertex3D};
+use crate::scene_submit::{FrameRenderParams, SceneSubmitStats, SceneSubmitter, map_scene_light};
+use crate::types::{
+    BlendFactor, CullMode, LightDesc, LightType, RenderError, TexAddress, Vertex3D,
+};
 use openkor_math::{Mat3x4, Vec3};
 use openkor_scene::{
     BoundingSphere, ClusterId, DrawCompileOptions, GlareEmitterDesc, LayeredOverrides,
@@ -663,6 +665,176 @@ impl VehicleVisuals {
                 fader_priority: base_priority - (i as i32) * 10,
             });
         }
+        out
+    }
+
+    /// Synthesizes Phase 3 Clustered Forward+ vehicle local lights (`LightDesc`):
+    /// - Dual socket-origin forward `BeamShape` headlights (`+0.15 m` forward offset,
+    ///   `grazing_lift = 0.55`, low/high pitch & range, single-broken-lamp asymmetry).
+    /// - Rear crimson brake lights (`10 m`), subtle night taillights (`4.5 m`), and cool-white
+    ///   reverse lights (`14 m`) with `grazing_lift = 0.25`.
+    /// - Rotating police roof beacon spotlights (`grazing_lift = 0.28`) when `siren_active`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn build_world_vehicle_lights_clustered(
+        &self,
+        graph: &SceneGraph,
+        parts: Option<&VehicleCarParts>,
+        model_idx: Option<usize>,
+        visual_world_mat: &Mat3x4,
+        headlights_on: bool,
+        lamps: Option<VehicleLampGeometry>,
+        stop_lamp_locals: &[Vec3],
+        rev_lamp_locals: &[Vec3],
+        brakes_on: bool,
+        taillights_on: bool,
+        reversing: bool,
+        siren_active: bool,
+        beacon_angle: f32,
+    ) -> Vec<LightDesc> {
+        let mut out = Vec::with_capacity(8);
+        let fwd_raw = Vec3::new(
+            visual_world_mat.m[3],
+            visual_world_mat.m[4],
+            visual_world_mat.m[5],
+        );
+        let fwd = if fwd_raw.length_sq() > 1e-4 {
+            fwd_raw.normalized()
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let up_raw = Vec3::new(
+            visual_world_mat.m[6],
+            visual_world_mat.m[7],
+            visual_world_mat.m[8],
+        );
+        let up = if up_raw.length_sq() > 1e-4 {
+            up_raw.normalized()
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+
+        // 1. Forward dual socket-origin headlights (`BeamShape` grazing_lift = 0.55).
+        let mode = lamps.map_or(i32::from(headlights_on), |l| l.headlight_mode);
+        if headlights_on && mode > 0 {
+            let mut origins: [Vec3; 2] = [Vec3::ZERO; 2];
+            let mut origin_count = 0usize;
+            if let Some(l) = lamps {
+                if l.left_headlight_intact && l.headlight_left.length_sq() > 1e-4 {
+                    origins[origin_count] = l.headlight_left.transform_point(visual_world_mat);
+                    origin_count += 1;
+                }
+                if l.right_headlight_intact && l.headlight_right.length_sq() > 1e-4 {
+                    origins[origin_count] = l.headlight_right.transform_point(visual_world_mat);
+                    origin_count += 1;
+                }
+            } else {
+                let (fwd_y, half_x, lamp_z) = model_idx
+                    .map(|i| self.headlight_local_offsets(i))
+                    .unwrap_or((3.15, 0.9, 0.8));
+                origins[0] = Vec3::new(-half_x, fwd_y, lamp_z).transform_point(visual_world_mat);
+                origins[1] = Vec3::new(half_x, fwd_y, lamp_z).transform_point(visual_world_mat);
+                origin_count = 2;
+            }
+
+            let is_high = mode >= 2;
+            let pitch_drop = if is_high { 0.03_f32 } else { 0.08_f32 };
+            let beam_dir = (fwd - up * pitch_drop).normalized();
+            let (range, theta, phi, atten, diffuse) = if is_high {
+                (
+                    145.0_f32,
+                    22.0_f32.to_radians(),
+                    54.0_f32.to_radians(),
+                    [1.0_f32, 0.022, 0.0005],
+                    [1.65_f32, 1.58, 1.42, 1.0],
+                )
+            } else {
+                (
+                    75.0_f32,
+                    26.0_f32.to_radians(),
+                    64.0_f32.to_radians(),
+                    [1.0_f32, 0.04, 0.0012],
+                    [1.35_f32, 1.28, 1.12, 1.0],
+                )
+            };
+            for &origin in &origins[..origin_count] {
+                let p = origin + fwd * 0.15;
+                out.push(LightDesc {
+                    kind: LightType::Spot,
+                    position: [p.x, p.y, p.z],
+                    direction: [beam_dir.x, beam_dir.y, beam_dir.z],
+                    diffuse,
+                    ambient: [0.0, 0.0, 0.0, 1.0],
+                    attenuation: atten,
+                    range,
+                    falloff: 1.0,
+                    theta,
+                    phi,
+                    grazing_lift: 0.55,
+                });
+            }
+        }
+
+        // 2. Rear brake lights (10 m) or subtle night taillights (4.5 m).
+        let back_dir = (-fwd - up * 0.12).normalized();
+        if (brakes_on || taillights_on) && !stop_lamp_locals.is_empty() {
+            let (range, atten, diffuse) = if brakes_on {
+                (10.0_f32, [1.0_f32, 0.25, 0.06], [1.25_f32, 0.14, 0.08, 1.0])
+            } else {
+                (4.5_f32, [1.0_f32, 0.55, 0.22], [0.65_f32, 0.06, 0.04, 1.0])
+            };
+            for &local_pos in stop_lamp_locals {
+                let p = local_pos.transform_point(visual_world_mat) - fwd * 0.10;
+                out.push(LightDesc {
+                    kind: LightType::Spot,
+                    position: [p.x, p.y, p.z],
+                    direction: [back_dir.x, back_dir.y, back_dir.z],
+                    diffuse,
+                    ambient: [0.0, 0.0, 0.0, 1.0],
+                    attenuation: atten,
+                    range,
+                    falloff: 1.0,
+                    theta: 70.0_f32.to_radians(),
+                    phi: 130.0_f32.to_radians(),
+                    grazing_lift: 0.25,
+                });
+            }
+        }
+
+        // 3. Rear reverse lights (14 m cool-white).
+        if reversing && !rev_lamp_locals.is_empty() {
+            for &local_pos in rev_lamp_locals {
+                let p = local_pos.transform_point(visual_world_mat) - fwd * 0.10;
+                out.push(LightDesc {
+                    kind: LightType::Spot,
+                    position: [p.x, p.y, p.z],
+                    direction: [back_dir.x, back_dir.y, back_dir.z],
+                    diffuse: [1.15, 1.15, 1.08, 1.0],
+                    ambient: [0.0, 0.0, 0.0, 1.0],
+                    attenuation: [1.0, 0.18, 0.03],
+                    range: 14.0,
+                    falloff: 1.0,
+                    theta: 55.0_f32.to_radians(),
+                    phi: 115.0_f32.to_radians(),
+                    grazing_lift: 0.25,
+                });
+            }
+        }
+
+        // 4. Police rotating roof beacon spotlights tagged with `grazing_lift = 0.28`.
+        if siren_active && let Some(car_parts) = parts {
+            for s in
+                self.build_police_siren_spotlights(graph, car_parts, visual_world_mat, beacon_angle)
+            {
+                let mut l = map_scene_light(&s);
+                l.grazing_lift = 0.28;
+                if l.range <= 0.0 {
+                    l.range = 32.0;
+                }
+                out.push(l);
+            }
+        }
+
         out
     }
 

@@ -1,5 +1,6 @@
-// Main 3D linear-HDR scene shader (36-byte Vertex3D, per-pixel 8-light evaluation,
-// linear 2-stage combiners without upper [0, 1] clamp, MSAA-only alpha_to_coverage).
+// Main 3D linear-HDR scene shader (36-byte Vertex3D, unified Classic / ClusteredForward /
+// ForwardHemi per-pixel HDR lighting, hemisphere ambient, foliage wrap diffuse, BeamShape
+// grazing-angle headlights, MSAA-only alpha_to_coverage, and heatmap/depth debug views).
 
 override ALPHA_TO_COVERAGE: bool = false;
 
@@ -276,12 +277,141 @@ fn pass_alpha_func(fn_id: u32, a: f32, ref_a: f32) -> bool {
     return true;
 }
 
+fn eval_single_light(
+    l: GpuLight,
+    world_pos: vec3<f32>,
+    world_norm: vec3<f32>,
+    mat_diff: vec3<f32>,
+    mat_amb: vec3<f32>,
+    modern: bool,
+    is_foliage: bool,
+) -> vec3<f32> {
+    let lt = u32(l.spot_dir_type.w + 0.5);
+    if (lt == 3u) {
+        let dir = l.pos_dir.xyz;
+        let l_len = length(dir);
+        let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), -dir / l_len, l_len > 1e-6);
+        let ndotl_raw = dot(world_norm, l_vec);
+        let ndotl = select(
+            max(ndotl_raw, 0.0),
+            clamp((ndotl_raw + 0.5) * (1.0 / 1.5), 0.0, 1.0),
+            modern && is_foliage,
+        );
+        return l.ambient.rgb * mat_amb + ndotl * l.diffuse.rgb * mat_diff;
+    }
+
+    let to_light = l.pos_dir.xyz - world_pos;
+    let dist = length(to_light);
+    let range = l.atten_range.w;
+    if (range > 0.0 && dist > range) {
+        return vec3<f32>(0.0);
+    }
+    let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), to_light / dist, dist > 1e-5);
+    let denom = l.atten_range.x
+        + l.atten_range.y * dist
+        + l.atten_range.z * dist * dist;
+    var att = select(1.0, 1.0 / denom, denom > 1e-6);
+    if (modern && range > 0.0) {
+        let r_norm = clamp(dist / max(range, 1e-3), 0.0, 1.0);
+        let win = max(1.0 - r_norm * r_norm, 0.0);
+        att = att * win * win;
+    }
+    if (lt == 2u) {
+        let rho = dot(-l_vec, l.spot_dir_type.xyz);
+        let cos_half_theta = l.spot_params.x;
+        let cos_half_phi = l.spot_params.y;
+        let falloff = l.spot_params.z;
+        var spot = 0.0;
+        if (rho > cos_half_theta) {
+            spot = 1.0;
+        } else if (rho > cos_half_phi) {
+            let t = clamp(
+                (rho - cos_half_phi) / max(cos_half_theta - cos_half_phi, 1e-6),
+                0.0,
+                1.0,
+            );
+            if (falloff <= 0.0) {
+                spot = 1.0;
+            } else {
+                spot = pow(t, falloff);
+            }
+        }
+        att = att * spot;
+    }
+    let ndotl_raw = dot(world_norm, l_vec);
+    var ndotl = max(ndotl_raw, 0.0);
+    if (modern) {
+        if (is_foliage) {
+            ndotl = clamp((ndotl_raw + 0.5) * (1.0 / 1.5), 0.0, 1.0);
+        } else if (l.spot_params.w > 0.0) {
+            // Smooth wrapped Lambert for grazing-angle vehicle headlights/taillights/sirens:
+            // eliminates hard dark cliffs on road cambers, banked curves, crests, and slopes.
+            let w = l.spot_params.w;
+            ndotl = clamp((ndotl_raw + w) / (1.0 + w), 0.0, 1.0);
+        }
+    }
+    return att * (l.ambient.rgb * mat_amb + ndotl * l.diffuse.rgb * mat_diff);
+}
+
+fn frag_view_z(world_pos: vec3<f32>) -> f32 {
+    return frame.view[0].z * world_pos.x
+        + frame.view[1].z * world_pos.y
+        + frame.view[2].z * world_pos.z
+        + frame.view[3].z;
+}
+
+fn frag_cluster_coords(clip_xy: vec2<f32>, view_z: f32) -> vec3<u32> {
+    let rel_x = clamp(
+        (clip_xy.x - frame.cluster_view_rect.x) / max(frame.cluster_view_rect.z, 1.0),
+        0.0,
+        0.999999,
+    );
+    let rel_y = clamp(
+        (clip_xy.y - frame.cluster_view_rect.y) / max(frame.cluster_view_rect.w, 1.0),
+        0.0,
+        0.999999,
+    );
+    let cx = u32(rel_x * f32(CLUSTER_DIM_X));
+    let cy = u32(rel_y * f32(CLUSTER_DIM_Y));
+    let z_f = clamp(
+        log(max(view_z, frame.cluster_z_params.x)) * frame.cluster_z_params.z
+            + frame.cluster_z_params.w,
+        0.0,
+        f32(CLUSTER_DIM_Z - 1u),
+    );
+    let cz = u32(z_f);
+    return vec3<u32>(cx, cy, cz);
+}
+
+fn heatmap_color(cnt: u32) -> vec3<f32> {
+    if (cnt == 0u) {
+        return vec3<f32>(0.03, 0.06, 0.16);
+    }
+    if (cnt <= 2u) {
+        return vec3<f32>(0.04, 0.42, 0.24);
+    }
+    if (cnt <= 5u) {
+        return vec3<f32>(0.30, 0.72, 0.14);
+    }
+    if (cnt <= 10u) {
+        return vec3<f32>(0.88, 0.72, 0.08);
+    }
+    if (cnt <= 18u) {
+        return vec3<f32>(0.96, 0.34, 0.05);
+    }
+    return vec3<f32>(0.95, 0.08, 0.42);
+}
+
 fn eval_per_pixel_lights(
     v_color_lin: vec4<f32>,
     world_pos: vec3<f32>,
     world_norm_in: vec3<f32>,
+    clip_xy: vec2<f32>,
+    view_z: f32,
     light_offset: u32,
     light_count: u32,
+    eff_mode: u32,
+    is_foliage: bool,
 ) -> vec4<f32> {
     let diff_src = mat.flags1.x & 0xFu;
     let amb_src = (mat.flags1.x >> 4u) & 0xFu;
@@ -293,55 +423,72 @@ fn eval_per_pixel_lights(
     let n_len = length(world_norm_in);
     let world_norm = select(vec3<f32>(0.0, 0.0, 1.0), world_norm_in / n_len, n_len > 1e-6);
 
-    var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb.rgb;
-    let count = min(light_count, 8u);
-    for (var i = 0u; i < count; i = i + 1u) {
-        let l = lights[light_offset + i];
-        let lt = u32(l.spot_dir_type.w + 0.5);
-        if (lt == 3u) {
-            let dir = l.pos_dir.xyz;
-            let l_len = length(dir);
-            let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), -dir / l_len, l_len > 1e-6);
-            let ndotl = max(dot(world_norm, l_vec), 0.0);
-            accum = accum + l.ambient.rgb * mat_amb.rgb + ndotl * l.diffuse.rgb * mat_diff.rgb;
-        } else {
-            let to_light = l.pos_dir.xyz - world_pos;
-            let dist = length(to_light);
-            let range = l.atten_range.w;
-            if (range <= 0.0 || dist <= range) {
-                let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), to_light / dist, dist > 1e-5);
-                let denom = l.atten_range.x
-                    + l.atten_range.y * dist
-                    + l.atten_range.z * dist * dist;
-                var att = select(1.0, 1.0 / denom, denom > 1e-6);
-                if (lt == 2u) {
-                    let rho = dot(-l_vec, l.spot_dir_type.xyz);
-                    let cos_half_theta = l.spot_params.x;
-                    let cos_half_phi = l.spot_params.y;
-                    let falloff = l.spot_params.z;
-                    var spot = 0.0;
-                    if (rho > cos_half_theta) {
-                        spot = 1.0;
-                    } else if (rho > cos_half_phi) {
-                        let t = clamp(
-                            (rho - cos_half_phi) / max(cos_half_theta - cos_half_phi, 1e-6),
-                            0.0,
-                            1.0,
-                        );
-                        if (falloff <= 0.0) {
-                            spot = 1.0;
-                        } else {
-                            spot = pow(t, falloff);
-                        }
-                    }
-                    att = att * spot;
-                }
-                let ndotl = max(dot(world_norm, l_vec), 0.0);
-                accum = accum + att * (
-                    l.ambient.rgb * mat_amb.rgb
-                    + ndotl * l.diffuse.rgb * mat_diff.rgb
-                );
-            }
+    if (eff_mode == 0u) {
+        var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb.rgb;
+        let count = min(light_count, 8u);
+        for (var i = 0u; i < count; i = i + 1u) {
+            accum = accum + eval_single_light(
+                lights[light_offset + i],
+                world_pos,
+                world_norm,
+                mat_diff.rgb,
+                mat_amb.rgb,
+                false,
+                false,
+            );
+        }
+        return vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0));
+    }
+
+    // Modern modes (1 = ClusteredForward, 2 = ForwardHemi): hemisphere ambient + global dir lights.
+    let hemi_t = clamp(dot(world_norm, frame.hemi_up.xyz) * 0.5 + 0.5, 0.0, 1.0);
+    let hemi_amb = mix(frame.ground_ambient.rgb, frame.ambient_color.rgb, hemi_t);
+    var accum = mat_emis.rgb + hemi_amb * mat_amb.rgb;
+
+    let dir_off = frame.cluster_meta.y;
+    let dir_cnt = min(frame.cluster_meta.z, 8u);
+    for (var d = 0u; d < dir_cnt; d = d + 1u) {
+        accum = accum + eval_single_light(
+            lights[dir_off + d],
+            world_pos,
+            world_norm,
+            mat_diff.rgb,
+            mat_amb.rgb,
+            true,
+            is_foliage,
+        );
+    }
+
+    let local_off = frame.cluster_meta.w;
+    if (eff_mode == 1u) {
+        let cc = frag_cluster_coords(clip_xy, view_z);
+        let cidx = (cc.z * CLUSTER_DIM_Y + cc.y) * CLUSTER_DIM_X + cc.x;
+        let base = frame.cluster_meta.x + cidx * CLUSTER_STRIDE_WORDS;
+        let cnt = min(cluster_data[base], CLUSTER_MAX_LIGHTS);
+        for (var i = 0u; i < cnt; i = i + 1u) {
+            let l_idx = cluster_data[base + 1u + i];
+            accum = accum + eval_single_light(
+                lights[local_off + l_idx],
+                world_pos,
+                world_norm,
+                mat_diff.rgb,
+                mat_amb.rgb,
+                true,
+                is_foliage,
+            );
+        }
+    } else {
+        let cnt = min(frame.cluster_meta.x, 16u);
+        for (var i = 0u; i < cnt; i = i + 1u) {
+            accum = accum + eval_single_light(
+                lights[local_off + i],
+                world_pos,
+                world_norm,
+                mat_diff.rgb,
+                mat_amb.rgb,
+                true,
+                is_foliage,
+            );
         }
     }
     return vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0));
@@ -369,14 +516,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let has_tex1 = mat.flags2.y;
     let t0 = select(vec4<f32>(1.0), t0_raw, has_tex0 != 0u);
 
+    let is_sky = (mat.flags2.w & SURFACE_IS_SKY) != 0u;
+    let is_foliage = (mat.flags2.w & SURFACE_IS_FOLIAGE) != 0u;
+    let raw_mode = frame.frame_flags.w & 0xFFu;
+    let eff_mode = select(raw_mode, 0u, is_sky || mat.flags0.x != 0u);
+    let view_z = frag_view_z(in.world_pos);
+
     var lit_diffuse = in.v_color_lin;
     if (mat.flags0.z != 0u) {
         lit_diffuse = eval_per_pixel_lights(
             in.v_color_lin,
             in.world_pos,
             in.world_norm,
+            in.clip_pos.xy,
+            view_z,
             in.light_offset,
             in.light_count,
+            eff_mode,
+            is_foliage,
         );
     }
 
@@ -407,5 +564,50 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (frame.frame_flags.y != 0u) {
         cur = vec4<f32>(mix(frame.fog_color.rgb, cur.rgb, in.fog_factor), cur.a);
     }
+
+    // Transient F11 render debug overlays (0 = Off, 1 = LightClusterHeatmap, 2 = LinearDepth).
+    let debug_view = (frame.frame_flags.w >> 8u) & 0xFFu;
+    if (debug_view == 1u) {
+        if (eff_mode == 1u) {
+            let cc = frag_cluster_coords(in.clip_pos.xy, view_z);
+            let cidx = (cc.z * CLUSTER_DIM_Y + cc.y) * CLUSTER_DIM_X + cc.x;
+            let base = frame.cluster_meta.x + cidx * CLUSTER_STRIDE_WORDS;
+            let cnt = min(cluster_data[base], CLUSTER_MAX_LIGHTS);
+            var col = mix(cur.rgb * 0.22, heatmap_color(cnt), 0.78);
+            let gx = fract(
+                clamp(
+                    (in.clip_pos.x - frame.cluster_view_rect.x) / max(frame.cluster_view_rect.z, 1.0),
+                    0.0,
+                    1.0,
+                ) * f32(CLUSTER_DIM_X),
+            );
+            let gy = fract(
+                clamp(
+                    (in.clip_pos.y - frame.cluster_view_rect.y) / max(frame.cluster_view_rect.w, 1.0),
+                    0.0,
+                    1.0,
+                ) * f32(CLUSTER_DIM_Y),
+            );
+            if (gx < 0.02 || gy < 0.02) {
+                col = col * 0.55;
+            }
+            cur = vec4<f32>(col, cur.a);
+        } else {
+            cur = vec4<f32>(cur.rgb * 0.25, cur.a);
+        }
+    } else if (debug_view == 2u && mat.flags0.x == 0u) {
+        let z_slice = clamp(
+            log(max(view_z, frame.cluster_z_params.x)) * frame.cluster_z_params.z
+                + frame.cluster_z_params.w,
+            0.0,
+            f32(CLUSTER_DIM_Z),
+        );
+        var z_norm = z_slice / f32(CLUSTER_DIM_Z);
+        if (fract(z_slice) < 0.04) {
+            z_norm = z_norm * 0.72;
+        }
+        cur = vec4<f32>(vec3<f32>(z_norm), cur.a);
+    }
+
     return cur;
 }

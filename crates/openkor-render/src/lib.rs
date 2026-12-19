@@ -42,7 +42,8 @@ pub use world_emitters::{
     VehicleCarParts, VehicleInstancePose, VehicleLampGeometry, VehicleVisuals, WeatherFrameOutput,
     WeatherGraphBackup, WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesLiveInput,
     WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
-    compute_chase_panel_local_offset, compute_odometer_digits, project_vehicle_shadow_quad,
+    build_storm_lightning_directional_light, compute_chase_panel_local_offset,
+    compute_hemisphere_ambient, compute_odometer_digits, project_vehicle_shadow_quad,
     resolve_cab_dashboard_parts, resolve_chase_panel_parts, retail_cab_daylight_scale,
     retail_tree_shadow_spec, rgb_to_hsl_mod,
 };

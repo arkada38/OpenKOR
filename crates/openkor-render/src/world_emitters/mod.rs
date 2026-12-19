@@ -54,6 +54,7 @@ pub use vehicles::{
 };
 pub use weather::{
     WeatherFrameOutput, WeatherGraphBackup, WeatherLiveParams, WeatherPreset, WeatherVisuals,
+    build_storm_lightning_directional_light, compute_hemisphere_ambient,
 };
 
 /// Deterministic 15-bit LCG (`0..=32767`) for reproducible terrain normals, noise, and sea foam.

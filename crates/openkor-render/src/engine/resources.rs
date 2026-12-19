@@ -7,10 +7,10 @@ use crate::pixels::{
     mip_dimensions, pack_rgba8_readback, validate_readback_dst,
 };
 use crate::shaders::{
-    BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE,
-    GlassRefractMode, MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE,
-    UI_2D_UNIFORMS_SIZE, VERTEX_3D_WORDS, pack_blit_uniforms, pack_blit_uniforms_mode,
-    push_vertex_3d,
+    BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CLUSTER_DATA_BUFFER_BYTES,
+    CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE, GlassRefractMode,
+    MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE,
+    VERTEX_3D_WORDS, pack_blit_uniforms, pack_blit_uniforms_mode, push_vertex_3d,
 };
 use crate::types::{
     ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect, StaticBufferId,
@@ -1146,6 +1146,80 @@ impl RenderEngine {
         );
     }
 
+    /// Lazily allocates the full exact `6_291_456`-byte (`8 × 768 KiB`) `cluster_data_sb` SSBO on
+    /// first clustered light-culling dispatch, invalidating `frame_bg` and `compute_bg`.
+    pub(super) fn ensure_cluster_data_full(&mut self) -> bool {
+        if self.buffers.cluster_data_capacity >= CLUSTER_DATA_BUFFER_BYTES {
+            return false;
+        }
+        self.buffers.cluster_data_sb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-cluster-data-sb"),
+            size: CLUSTER_DATA_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.buffers.cluster_data_capacity = CLUSTER_DATA_BUFFER_BYTES;
+        self.buffers.frame_bg = None;
+        self.buffers.compute_bg = None;
+        true
+    }
+
+    /// Grows `cull_ub`, `lights_sb`, and `cluster_data_sb` (to exact `6_291_456` bytes) and
+    /// recreates `compute_bg` whenever any member buffer grows or is not yet bound.
+    pub(super) fn ensure_compute_buffers_and_bg(&mut self, cull_bytes: usize, lights_bytes: usize) {
+        let cluster_grew = self.ensure_cluster_data_full();
+        let cull_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.cull_ub,
+            cull_bytes.max(CULL_UNIFORMS_SIZE as usize),
+            4096,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "openkor-cull-ub",
+        );
+        let lights_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.lights_sb,
+            lights_bytes.max(GPU_LIGHT_SIZE as usize),
+            16 * 1024,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "openkor-lights-sb",
+        );
+        if lights_grew {
+            self.buffers.frame_bg = None;
+        }
+        if cluster_grew || cull_grew || lights_grew || self.buffers.compute_bg.is_none() {
+            let (cull_buf, _) = self.buffers.cull_ub.as_ref().expect("cull_ub allocated");
+            let (lights_buf, _) = self
+                .buffers
+                .lights_sb
+                .as_ref()
+                .expect("lights_sb allocated");
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-light-cull-bg"),
+                layout: &self.pipeline.light_cull_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: cull_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(CULL_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.buffers.cluster_data_sb.as_entire_binding(),
+                    },
+                ],
+            });
+            self.buffers.compute_bg = Some(bg);
+        }
+    }
+
     /// Grows `frame_ub` and/or `lights_sb` independently and recreates `@group(0)` `frame_bg`
     /// whenever either member buffer grows or is not yet bound.
     pub(super) fn ensure_frame_buffers_and_bg(&mut self, frame_bytes: usize, lights_bytes: usize) {
@@ -1165,6 +1239,9 @@ impl RenderEngine {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             "openkor-lights-sb",
         );
+        if lights_grew {
+            self.buffers.compute_bg = None;
+        }
         if frame_grew || lights_grew || self.buffers.frame_bg.is_none() {
             let (frame_buf, _) = self.buffers.frame_ub.as_ref().expect("frame_ub allocated");
             let (lights_buf, _) = self

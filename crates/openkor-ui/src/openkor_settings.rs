@@ -207,6 +207,7 @@ pub struct OpenKorSettings {
     pub render_scale_pct: u32,
     pub no_lod: bool,
     pub draw_distance_pct: u32,
+    pub clustered_lighting: bool,
     // [DISPLAY]
     pub vsync: bool,
     pub max_fps: u32,
@@ -225,6 +226,7 @@ impl Default for OpenKorSettings {
             render_scale_pct: 100,
             no_lod: false,
             draw_distance_pct: 100,
+            clustered_lighting: false,
             vsync: true,
             max_fps: 0,
             render_interpolation: true,
@@ -267,30 +269,35 @@ impl OpenKorSettings {
                 self.render_scale_pct = 100;
                 self.no_lod = false;
                 self.draw_distance_pct = 100;
+                self.clustered_lighting = false;
             }
             GraphicsPreset::Low => {
                 self.msaa_samples = 1;
                 self.render_scale_pct = 75;
                 self.no_lod = false;
                 self.draw_distance_pct = 100;
+                self.clustered_lighting = true;
             }
             GraphicsPreset::Medium => {
                 self.msaa_samples = clamp_msaa_to_supported(2, supported_msaa_mask);
                 self.render_scale_pct = 100;
                 self.no_lod = false;
                 self.draw_distance_pct = 125;
+                self.clustered_lighting = true;
             }
             GraphicsPreset::High => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
                 self.render_scale_pct = 100;
                 self.no_lod = true;
                 self.draw_distance_pct = 150;
+                self.clustered_lighting = true;
             }
             GraphicsPreset::Ultra => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
                 self.render_scale_pct = 125;
                 self.no_lod = true;
                 self.draw_distance_pct = 200;
+                self.clustered_lighting = true;
             }
             GraphicsPreset::Custom => {}
         }
@@ -307,6 +314,15 @@ impl OpenKorSettings {
 
         if let Some(v) = doc.get_utf8("GRAPHICS", "preset") {
             s.preset = GraphicsPreset::from_ini_str(&v);
+            // Preset default for pre-Phase 3 INI files lacking `clustered_lighting`:
+            // `false` on `Classic`/`Custom`, `true` on `Low`/`Medium`/`High`/`Ultra`.
+            s.clustered_lighting = matches!(
+                s.preset,
+                GraphicsPreset::Low
+                    | GraphicsPreset::Medium
+                    | GraphicsPreset::High
+                    | GraphicsPreset::Ultra
+            );
         }
         if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "msaa") {
             s.msaa_samples = normalize_msaa_samples(v);
@@ -319,6 +335,9 @@ impl OpenKorSettings {
         }
         if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "draw_distance_pct") {
             s.draw_distance_pct = v.clamp(DRAW_DISTANCE_PCT_MIN, DRAW_DISTANCE_PCT_MAX);
+        }
+        if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "clustered_lighting") {
+            s.clustered_lighting = v;
         }
 
         if let Some(v) = parse_bool_field(&doc, "DISPLAY", "vsync") {
@@ -421,6 +440,10 @@ impl OpenKorSettings {
             "draw_distance_pct={}\r\n",
             self.draw_distance_pct
                 .clamp(DRAW_DISTANCE_PCT_MIN, DRAW_DISTANCE_PCT_MAX)
+        ));
+        out.push_str(&format!(
+            "clustered_lighting={}\r\n",
+            i32::from(self.clustered_lighting)
         ));
         out.push_str("\r\n[DISPLAY]\r\n");
         out.push_str(&format!("vsync={}\r\n", i32::from(self.vsync)));
@@ -634,8 +657,14 @@ mod tests {
     fn openkor_ini_roundtrip_malformed_fallback_and_presets() {
         let mut s = OpenKorSettings::default();
         assert_eq!(s.preset, GraphicsPreset::Classic);
+        assert!(!s.clustered_lighting);
         assert_eq!(s.render_scale(), 1.0);
         assert_eq!(s.draw_distance_scale(), 1.0);
+
+        s.apply_preset(GraphicsPreset::Low, 0b111);
+        assert!(s.clustered_lighting);
+        s.apply_preset(GraphicsPreset::Classic, 0b111);
+        assert!(!s.clustered_lighting);
 
         s.apply_preset(GraphicsPreset::High, 0b111);
         assert_eq!(s.preset, GraphicsPreset::High);
@@ -643,15 +672,24 @@ mod tests {
         assert_eq!(s.render_scale_pct, 100);
         assert!(s.no_lod);
         assert_eq!(s.draw_distance_pct, 150);
+        assert!(s.clustered_lighting);
 
         s.apply_preset(GraphicsPreset::Ultra, 0b011); // adapter only supports 1x/2x
         assert_eq!(s.msaa_samples, 2);
         assert_eq!(s.render_scale_pct, 125);
         assert_eq!(s.draw_distance_pct, 200);
+        assert!(s.clustered_lighting);
 
         let encoded = s.encode_ini();
+        assert!(encoded.contains("clustered_lighting=1"));
         let parsed = OpenKorSettings::parse_openkor_ini(encoded.as_bytes());
         assert_eq!(parsed, s);
+
+        // Legacy INI files without `clustered_lighting` default `false` on Custom/Classic and `true` on High.
+        let legacy_custom = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=Custom\r\n");
+        assert!(!legacy_custom.clustered_lighting);
+        let legacy_high = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=High\r\n");
+        assert!(legacy_high.clustered_lighting);
 
         // Malformed integers and unknown future keys must keep safe defaults, never clamp 0.
         let malformed = concat!(

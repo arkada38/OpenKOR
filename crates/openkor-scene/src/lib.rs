@@ -81,7 +81,7 @@ pub use visibility::{
     DeviceViewportProjection, DrawPacket, DrawPacketKind, FrustumClipFlags, LodConfig,
     LodSelection, MAX_SCOPED_PACKET_LIGHTS, PortalViewState, RoomEnvMap, ScopedFogAmbient,
     ScopedLightInstance, VisibilityCamera, VisibilityFrame, VisibleSoundSource,
-    VisibleWeldingEmitter, clip_in_front, collect_visible, collect_visible_interpolated,
-    collect_visible_interpolated_with_overrides, render_portal_view, select_lod_slot,
-    select_volume_lod, view_sphere_clip,
+    VisibleWeldingEmitter, clip_in_front, collect_cluster_lights_in_frustum, collect_visible,
+    collect_visible_interpolated, collect_visible_interpolated_with_overrides, render_portal_view,
+    select_lod_slot, select_volume_lod, view_sphere_clip,
 };

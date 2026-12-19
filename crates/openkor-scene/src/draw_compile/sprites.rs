@@ -348,10 +348,10 @@ where
                 .position(|m| m.name.eq_ignore_ascii_case("tree01"))
         })?;
 
-    let mat_state = compile_material_state(
+    let mut mat_state = compile_material_state(
         materials,
         mat_idx,
-        false,
+        opts.lit_procedural_trees,
         0,
         alpha,
         noz_override,
@@ -361,26 +361,36 @@ where
         opts.material_caps,
         &mut tex_meta,
     )?;
+    if opts.lit_procedural_trees {
+        mat_state.lighting_enable = true;
+        mat_state.color_vertex = true;
+    }
 
     // Retail `Sky_LightColours` (`media.cpp:5426-5467`):
-    // when `opts.sky_rgb` is supplied, compute exact `clamp(sky + 0.5*(sun + amb), 0..1)`.
-    let amb_r = f32::from(((fog_ambient.ambient_color_argb >> 16) & 0xFF) as u8) / 255.0;
-    let amb_g = f32::from(((fog_ambient.ambient_color_argb >> 8) & 0xFF) as u8) / 255.0;
-    let amb_b = f32::from((fog_ambient.ambient_color_argb & 0xFF) as u8) / 255.0;
-    let (sun_r, sun_g, sun_b) = global_lights
-        .iter()
-        .find(|l| l.light_type == crate::lighting::SceneLightType::Directional)
-        .map_or((0.55_f32, 0.55, 0.55), |l| {
-            (l.diffuse[0], l.diffuse[1], l.diffuse[2])
-        });
-    let base_rgb = if let Some(sky) = opts.sky_rgb {
-        compute_sky_light_rgb(sky, [sun_r, sun_g, sun_b], [amb_r, amb_g, amb_b])
+    // when `opts.lit_procedural_trees` is true (Clustered Forward+), emit neutral grayscale
+    // vertical-AO (`1.0 / 0.84 / 0.66`) so per-pixel HDR lighting modulates the canopy without
+    // double-baking `Sky_LightColours`. Otherwise preserve exact retail baked colors.
+    let base_rgb = if opts.lit_procedural_trees {
+        [1.0_f32, 1.0, 1.0]
     } else {
-        [
-            (amb_r + sun_r * 0.65).clamp(0.08, 1.0),
-            (amb_g + sun_g * 0.65).clamp(0.08, 1.0),
-            (amb_b + sun_b * 0.65).clamp(0.08, 1.0),
-        ]
+        let amb_r = f32::from(((fog_ambient.ambient_color_argb >> 16) & 0xFF) as u8) / 255.0;
+        let amb_g = f32::from(((fog_ambient.ambient_color_argb >> 8) & 0xFF) as u8) / 255.0;
+        let amb_b = f32::from((fog_ambient.ambient_color_argb & 0xFF) as u8) / 255.0;
+        let (sun_r, sun_g, sun_b) = global_lights
+            .iter()
+            .find(|l| l.light_type == crate::lighting::SceneLightType::Directional)
+            .map_or((0.55_f32, 0.55, 0.55), |l| {
+                (l.diffuse[0], l.diffuse[1], l.diffuse[2])
+            });
+        if let Some(sky) = opts.sky_rgb {
+            compute_sky_light_rgb(sky, [sun_r, sun_g, sun_b], [amb_r, amb_g, amb_b])
+        } else {
+            [
+                (amb_r + sun_r * 0.65).clamp(0.08, 1.0),
+                (amb_g + sun_g * 0.65).clamp(0.08, 1.0),
+                (amb_b + sun_b * 0.65).clamp(0.08, 1.0),
+            ]
+        }
     };
     let pack_shade = |mul: f32| -> u32 {
         let r = (base_rgb[0] * mul).clamp(0.08, 1.0);
@@ -493,15 +503,36 @@ where
     let mut vertices = Vec::with_capacity(plane_count * 12 + (trunk_segs + 1) * 3);
     let mut indices = Vec::with_capacity(plane_count * 24 + trunk_segs * 18);
 
-    let push_v = |verts: &mut Vec<SceneVertex3D>, pos: Vec3, color: u32, u: f32, v: f32| {
-        verts.push(SceneVertex3D {
-            pos: [pos.x, pos.y, pos.z],
-            normal: [0.0, 0.0, 1.0],
-            color,
-            specular: 0xFF00_0000,
-            uv0: [u, v],
-            uv1: [0.0, 0.0],
-        });
+    let crown_center = (crown_a + crown_b).scale(0.5);
+    let push_v =
+        |verts: &mut Vec<SceneVertex3D>, pos: Vec3, normal: Vec3, color: u32, u: f32, v: f32| {
+            let n = if normal.length_sq() > 1e-6 {
+                normal.normalized()
+            } else {
+                Vec3::new(0.0, 0.0, 1.0)
+            };
+            verts.push(SceneVertex3D {
+                pos: [pos.x, pos.y, pos.z],
+                normal: [n.x, n.y, n.z],
+                color,
+                specular: 0xFF00_0000,
+                uv0: [u, v],
+                uv1: [0.0, 0.0],
+            });
+        };
+    let crown_normal = |pos: Vec3| -> Vec3 {
+        let raw = pos - crown_center;
+        let radial = if raw.length_sq() > 1e-6 {
+            raw.normalized()
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        let blended = Vec3::new(radial.x * 0.55, radial.y * 0.55, radial.z * 0.55 + 0.45);
+        if blended.length_sq() > 1e-6 {
+            blended.normalized()
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        }
     };
 
     // Optional 3-sided trunk prism (`Strip_Draw` / `Strip_DrawArch`, `media.cpp:4793-5297`).
@@ -513,13 +544,17 @@ where
         let t3 = (trunk_u0 + 0.499).min(0.999);
         let spine = [p0, p1, p2];
         let base_vi = vertices.len() as u32;
+        let n_t0 = Vec3::new(-1.0, -1.0, 0.0).normalized();
+        let n_t1 = Vec3::new(2.0, -1.0, 0.0).normalized();
+        let n_t2 = Vec3::new(-1.0, 2.0, 0.0).normalized();
         for (i, &sp) in spine.iter().take(trunk_segs + 1).enumerate() {
             let v_coord = 1.0 - (i as f32) / (trunk_segs as f32);
             let col = if i == 0 { c_bot } else { c_mid };
-            push_v(&mut vertices, sp, col, t1, v_coord);
+            push_v(&mut vertices, sp, n_t0, col, t1, v_coord);
             push_v(
                 &mut vertices,
                 Vec3::new(sp.x + tw, sp.y, sp.z),
+                n_t1,
                 col,
                 t2,
                 v_coord,
@@ -527,6 +562,7 @@ where
             push_v(
                 &mut vertices,
                 Vec3::new(sp.x, sp.y + tw, sp.z),
+                n_t2,
                 col,
                 t3,
                 v_coord,
@@ -560,24 +596,32 @@ where
     let mut push_crown_plane = |half_side: Vec3| {
         // Lower crown fan (6 vertices -> 4 triangles).
         let lo = vertices.len() as u32;
-        push_v(&mut vertices, m, c_mid, u_mid, tv);
-        push_v(&mut vertices, m - half_side, c_mid, ua, tv);
-        push_v(&mut vertices, crown_a - half_side, c_bot, ua, 1.0);
-        push_v(&mut vertices, crown_a, c_bot, u_mid, 1.0);
-        push_v(&mut vertices, crown_a + half_side, c_bot, ub, 1.0);
-        push_v(&mut vertices, m + half_side, c_mid, ub, tv);
+        for (pos, col, u, v) in [
+            (m, c_mid, u_mid, tv),
+            (m - half_side, c_mid, ua, tv),
+            (crown_a - half_side, c_bot, ua, 1.0),
+            (crown_a, c_bot, u_mid, 1.0),
+            (crown_a + half_side, c_bot, ub, 1.0),
+            (m + half_side, c_mid, ub, tv),
+        ] {
+            push_v(&mut vertices, pos, crown_normal(pos), col, u, v);
+        }
         for k in 1u32..5 {
             indices.extend_from_slice(&[lo, lo + k, lo + k + 1]);
         }
 
         // Upper crown fan (6 vertices -> 4 triangles).
         let hi = vertices.len() as u32;
-        push_v(&mut vertices, crown_b, c_top, u_mid, 0.0);
-        push_v(&mut vertices, crown_b - half_side, c_top, ua, 0.0);
-        push_v(&mut vertices, m - half_side, c_mid, ua, tv);
-        push_v(&mut vertices, m, c_mid, u_mid, tv);
-        push_v(&mut vertices, m + half_side, c_mid, ub, tv);
-        push_v(&mut vertices, crown_b + half_side, c_top, ub, 0.0);
+        for (pos, col, u, v) in [
+            (crown_b, c_top, u_mid, 0.0),
+            (crown_b - half_side, c_top, ua, 0.0),
+            (m - half_side, c_mid, ua, tv),
+            (m, c_mid, u_mid, tv),
+            (m + half_side, c_mid, ub, tv),
+            (crown_b + half_side, c_top, ub, 0.0),
+        ] {
+            push_v(&mut vertices, pos, crown_normal(pos), col, u, v);
+        }
         for k in 1u32..5 {
             indices.extend_from_slice(&[hi, hi + k, hi + k + 1]);
         }

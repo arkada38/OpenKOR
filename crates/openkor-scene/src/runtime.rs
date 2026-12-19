@@ -470,6 +470,9 @@ impl SceneGraph {
             node.name = String::new();
             node.kind = SceneNodeKind::SortedGroup;
         }
+        if let Some(flag) = self.has_light_in_subtree.get_mut(id.0 as usize) {
+            *flag = false;
+        }
         if !name.is_empty()
             && let Some(bucket) = self.names.get_mut(&name)
         {
@@ -518,6 +521,7 @@ impl SceneGraph {
                 clip_plane: Some(clip_plane),
             },
         };
+        let orig_has_light = self.node_has_light_in_subtree(original);
         let id = if let Some(slot_idx) = self.free_split_nodes.pop() {
             let id = NodeId(slot_idx);
             let mut reused = piece_node;
@@ -526,6 +530,9 @@ impl SceneGraph {
             if let Some(vs) = self.visual_spheres.get_mut(slot_idx as usize) {
                 *vs = sphere;
             }
+            if let Some(hl) = self.has_light_in_subtree.get_mut(slot_idx as usize) {
+                *hl = orig_has_light;
+            }
             id
         } else {
             let id = NodeId(self.nodes.len() as u32);
@@ -533,6 +540,7 @@ impl SceneGraph {
             appended.id = id;
             self.nodes.push(appended);
             self.visual_spheres.push(sphere);
+            self.has_light_in_subtree.push(orig_has_light);
             id
         };
         if let Some(cl) = self.clusters.get_mut(cluster.0 as usize)
@@ -552,6 +560,9 @@ impl SceneGraph {
             if !self.free_split_nodes.contains(&piece.0) {
                 self.free_split_nodes.push(piece.0);
             }
+        }
+        if let Some(hl) = self.has_light_in_subtree.get_mut(piece.0 as usize) {
+            *hl = false;
         }
     }
 
@@ -575,6 +586,9 @@ impl SceneGraph {
         if let Some(cnode) = self.node_mut(child) {
             cnode.parent = Some(parent);
         }
+        if self.node_has_light_in_subtree(child) {
+            self.mark_ancestors_have_light(parent);
+        }
         true
     }
 
@@ -593,6 +607,9 @@ impl SceneGraph {
         pnode.slots[slot].push(child);
         if let Some(cnode) = self.node_mut(child) {
             cnode.parent = Some(parent);
+        }
+        if self.node_has_light_in_subtree(child) {
+            self.mark_ancestors_have_light(parent);
         }
         true
     }

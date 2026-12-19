@@ -1,6 +1,6 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::types::{BlendFactor, CullMode, RenderError, Vertex3D};
+use crate::types::{BlendFactor, CullMode, LightDesc, LightType, RenderError, Vertex3D};
 use openkor_math::{Mat3x4, Vec3};
 use openkor_scene::{
     ClusterId, EnvFogOverride, MatrixApplyMode, NodeId, PortalViewState, SceneGraph,
@@ -1183,4 +1183,86 @@ impl WeatherVisuals {
         engine.draw_3d(&st, &verts, Some(&[0, 1, 2, 0, 2, 3]))?;
         Ok(true)
     }
+}
+
+/// Derives Phase 3 Z-up hemisphere ambient colors `(sky_ambient, ground_ambient)` (sRGB `[r,g,b,1]`)
+/// from retail `WEATHER.INI` `sky_amb_rgb`, `env_amb_rgb`, night state, and storm lightning flash.
+#[must_use]
+pub fn compute_hemisphere_ambient(
+    sky_amb_rgb: [f32; 3],
+    env_amb_rgb: [f32; 3],
+    is_night: bool,
+    lightning_flash: bool,
+) -> ([f32; 4], [f32; 4]) {
+    let clamp01 = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    if lightning_flash {
+        return ([0.88, 0.94, 1.0, 1.0], [0.42, 0.46, 0.54, 1.0]);
+    }
+    let env = [
+        clamp01(env_amb_rgb[0]),
+        clamp01(env_amb_rgb[1]),
+        clamp01(env_amb_rgb[2]),
+    ];
+    let sky_tint = [
+        clamp01(sky_amb_rgb[0]),
+        clamp01(sky_amb_rgb[1]),
+        clamp01(sky_amb_rgb[2]),
+    ];
+    let sky_ambient = [
+        (env[0] * 0.65 + sky_tint[0] * 0.35).clamp(0.0, 1.0),
+        (env[1] * 0.65 + sky_tint[1] * 0.35).clamp(0.0, 1.0),
+        (env[2] * 0.65 + sky_tint[2] * 0.35).clamp(0.0, 1.0),
+        1.0,
+    ];
+    let ground_scale = if is_night { 0.42_f32 } else { 0.52_f32 };
+    let ground_ambient = [
+        (env[0] * ground_scale * 1.06).clamp(0.0, 1.0),
+        (env[1] * ground_scale * 0.98).clamp(0.0, 1.0),
+        (env[2] * ground_scale * 0.86).clamp(0.0, 1.0),
+        1.0,
+    ];
+    (sky_ambient, ground_ambient)
+}
+
+/// Builds a downward (`direction.z < 0`) directional storm lightning pulse [`LightDesc`]
+/// when `lightning_flash` is active, illuminating both world geometry and `CABINES.B3D`.
+#[must_use]
+pub fn build_storm_lightning_directional_light(
+    lightning_flash: bool,
+    bolt_dir_hint: Option<Vec3>,
+) -> Option<LightDesc> {
+    if !lightning_flash {
+        return None;
+    }
+    let raw = match bolt_dir_hint {
+        Some(v)
+            if v.x.is_finite()
+                && v.y.is_finite()
+                && v.z.is_finite()
+                && (v.x * v.x + v.y * v.y) > 1e-4 =>
+        {
+            Vec3::new(v.x, v.y, v.z.min(-0.35))
+        }
+        _ => Vec3::new(0.18, 0.22, -0.96),
+    };
+    let dir = raw.normalized();
+    Some(LightDesc {
+        kind: LightType::Directional,
+        position: [0.0, 0.0, 1000.0],
+        direction: [dir.x, dir.y, dir.z],
+        diffuse: [1.35, 1.42, 1.60, 1.0],
+        ambient: [0.0, 0.0, 0.0, 1.0],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 0.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    })
 }

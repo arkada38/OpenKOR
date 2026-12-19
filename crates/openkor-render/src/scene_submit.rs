@@ -111,6 +111,9 @@ pub struct FrameRenderParams {
     pub wireframe: bool,
     /// Force fog off (used by sky-dome passes and viewer inspection toggles).
     pub fog_override_disabled: bool,
+    /// Stamps [`crate::semantic_material::SurfaceFlags::IS_SKY`] on all submitted draws so
+    /// sky-dome / celestial / horizon-dome passes stay isolated from world clustered lighting.
+    pub is_sky_pass: bool,
 }
 
 impl FrameRenderParams {
@@ -121,6 +124,7 @@ impl FrameRenderParams {
             logical_size: (width, height),
             wireframe: false,
             fog_override_disabled: false,
+            is_sky_pass: false,
         }
     }
 }
@@ -480,9 +484,9 @@ impl SceneSubmitter {
             alpha_ref: 0,
             color_key_enable: true,
             lighting_enable: lit,
-            color_vertex: !lit,
-            diff_mat_src: u32::from(!lit),
-            amb_mat_src: 0,
+            color_vertex: batch.material.color_vertex,
+            diff_mat_src: u32::from(batch.material.color_vertex),
+            amb_mat_src: u32::from(batch.material.color_vertex),
             emis_mat_src: 0,
             global_ambient: unpack_d3d_argb(batch.fog_ambient.ambient_color_argb),
             material: MaterialDesc {
@@ -499,8 +503,14 @@ impl SceneSubmitter {
             specular_enable: false,
             tex_factor: unpack_d3d_argb(batch.material.texture_factor),
             unlit_tint_rgba: batch.unlit_tint_rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]),
-            semantic_material: assets
-                .semantic_material(batch.cluster, batch.material.resolved_material_idx),
+            semantic_material: {
+                let mut sem =
+                    assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
+                if params.is_sky_pass {
+                    sem.flags |= crate::semantic_material::SurfaceFlags::IS_SKY;
+                }
+                sem
+            },
             ..Draw3DState::default()
         };
 
@@ -753,6 +763,7 @@ impl SceneSubmitter {
         compiled.batches.reverse();
         let sky_params = FrameRenderParams {
             fog_override_disabled: !placement.fog_enabled,
+            is_sky_pass: true,
             ..*params
         };
         let result =
@@ -837,6 +848,7 @@ impl SceneSubmitter {
         compiled.batches.reverse();
         let sky_params = FrameRenderParams {
             fog_override_disabled: !placement.fog_enabled,
+            is_sky_pass: true,
             ..*params
         };
         let result =
@@ -904,6 +916,7 @@ impl SceneSubmitter {
             logical_size: (mirror_rect.width, mirror_rect.height),
             wireframe,
             fog_override_disabled,
+            is_sky_pass: false,
         };
         self.submit_compiled_frame(engine, assets, graph, &vis, &compiled, &params, vfs)
     }
@@ -1065,6 +1078,7 @@ pub fn map_scene_light(src: &SceneLightDesc) -> LightDesc {
         falloff: src.falloff,
         theta: src.theta,
         phi: src.phi,
+        grazing_lift: 0.0,
     }
 }
 

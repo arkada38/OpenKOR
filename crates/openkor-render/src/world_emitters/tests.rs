@@ -1587,3 +1587,160 @@ fn snow_pass_draw_state_forces_modulate_only_when_textured() {
     PrecipitationVisuals::configure_pass_draw_state("rain", &mut st_rain, true);
     assert_eq!(st_rain.stages[0].alpha_op, 2);
 }
+
+#[test]
+fn phase3_clustered_vehicle_lights_hemisphere_ambient_and_downward_lightning() {
+    use crate::types::LightType;
+
+    let mut graph = SceneGraph::new();
+    let clu = ClusterId(0);
+    let red_spot = graph.insert_node(openkor_scene::SceneNode {
+        id: NodeId(0),
+        cluster: clu,
+        alive: true,
+        name: "cl1".into(),
+        raw_kind: 33,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 36.0),
+        parent: None,
+        slots: Vec::new(),
+        kind: SceneNodeKind::Light {
+            i136: 1,
+            global_pass: false,
+            light_kind: openkor_formats::b3d::B3dLightKind::Spot,
+            pos: Vec3::ZERO,
+            dir: Vec3::new(0.0, 1.0, -0.15),
+            color: [1.0, 0.05, 0.002, 1.0],
+            cone_inner: 0.6,
+            cone_outer: 1.2,
+            extra: [1.0, 0.1, 0.1],
+            legacy_lamp: false,
+        },
+    });
+    let beacon_space = graph.insert_node(openkor_scene::SceneNode {
+        id: NodeId(0),
+        cluster: clu,
+        alive: true,
+        name: "copclRedSpace".into(),
+        raw_kind: 24,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        parent: None,
+        slots: Vec::new(),
+        kind: SceneNodeKind::Matrix {
+            pose: openkor_scene::DynamicPoseSlot::snapped(Mat3x4::translation(Vec3::new(
+                -0.4, 0.0, 2.1,
+            ))),
+            mode: openkor_scene::MatrixMode::Local,
+        },
+    });
+    let mut parts = VehicleCarParts::default();
+    parts.beacon_nodes[0] = Some((beacon_space, Vec3::new(-0.4, 0.0, 2.1)));
+    parts.beacon_lights[0] = Some(red_spot);
+
+    let visuals = VehicleVisuals::default();
+    let world_mat = Mat3x4::translation(Vec3::new(10.0, 20.0, 0.0));
+    let intact_low = VehicleLampGeometry {
+        headlight_left: Vec3::new(-0.9, 3.0, 0.9),
+        headlight_right: Vec3::new(0.9, 3.0, 0.9),
+        headlight_size: 0.25,
+        headlight_mode: 1,
+        left_headlight_intact: true,
+        right_headlight_intact: true,
+        is_player: true,
+    };
+    let stop_locals = [Vec3::new(-0.85, -3.2, 0.8), Vec3::new(0.85, -3.2, 0.8)];
+    let rev_locals = [Vec3::new(-0.6, -3.2, 0.8)];
+
+    // 1. Intact low-beam + brake + reverse + police siren
+    let lights = visuals.build_world_vehicle_lights_clustered(
+        &graph,
+        Some(&parts),
+        None,
+        &world_mat,
+        true,
+        Some(intact_low),
+        &stop_locals,
+        &rev_locals,
+        true,
+        true,
+        true,
+        true,
+        0.5,
+    );
+    // 2 headlights + 2 brake + 1 reverse + 1 siren = 6 lights
+    assert_eq!(lights.len(), 6);
+    assert_eq!(lights[0].kind, LightType::Spot);
+    assert!(
+        (lights[0].position[1] - 23.15).abs() < 1e-4,
+        "headlight nudged +0.15 m forward"
+    );
+    assert!((lights[0].grazing_lift - 0.55).abs() < 1e-5);
+    assert!(lights[0].direction[1] > 0.9 && lights[0].direction[2] < -0.05);
+    assert!((lights[0].range - 75.0).abs() < 1e-4);
+    // Brake lights
+    assert!((lights[2].range - 10.0).abs() < 1e-4);
+    assert!(lights[2].diffuse[0] > 1.0 && lights[2].diffuse[1] < 0.2);
+    assert!((lights[2].grazing_lift - 0.25).abs() < 1e-5);
+    // Reverse light
+    assert!((lights[4].range - 14.0).abs() < 1e-4);
+    assert!(lights[4].diffuse[0] > 1.0 && lights[4].diffuse[2] > 1.0);
+    // Siren spotlight
+    assert!((lights[5].grazing_lift - 0.28).abs() < 1e-5);
+
+    // 2. Single broken lamp + high beam + subtle night taillights (brakes off)
+    let one_broken_high = VehicleLampGeometry {
+        headlight_mode: 2,
+        right_headlight_intact: false,
+        ..intact_low
+    };
+    let lights_hi = visuals.build_world_vehicle_lights_clustered(
+        &graph,
+        None,
+        None,
+        &world_mat,
+        true,
+        Some(one_broken_high),
+        &stop_locals,
+        &rev_locals,
+        false,
+        true,
+        false,
+        false,
+        0.0,
+    );
+    // 1 surviving left headlight + 2 subtle night taillights = 3 lights
+    assert_eq!(lights_hi.len(), 3);
+    assert!((lights_hi[0].range - 145.0).abs() < 1e-4);
+    assert!(
+        lights_hi[0].direction[2] > lights[0].direction[2],
+        "high beam pitches flatter than low beam"
+    );
+    assert!(
+        (lights_hi[1].range - 4.5).abs() < 1e-4,
+        "night taillight range is 4.5 m"
+    );
+
+    // 3. Classic overhead spotlight helper stays preserved
+    let classic_low = visuals.build_world_headlights(&world_mat, true, Some(intact_low), None);
+    assert_eq!(classic_low.len(), 1);
+    assert!(classic_low[0].position.z > 25.0 && classic_low[0].direction.z < -0.9);
+
+    // 4. Hemisphere ambient & downward storm lightning directional pulse
+    let (sky_day, ground_day) =
+        compute_hemisphere_ambient([0.46, 0.56, 0.72], [0.52, 0.54, 0.58], false, false);
+    assert!(sky_day[2] > ground_day[2] && ground_day[0] > 0.2 && ground_day[0] < sky_day[0]);
+    let (sky_flash, ground_flash) =
+        compute_hemisphere_ambient([0.1, 0.1, 0.1], [0.1, 0.1, 0.1], true, true);
+    assert!(sky_flash[2] > 0.9 && sky_flash[2] > ground_flash[2]);
+
+    assert!(build_storm_lightning_directional_light(false, None).is_none());
+    let bolt = build_storm_lightning_directional_light(true, Some(Vec3::new(1.0, 0.0, 0.5)))
+        .expect("lightning flash must emit downward directional light");
+    assert_eq!(bolt.kind, LightType::Directional);
+    assert!(
+        bolt.direction[2] < -0.25,
+        "lightning must point downward (z < 0): {:?}",
+        bolt.direction
+    );
+}

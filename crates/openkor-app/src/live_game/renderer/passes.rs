@@ -1,12 +1,13 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
-    ClearFlags, EffectsQualityTable, FrameRenderParams, PrecipitationLiveInput, RenderEngine,
-    RenderError, ScissorRect, UiRenderer, VehicleLampGeometry, VehicleVisuals, Vertex3D,
-    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WindParticlesLiveInput,
-    WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
-    compute_chase_panel_local_offset, compute_odometer_digits, project_vehicle_shadow_quad,
-    resolve_cab_dashboard_parts, resolve_chase_panel_parts, retail_cab_daylight_scale,
-    retail_tree_shadow_spec,
+    ClearFlags, EffectsQualityTable, ForwardHemiViewDesc, FrameRenderParams, LightDesc, LightType,
+    PrecipitationLiveInput, RenderEngine, RenderError, ScissorRect, UiRenderer,
+    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
+    WeatherLiveParams, WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc,
+    append_tree_shadow_quad, build_storm_lightning_directional_light,
+    compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
+    map_scene_light, project_vehicle_shadow_quad, resolve_cab_dashboard_parts,
+    resolve_chase_panel_parts, retail_cab_daylight_scale, retail_tree_shadow_spec,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, DrawCompileOptions, FrustumClipFlags, GlowConeMode,
@@ -60,8 +61,25 @@ pub(super) struct CabRenderInfo {
     cab_sub_model: i32,
     cab_view_mat: Mat3x4,
     truck_inv_rot: Mat3x4,
+    cam_origin: Vec3,
+    player_world_pos: Vec3,
     weather_hour: f64,
     has_trailer: bool,
+    player_car: TruckCarId,
+}
+
+/// Shared per-frame lighting bundle for Clustered Forward+ main, mirror, and 3D cabin views
+/// (Deviation DEV-034).
+pub(super) struct ClusteredFrameLights {
+    pub(super) sky_ambient: [f32; 4],
+    pub(super) ground_ambient: [f32; 4],
+    pub(super) directional_lights: Vec<LightDesc>,
+    /// Dynamic world local lights (fader, FX flashes, pump fires, vehicle lights).
+    pub(super) dynamic_lights: Vec<LightDesc>,
+    /// Same dynamic local lights excluding the player's own forward headlights (for `Pass 5.5` cab).
+    pub(super) cab_dynamic_lights: Vec<LightDesc>,
+    /// Non-map cluster IDs (`COMMON`, `TRUCKS`, etc.) excluded as outer roots during frustum lamp scans.
+    pub(super) exclude_clusters: Vec<ClusterId>,
 }
 
 pub(super) struct PlayerCabSnapshot {
@@ -122,6 +140,7 @@ pub(super) struct RenderFrameCtx<'a> {
 pub(super) struct MirrorPassCtx<'a> {
     pub(super) mirror_root: NodeId,
     pub(super) extra_lights: &'a [SceneLightDesc],
+    pub(super) clustered: Option<&'a ClusteredFrameLights>,
     pub(super) frame_precip_in: Option<&'a PrecipitationLiveInput>,
     pub(super) all_seen_rooms: &'a BTreeSet<NodeId>,
     pub(super) vehicle_items: &'a [VehicleRenderItem],
@@ -462,11 +481,12 @@ impl LiveWorldRenderer {
                         hidden_overrides.push((l2, true));
                     }
                 }
-                // Rear brake / tail / reverse glares (`Car_LampShadows`, `vehicle.cpp:1853-1956`):
-                // use exact per-vehicle `rec.cam_lamp_vecs_1856[7..11]` and `rec.tail_params_2404[1..3]`
-                // gated on dark/foggy `glare_weather` so glares sit strictly on the actual taillight lenses.
+                // Rear brake / tail / reverse sockets & glares (`Car_LampShadows`, `vehicle.cpp:1853-1956`):
+                // always populate `stop_lamp_locals`/`rev_lamp_locals` from `rec.cam_lamp_vecs_1856[7..11]`
+                // so Clustered Forward+ brake/tail/reverse emitters work in daytime tunnels and dusk,
+                // while gating additive glare sprites (`rear_siren_lamps`) on dark/foggy `glare_weather`.
                 let glare_weather = live_weather.is_night || live_weather.stillness > 0.2;
-                if glare_weather && let Some(rec) = rec_opt {
+                if let Some(rec) = rec_opt {
                     let to_vec = |a: [f32; 3]| Vec3::new(a[0], a[1], a[2]);
                     let stop_base = rec.tail_params_2404[1].clamp(0.08, 0.45);
                     let rev_base = rec.tail_params_2404[2].clamp(0.08, 0.40);
@@ -474,33 +494,33 @@ impl LiveWorldRenderer {
                     let stop_r = to_vec(rec.cam_lamp_vecs_1856[8]);
                     let rev_l = to_vec(rec.cam_lamp_vecs_1856[9]);
                     let rev_r = to_vec(rec.cam_lamp_vecs_1856[10]);
-                    if left_rear_ok
-                        && stop_l.length_sq() > 1e-4
-                        && (ds.sync_light_20856 != 0 || ds.sync_lights_night != 0)
-                    {
+                    if left_rear_ok && stop_l.length_sq() > 1e-4 {
                         stop_lamp_locals[0] = Some(stop_l);
-                        let sz = if ds.sync_light_20856 != 0 {
-                            stop_base * 1.5
-                        } else {
-                            stop_base
-                        };
-                        rear_siren_lamps.push((stop_l, Vec3::new(0.0, -1.0, 0.0), sz, false));
+                        if glare_weather && (ds.sync_light_20856 != 0 || ds.sync_lights_night != 0)
+                        {
+                            let sz = if ds.sync_light_20856 != 0 {
+                                stop_base * 1.5
+                            } else {
+                                stop_base
+                            };
+                            rear_siren_lamps.push((stop_l, Vec3::new(0.0, -1.0, 0.0), sz, false));
+                        }
                     }
-                    if right_rear_ok
-                        && stop_r.length_sq() > 1e-4
-                        && (ds.sync_light_20856 != 0 || ds.sync_lights_night != 0)
-                    {
+                    if right_rear_ok && stop_r.length_sq() > 1e-4 {
                         stop_lamp_locals[1] = Some(stop_r);
-                        let sz = if ds.sync_light_20856 != 0 {
-                            stop_base * 1.5
-                        } else {
-                            stop_base
-                        };
-                        rear_siren_lamps.push((stop_r, Vec3::new(0.0, -1.0, 0.0), sz, false));
+                        if glare_weather && (ds.sync_light_20856 != 0 || ds.sync_lights_night != 0)
+                        {
+                            let sz = if ds.sync_light_20856 != 0 {
+                                stop_base * 1.5
+                            } else {
+                                stop_base
+                            };
+                            rear_siren_lamps.push((stop_r, Vec3::new(0.0, -1.0, 0.0), sz, false));
+                        }
                     }
-                    if ds.sync_light_20860 != 0 {
-                        if left_rear_ok && rev_l.length_sq() > 1e-4 {
-                            rev_lamp_locals[0] = Some(rev_l);
+                    if left_rear_ok && rev_l.length_sq() > 1e-4 {
+                        rev_lamp_locals[0] = Some(rev_l);
+                        if glare_weather && ds.sync_light_20860 != 0 {
                             rear_siren_lamps.push((
                                 rev_l,
                                 Vec3::new(0.0, -1.0, 0.0),
@@ -508,8 +528,10 @@ impl LiveWorldRenderer {
                                 true,
                             ));
                         }
-                        if right_rear_ok && rev_r.length_sq() > 1e-4 {
-                            rev_lamp_locals[1] = Some(rev_r);
+                    }
+                    if right_rear_ok && rev_r.length_sq() > 1e-4 {
+                        rev_lamp_locals[1] = Some(rev_r);
+                        if glare_weather && ds.sync_light_20860 != 0 {
                             rear_siren_lamps.push((
                                 rev_r,
                                 Vec3::new(0.0, -1.0, 0.0),
@@ -672,6 +694,7 @@ impl LiveWorldRenderer {
                 rock_y,
                 headlights_on,
                 brakes_on,
+                taillights_on: !is_copter && ds.sync_lights_night != 0,
                 reversing: !is_copter && ds.sync_light_20860 != 0,
                 siren_on: !is_copter && ds.siren_active != 0,
                 siren_phase,
@@ -831,7 +854,7 @@ impl LiveWorldRenderer {
                         s.progress.step
                     }
                 });
-            let truck_inv_rot = veh_snap
+            let truck_world_mat = veh_snap
                 .player_interp_world
                 .or_else(|| {
                     host.world
@@ -840,7 +863,15 @@ impl LiveWorldRenderer {
                         .get(v.body)
                         .map(|b| b.item.mat692.mul_mat(&b.item.mat500))
                 })
-                .map_or(Mat3x4::IDENTITY, |m| m.inverse());
+                .unwrap_or(Mat3x4::IDENTITY);
+            let player_world_pos = Vec3::new(
+                truck_world_mat.m[9],
+                truck_world_mat.m[10],
+                truck_world_mat.m[11],
+            );
+            let truck_inv_rot = truck_world_mat.inverse();
+            let o = host.world.core.player_view.camera_origin_604();
+            let cam_origin = Vec3::new(o[0], o[1], o[2]);
             cab_root.map(|root| {
                 let mut cab_view_mat = self.interp.interpolate_eye_frame(host, eff_alpha).inverse();
                 if cab_look_delta.abs() > 1e-5 {
@@ -866,8 +897,11 @@ impl LiveWorldRenderer {
                     cab_sub_model: v.sub_model_20396,
                     cab_view_mat,
                     truck_inv_rot,
+                    cam_origin,
+                    player_world_pos,
                     weather_hour: host.world.core.weather.active_hour(),
                     has_trailer: veh_snap.player_hitch_partner.is_some(),
+                    player_car: pcar,
                 }
             })
         } else {
@@ -985,6 +1019,190 @@ impl LiveWorldRenderer {
         }
 
         extra_lights
+    }
+
+    /// Pass 2 (Clustered Forward+, Deviation DEV-034): gathers hemisphere ambient, global
+    /// directional lights (sun/moon + downward storm lightning pulse), reworked vehicle lights,
+    /// fader/FX/fire dynamic lights, and non-map cluster IDs excluded as outer lamp roots.
+    pub(super) fn gather_clustered_frame_lights(
+        &self,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        vehicle_items: &[VehicleRenderItem],
+    ) -> ClusteredFrameLights {
+        let (sky_ambient, ground_ambient) = compute_hemisphere_ambient(
+            ctx.live_weather.sky_amb_rgb,
+            ctx.live_weather.env_amb_rgb,
+            ctx.live_weather.is_night,
+            ctx.live_weather.lightning_flash,
+        );
+        let mut directional_lights = Vec::with_capacity(2);
+        directional_lights.push(map_scene_light(&ctx.weather_out.directional_light));
+        let bolt_dir_hint = self.lightning_bolts.first().map(|b| {
+            Vec3::new(ctx.cam_pos.x - b.pos.x, ctx.cam_pos.y - b.pos.y, -40.0).normalized()
+        });
+        if let Some(storm_dir) =
+            build_storm_lightning_directional_light(ctx.live_weather.lightning_flash, bolt_dir_hint)
+        {
+            directional_lights.push(storm_dir);
+        }
+
+        let mut dynamic_lights: Vec<LightDesc> = Vec::with_capacity(vehicle_items.len() * 4 + 8);
+        let mut cab_dynamic_lights: Vec<LightDesc> =
+            Vec::with_capacity(vehicle_items.len() * 4 + 8);
+
+        for &nh in host.env.fader_lights.values() {
+            if let Some(nid) = NativeSceneAdapter::decode_node(nh) {
+                let inst = ScopedLightInstance {
+                    cluster: host
+                        .env
+                        .scene
+                        .graph
+                        .node(nid)
+                        .map_or(ClusterId(0), |n| n.cluster),
+                    node: nid,
+                    world_mat: Mat3x4::IDENTITY,
+                };
+                if let Some(desc) = compile_scene_light(&host.env.scene.graph, &inst)
+                    && (desc.position - ctx.cam_pos).length() <= 240.0
+                {
+                    let mapped = map_scene_light(&desc);
+                    dynamic_lights.push(mapped);
+                    cab_dynamic_lights.push(mapped);
+                }
+            }
+        }
+        for fl in &self.fx_flash_lights {
+            let fade = (1.0 - fl.age / fl.ttl.max(1e-3)).clamp(0.0, 1.0);
+            if fade > 0.01 && (fl.pos - ctx.cam_pos).length() <= 240.0 {
+                let ld = LightDesc {
+                    kind: LightType::Point,
+                    position: [fl.pos.x, fl.pos.y, fl.pos.z],
+                    direction: [0.0, 0.0, -1.0],
+                    diffuse: [
+                        fl.diffuse[0] * fade,
+                        fl.diffuse[1] * fade,
+                        fl.diffuse[2] * fade,
+                        1.0,
+                    ],
+                    ambient: [0.0; 4],
+                    attenuation: [1.0, 0.04, 0.0],
+                    range: fl.range,
+                    theta: 0.0,
+                    phi: 0.0,
+                    falloff: 1.0,
+                    grazing_lift: 0.0,
+                };
+                dynamic_lights.push(ld);
+                cab_dynamic_lights.push(ld);
+            }
+        }
+        for fire in &self.gas_pump_fires {
+            if fire.with_sparks && (fire.pos - ctx.cam_pos).length() <= 180.0 {
+                let flicker = 0.72
+                    + 0.28 * ((ctx.frame_time * 17.0 + f64::from(fire.pos.x)).sin() as f32).abs();
+                let pos = fire.pos + fire.up * 2.0;
+                let ld = LightDesc {
+                    kind: LightType::Point,
+                    position: [pos.x, pos.y, pos.z],
+                    direction: [0.0, 0.0, -1.0],
+                    diffuse: [1.0 * flicker, 0.52 * flicker, 0.14 * flicker, 1.0],
+                    ambient: [0.0; 4],
+                    attenuation: [1.0, 0.06, 0.0],
+                    range: 45.0,
+                    theta: 0.0,
+                    phi: 0.0,
+                    falloff: 1.0,
+                    grazing_lift: 0.0,
+                };
+                dynamic_lights.push(ld);
+                cab_dynamic_lights.push(ld);
+            }
+        }
+        for item in vehicle_items {
+            if item.is_copter {
+                continue;
+            }
+            let vpos = Vec3::new(
+                item.visual_world_mat.m[9],
+                item.visual_world_mat.m[10],
+                item.visual_world_mat.m[11],
+            );
+            if (vpos - ctx.cam_pos).length() > 240.0 {
+                continue;
+            }
+            if !item.headlights_on
+                && !item.brakes_on
+                && !item.taillights_on
+                && !item.reversing
+                && !item.siren_on
+            {
+                continue;
+            }
+            let mut stop_buf = [Vec3::ZERO; 2];
+            let mut stop_len = 0usize;
+            for p in item.stop_lamp_locals.into_iter().flatten() {
+                stop_buf[stop_len] = p;
+                stop_len += 1;
+            }
+            let mut rev_buf = [Vec3::ZERO; 2];
+            let mut rev_len = 0usize;
+            for p in item.rev_lamp_locals.into_iter().flatten() {
+                rev_buf[rev_len] = p;
+                rev_len += 1;
+            }
+            let parts = self.car_parts_cache.get(&item.car_type);
+            let build_vehicle_lights = |with_headlights: bool| {
+                self.vehicles.build_world_vehicle_lights_clustered(
+                    &host.env.scene.graph,
+                    parts,
+                    item.model_idx,
+                    &item.visual_world_mat,
+                    with_headlights,
+                    item.lamps,
+                    &stop_buf[..stop_len],
+                    &rev_buf[..rev_len],
+                    item.brakes_on,
+                    item.taillights_on,
+                    item.reversing,
+                    item.siren_on,
+                    item.beacon_angle,
+                )
+            };
+            let v_lights = build_vehicle_lights(item.headlights_on);
+            dynamic_lights.extend_from_slice(&v_lights);
+            if !item.is_player || !item.headlights_on {
+                cab_dynamic_lights.extend_from_slice(&v_lights);
+            } else if item.brakes_on || item.taillights_on || item.reversing || item.siren_on {
+                cab_dynamic_lights.extend(build_vehicle_lights(false));
+            }
+        }
+
+        let map_cids: BTreeSet<ClusterId> = host
+            .env
+            .scene
+            .mounted_map_clusters()
+            .into_iter()
+            .map(|(_, cid)| cid)
+            .collect();
+        let exclude_clusters: Vec<ClusterId> = host
+            .env
+            .scene
+            .graph
+            .clusters()
+            .iter()
+            .filter(|c| c.alive && !map_cids.contains(&c.id))
+            .map(|c| c.id)
+            .collect();
+
+        ClusteredFrameLights {
+            sky_ambient,
+            ground_ambient,
+            directional_lights,
+            dynamic_lights,
+            cab_dynamic_lights,
+            exclude_clusters,
+        }
     }
 
     /// Pass 5: Live simulated vehicles (player, AI traffic, trailers, police, helicopters).
@@ -1140,7 +1358,10 @@ impl LiveWorldRenderer {
             0.0_f32
         };
         self.veh_glow_table.clear();
-        if beam_weather_k > 0.01 && (ctx.fx_q.road_headlight_beams || ctx.fx_q.volumetric_cones) {
+        // Deviation DEV-034: in Clustered Forward+ mode, real socket-origin `BeamShape` headlights
+        // replace Classic Layer 1 ground decals while preserving Layer 2 glares and Layer 3 cones.
+        let want_road_beams = ctx.fx_q.road_headlight_beams && !self.clustered_lighting;
+        if beam_weather_k > 0.01 && (want_road_beams || ctx.fx_q.volumetric_cones) {
             let vm = ctx.main_cam.view_mat.m;
             let cam_right = Vec3::new(vm[0], vm[3], vm[6]).normalized();
             let cam_up = Vec3::new(vm[2], vm[5], vm[8]).normalized();
@@ -1224,7 +1445,7 @@ impl LiveWorldRenderer {
                             None
                         };
 
-                    if ctx.fx_q.road_headlight_beams {
+                    if want_road_beams {
                         let ground_z = item
                             .shadow_ground_plane
                             .map_or(vpos.z - 1.1, |(gp, _)| gp.z);
@@ -1946,8 +2167,8 @@ impl LiveWorldRenderer {
         host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         cab: &CabRenderInfo,
-        player_car: Option<TruckCarId>,
         windscreen: &mut Option<&mut WindscreenRainState>,
+        clustered: Option<(&ClusteredFrameLights, &[LightDesc])>,
     ) -> Result<usize, RenderError> {
         let graph = &host.env.scene.graph;
         let mut cab_ov = SceneOverrides::default();
@@ -2024,9 +2245,7 @@ impl LiveWorldRenderer {
             .cab_dash_cache
             .entry(cab.cab_root)
             .or_insert_with(|| resolve_cab_dashboard_parts(graph, cab.cab_root));
-        if let Some(pcar) = player_car
-            && let Some(ss) = host.world.vehicle_sound_snapshot(pcar)
-        {
+        if let Some(ss) = host.world.vehicle_sound_snapshot(cab.player_car) {
             let has_trailer = cab.has_trailer;
             let od = compute_odometer_digits(ss.odo_20980, true);
             let pairs = [
@@ -2066,17 +2285,16 @@ impl LiveWorldRenderer {
             ambient: [k, k, k],
             ..VisibilityCamera::default()
         };
-        let mut cab_sun = ctx.weather_out.directional_light;
-        let sd = cab_sun.direction;
-        let m = &cab.truck_inv_rot.m;
-        let local_sd = Vec3::new(
-            sd.x * m[0] + sd.y * m[3] + sd.z * m[6],
-            sd.x * m[1] + sd.y * m[4] + sd.z * m[7],
-            sd.x * m[2] + sd.y * m[5] + sd.z * m[8],
-        );
-        if local_sd.length() > 1e-4 {
-            cab_sun.direction = local_sd.normalized();
-        }
+        let cab_extra_lights = if clustered.is_some() {
+            Vec::new()
+        } else {
+            let mut cab_sun = ctx.weather_out.directional_light;
+            let local_sd = cab_sun.direction.transform_dir(&cab.truck_inv_rot);
+            if local_sd.length() > 1e-4 {
+                cab_sun.direction = local_sd.normalized();
+            }
+            vec![cab_sun]
+        };
         let vis = collect_visible_interpolated_with_overrides(
             graph,
             layered,
@@ -2102,7 +2320,7 @@ impl LiveWorldRenderer {
             None,
             &[],
             &[],
-            &[cab_sun],
+            &cab_extra_lights,
             None,
             &cab_compile_opts,
             |c| self.assets.palette_for_cluster(c),
@@ -2118,15 +2336,112 @@ impl LiveWorldRenderer {
             fog_override_disabled: true,
             ..ctx.params
         };
-        let stats = self.submitter.submit_compiled_frame(
-            engine,
-            &mut self.assets,
-            graph,
-            &vis,
-            &compiled,
-            &cab_params,
-            Some(ctx.vfs),
-        )?;
+        let stats = if let Some((cl, main_scene_lamps)) = clustered {
+            // Deviation DEV-034: transform sun/moon/lightning + up to 16 nearest non-player-headlight
+            // world lights into `CABINES.B3D` local space (`p_world * truck_inv_rot - cam_origin`).
+            let hemi_up_raw = Vec3::new(0.0, 0.0, 1.0).transform_dir(&cab.truck_inv_rot);
+            let hemi_up_v = if hemi_up_raw.length_sq() > 1e-6 {
+                hemi_up_raw.normalized()
+            } else {
+                Vec3::new(0.0, 0.0, 1.0)
+            };
+            let mut cab_dirs: Vec<LightDesc> = Vec::with_capacity(cl.directional_lights.len());
+            for &(mut dl) in &cl.directional_lights {
+                let d_local = Vec3::new(dl.direction[0], dl.direction[1], dl.direction[2])
+                    .transform_dir(&cab.truck_inv_rot);
+                if d_local.length_sq() > 1e-6 {
+                    let dn = d_local.normalized();
+                    dl.direction = [dn.x, dn.y, dn.z];
+                }
+                cab_dirs.push(dl);
+            }
+            let mut scored_locals: Vec<(f64, usize, LightDesc)> = Vec::new();
+            for (idx, &l) in cl
+                .cab_dynamic_lights
+                .iter()
+                .chain(main_scene_lamps.iter())
+                .enumerate()
+            {
+                if l.kind == LightType::Directional || !l.range.is_finite() || l.range <= 0.0 {
+                    continue;
+                }
+                let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
+                let d2 = (pw - cab.player_world_pos).length_sq();
+                let reach = f64::from(l.range) + 12.0;
+                if d2.is_finite() && d2 <= reach * reach {
+                    scored_locals.push((d2, idx, l));
+                }
+            }
+            scored_locals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut cab_locals: Vec<LightDesc> = Vec::with_capacity(scored_locals.len().min(16));
+            for (_, _, mut l) in scored_locals.into_iter().take(16) {
+                let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
+                let pc = pw.transform_point(&cab.truck_inv_rot) - cab.cam_origin;
+                l.position = [pc.x, pc.y, pc.z];
+                if l.kind == LightType::Spot {
+                    let dw = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
+                    let dc = dw.transform_dir(&cab.truck_inv_rot);
+                    if dc.length_sq() > 1e-6 {
+                        let dn = dc.normalized();
+                        l.direction = [dn.x, dn.y, dn.z];
+                    }
+                }
+                cab_locals.push(l);
+            }
+            let kf = k as f32;
+            let sky_cab = [
+                (cl.sky_ambient[0] * 0.72 + kf * 0.28)
+                    .max(kf * 0.45)
+                    .clamp(0.0, 1.0),
+                (cl.sky_ambient[1] * 0.72 + kf * 0.28)
+                    .max(kf * 0.45)
+                    .clamp(0.0, 1.0),
+                (cl.sky_ambient[2] * 0.72 + kf * 0.28)
+                    .max(kf * 0.45)
+                    .clamp(0.0, 1.0),
+                1.0,
+            ];
+            let gnd_cab = [
+                (cl.ground_ambient[0] * 0.65 + kf * 0.22)
+                    .max(kf * 0.30)
+                    .clamp(0.0, 1.0),
+                (cl.ground_ambient[1] * 0.65 + kf * 0.22)
+                    .max(kf * 0.30)
+                    .clamp(0.0, 1.0),
+                (cl.ground_ambient[2] * 0.65 + kf * 0.22)
+                    .max(kf * 0.30)
+                    .clamp(0.0, 1.0),
+                1.0,
+            ];
+            engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+                sky_ambient: sky_cab,
+                ground_ambient: gnd_cab,
+                hemi_up: [hemi_up_v.x, hemi_up_v.y, hemi_up_v.z],
+                directional_lights: &cab_dirs,
+                local_lights: &cab_locals,
+            });
+            let res = self.submitter.submit_compiled_frame(
+                engine,
+                &mut self.assets,
+                graph,
+                &vis,
+                &compiled,
+                &cab_params,
+                Some(ctx.vfs),
+            );
+            engine.end_forward_hemi_view();
+            res?
+        } else {
+            self.submitter.submit_compiled_frame(
+                engine,
+                &mut self.assets,
+                graph,
+                &vis,
+                &compiled,
+                &cab_params,
+                Some(ctx.vfs),
+            )?
+        };
         Ok(stats.batches_submitted)
     }
 

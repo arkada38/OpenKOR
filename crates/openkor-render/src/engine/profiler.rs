@@ -190,6 +190,21 @@ impl PassProfiler {
         })
     }
 
+    /// Resolves a reserved `(slot_idx, begin, end)` token into a `ComputePassTimestampWrites`.
+    #[must_use]
+    pub(crate) fn compute_timestamp_writes(
+        &self,
+        token: Option<(usize, u32, u32)>,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let (slot_idx, begin, end) = token?;
+        let slot = self.ring.get(slot_idx)?;
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &slot.query_set,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(end),
+        })
+    }
+
     /// Records the CPU encoding duration of a completed render pass.
     pub(crate) fn record_cpu_pass(&mut self, label: &'static str, elapsed: Duration) {
         if self.flush_cpu.len() < MAX_PROFILED_PASSES {

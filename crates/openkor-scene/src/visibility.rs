@@ -14,6 +14,7 @@ use crate::graph::{SceneGraph, SceneNodeKind, SceneShape};
 use crate::ids::{
     BoundingSphere, ClusterId, NodeId, exact_sphere_union, ge_or_nan, gt_or_nan, le_or_nan,
 };
+use crate::lighting::{SceneLightDesc, SceneLightType, compile_scene_light_with_overrides};
 use crate::overrides::LayeredOverrides;
 use crate::spatial::volume_contains;
 use crate::transform::{MatrixMode, node_world_matrix_with_overrides};
@@ -2005,6 +2006,275 @@ fn has_transformed_instance_child(graph: &SceneGraph, node_id: NodeId) -> bool {
     false
 }
 
+/// Maximum effective culling range for local cluster lamps collected by
+/// [`collect_cluster_lights_in_frustum`] (prevents unattenuated lamps from flooding all clusters).
+const MAX_CLUSTER_LAMP_RANGE: f32 = 250.0;
+
+/// Read-only `OffscreenLamps` + local-subtree lamp discovery across mounted map clusters.
+///
+/// Walks every alive cluster not listed in `exclude_clusters` (descending exclusively into
+/// `has_light_in_subtree` branches while following `Instance -> target_node` even into excluded
+/// prototype clusters such as `COMMON`), honoring [`LayeredOverrides`] (`hidden`, `Switch`,
+/// `Matrix`, `Light`), lifting `global_pass == false` retail lamps, deriving finite ranges for
+/// linear-only (`att2 == 0`) lamps, descending highest-detail `Lod` slots without behind-camera
+/// rejection, and collecting every enabled `Point`/`Spot` light whose world sphere intersects
+/// `camera`'s frustum within `max_dist`. Results are deduplicated deterministically without
+/// mutating [`SceneGraph`].
+#[must_use]
+pub fn collect_cluster_lights_in_frustum(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    exclude_clusters: &[ClusterId],
+    camera: &VisibilityCamera,
+    max_dist: f32,
+    pose_alpha: f32,
+) -> Vec<SceneLightDesc> {
+    let root_view = PortalViewState::from_camera(camera);
+    let cam_mvp = camera.view_mat.mul_mat(&camera.proj_mat);
+    let cam_pos = root_view.eye_local();
+    let max_dist = if max_dist.is_finite() && max_dist > 0.0 {
+        max_dist
+    } else {
+        camera.far_z as f32
+    };
+
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(NodeId, [i32; 3])> = BTreeSet::new();
+    let mut walker = ClusterLightWalk {
+        graph,
+        overrides,
+        pose_alpha,
+        camera,
+        cam_mvp,
+        cam_pos,
+        max_dist,
+        seen: &mut seen,
+        out: &mut out,
+    };
+
+    for cl in graph.clusters_iter() {
+        if exclude_clusters.contains(&cl.id) {
+            continue;
+        }
+        if !cl.root_nodes.is_empty() {
+            for &root in &cl.root_nodes {
+                walker.walk(root, &root_view, None, 0);
+            }
+        } else {
+            for &nid in &cl.node_ids {
+                if graph.node(nid).is_some_and(|n| n.parent.is_none()) {
+                    walker.walk(nid, &root_view, None, 0);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+struct ClusterLightWalk<'a> {
+    graph: &'a SceneGraph,
+    overrides: LayeredOverrides<'a>,
+    pose_alpha: f32,
+    camera: &'a VisibilityCamera,
+    cam_mvp: Mat3x4,
+    cam_pos: Vec3,
+    max_dist: f32,
+    seen: &'a mut BTreeSet<(NodeId, [i32; 3])>,
+    out: &'a mut Vec<SceneLightDesc>,
+}
+
+impl ClusterLightWalk<'_> {
+    fn descend_slot(
+        &mut self,
+        node_id: NodeId,
+        slot_idx: usize,
+        state: &PortalViewState,
+        switch_inst: Option<NodeId>,
+        depth: usize,
+    ) {
+        let Some(children) = self.graph.node(node_id).and_then(|n| n.slots.get(slot_idx)) else {
+            return;
+        };
+        for &ch in children {
+            self.walk(ch, state, switch_inst, depth + 1);
+        }
+    }
+
+    fn walk(
+        &mut self,
+        node_id: NodeId,
+        state: &PortalViewState,
+        switch_inst: Option<NodeId>,
+        depth: usize,
+    ) {
+        if depth >= 64 || !self.graph.node_has_light_in_subtree(node_id) {
+            return;
+        }
+        let graph = self.graph;
+        let overrides = self.overrides;
+        let pose_alpha = self.pose_alpha;
+        let Some(node) = graph.node(node_id) else {
+            return;
+        };
+        if overrides
+            .hidden(node_id)
+            .unwrap_or_else(|| node.is_hidden())
+        {
+            return;
+        }
+
+        match &node.kind {
+            SceneNodeKind::PlaneOrder { .. } => {
+                for slot in 0..3 {
+                    self.descend_slot(node_id, slot, state, switch_inst, depth);
+                }
+            }
+            SceneNodeKind::Matrix { .. } => {
+                let (w, mode) =
+                    node_world_matrix_with_overrides(graph, overrides, node_id, pose_alpha);
+                let next = state.push_model(&w, mode);
+                self.descend_slot(node_id, 0, &next, switch_inst, depth);
+            }
+            SceneNodeKind::TransformGroup { world_node, .. }
+            | SceneNodeKind::VertexGroup2 { world_node, .. } => {
+                let next = match *world_node {
+                    Some(xid) => {
+                        let (w, mode) =
+                            node_world_matrix_with_overrides(graph, overrides, xid, pose_alpha);
+                        state.push_model(&w, mode)
+                    }
+                    None => *state,
+                };
+                self.descend_slot(node_id, 0, &next, switch_inst, depth);
+            }
+            SceneNodeKind::Instance {
+                transform_node,
+                target_node,
+                switch_overrides,
+                split_piece,
+                ..
+            } => {
+                if *split_piece {
+                    return;
+                }
+                let Some(target) = *target_node else {
+                    return;
+                };
+                let next = match *transform_node {
+                    Some(xid) => {
+                        let (w, mode) =
+                            node_world_matrix_with_overrides(graph, overrides, xid, pose_alpha);
+                        state.push_model(&w, mode)
+                    }
+                    None => *state,
+                };
+                let next_inst = if switch_overrides.is_empty() {
+                    switch_inst
+                } else {
+                    Some(node_id)
+                };
+                self.walk(target, &next, next_inst, depth + 1);
+            }
+            SceneNodeKind::Switch {
+                active_slot,
+                refer_node,
+                ..
+            } => {
+                let idx = overrides.resolve_switch_slot(
+                    graph,
+                    switch_inst,
+                    node_id,
+                    *active_slot,
+                    *refer_node,
+                );
+                if idx >= 0 {
+                    self.descend_slot(node_id, idx as usize, state, switch_inst, depth);
+                }
+            }
+            SceneNodeKind::VolumeSplit { shape } => {
+                let slot = usize::from(!volume_contains(shape, state.eye_local()));
+                self.descend_slot(node_id, slot, state, switch_inst, depth);
+            }
+            SceneNodeKind::Lod { mode, .. } => {
+                // Never call screen-projected `select_lod_slot` (which rejects behind-camera
+                // `mode == 1` nodes): descend directly into the highest-detail slot.
+                if !node.slots.is_empty() {
+                    let hi = if *mode == 1 { node.slots.len() - 1 } else { 0 };
+                    self.descend_slot(node_id, hi, state, switch_inst, depth);
+                }
+            }
+            SceneNodeKind::Light { .. } => {
+                self.descend_slot(node_id, 0, state, switch_inst, depth);
+                let inst = ScopedLightInstance {
+                    node: node_id,
+                    cluster: node.cluster,
+                    world_mat: state.model_mat,
+                };
+                let Some(mut desc) = compile_scene_light_with_overrides(graph, overrides, &inst)
+                else {
+                    return;
+                };
+                if !matches!(
+                    desc.light_type,
+                    SceneLightType::Point | SceneLightType::Spot
+                ) {
+                    return;
+                }
+                let [r, g, b, _] = desc.diffuse;
+                if !r.is_finite() || !g.is_finite() || !b.is_finite() || r.max(g).max(b) <= 1e-4 {
+                    return;
+                }
+                if desc.attenuation[2] <= 1e-9 && desc.attenuation[1] > 1e-6 {
+                    desc.range = ((16.0 - desc.attenuation[0]).max(1.0) / desc.attenuation[1])
+                        .clamp(4.0, 200.0);
+                }
+                desc.range = desc.range.clamp(0.5, MAX_CLUSTER_LAMP_RANGE);
+                let dist = (desc.position - self.cam_pos).length() as f32;
+                if !dist.is_finite() || dist > self.max_dist + desc.range {
+                    return;
+                }
+                let sphere = BoundingSphere::new(desc.position, desc.range);
+                if view_sphere_clip(
+                    &self.cam_mvp,
+                    self.camera.near_z,
+                    self.camera.far_z,
+                    self.camera.has_d3d_device,
+                    sphere,
+                ) == FrustumClipFlags::OUTSIDE
+                {
+                    return;
+                }
+                let qpos = [
+                    (f64::from(desc.position.x) * 100.0).round() as i32,
+                    (f64::from(desc.position.y) * 100.0).round() as i32,
+                    (f64::from(desc.position.z) * 100.0).round() as i32,
+                ];
+                if self.seen.insert((node_id, qpos)) {
+                    self.out.push(desc);
+                }
+            }
+            SceneNodeKind::Room { .. }
+            | SceneNodeKind::SortedGroup
+            | SceneNodeKind::NamedGroup { .. }
+            | SceneNodeKind::MidGroup { .. }
+            | SceneNodeKind::EnvFog { .. }
+            | SceneNodeKind::VertexGroup1 { .. } => {
+                self.descend_slot(node_id, 0, state, switch_inst, depth);
+            }
+            SceneNodeKind::Portal(_)
+            | SceneNodeKind::Mesh { .. }
+            | SceneNodeKind::FlatFaceChain { .. }
+            | SceneNodeKind::Billboard { .. }
+            | SceneNodeKind::SpriteLod { .. }
+            | SceneNodeKind::PointCloud { .. }
+            | SceneNodeKind::Trigger { .. }
+            | SceneNodeKind::SoundSource { .. }
+            | SceneNodeKind::Callback { .. } => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2602,5 +2872,338 @@ mod tests {
             0,
             "planar mirror portal must keep protruding parts clipped to the mirror quad"
         );
+    }
+
+    #[test]
+    fn offscreen_cluster_lights_promote_local_lod_linear_and_instanced_lamps_and_isolate_sky() {
+        use crate::overrides::SceneOverrides;
+
+        let mut g = SceneGraph::new();
+        let common_clu = g.add_empty_cluster("COMMON");
+        let map_clu = g.add_empty_cluster("ap");
+
+        // Excluded COMMON root sky light (`sky_lamp`) — must NEVER leak via COMMON root.
+        let sky_root = g.insert_node(mk_node(
+            common_clu,
+            "gr_main",
+            BoundingSphere::new(Vec3::ZERO, 100.0),
+            SceneNodeKind::SortedGroup,
+        ));
+        let sky_lamp = g.insert_node(mk_node(
+            common_clu,
+            "sky_lamp",
+            BoundingSphere::new(Vec3::new(0.0, 20.0, 5.0), 10.0),
+            SceneNodeKind::Light {
+                i136: 1,
+                global_pass: true,
+                light_kind: B3dLightKind::Point,
+                pos: Vec3::new(0.0, 20.0, 5.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                color: [1.0, 0.0, 0.01, 1.0],
+                cone_inner: 0.0,
+                cone_outer: 0.0,
+                extra: [1.0, 0.2, 0.2],
+                legacy_lamp: false,
+            },
+        ));
+        g.attach_child(sky_root, 0, sky_lamp);
+
+        // Prototype streetlamp inside excluded COMMON, instantiated inside map cluster via Instance!
+        let proto_lamp = g.insert_node(mk_node(
+            common_clu,
+            "proto_street_lamp",
+            BoundingSphere::new(Vec3::ZERO, 20.0),
+            SceneNodeKind::Light {
+                i136: 1,
+                global_pass: false,
+                light_kind: B3dLightKind::Point,
+                pos: Vec3::ZERO,
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                color: [1.0, 0.0, 0.04, 1.0], // range = 4 / 0.2 = 20 m
+                cone_inner: 0.0,
+                cone_outer: 0.0,
+                extra: [0.2, 0.9, 0.2],
+                legacy_lamp: false,
+            },
+        ));
+
+        let map_room = g.insert_node(mk_node(
+            map_clu,
+            "room_ap_00",
+            BoundingSphere::new(Vec3::ZERO, 500.0),
+            SceneNodeKind::Room {
+                ways: Vec::new(),
+                env_params: None,
+                env_mat_table: Vec::new(),
+            },
+        ));
+
+        // 1. Behind-camera `global_pass == false` streetlamp inside a `mode == 1` Lod node
+        //    (at y = -10 m, range = 40 m -> reaches +30 m into camera frustum!).
+        let lod = g.insert_node(mk_node(
+            map_clu,
+            "lamp_lod",
+            BoundingSphere::new(Vec3::new(0.0, -10.0, 4.0), 5.0),
+            SceneNodeKind::Lod {
+                mode: 1,
+                fade: false,
+                center: Vec3::new(0.0, -10.0, 4.0),
+                radius: 5.0,
+                dists: vec![50.0],
+            },
+        ));
+        let behind_lamp = g.insert_node(mk_node(
+            map_clu,
+            "behind_street_lamp",
+            BoundingSphere::new(Vec3::new(0.0, -10.0, 4.0), 5.0),
+            SceneNodeKind::Light {
+                i136: 1,
+                global_pass: false,
+                light_kind: B3dLightKind::Point,
+                pos: Vec3::new(0.0, -10.0, 4.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                color: [1.0, 0.0, 0.01, 1.0], // range = 4 / 0.1 = 40 m
+                cone_inner: 0.0,
+                cone_outer: 0.0,
+                extra: [1.0, 0.8, 0.4],
+                legacy_lamp: false,
+            },
+        ));
+        g.attach_child(lod, 1, behind_lamp);
+        g.attach_child(map_room, 0, lod);
+
+        // 2. Linear-only (`att2 == 0, att1 > 0`) lamp — must get finite range <= 200 m (not 10_000 m).
+        let linear_lamp = g.insert_node(mk_node(
+            map_clu,
+            "linear_only_lamp",
+            BoundingSphere::new(Vec3::new(5.0, 30.0, 3.0), 5.0),
+            SceneNodeKind::Light {
+                i136: 1,
+                global_pass: false,
+                light_kind: B3dLightKind::Point,
+                pos: Vec3::new(5.0, 30.0, 3.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                color: [1.0, 0.25, 0.0, 1.0], // linear-only -> (16 - 1) / 0.25 = 60 m
+                cone_inner: 0.0,
+                cone_outer: 0.0,
+                extra: [0.4, 0.6, 1.0],
+                legacy_lamp: false,
+            },
+        ));
+        g.attach_child(map_room, 0, linear_lamp);
+
+        // 3. `ILLUM_LEVEL_00` switch lamp (slot 0 = off, slot 1 = lamp) toggled on via SceneOverrides.
+        let illum_sw = g.insert_node(mk_node(
+            map_clu,
+            "ILLUM_LEVEL_00",
+            BoundingSphere::new(Vec3::new(-4.0, 25.0, 4.0), 5.0),
+            SceneNodeKind::Switch {
+                active_slot: 0,
+                refer_target: None,
+                refer_node: None,
+            },
+        ));
+        let sw_lamp = g.insert_node(mk_node(
+            map_clu,
+            "night_lamp",
+            BoundingSphere::new(Vec3::new(-4.0, 25.0, 4.0), 5.0),
+            SceneNodeKind::Light {
+                i136: 1,
+                global_pass: false,
+                light_kind: B3dLightKind::Point,
+                pos: Vec3::new(-4.0, 25.0, 4.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                color: [1.0, 0.0, 0.04, 1.0],
+                cone_inner: 0.0,
+                cone_outer: 0.0,
+                extra: [0.9, 0.5, 0.1],
+                legacy_lamp: false,
+            },
+        ));
+        g.attach_child(illum_sw, 1, sw_lamp);
+        g.attach_child(map_room, 0, illum_sw);
+
+        // 4. Instance placed in map cluster pointing into excluded `COMMON` prototype lamp.
+        let xform = g.insert_node(mk_node(
+            map_clu,
+            "inst_lamp_pos",
+            BoundingSphere::new(Vec3::new(2.0, 18.0, 6.0), 1.0),
+            SceneNodeKind::Matrix {
+                pose: DynamicPoseSlot::snapped(Mat3x4::translation(Vec3::new(2.0, 18.0, 6.0))),
+                mode: MatrixMode::Local,
+            },
+        ));
+        let inst = g.insert_node(mk_node(
+            map_clu,
+            "inst_lamp",
+            BoundingSphere::new(Vec3::new(2.0, 18.0, 6.0), 5.0),
+            SceneNodeKind::Instance {
+                transform_ref: "inst_lamp_pos".into(),
+                target_ref: "proto_street_lamp".into(),
+                transform_node: None,
+                target_node: None,
+                owner_tag: None,
+                hit_switch: None,
+                switch_overrides: Vec::new(),
+                split_piece: false,
+                split_sibling: None,
+                clip_plane: None,
+            },
+        ));
+        g.attach_child(map_room, 0, inst);
+        g.resolve_links();
+
+        assert!(g.node_has_light_in_subtree(proto_lamp));
+        assert!(g.node_has_light_in_subtree(inst));
+        assert!(g.node_has_light_in_subtree(map_room));
+
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::IDENTITY,
+            proj_mat: Mat3x4::IDENTITY,
+            near_z: 1.0,
+            far_z: 200.0,
+            ..VisibilityCamera::default()
+        };
+
+        // Daytime (switch slot 0 -> sw_lamp off): behind_lamp, linear_lamp, inst_lamp (3 total);
+        // sky_lamp excluded via `exclude_clusters = &[common_clu]`.
+        let day_lights = collect_cluster_lights_in_frustum(
+            &g,
+            LayeredOverrides::empty(),
+            &[common_clu],
+            &cam,
+            200.0,
+            1.0,
+        );
+        assert_eq!(
+            day_lights.len(),
+            3,
+            "expected behind + linear + instanced lamps"
+        );
+        assert!(
+            day_lights
+                .iter()
+                .all(|l| (l.diffuse[0] - 1.0).abs() > 0.01 || (l.diffuse[1] - 0.2).abs() > 0.01),
+            "COMMON sky_lamp must not leak"
+        );
+        let lin = day_lights
+            .iter()
+            .find(|l| (l.position.y - 30.0).abs() < 0.1)
+            .expect("linear_only_lamp must be collected");
+        assert!(
+            (lin.range - 60.0).abs() < 0.5 && lin.range <= 250.0,
+            "linear-only lamp must derive finite range ~60 m, got {}",
+            lin.range
+        );
+        assert!(
+            day_lights.iter().any(|l| (l.position.y + 10.0).abs() < 0.1),
+            "behind-camera mode==1 Lod lamp whose radius enters frustum must be collected"
+        );
+        assert!(
+            day_lights.iter().any(|l| (l.position.y - 18.0).abs() < 0.1),
+            "Instance targeting prototype in excluded COMMON must still resolve"
+        );
+
+        // Nighttime override toggling ILLUM_LEVEL_00 -> slot 1 adds sw_lamp without mutating graph.
+        let mut ov = SceneOverrides::default();
+        ov.set_switch(&g, illum_sw, 1);
+        let night_lights = collect_cluster_lights_in_frustum(
+            &g,
+            LayeredOverrides::single(&ov),
+            &[common_clu],
+            &cam,
+            200.0,
+            1.0,
+        );
+        assert_eq!(night_lights.len(), 4);
+        assert_eq!(
+            g.selected_switch(illum_sw),
+            0,
+            "SceneGraph switch must remain unmutated"
+        );
+
+        // Zero-intensity lamps must be skipped, and dynamically inserted Instance nodes pointing
+        // to an already light-bearing prototype must propagate `has_light_in_subtree` into a fresh
+        // room immediately without needing another `resolve_links()` pass.
+        let black_lamp = g.insert_node(mk_node(
+            map_clu,
+            "black_lamp",
+            BoundingSphere::new(Vec3::new(0.0, 12.0, 2.0), 5.0),
+            SceneNodeKind::Light {
+                i136: 1,
+                global_pass: false,
+                light_kind: B3dLightKind::Point,
+                pos: Vec3::new(0.0, 12.0, 2.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                color: [1.0, 0.05, 0.01, 0.0],
+                cone_inner: 0.0,
+                cone_outer: 0.0,
+                extra: [0.0, 0.0, 0.0],
+                legacy_lamp: false,
+            },
+        ));
+        g.attach_child(map_room, 0, black_lamp);
+
+        let dyn_room = g.insert_node(mk_node(
+            map_clu,
+            "dyn_room",
+            BoundingSphere::new(Vec3::new(4.0, 22.0, 6.0), 20.0),
+            SceneNodeKind::Room {
+                ways: Vec::new(),
+                env_params: None,
+                env_mat_table: Vec::new(),
+            },
+        ));
+        assert!(!g.node_has_light_in_subtree(dyn_room));
+        let dyn_xform = g.insert_node(mk_node(
+            map_clu,
+            "dyn_lamp_pos",
+            BoundingSphere::new(Vec3::new(4.0, 22.0, 6.0), 1.0),
+            SceneNodeKind::Matrix {
+                pose: DynamicPoseSlot::snapped(Mat3x4::translation(Vec3::new(4.0, 22.0, 6.0))),
+                mode: MatrixMode::Local,
+            },
+        ));
+        let dyn_inst = g.insert_node(mk_node(
+            map_clu,
+            "dyn_inst_lamp",
+            BoundingSphere::new(Vec3::new(4.0, 22.0, 6.0), 5.0),
+            SceneNodeKind::Instance {
+                transform_ref: "dyn_lamp_pos".into(),
+                target_ref: "proto_street_lamp".into(),
+                transform_node: Some(dyn_xform),
+                target_node: Some(proto_lamp),
+                owner_tag: None,
+                hit_switch: None,
+                switch_overrides: Vec::new(),
+                split_piece: false,
+                split_sibling: None,
+                clip_plane: None,
+            },
+        ));
+        g.attach_child(dyn_room, 0, dyn_inst);
+        assert!(g.node_has_light_in_subtree(dyn_inst));
+        assert!(g.node_has_light_in_subtree(dyn_room));
+
+        let after_dyn = collect_cluster_lights_in_frustum(
+            &g,
+            LayeredOverrides::empty(),
+            &[common_clu],
+            &cam,
+            200.0,
+            1.0,
+        );
+        assert_eq!(
+            after_dyn.len(),
+            4,
+            "black lamp must be skipped while dynamic Instance lamp must be discovered without resolve_links"
+        );
+        assert!(
+            after_dyn
+                .iter()
+                .any(|l| (l.position.x - 4.0).abs() < 0.1 && (l.position.y - 22.0).abs() < 0.1),
+            "dynamically inserted Instance targeting light prototype must be found immediately"
+        );
+        let _ = xform;
     }
 }

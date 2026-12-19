@@ -139,6 +139,7 @@ impl LiveGameSession {
                 | UiAction::SetPresentationPacing { .. }
                 | UiAction::SetMsaaSamples(_)
                 | UiAction::SetOpenKorGraphics { .. }
+                | UiAction::SetRenderDebugView(_)
                 | UiAction::DevRunScenarioFile { .. }
                 | UiAction::DevStopScenario => self.exec_dev_action(act),
 
@@ -595,6 +596,7 @@ impl LiveGameSession {
                     notice: None,
                 };
                 self.ui.dev_menu.on_world_unloaded();
+                self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
                 self.needs_scene_grab = false;
                 self.was_frozen_backdrop = false;
                 self.cached_esc_thumbnail = None;
@@ -1448,6 +1450,7 @@ impl LiveGameSession {
                 render_scale,
                 no_lod,
                 draw_distance_scale,
+                clustered_lighting,
             } => {
                 let norm_msaa = openkor_ui::normalize_msaa_samples(msaa_samples);
                 let clamped_scale = openkor_render::sanitize_render_scale(render_scale);
@@ -1469,11 +1472,28 @@ impl LiveGameSession {
                         openkor_ui::DRAW_DISTANCE_PCT_MIN,
                         openkor_ui::DRAW_DISTANCE_PCT_MAX,
                     );
+                self.ui.options.openkor.clustered_lighting = clustered_lighting;
                 self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 self.renderer.no_lod = no_lod;
                 self.renderer.draw_distance_scale = clamped_dd;
+                self.renderer.clustered_lighting = clustered_lighting;
                 self.pending_msaa_update = Some(norm_msaa);
                 self.pending_render_scale_update = Some(clamped_scale);
+                if self.was_frozen_backdrop {
+                    self.needs_scene_grab = true;
+                }
+            }
+            UiAction::SetRenderDebugView(view) => {
+                self.ui.dev_menu.render_debug_view = view;
+                self.pending_render_debug_view = Some(match view {
+                    openkor_ui::RenderDebugView::Off => openkor_render::RenderDebugView::Off,
+                    openkor_ui::RenderDebugView::LightClusterHeatmap => {
+                        openkor_render::RenderDebugView::LightClusterHeatmap
+                    }
+                    openkor_ui::RenderDebugView::LinearDepth => {
+                        openkor_render::RenderDebugView::LinearDepth
+                    }
+                });
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }

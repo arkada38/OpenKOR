@@ -4,11 +4,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use openkor_render::pixels::unpack_d3d_argb;
 use openkor_render::{
-    BlendFactor, ClearFlags, CompareFunc, CullMode, Draw2DBatchDesc, Draw3DState, FillMode,
-    FilterMode, HudTransform, LightDesc, LightType, LogicalViewport, MaterialDesc, OverlayVertex,
-    PixelFormat, PixelViewport, PrimitiveType, Quad2DSource, ReadbackFormat, ReadbackSource,
-    RenderConfig, RenderEngine, ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress,
-    TextureColorSpace, TextureId, TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
+    BlendFactor, ClearFlags, ClusteredViewDesc, CompareFunc, CullMode, Draw2DBatchDesc,
+    Draw3DState, FillMode, FilterMode, ForwardHemiViewDesc, HudTransform, LightDesc, LightType,
+    LogicalViewport, MaterialDesc, OverlayVertex, PixelFormat, PixelViewport, PrimitiveType,
+    Quad2DSource, ReadbackFormat, ReadbackSource, RenderConfig, RenderDebugView, RenderEngine,
+    ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress, TextureColorSpace, TextureId,
+    TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
 };
 
 // Serialize offscreen GPU tests in-process: Mesa Lavapipe's LLVM JIT is not thread-safe
@@ -472,6 +473,7 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
         falloff: 1.0,
         theta: 0.52,
         phi: 1.57,
+        grazing_lift: 0.0,
     };
     st.lights[1] = LightDesc {
         kind: LightType::Spot,
@@ -484,6 +486,7 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
         falloff: 1.0,
         theta: 0.52,
         phi: 1.57,
+        grazing_lift: 0.0,
     };
 
     let make_wall = |x0: f32, x1: f32| -> [Vertex3D; 4] {
@@ -1046,6 +1049,7 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
             falloff: 1.0,
             theta: 0.5,
             phi: 1.0,
+            grazing_lift: 0.0,
         };
     }
     let n = [0.0, 0.0, -1.0];
@@ -3478,4 +3482,720 @@ fn phase2_frame_pipeline_warmup_and_pass_profiler_multi_flush_safety() {
         "resized FrameTargets readback: {p:?}"
     );
     let _ = saw_gpu_sample;
+}
+
+#[test]
+fn phase3_clustered_16_lights_mirror_overhang_mid_flush_and_single_scene_pass() {
+    let mut engine = new_test_engine(160, 120);
+
+    let view_mat = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, //
+    ];
+    // D3D7 perspective matrix mapping view_z in [1, 100] -> ndc_z in [0, 1]
+    let near_z = 1.0_f32;
+    let far_z = 100.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_mat = [
+        1.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        1.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0, //
+    ];
+
+    let mut st = Draw3DState {
+        primitive: PrimitiveType::TriangleStrip,
+        is_rhw: false,
+        has_normal: true,
+        pixel_viewport: PixelViewport::full(160, 120),
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        cull_mode: CullMode::None,
+        z_enable: false,
+        lighting_enable: true,
+        color_vertex: false,
+        global_ambient: [0.0, 0.0, 0.0, 1.0],
+        material: MaterialDesc::default(),
+        ..Default::default()
+    };
+    st.stages[0].color_op = 2; // SELECTARG1
+    st.stages[0].color_arg1 = 0; // DIFFUSE
+    st.stages[1].color_op = 1; // DISABLE
+
+    let n = [0.0, 0.0, -1.0];
+    let wall = [
+        Vertex3D {
+            pos: [-10.0, -10.0, 10.0],
+            normal: n,
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [10.0, -10.0, 10.0],
+            normal: n,
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [-10.0, 10.0, 10.0],
+            normal: n,
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [10.0, 10.0, 10.0],
+            normal: n,
+            ..Default::default()
+        },
+    ];
+
+    // 1. 16 simultaneous local point lights (> 8 Classic cap!): 8 red on left half, 8 blue on right half.
+    let mut local_16 = Vec::new();
+    for i in 0..16usize {
+        let is_left = i < 8;
+        let x = if is_left { -5.0 } else { 5.0 };
+        let y = ((i % 8) as f32 - 3.5) * 0.4;
+        local_16.push(LightDesc {
+            kind: LightType::Point,
+            position: [x, y, 8.5],
+            direction: [0.0, 0.0, 1.0],
+            diffuse: if is_left {
+                [0.25, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.25, 1.0]
+            },
+            ambient: [0.0; 4],
+            attenuation: [1.0, 0.0, 0.0],
+            range: 4.0,
+            falloff: 1.0,
+            theta: 0.0,
+            phi: 0.0,
+            grazing_lift: 0.0,
+        });
+    }
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(160, 120),
+        near_z,
+        far_z,
+        sky_ambient: [0.0, 0.0, 0.0, 1.0],
+        ground_ambient: [0.0, 0.0, 0.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &local_16,
+    });
+    engine.draw_3d(&st, &wall, None).unwrap();
+    // Force a mid-frame flush while the clustered view is still active, then draw right-half again!
+    engine.flush();
+    assert!(
+        engine
+            .last_pass_timings()
+            .iter()
+            .any(|s| s.label == "LightCull"),
+        "PassProfiler must record LightCull compute pass: {:?}",
+        engine.last_pass_timings()
+    );
+    // Draw a second strip covering the full wall AFTER the forced mid-frame flush to prove recovery!
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&st, &wall, None).unwrap();
+    engine.end_clustered_view();
+
+    let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
+    let left_px = px_rgba(&rgba, 160, 40, 60);
+    let right_px = px_rgba(&rgba, 160, 120, 60);
+    assert!(
+        left_px[0] > 110 && left_px[2] < 5,
+        "left cluster must sum all 8 red lights cleanly after mid-frame flush: {left_px:?}"
+    );
+    assert!(
+        right_px[2] > 110 && right_px[0] < 5,
+        "right cluster must sum all 8 blue lights cleanly (>8 total lights): {right_px:?}"
+    );
+
+    // 2. Negative-X mirror projection + overhanging viewport (`x = -20, width = 100`)
+    //    AND multi-view single-flush TBDR check (`scene_passes == 1`).
+    let mut mirror_proj = proj_mat;
+    mirror_proj[0] = -1.0; // negative-X mirror parity
+    let overhang_vp = PixelViewport {
+        x: -20,
+        y: 0,
+        width: 100,
+        height: 120,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    // Single bright green light at world X = +4.0 -> under negative-X mirror proj, lands at ndc_x = -0.4
+    // which in viewport [-20..80] maps to x = -20 + 0.3 * 100 = 10 px (inside clamped [0..80])!
+    let mirror_light = [LightDesc {
+        kind: LightType::Point,
+        position: [4.0, 0.0, 8.5],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [0.0, 1.0, 0.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 4.5,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    }];
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    // View 1: main clustered view
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(160, 120),
+        near_z,
+        far_z,
+        sky_ambient: [0.0, 0.0, 0.0, 1.0],
+        ground_ambient: [0.0, 0.0, 0.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &local_16,
+    });
+    engine.draw_3d(&st, &wall, None).unwrap();
+    engine.end_clustered_view();
+
+    // View 2: negative-X overhanging mirror clustered view in the SAME flush
+    engine.clear(
+        ClearFlags::COLOR_AND_DEPTH,
+        [0.0, 0.0, 0.0, 1.0],
+        1.0,
+        Some(ScissorRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 120,
+        }),
+    );
+    let mut mirror_st = st.clone();
+    mirror_st.proj_matrix = mirror_proj;
+    mirror_st.pixel_viewport = overhang_vp;
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: mirror_proj,
+        pixel_viewport: overhang_vp,
+        near_z,
+        far_z,
+        sky_ambient: [0.0, 0.0, 0.0, 1.0],
+        ground_ambient: [0.0, 0.0, 0.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &mirror_light,
+    });
+    engine.draw_3d(&mirror_st, &wall, None).unwrap();
+    engine.end_clustered_view();
+
+    engine.flush();
+    assert_eq!(
+        engine.last_flush_stats().scene_passes,
+        1,
+        "multiple clustered views + mirror sub-rect clear must stay inside ONE TBDR ScenePass: {:?}",
+        engine.last_flush_stats()
+    );
+    let rgba_m = read_rgba(&mut engine, ReadbackSource::Scene);
+    let mirror_lit_px = px_rgba(&rgba_m, 160, 10, 60);
+    let mirror_dark_px = px_rgba(&rgba_m, 160, 70, 60);
+    assert!(
+        mirror_lit_px[1] > 140 && mirror_lit_px[0] < 10,
+        "negative-X overhanging mirror light must illuminate x=10 green: {mirror_lit_px:?}"
+    );
+    assert!(
+        mirror_dark_px[1] < 20,
+        "opposite side of mirror must remain unlit: {mirror_dark_px:?}"
+    );
+}
+
+#[test]
+fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_debug_views() {
+    let mut engine = new_test_engine(128, 128);
+    let view_mat = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, //
+    ];
+    let near_z = 1.0_f32;
+    let far_z = 100.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_mat = [
+        1.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        1.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0, //
+    ];
+    let mk_quad = |z: f32, normal: [f32; 3], color: [u8; 4]| {
+        [
+            Vertex3D::new([-10.0, -10.0, z], normal, color, [0.0, 0.0], [0.0, 0.0]),
+            Vertex3D::new([10.0, -10.0, z], normal, color, [1.0, 0.0], [0.0, 0.0]),
+            Vertex3D::new([-10.0, 10.0, z], normal, color, [0.0, 1.0], [0.0, 0.0]),
+            Vertex3D::new([10.0, 10.0, z], normal, color, [1.0, 1.0], [0.0, 0.0]),
+        ]
+    };
+    let mut st = Draw3DState {
+        primitive: PrimitiveType::TriangleStrip,
+        is_rhw: false,
+        has_normal: true,
+        pixel_viewport: PixelViewport::full(128, 128),
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        cull_mode: CullMode::None,
+        z_enable: false,
+        lighting_enable: true,
+        color_vertex: false,
+        global_ambient: [0.0, 0.0, 0.0, 1.0],
+        material: MaterialDesc::default(),
+        ..Default::default()
+    };
+    st.stages[0].color_op = 2;
+    st.stages[0].color_arg1 = 0;
+    st.stages[1].color_op = 1;
+
+    // 1. ForwardHemi with 12 simultaneous local lights (> 8) + hemisphere sky vs ground ambient.
+    let local_12 = vec![
+        LightDesc {
+            kind: LightType::Point,
+            position: [0.0, 0.0, 8.0],
+            direction: [0.0, 0.0, 1.0],
+            diffuse: [0.12, 0.0, 0.0, 1.0],
+            ambient: [0.0; 4],
+            attenuation: [1.0, 0.0, 0.0],
+            range: 20.0,
+            falloff: 1.0,
+            theta: 0.0,
+            phi: 0.0,
+            grazing_lift: 0.0,
+        };
+        12
+    ];
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0, 0.0, 0.0, 1.0],
+        ground_ambient: [0.0, 0.0, 0.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &local_12,
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let p_12 = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+
+    // Compare against 8 identical lights to prove lights 9..12 actually contributed!
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0, 0.0, 0.0, 1.0],
+        ground_ambient: [0.0, 0.0, 0.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &local_12[..8],
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let p_8 = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        p_12[0] > p_8[0] + 10,
+        "ForwardHemi 12 lights ({p_12:?}) must be measurably brighter than 8 lights ({p_8:?})"
+    );
+
+    // 2. Hemisphere ambient: sky (+Z) is blue, ground (-Z) is orange.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0, 0.2, 0.9, 1.0],
+        ground_ambient: [0.9, 0.4, 0.0, 1.0],
+        hemi_up: [0.0, 1.0, 0.0],
+        directional_lights: &[],
+        local_lights: &[],
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, [0.0, 1.0, 0.0], [255; 4]), None)
+        .unwrap();
+    let up_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st, &mk_quad(10.0, [0.0, -1.0, 0.0], [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let down_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        up_px[2] > 180 && up_px[0] < 10 && down_px[0] > 180 && down_px[2] < 10,
+        "hemisphere ambient must tint +up blue ({up_px:?}) and -up orange ({down_px:?})"
+    );
+
+    // 3. Foliage wrap diffuse + color_vertex AO vs standard surface on back-grazing normal (ndotl = -0.25).
+    let dir_sun = [LightDesc {
+        kind: LightType::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, 1.0], // light travels +Z, so L = (0, 0, -1)
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 0.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    }];
+    let back_norm = [0.968_245_8, 0.0, 0.25]; // dot(N, L) = -0.25
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0; 4],
+        ground_ambient: [0.0; 4],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &dir_sun,
+        local_lights: &[],
+    });
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st, &mk_quad(10.0, back_norm, [255; 4]), None)
+        .unwrap();
+    let std_back = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+
+    let mut fol_st = st.clone();
+    fol_st.semantic_material.flags |= SurfaceFlags::IS_FOLIAGE;
+    fol_st.color_vertex = true;
+    fol_st.diff_mat_src = 1;
+    fol_st.amb_mat_src = 1;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(
+            &fol_st,
+            &mk_quad(10.0, back_norm, [255, 255, 255, 255]),
+            None,
+        )
+        .unwrap();
+    let fol_full_ao = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(
+            &fol_st,
+            &mk_quad(10.0, back_norm, [128, 128, 128, 255]),
+            None,
+        )
+        .unwrap();
+    let fol_half_ao = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    engine.end_forward_hemi_view();
+    assert_eq!(std_back[0], 0, "non-foliage back-grazing normal must be 0");
+    assert!(
+        fol_full_ao[0] > 80 && fol_half_ao[0] > 15 && fol_full_ao[0] > fol_half_ao[0] + 20,
+        "IS_FOLIAGE must wrap-light back-grazing normal ({fol_full_ao:?}) and respect color_vertex AO ({fol_half_ao:?})"
+    );
+
+    // 4. BeamShape grazing_lift brightens grazing spotlight vs standard Lambert.
+    let mk_spot = |grazing_lift: f32| LightDesc {
+        kind: LightType::Spot,
+        position: [0.0, 0.0, 5.0],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 30.0,
+        falloff: 1.0,
+        theta: 1.0,
+        phi: 1.4,
+        grazing_lift,
+    };
+    let grazing_n = [0.995, 0.0, -0.1]; // ndotl ~ 0.1
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0; 4],
+        ground_ambient: [0.0; 4],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[mk_spot(0.0)],
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, grazing_n, [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let p_no_lift = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0; 4],
+        ground_ambient: [0.0; 4],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[mk_spot(0.45)],
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, grazing_n, [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let p_lift = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        p_lift[0] > p_no_lift[0] + 40,
+        "BeamShape grazing_lift must lift grazing spotlight ({p_lift:?} vs {p_no_lift:?})"
+    );
+
+    // 4b. Smooth wrapped Lambert eliminates the hard black cliff on slightly back-tilted road crests
+    // (`ndotl_raw ~ -0.08`), while true backfaces (`ndotl_raw ~ -0.95`) remain unlit.
+    let slight_crest_n = [0.997, 0.0, 0.08]; // ndotl_raw ~ -0.08
+    let backface_n = [0.0, 0.0, 1.0]; // ndotl_raw ~ -1.0
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0; 4],
+        ground_ambient: [0.0; 4],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[mk_spot(0.55)],
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, slight_crest_n, [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let p_crest = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+        sky_ambient: [0.0; 4],
+        ground_ambient: [0.0; 4],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[mk_spot(0.55)],
+    });
+    engine
+        .draw_3d(&st, &mk_quad(10.0, backface_n, [255; 4]), None)
+        .unwrap();
+    engine.end_forward_hemi_view();
+    let p_back = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        p_crest[0] > 100 && p_back[0] <= 2,
+        "wrapped Lambert must smoothly light slight crests ({p_crest:?}) while keeping backfaces dark ({p_back:?})"
+    );
+
+    // 5. IS_SKY isolation inside an active clustered view + LightClusterHeatmap & LinearDepth debug views.
+    let green_world = [LightDesc {
+        kind: LightType::Point,
+        position: [0.0, 0.0, 8.0],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [0.0, 1.0, 0.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 12.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    }];
+    let mut sky_st = st.clone();
+    sky_st.semantic_material.flags |= SurfaceFlags::IS_SKY;
+    sky_st.light_count = 1;
+    sky_st.lights[0] = LightDesc {
+        kind: LightType::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [0.8, 0.0, 0.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 0.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+    };
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.0, 0.9, 0.0, 1.0],
+        ground_ambient: [0.0, 0.9, 0.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &green_world,
+    });
+    engine
+        .draw_3d(&sky_st, &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    let sky_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        sky_px[0] > 180 && sky_px[1] < 5,
+        "IS_SKY must keep its red sky light and ignore green world lights/hemisphere ambient: {sky_px:?}"
+    );
+
+    // LightClusterHeatmap on clustered draw vs non-clustered IS_SKY draw
+    engine.set_render_debug_view(RenderDebugView::LightClusterHeatmap);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st, &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    let hm_clustered = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        hm_clustered[1] > 100,
+        "LightClusterHeatmap with 1 local light must tint teal/green: {hm_clustered:?}"
+    );
+    // Non-clustered IS_SKY draw under LightClusterHeatmap must NOT read cluster_data (stays dimmed red)
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&sky_st, &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    let hm_sky = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    assert!(
+        hm_sky[0] > hm_sky[1] && hm_sky[1] < 10,
+        "non-clustered IS_SKY under LightClusterHeatmap must render dimmed red without reading cluster_data: {hm_sky:?}"
+    );
+
+    // LinearDepth debug view: z=50 must be brighter than z=5
+    engine.set_render_debug_view(RenderDebugView::LinearDepth);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st, &mk_quad(5.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    let z_near_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st, &mk_quad(50.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    let z_far_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64);
+    engine.end_clustered_view();
+    engine.set_render_debug_view(RenderDebugView::Off);
+    assert!(
+        z_far_px[0] > z_near_px[0] + 40 && z_far_px[0] == z_far_px[1] && z_far_px[1] == z_far_px[2],
+        "LinearDepth must render monotonic grayscale depth (near={z_near_px:?}, far={z_far_px:?})"
+    );
+
+    // 5. Clustered Spot-cone culling + top-down Y tile parity + planar-mirror view-mismatch
+    //    ForwardHemi fallback + lazy empty-view skipping (zero orphaned LightCull dispatches).
+    let top_spot = LightDesc {
+        kind: LightType::Spot,
+        position: [0.0, 6.0, 4.0],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [0.0, 0.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 20.0,
+        theta: 0.35,
+        phi: 0.60,
+        falloff: 1.0,
+        grazing_lift: 0.0,
+    };
+    let dir_red = LightDesc {
+        kind: LightType::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [0.8, 0.0, 0.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 1000.0,
+        theta: 0.0,
+        phi: 0.0,
+        falloff: 1.0,
+        grazing_lift: 0.0,
+    };
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: st.view_matrix,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.0, 0.0, 0.0, 1.0],
+        ground_ambient: [0.0, 0.0, 0.0, 1.0],
+        hemi_up: [0.0, 1.0, 0.0],
+        directional_lights: &[],
+        local_lights: &[top_spot],
+    });
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st, &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]), None)
+        .unwrap();
+    let spot_img = read_rgba(&mut engine, ReadbackSource::Scene);
+    // Top half of quad (y=24 -> +Y world) must catch the blue spot; bottom half (y=104 -> -Y world) must stay dark.
+    let top_px = px_rgba(&spot_img, 128, 64, 24);
+    let bot_px = px_rgba(&spot_img, 128, 64, 104);
+    assert!(
+        top_px[2] > 140 && bot_px[2] < 10,
+        "clustered Spot aimed at +Y must light top pixel (y=24={top_px:?}) and cull bottom pixel (y=104={bot_px:?})"
+    );
+    engine.end_clustered_view();
+
+    // Planar-mirror view-mismatch fallback: draw with a different view_matrix inside a Clustered
+    // view must fall back to ForwardHemi (directional red light + green hemisphere, ignoring local blue spot).
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: st.view_matrix,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.0, 0.35, 0.0, 1.0],
+        ground_ambient: [0.0, 0.35, 0.0, 1.0],
+        hemi_up: [0.0, 1.0, 0.0],
+        directional_lights: &[dir_red],
+        local_lights: &[top_spot],
+    });
+    let mut mirror_portal_st = st.clone();
+    mirror_portal_st.view_matrix[12] = 0.05; // differs from culled view_matrix -> triggers fallback
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(
+            &mirror_portal_st,
+            &mk_quad(10.0, [0.0, 0.0, -1.0], [255; 4]),
+            None,
+        )
+        .unwrap();
+    let fb_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 24);
+    engine.end_clustered_view();
+    assert!(
+        fb_px[0] > 120 && fb_px[1] > 40 && fb_px[2] < 10,
+        "planar-mirror view_matrix mismatch must fall back to directional+hemisphere ForwardHemi (got {fb_px:?})"
+    );
+
+    // Empty clustered view (begin + end with zero 3D draws) must NOT dispatch an orphaned LightCull pass.
+    let _ = engine.present();
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: st.view_matrix,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.0; 4],
+        ground_ambient: [0.0; 4],
+        hemi_up: [0.0, 1.0, 0.0],
+        directional_lights: &[dir_red],
+        local_lights: &[top_spot],
+    });
+    engine.end_clustered_view();
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    let _ = engine.present();
+    assert!(
+        !engine
+            .last_pass_timings()
+            .iter()
+            .any(|p| p.label == "LightCull"),
+        "empty clustered view must not dispatch an orphaned LightCull pass, got {:?}",
+        engine.last_pass_timings()
+    );
 }

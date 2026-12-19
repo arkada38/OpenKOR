@@ -19,6 +19,41 @@ use crate::openkor_settings::{
 
 pub const DM_MAX_BOOKMARKS: usize = 24;
 
+/// Transient in-shader diagnostic visualization mode toggled from `dev_menu` Tab 5
+/// (never persisted to `dev_menu.ini` or `openkor.ini`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RenderDebugView {
+    #[default]
+    Off = 0,
+    LightClusterHeatmap = 1,
+    LinearDepth = 2,
+}
+
+impl RenderDebugView {
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> Off`.
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::LightClusterHeatmap,
+            Self::LightClusterHeatmap => Self::LinearDepth,
+            Self::LinearDepth => Self::Off,
+        }
+    }
+
+    /// Short Russian label for Tab 5 button and status toast.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл",
+            Self::LightClusterHeatmap => "Кластеры",
+            Self::LinearDepth => "Глубина",
+        }
+    }
+}
+
 /// Active `dev_menu` tab (`1..=6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevMenuTab {
@@ -108,6 +143,8 @@ pub struct DevMenuState {
     pub msaa_samples: u32,
     /// Adapter-supported MSAA bitmask (`bit0=1x, bit1=2x, bit2=4x`), synced from `UiOptions`.
     pub supported_msaa_mask: u8,
+    /// Transient in-shader diagnostic visualization mode (never written to INI).
+    pub render_debug_view: RenderDebugView,
 
     // Tab 1: Vehicles & Trailers
     pub veh_cat_filter: i32, // -1 = all, 0 = car, 1 = truck, 2 = tractor
@@ -174,6 +211,7 @@ impl Default for DevMenuState {
             render_interpolation: true,
             msaa_samples: 1,
             supported_msaa_mask: 0b111,
+            render_debug_view: RenderDebugView::Off,
             veh_cat_filter: -1,
             veh_selected: 0,
             veh_skin: 0,
@@ -212,6 +250,7 @@ impl DevMenuState {
     pub fn on_world_unloaded(&mut self) {
         self.sim_paused = false;
         self.reveal_map = false;
+        self.render_debug_view = RenderDebugView::Off;
     }
 
     /// Advances status toast fade & 400 ms editbox caret blink timer.
@@ -1262,7 +1301,7 @@ impl DevMenuState {
             });
             return;
         }
-        let r_fps = UiRect::new(rx, cy + 64.0, rw, 28.0);
+        let r_fps = UiRect::new(rx, cy + 60.0, rw, 24.0);
         if r_fps.contains(lx, ly) {
             options.openkor.max_fps = step_preset_u32(options.openkor.max_fps, &FPS_CAP_PRESETS, 1);
             options.openkor_cli_shadow.max_fps = None;
@@ -1273,18 +1312,28 @@ impl DevMenuState {
             self.set_status(format!("Лимит FPS: {lbl}"));
             return;
         }
-        let r_hud_gap = UiRect::new(rx, cy + 114.0, rw, 18.0);
+        let r_hud_gap = UiRect::new(rx, cy + 104.0, rw, 18.0);
         if r_hud_gap.contains(lx, ly) {
             self.active_slider = Some(ActiveSlider::HudGap);
             options.top_hud.gap_px = hud_gap_from_slider(lx, rx, rw);
             self.set_status(format_hud_gap_status(options.top_hud));
             return;
         }
-        let r_hud_scale = UiRect::new(rx, cy + 152.0, rw, 18.0);
+        let r_hud_scale = UiRect::new(rx, cy + 140.0, rw, 18.0);
         if r_hud_scale.contains(lx, ly) {
             self.active_slider = Some(ActiveSlider::HudScale);
             options.top_hud.scale_pct = hud_scale_from_slider(lx, rx, rw);
             self.set_status(format_hud_scale_status(options.top_hud.scale_pct));
+            return;
+        }
+        let r_debug_view = UiRect::new(rx, cy + 162.0, rw, 24.0);
+        if r_debug_view.contains(lx, ly) {
+            self.render_debug_view = self.render_debug_view.next();
+            actions.push(UiAction::SetRenderDebugView(self.render_debug_view));
+            self.set_status(format!(
+                "Отладка рендера: {}",
+                self.render_debug_view.label()
+            ));
             return;
         }
         if UiRect::new(cx, cy + 124.0, 340.0, 28.0).contains(lx, ly) {
@@ -2335,7 +2384,7 @@ impl DevMenuState {
             self.render_interpolation,
             r_interp.contains(px, py),
         );
-        let r_fps = UiRect::new(rx, cy + 64.0, rw, 28.0);
+        let r_fps = UiRect::new(rx, cy + 60.0, rw, 24.0);
         let fps_btn_lbl = format!("Лимит FPS: {}", fps_cap_label(self.max_fps));
         dm_button(dl, r_fps, &fps_btn_lbl, false, r_fps.contains(px, py));
 
@@ -2347,10 +2396,10 @@ impl DevMenuState {
         } else {
             format!("{} px", top_hud.gap_px)
         };
-        let r_hud_gap = UiRect::new(rx, cy + 114.0, rw, 18.0);
+        let r_hud_gap = UiRect::new(rx, cy + 104.0, rw, 18.0);
         dm_slider(
             dl,
-            (rx, cy + 98.0, rw),
+            (rx, cy + 88.0, rw),
             "Пробел HUD",
             &gap_val,
             top_hud.gap_px as f32 / TOP_HUD_MAX_GAP_PX as f32,
@@ -2361,15 +2410,24 @@ impl DevMenuState {
         } else {
             format!("{}%", top_hud.scale_pct)
         };
-        let r_hud_scale = UiRect::new(rx, cy + 152.0, rw, 18.0);
+        let r_hud_scale = UiRect::new(rx, cy + 140.0, rw, 18.0);
         dm_slider(
             dl,
-            (rx, cy + 136.0, rw),
+            (rx, cy + 124.0, rw),
             "Масштаб HUD",
             &scale_val,
             (top_hud.scale_pct - TOP_HUD_SCALE_PCT_MIN) as f32
                 / (TOP_HUD_SCALE_PCT_MAX - TOP_HUD_SCALE_PCT_MIN) as f32,
             r_hud_scale.contains(px, py) || self.active_slider == Some(ActiveSlider::HudScale),
+        );
+        let r_debug_view = UiRect::new(rx, cy + 162.0, rw, 24.0);
+        let dbg_lbl = format!("Отладка рендера: {}", self.render_debug_view.label());
+        dm_button(
+            dl,
+            r_debug_view,
+            &dbg_lbl,
+            self.render_debug_view != RenderDebugView::Off,
+            r_debug_view.contains(px, py),
         );
 
         let clr = UiRect::new(cx, cy + 124.0, 340.0, 28.0);
@@ -3029,7 +3087,7 @@ mod tests {
         // Press halfway along `Пробел HUD` slider (0..=400 -> 200 px) and drag to 57% (~228 px).
         let _ = dm.handle_click(
             rx + rw * 0.5,
-            cy + 120.0,
+            cy + 112.0,
             1280.0,
             720.0,
             &snap,
@@ -3037,7 +3095,7 @@ mod tests {
             &vfs,
         );
         assert_eq!(opts.top_hud.gap_px, 200);
-        let _ = dm.handle_pointer_move(rx + rw * 0.57, cy + 120.0, 1280.0, 720.0, &mut opts);
+        let _ = dm.handle_pointer_move(rx + rw * 0.57, cy + 112.0, 1280.0, 720.0, &mut opts);
         assert_eq!(opts.top_hud.gap_px, 228);
         assert_eq!(dm.status_msg, "Пробел HUD: 228 px (вырез до 200 px)");
         dm.handle_pointer_release(&mut opts, &vfs);
@@ -3045,7 +3103,7 @@ mod tests {
         // Press 75% along `Масштаб HUD` slider (50..=250 -> 200%) and release.
         let _ = dm.handle_click(
             rx + rw * 0.75,
-            cy + 158.0,
+            cy + 148.0,
             1280.0,
             720.0,
             &snap,
@@ -3373,7 +3431,55 @@ mod tests {
                 saw_cpu_only,
                 "missing CPU-only (`--`) pass timing row at {exp_w}x{exp_h}"
             );
+
+            // Verify right-column Tab 5 controls (including Render Debug View at cy+162..186)
+            // never overlap each other or the section header (`cy+196`) / bottom box (`cy+216`).
+            let (_, rx, rw) = debug_tab_columns(win.x + 14.0, win.w - 28.0);
+            let r_fps = UiRect::new(rx, cy + 60.0, rw, 24.0);
+            let r_gap_top = cy + 88.0;
+            let r_gap_bot = cy + 104.0 + 18.0;
+            let r_scale_top = cy + 124.0;
+            let r_scale_bot = cy + 140.0 + 18.0;
+            let r_dbg = UiRect::new(rx, cy + 162.0, rw, 24.0);
+            assert!(r_fps.y + r_fps.h < r_gap_top);
+            assert!(r_gap_bot < r_scale_top);
+            assert!(r_scale_bot < r_dbg.y);
+            assert!(r_dbg.y + r_dbg.h < cy + 196.0);
+            assert!(cy + 196.0 + 16.0 < box_y);
             dm.open = false;
         }
+
+        // Verify clicking Render Debug View cycles Off -> LightClusterHeatmap -> LinearDepth -> Off
+        // and NEVER persists to dev_menu.ini or openkor.ini.
+        let vfs = MemoryVfs::new();
+        let mut dm = DevMenuState {
+            open: true,
+            tab: DevMenuTab::Debug,
+            ..DevMenuState::default()
+        };
+        let mut opts = UiOptions::default();
+        let win = dm.clamped_window(1280.0, 720.0);
+        let cx = win.x + 14.0;
+        let cy = win.y + 78.0;
+        let (_, rx, rw) = debug_tab_columns(cx, win.w - 28.0);
+        for exp in [
+            RenderDebugView::LightClusterHeatmap,
+            RenderDebugView::LinearDepth,
+            RenderDebugView::Off,
+        ] {
+            let acts = dm.handle_click(
+                rx + rw * 0.5,
+                cy + 174.0,
+                1280.0,
+                720.0,
+                &snap,
+                &mut opts,
+                &vfs,
+            );
+            assert_eq!(dm.render_debug_view, exp);
+            assert_eq!(acts, vec![UiAction::SetRenderDebugView(exp)]);
+        }
+        assert!(vfs.stat("dev_menu.ini").is_err());
+        assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
     }
 }

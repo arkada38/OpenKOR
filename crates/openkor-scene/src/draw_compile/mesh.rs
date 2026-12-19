@@ -327,6 +327,9 @@ pub fn compile_static_mesh_into(
             if lit {
                 let flip = tri_faces.first().is_some_and(|t| (t.flags & 4) != 0);
                 repair_antiparallel_mesh_normals(out_verts, out_indices, flip);
+                if is_road_surface_material(&scene_mat.name) {
+                    repair_road_mesh_normals(out_verts, out_indices, flip);
+                }
             }
             true
         }
@@ -971,6 +974,12 @@ pub(super) fn compile_mesh_packet<T>(
             }
             if lit {
                 repair_antiparallel_mesh_normals(&mut verts, &indices, any_flipped);
+                if materials
+                    .get(mesh_mat_idx)
+                    .is_some_and(|m| is_road_surface_material(&m.name))
+                {
+                    repair_road_mesh_normals(&mut verts, &indices, any_flipped);
+                }
             }
 
             out_batches.push(SceneDrawBatch {
@@ -1166,6 +1175,88 @@ fn repair_antiparallel_mesh_normals(
                 (acc[1] / len) as f32,
                 (acc[2] / len) as f32,
             ];
+        }
+    }
+}
+
+/// Identifies retail drivable road-surface materials (`mat_road*`, `mat_troad*`,
+/// `mat_tunnel_road`, `mat_benzo_road`, `mat_gravii_road`, `mat_mount_road`, `mat_crkroad*`)
+/// while excluding reflection overlays (`mat_refl_road`) and roadside fences (`mat_road_fence`).
+fn is_road_surface_material(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 8 || !bytes[..4].eq_ignore_ascii_case(b"mat_") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("road") && !lower.contains("refl") && !lower.contains("fence")
+}
+
+/// Repairs grossly corrupted retail road vertex normals on lit `Triangles` (`kind 35`) meshes —
+/// e.g. `ENV/{ae,af,aq,ba,bb,bc,db,dq,dr}.b3d` highway edges smoothed in 3ds Max with steep
+/// embankments/retaining walls (`20°..82°` off the road plane) and `ENV/bd.b3d` `mat_troad2`
+/// flat road strips exported with inverted `(0, 0, -1)` normals.
+///
+/// Computes area-weighted smooth geometric normals from the road mesh's own triangles and replaces
+/// only upward-facing road vertices (`gn.z > 0.70`) whose stored normal is degenerate or deviates
+/// by more than `15°` (`cos < 0.9659`), leaving valid smooth road camber/bank normals untouched.
+fn repair_road_mesh_normals(verts: &mut [SceneVertex3D], indices: &[u32], flip_winding: bool) {
+    // cos(15 deg) = 0.9659258
+    const MAX_DEV_COS: f64 = 0.9659;
+    let vlen = verts.len();
+    let sign = if flip_winding { -1.0 } else { 1.0 };
+    let mut accum = vec![[0.0_f64; 3]; vlen];
+    for tri in indices.as_chunks::<3>().0 {
+        let (u0, u1, u2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if u0 >= vlen || u1 >= vlen || u2 >= vlen {
+            continue;
+        }
+        let p0 = verts[u0].pos;
+        let p1 = verts[u1].pos;
+        let p2 = verts[u2].pos;
+        let e1 = [
+            f64::from(p1[0]) - f64::from(p0[0]),
+            f64::from(p1[1]) - f64::from(p0[1]),
+            f64::from(p1[2]) - f64::from(p0[2]),
+        ];
+        let e2 = [
+            f64::from(p2[0]) - f64::from(p0[0]),
+            f64::from(p2[1]) - f64::from(p0[1]),
+            f64::from(p2[2]) - f64::from(p0[2]),
+        ];
+        let fx = sign * (e1[1] * e2[2] - e1[2] * e2[1]);
+        let fy = sign * (e1[2] * e2[0] - e1[0] * e2[2]);
+        let fz = sign * (e1[0] * e2[1] - e1[1] * e2[0]);
+        for idx in [u0, u1, u2] {
+            accum[idx][0] += fx;
+            accum[idx][1] += fy;
+            accum[idx][2] += fz;
+        }
+    }
+
+    for (v, acc) in verts.iter_mut().zip(accum.iter()) {
+        let glen = safe_sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+        if glen <= 1e-6 {
+            continue;
+        }
+        let gn = [acc[0] / glen, acc[1] / glen, acc[2] / glen];
+        if gn[2] <= 0.70 {
+            continue;
+        }
+        let n = v.normal;
+        let nlen = safe_sqrt(
+            f64::from(n[0]) * f64::from(n[0])
+                + f64::from(n[1]) * f64::from(n[1])
+                + f64::from(n[2]) * f64::from(n[2]),
+        );
+        let needs_repair = if nlen <= 1e-6 {
+            true
+        } else {
+            let dot = (f64::from(n[0]) * gn[0] + f64::from(n[1]) * gn[1] + f64::from(n[2]) * gn[2])
+                / nlen;
+            dot < MAX_DEV_COS
+        };
+        if needs_repair {
+            v.normal = [gn[0] as f32, gn[1] as f32, gn[2] as f32];
         }
     }
 }

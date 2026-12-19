@@ -21,7 +21,7 @@ pub mod openkor_settings;
 pub mod widgets;
 
 pub use controller::UiController;
-pub use dev_menu::{DevBookmark, DevMenuState, DevMenuTab};
+pub use dev_menu::{DevBookmark, DevMenuState, DevMenuTab, RenderDebugView};
 pub use draw_list::{
     LogicalCanvas, TextAlign, TextBaseline, UiColor, UiDrawCmd, UiDrawList, UiFontId, UiImageRef,
     UiPackId, UiRect, letterbox_4x3, normalize_res_asset_name,

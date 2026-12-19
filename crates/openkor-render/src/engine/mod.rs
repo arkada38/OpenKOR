@@ -7,13 +7,13 @@ use std::num::NonZeroU64;
 use crate::math::{SamplerKey, ScenePipelineKey};
 use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
-    BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GlassRefractMode,
-    MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms, pack_blit_uniforms_hdr_passthrough,
-    pack_blit_uniforms_mode,
+    BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
+    FRAME_UNIFORMS_SIZE, GlassRefractMode, MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms,
+    pack_blit_uniforms_hdr_passthrough, pack_blit_uniforms_mode,
 };
 use crate::types::{
-    AdapterInfo, ClearFlags, PassStoreStats, PixelFormat, RenderConfig, RenderError, ScissorRect,
-    StageState, StaticBufferId, TextureId, sanitize_render_scale,
+    AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, RenderConfig, RenderDebugView,
+    RenderError, ScissorRect, StageState, StaticBufferId, TextureId, sanitize_render_scale,
 };
 
 mod init;
@@ -141,6 +141,9 @@ enum PendingOp {
         depth: f32,
         uniform_offset: u32,
     },
+    CullClusteredView {
+        cull_uniform_offset: u32,
+    },
     DrawScene {
         pipeline_key: ScenePipelineKey,
         tex_bg_key: TexBindGroupKey,
@@ -194,12 +197,47 @@ enum PendingOp {
     },
 }
 
+struct ClusteredLightingState {
+    view_matrix: [f32; 16],
+    proj_matrix: [f32; 16],
+    clip_remap: [f32; 4],
+    cluster_view_rect: [f32; 4],
+    near_z: f32,
+    far_z: f32,
+    sky_ambient: [f32; 4],
+    ground_ambient: [f32; 4],
+    hemi_up: [f32; 3],
+    dir_lights: Vec<LightDesc>,
+    local_lights: Vec<LightDesc>,
+    dir_light_offset: u32,
+    local_light_offset: u32,
+    cluster_base_word: u32,
+    staged: bool,
+}
+
+struct ForwardHemiLightingState {
+    sky_ambient: [f32; 4],
+    ground_ambient: [f32; 4],
+    hemi_up: [f32; 3],
+    dir_lights: Vec<LightDesc>,
+    local_lights: Vec<LightDesc>,
+    dir_light_offset: u32,
+    local_light_offset: u32,
+    staged: bool,
+}
+
+enum ActiveLightingView {
+    Clustered(ClusteredLightingState),
+    ForwardHemi(ForwardHemiLightingState),
+}
+
 #[derive(Default)]
 struct StagingArenas {
     scene_verts: Vec<u32>,
     scene_indices: Vec<u32>,
     ui_2d_verts: Vec<u32>,
     frame_uniforms: Vec<u32>,
+    cull_uniforms: Vec<u32>,
     mat_uniforms: Vec<u32>,
     objects: Vec<u32>,
     lights: Vec<u32>,
@@ -216,6 +254,7 @@ impl StagingArenas {
         self.scene_indices.clear();
         self.ui_2d_verts.clear();
         self.frame_uniforms.clear();
+        self.cull_uniforms.clear();
         self.mat_uniforms.clear();
         self.objects.clear();
         self.lights.clear();
@@ -231,6 +270,7 @@ impl StagingArenas {
             + self.scene_indices.len()
             + self.ui_2d_verts.len()
             + self.frame_uniforms.len()
+            + self.cull_uniforms.len()
             + self.mat_uniforms.len()
             + self.objects.len()
             + self.lights.len()
@@ -248,9 +288,12 @@ struct GpuBuffers {
     scene_ib: Option<(wgpu::Buffer, usize)>,
     ui_2d_vb: Option<(wgpu::Buffer, usize)>,
     frame_ub: Option<(wgpu::Buffer, usize)>,
+    cull_ub: Option<(wgpu::Buffer, usize)>,
     lights_sb: Option<(wgpu::Buffer, usize)>,
     cluster_data_sb: wgpu::Buffer,
+    cluster_data_capacity: u64,
     frame_bg: Option<wgpu::BindGroup>,
+    compute_bg: Option<wgpu::BindGroup>,
     objects_sb: Option<(wgpu::Buffer, usize)>,
     mat_ub: Option<(wgpu::Buffer, usize)>,
     obj_mat_bg: Option<wgpu::BindGroup>,
@@ -263,15 +306,18 @@ struct GpuBuffers {
 }
 
 impl GpuBuffers {
-    fn new(cluster_data_sb: wgpu::Buffer) -> Self {
+    fn new(cluster_data_sb: wgpu::Buffer, cluster_data_capacity: u64) -> Self {
         Self {
             scene_vb: None,
             scene_ib: None,
             ui_2d_vb: None,
             frame_ub: None,
+            cull_ub: None,
             lights_sb: None,
             cluster_data_sb,
+            cluster_data_capacity,
             frame_bg: None,
+            compute_bg: None,
             objects_sb: None,
             mat_ub: None,
             obj_mat_bg: None,
@@ -294,6 +340,7 @@ pub struct RenderEngine {
     adapter_info: AdapterInfo,
     vsync: bool,
     frame_uniform_stride_words: usize,
+    cull_uniform_stride_words: usize,
     mat_uniform_stride_words: usize,
     small_uniform_stride_words: usize,
 
@@ -332,12 +379,15 @@ pub struct RenderEngine {
     samplers: BTreeMap<SamplerKey, wgpu::Sampler>,
     tex_bind_groups: BTreeMap<TexBindGroupKey, wgpu::BindGroup>,
 
-    // Temporal & FrameUniforms deduplication state
+    // Temporal, clustered lighting & FrameUniforms deduplication state
     frame_index: u32,
     prev_view_proj: [f32; 16],
     curr_view_proj: [f32; 16],
     primary_view_proj_latched: bool,
     last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
+    render_debug_view: RenderDebugView,
+    active_lighting_view: Option<ActiveLightingView>,
+    clustered_view_slots: usize,
 
     // Deferred per-flush command batching
     submit_epoch: u64,
@@ -465,6 +515,7 @@ impl RenderEngine {
         let min_align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(256);
         let frame_uniform_stride_words =
             (align_up_u64(FRAME_UNIFORMS_SIZE, min_align) / 4) as usize;
+        let cull_uniform_stride_words = (align_up_u64(CULL_UNIFORMS_SIZE, min_align) / 4) as usize;
         let mat_uniform_stride_words =
             (align_up_u64(MATERIAL_UNIFORMS_SIZE, min_align) / 4) as usize;
         let small_uniform_stride_words =
@@ -603,6 +654,7 @@ impl RenderEngine {
             adapter_info,
             vsync: config.vsync,
             frame_uniform_stride_words,
+            cull_uniform_stride_words,
             mat_uniform_stride_words,
             small_uniform_stride_words,
             surface,
@@ -635,11 +687,14 @@ impl RenderEngine {
             curr_view_proj: identity_mat,
             primary_view_proj_latched: false,
             last_frame_uniform: None,
+            render_debug_view: RenderDebugView::Off,
+            active_lighting_view: None,
+            clustered_view_slots: 0,
             submit_epoch: 1,
             total_staged_vertex_bytes: 0,
             pending_ops: Vec::new(),
             staging: StagingArenas::default(),
-            buffers: GpuBuffers::new(cluster_data_sb),
+            buffers: GpuBuffers::new(cluster_data_sb, 16),
         };
 
         // Ensure initial HDR, depth (Reversed-Z far `0.0`), and LDR targets start cleanly cleared

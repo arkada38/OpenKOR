@@ -153,6 +153,10 @@ pub struct DrawCompileOptions {
     pub sky_rgb: Option<[f32; 3]>,
     /// Wind sway multiplier applied to standing `$$TreeGenerator1` trees (`1.0` default).
     pub tree_wind_sway: f32,
+    /// Deviation DEV-034: when `true` (Clustered Forward+ mode), `$$TreeGenerator1` trees emit
+    /// lit batches (`lighting_enable = true`, `color_vertex = true`) carrying neutral vertical-AO
+    /// vertex colors (`1.0 / 0.84 / 0.66`) instead of pre-baked `Sky_LightColours`.
+    pub lit_procedural_trees: bool,
 }
 
 impl Default for DrawCompileOptions {
@@ -166,6 +170,7 @@ impl Default for DrawCompileOptions {
             material_caps: MaterialCaps::default(),
             sky_rgb: None,
             tree_wind_sway: 1.0,
+            lit_procedural_trees: false,
         }
     }
 }

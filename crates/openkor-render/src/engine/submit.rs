@@ -3,26 +3,204 @@ use crate::math::{
     sanitize_clear_depth, triangulate_fan_indexed, triangulate_fan_non_indexed,
 };
 use crate::pixels::convert_surface_to_rgba8;
+use crate::semantic_material::SurfaceFlags;
 use crate::shaders::{
-    GPU_LIGHT_WORDS, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS, PackedFrameUniforms,
-    PackedMaterialUniforms, VERTEX_2D_WORDS, VERTEX_3D_WORDS, pack_blit_uniforms,
-    pack_clear_uniforms, pack_overlay_uniforms, pack_ui_2d_uniforms, push_gpu_light,
-    push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
+    CLUSTER_DIM_X, CLUSTER_DIM_Y, CLUSTER_DIM_Z, CLUSTER_VIEW_WORDS, FrameLightingPack,
+    GPU_LIGHT_WORDS, MAX_CLUSTERED_VIEWS_PER_FLUSH, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS,
+    PackedFrameUniforms, PackedMaterialUniforms, VERTEX_2D_WORDS, VERTEX_3D_WORDS,
+    pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms, pack_overlay_uniforms,
+    pack_ui_2d_uniforms, push_gpu_light, push_object_instance, push_overlay_vertices,
+    push_vertex_2d, push_vertex_3d,
 };
 use crate::types::{
-    ClearFlags, Draw2DBatchDesc, Draw3DState, FilterMode, MAX_SHADER_LIGHTS, OverlayVertex,
-    PassStoreStats, PixelFormat, PrimitiveType, Quad2DSource, RenderError, ScissorRect,
-    StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
+    ClearFlags, ClusteredViewDesc, Draw2DBatchDesc, Draw3DState, FilterMode, ForwardHemiViewDesc,
+    MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats, PixelFormat, PrimitiveType, Quad2DSource,
+    RenderDebugView, RenderError, ScissorRect, StaticBufferId, TexAddress, TextureId, Vertex2D,
+    Vertex3D,
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
-    DrawGeometrySource, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR,
-    RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
+    ActiveLightingView, ClusteredLightingState, DrawGeometrySource, ForwardHemiLightingState,
+    GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR, RenderEngine,
+    SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
 };
 
 impl RenderEngine {
+    /// Sets the active transient `F11` diagnostic visualization mode (`Off`, `LightClusterHeatmap`,
+    /// or `LinearDepth`).
+    pub fn set_render_debug_view(&mut self, view: RenderDebugView) {
+        self.render_debug_view = view;
+    }
+
+    /// Returns the active transient `F11` diagnostic visualization mode.
+    #[must_use]
+    pub const fn render_debug_view(&self) -> RenderDebugView {
+        self.render_debug_view
+    }
+
+    /// Begins a Clustered Forward+ lighting view (main world camera or rear-view mirror), staging
+    /// global directional + frustum local lights and queuing an analytical `16×8×24` GPU compute
+    /// cull pass that executes before the next `ScenePass` without breaking TBDR render passes.
+    pub fn begin_clustered_view(&mut self, desc: &ClusteredViewDesc<'_>) {
+        self.active_lighting_view = None;
+        let Some(clamped_vp) = clamp_pixel_viewport(
+            desc.pixel_viewport,
+            self.targets.hdr_width,
+            self.targets.hdr_height,
+        ) else {
+            return;
+        };
+        let dir_count = desc.directional_lights.len().min(MAX_SHADER_LIGHTS);
+        let dir_lights = desc.directional_lights[..dir_count].to_vec();
+        let local_lights = desc.local_lights.to_vec();
+        let cluster_view_rect = [
+            clamped_vp.rect.x as f32,
+            clamped_vp.rect.y as f32,
+            clamped_vp.rect.width as f32,
+            clamped_vp.rect.height as f32,
+        ];
+        self.active_lighting_view = Some(ActiveLightingView::Clustered(ClusteredLightingState {
+            view_matrix: desc.view_matrix,
+            proj_matrix: desc.proj_matrix,
+            clip_remap: clamped_vp.clip_remap,
+            cluster_view_rect,
+            near_z: desc.near_z,
+            far_z: desc.far_z,
+            sky_ambient: desc.sky_ambient,
+            ground_ambient: desc.ground_ambient,
+            hemi_up: desc.hemi_up,
+            dir_lights,
+            local_lights,
+            dir_light_offset: 0,
+            local_light_offset: 0,
+            cluster_base_word: 0,
+            staged: false,
+        }));
+    }
+
+    /// Ends the active Clustered Forward+ lighting view, returning subsequent draws to Classic
+    /// per-draw lighting unless another view is started.
+    pub fn end_clustered_view(&mut self) {
+        self.active_lighting_view = None;
+    }
+
+    /// Begins a `ForwardHemi` lighting view providing hemisphere ambient plus view-scoped
+    /// directional (`<= 8`) and local (`<= 16`) lights without compute cluster culling
+    /// (used for `CABINES.B3D` 3D cabin interior `Pass 5.5` in cab-local space).
+    pub fn begin_forward_hemi_view(&mut self, desc: &ForwardHemiViewDesc<'_>) {
+        self.active_lighting_view = None;
+        let dir_count = desc.directional_lights.len().min(MAX_SHADER_LIGHTS);
+        let local_count = desc.local_lights.len().min(16);
+        self.active_lighting_view =
+            Some(ActiveLightingView::ForwardHemi(ForwardHemiLightingState {
+                sky_ambient: desc.sky_ambient,
+                ground_ambient: desc.ground_ambient,
+                hemi_up: desc.hemi_up,
+                dir_lights: desc.directional_lights[..dir_count].to_vec(),
+                local_lights: desc.local_lights[..local_count].to_vec(),
+                dir_light_offset: 0,
+                local_light_offset: 0,
+                staged: false,
+            }));
+    }
+
+    /// Ends the active `ForwardHemi` lighting view.
+    pub fn end_forward_hemi_view(&mut self) {
+        self.active_lighting_view = None;
+    }
+
+    /// Lazily stages the active Clustered / ForwardHemi lighting view into the current flush arena
+    /// on the first non-sky, non-RHW 3D draw that uses it, avoiding orphaned compute dispatches
+    /// and unnecessary 6 MiB cluster-buffer allocations on empty views or post-flush tails.
+    fn ensure_active_lighting_view_staged(&mut self, is_rhw: bool, is_sky: bool) {
+        if is_rhw || is_sky {
+            return;
+        }
+        let needs_stage = match &self.active_lighting_view {
+            Some(ActiveLightingView::Clustered(c)) => !c.staged,
+            Some(ActiveLightingView::ForwardHemi(f)) => !f.staged,
+            None => false,
+        };
+        if !needs_stage {
+            return;
+        }
+        let Some(mut active) = self.active_lighting_view.take() else {
+            return;
+        };
+        match &mut active {
+            ActiveLightingView::Clustered(c) => {
+                if self.clustered_view_slots >= MAX_CLUSTERED_VIEWS_PER_FLUSH {
+                    self.flush();
+                }
+                let needed_bytes = ((c.dir_lights.len() + c.local_lights.len()) * GPU_LIGHT_WORDS
+                    + self.cull_uniform_stride_words)
+                    * 4;
+                self.maybe_flush_for_staging(needed_bytes);
+                self.stage_clustered_view_state(c);
+                c.staged = true;
+            }
+            ActiveLightingView::ForwardHemi(f) => {
+                let needed_bytes =
+                    (f.dir_lights.len() + f.local_lights.len()) * GPU_LIGHT_WORDS * 4;
+                self.maybe_flush_for_staging(needed_bytes);
+                self.stage_forward_hemi_state(f);
+                f.staged = true;
+            }
+        }
+        self.active_lighting_view = Some(active);
+    }
+
+    fn stage_clustered_view_state(&mut self, state: &mut ClusteredLightingState) {
+        let dir_offset = (self.staging.lights.len() / GPU_LIGHT_WORDS) as u32;
+        for l in &state.dir_lights {
+            push_gpu_light(l, &mut self.staging.lights);
+        }
+        let local_offset = (self.staging.lights.len() / GPU_LIGHT_WORDS) as u32;
+        for l in &state.local_lights {
+            push_gpu_light(l, &mut self.staging.lights);
+        }
+        let slot = self.clustered_view_slots;
+        self.clustered_view_slots += 1;
+        let cluster_base_word = (slot as u32) * CLUSTER_VIEW_WORDS;
+
+        let cull_words = pack_cluster_cull_uniforms(
+            &state.view_matrix,
+            &state.proj_matrix,
+            state.clip_remap,
+            state.near_z,
+            state.far_z,
+            local_offset,
+            state.local_lights.len() as u32,
+            cluster_base_word,
+        );
+        let cull_uniform_offset = push_aligned_uniform(
+            &mut self.staging.cull_uniforms,
+            self.cull_uniform_stride_words,
+            &cull_words,
+        );
+        state.dir_light_offset = dir_offset;
+        state.local_light_offset = local_offset;
+        state.cluster_base_word = cluster_base_word;
+        self.pending_ops.push(PendingOp::CullClusteredView {
+            cull_uniform_offset,
+        });
+    }
+
+    fn stage_forward_hemi_state(&mut self, state: &mut ForwardHemiLightingState) {
+        let dir_offset = (self.staging.lights.len() / GPU_LIGHT_WORDS) as u32;
+        for l in &state.dir_lights {
+            push_gpu_light(l, &mut self.staging.lights);
+        }
+        let local_offset = (self.staging.lights.len() / GPU_LIGHT_WORDS) as u32;
+        for l in &state.local_lights {
+            push_gpu_light(l, &mut self.staging.lights);
+        }
+        state.dir_light_offset = dir_offset;
+        state.local_light_offset = local_offset;
+    }
+
     /// Clears either the entire scene target (`rect == None`) or a scissored sub-rectangle
     /// (`rect == Some(...)`, clipped to `[0, scene_w] x [0, scene_h]`).
     pub fn clear(
@@ -183,6 +361,8 @@ impl RenderEngine {
             s1: s1_key,
         };
         self.ensure_tex_bind_group(tex_bg_key);
+        let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
+        self.ensure_active_lighting_view_staged(state.is_rhw, is_sky);
         if s0_active {
             self.mark_texture_used_in_epoch(state.stages[0].texture);
         }
@@ -199,11 +379,83 @@ impl RenderEngine {
         self.ensure_scene_pipeline(pipeline_key);
 
         // 1. FrameUniforms (@group(0) @binding(0)), deduplicated across consecutive draws.
+        let (lighting_pack, copy_per_draw_lights) = if state.is_rhw || is_sky {
+            (
+                FrameLightingPack::classic(self.render_debug_view),
+                !state.is_rhw,
+            )
+        } else {
+            match &self.active_lighting_view {
+                None => (FrameLightingPack::classic(self.render_debug_view), true),
+                Some(ActiveLightingView::Clustered(c)) => {
+                    if state.view_matrix == c.view_matrix {
+                        (
+                            FrameLightingPack {
+                                lighting_mode: 1,
+                                debug_view: self.render_debug_view,
+                                sky_ambient: Some(c.sky_ambient),
+                                ground_ambient: c.ground_ambient,
+                                hemi_up: c.hemi_up,
+                                cluster_view_rect: c.cluster_view_rect,
+                                near_z: c.near_z,
+                                far_z: c.far_z,
+                                cluster_meta: [
+                                    c.cluster_base_word,
+                                    c.dir_light_offset,
+                                    c.dir_lights.len() as u32,
+                                    c.local_light_offset,
+                                ],
+                            },
+                            false,
+                        )
+                    } else {
+                        // In-world planar mirror portal rendered inside an active clustered view:
+                        // view matrix differs from the culled frustum, so fall back safely to
+                        // `ForwardHemi` with already-staged directional lights + hemisphere ambient.
+                        (
+                            FrameLightingPack {
+                                lighting_mode: 2,
+                                debug_view: self.render_debug_view,
+                                sky_ambient: Some(c.sky_ambient),
+                                ground_ambient: c.ground_ambient,
+                                hemi_up: c.hemi_up,
+                                cluster_view_rect: c.cluster_view_rect,
+                                near_z: c.near_z,
+                                far_z: c.far_z,
+                                cluster_meta: [0, c.dir_light_offset, c.dir_lights.len() as u32, 0],
+                            },
+                            false,
+                        )
+                    }
+                }
+                Some(ActiveLightingView::ForwardHemi(f)) => (
+                    FrameLightingPack {
+                        lighting_mode: 2,
+                        debug_view: self.render_debug_view,
+                        sky_ambient: Some(f.sky_ambient),
+                        ground_ambient: f.ground_ambient,
+                        hemi_up: f.hemi_up,
+                        cluster_view_rect: [0.0, 0.0, 1.0, 1.0],
+                        near_z: 0.05,
+                        far_z: 200.0,
+                        cluster_meta: [
+                            f.local_lights.len() as u32,
+                            f.dir_light_offset,
+                            f.dir_lights.len() as u32,
+                            f.local_light_offset,
+                        ],
+                    },
+                    false,
+                ),
+            }
+        };
+
         let (packed_frame, view_proj) = PackedFrameUniforms::from_draw_3d(
             state,
             clip_remap,
             &self.prev_view_proj,
             self.frame_index,
+            &lighting_pack,
         );
         if !state.is_rhw && !self.primary_view_proj_latched {
             self.curr_view_proj = view_proj;
@@ -223,17 +475,23 @@ impl RenderEngine {
             off
         };
 
-        // 2. Per-draw active lights appended into @group(0) @binding(1) `lights` SSBO.
+        // 2. Per-draw active lights appended into @group(0) @binding(1) `lights` SSBO (skipped
+        // when a view-scoped Clustered/ForwardHemi view is active, except for `IS_SKY` draws).
         let lighting_on = state.lighting_enable && !state.is_rhw && state.has_normal;
-        let light_count = if lighting_on {
+        let light_count = if lighting_on && copy_per_draw_lights {
             state.light_count.min(MAX_SHADER_LIGHTS)
         } else {
             0
         };
-        let light_offset = (self.staging.lights.len() / GPU_LIGHT_WORDS) as u32;
-        for l in state.lights.iter().take(light_count) {
-            push_gpu_light(l, &mut self.staging.lights);
-        }
+        let light_offset = if light_count > 0 {
+            let off = (self.staging.lights.len() / GPU_LIGHT_WORDS) as u32;
+            for l in state.lights.iter().take(light_count) {
+                push_gpu_light(l, &mut self.staging.lights);
+            }
+            off
+        } else {
+            0
+        };
 
         // 3. ObjectInstance appended into @group(2) @binding(0) `objects` SSBO.
         let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
@@ -812,17 +1070,35 @@ impl RenderEngine {
                     .write_buffer(buf, 0, bytemuck::cast_slice(&self.staging.ui_2d_uniforms));
             }
         }
-        if !self.staging.frame_uniforms.is_empty() {
-            // Keep >= 1 dummy zeroed GpuLight (96 B) so lights_sb binding is valid on unlit flushes.
+        let has_cull = !self.staging.cull_uniforms.is_empty();
+        let has_frame = !self.staging.frame_uniforms.is_empty();
+        if has_cull || has_frame {
+            // Keep >= 1 dummy zeroed GpuLight (96 B) so lights_sb binding is valid on unlit/empty flushes.
             if self.staging.lights.is_empty() {
                 self.staging.lights.resize(GPU_LIGHT_WORDS, 0);
             }
-            let frame_bytes = self.staging.frame_uniforms.len() * core::mem::size_of::<u32>();
             let lights_bytes = self.staging.lights.len() * core::mem::size_of::<u32>();
-            self.ensure_frame_buffers_and_bg(frame_bytes, lights_bytes);
-            if let Some((buf, _)) = &self.buffers.frame_ub {
-                self.queue
-                    .write_buffer(buf, 0, bytemuck::cast_slice(&self.staging.frame_uniforms));
+            if has_cull {
+                let cull_bytes = self.staging.cull_uniforms.len() * core::mem::size_of::<u32>();
+                self.ensure_compute_buffers_and_bg(cull_bytes, lights_bytes);
+                if let Some((buf, _)) = &self.buffers.cull_ub {
+                    self.queue.write_buffer(
+                        buf,
+                        0,
+                        bytemuck::cast_slice(&self.staging.cull_uniforms),
+                    );
+                }
+            }
+            if has_frame {
+                let frame_bytes = self.staging.frame_uniforms.len() * core::mem::size_of::<u32>();
+                self.ensure_frame_buffers_and_bg(frame_bytes, lights_bytes);
+                if let Some((buf, _)) = &self.buffers.frame_ub {
+                    self.queue.write_buffer(
+                        buf,
+                        0,
+                        bytemuck::cast_slice(&self.staging.frame_uniforms),
+                    );
+                }
             }
             if let Some((buf, _)) = &self.buffers.lights_sb {
                 self.queue
@@ -903,6 +1179,15 @@ impl RenderEngine {
         }
 
         let ops = core::mem::take(&mut self.pending_ops);
+        let cull_offsets: Vec<u32> = ops
+            .iter()
+            .filter_map(|op| match *op {
+                PendingOp::CullClusteredView {
+                    cull_uniform_offset,
+                } => Some(cull_uniform_offset),
+                _ => None,
+            })
+            .collect();
         let full_rect = ScissorRect {
             x: 0,
             y: 0,
@@ -914,6 +1199,9 @@ impl RenderEngine {
         let mut idx = 0usize;
         while idx < ops.len() {
             match &ops[idx] {
+                PendingOp::CullClusteredView { .. } => {
+                    idx += 1;
+                }
                 PendingOp::SnapshotScene => {
                     segments.push(PlannedSegment::SnapshotScene);
                     idx += 1;
@@ -1009,6 +1297,7 @@ impl RenderEngine {
                             PendingOp::ClearSubRect { .. }
                                 | PendingOp::DrawScene { .. }
                                 | PendingOp::DrawHdr2D { .. }
+                                | PendingOp::CullClusteredView { .. }
                         )
                     {
                         idx += 1;
@@ -1045,6 +1334,32 @@ impl RenderEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("openkor-flush-enc"),
             });
+
+        // Hoist all queued clustered light-culling dispatches into ONE compute pass before any
+        // `ScenePass` so main world + mirrors + cab stay inside a single TBDR render pass.
+        if !cull_offsets.is_empty()
+            && let Some(compute_bg) = &self.buffers.compute_bg
+        {
+            let cull_ts = self.profiler.reserve_pass_timestamps("LightCull");
+            let cull_start = std::time::Instant::now();
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("openkor-light-cull-pass"),
+                    timestamp_writes: self.profiler.compute_timestamp_writes(cull_ts),
+                });
+                cpass.set_pipeline(&self.pipeline.light_cull_pipeline);
+                for &off in &cull_offsets {
+                    cpass.set_bind_group(0, compute_bg, &[off]);
+                    cpass.dispatch_workgroups(
+                        CLUSTER_DIM_X / 4,
+                        CLUSTER_DIM_Y / 4,
+                        CLUSTER_DIM_Z / 4,
+                    );
+                }
+            }
+            self.profiler
+                .record_cpu_pass("LightCull", cull_start.elapsed());
+        }
 
         let has_msaa = self.targets.scene_hdr_msaa.is_some();
         for seg_idx in 0..segments.len() {
@@ -1295,8 +1610,20 @@ impl RenderEngine {
         self.profiler.after_submit(&self.device);
         self.staging.clear();
         self.last_frame_uniform = None;
+        self.clustered_view_slots = 0;
         self.submit_epoch = self.submit_epoch.wrapping_add(1).max(1);
         self.last_flush_stats = stats;
+
+        // Mid-frame flush recovery: mark any open Clustered or ForwardHemi view unstaged so the
+        // next actual draw re-stages it lazily (zero orphaned compute culls if no more draws follow).
+        if discard_transient_end {
+            self.active_lighting_view = None;
+        } else if let Some(active) = &mut self.active_lighting_view {
+            match active {
+                ActiveLightingView::Clustered(c) => c.staged = false,
+                ActiveLightingView::ForwardHemi(f) => f.staged = false,
+            }
+        }
     }
 
     /// Flushes pending rendering (auto-resolving `scene_hdr` → `scene_ldr` if dirty and
@@ -1306,6 +1633,7 @@ impl RenderEngine {
     /// In offscreen mode (or while surface is suspended/paused), flushes pending GPU work and
     /// returns `Ok(())`.
     pub fn present(&mut self) -> Result<(), RenderError> {
+        self.active_lighting_view = None;
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
@@ -1726,6 +2054,7 @@ impl RenderEngine {
                     pass.draw(*first_vertex..(*first_vertex + *vertex_count), 0..1);
                 }
                 PendingOp::ClearFull { .. }
+                | PendingOp::CullClusteredView { .. }
                 | PendingOp::ResolveHdrToLdr { .. }
                 | PendingOp::ClearLdr { .. }
                 | PendingOp::DrawLdr2D { .. }
@@ -1908,6 +2237,7 @@ impl RenderEngine {
                 }
                 PendingOp::ClearFull { .. }
                 | PendingOp::ClearSubRect { .. }
+                | PendingOp::CullClusteredView { .. }
                 | PendingOp::DrawScene { .. }
                 | PendingOp::DrawHdr2D { .. }
                 | PendingOp::ClearLdr { .. }

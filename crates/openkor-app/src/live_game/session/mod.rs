@@ -176,6 +176,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_msaa_update: Option<u32>,
     /// Pending decoupled 3D render-scale change emitted by Graphics UI.
     pub(in crate::live_game) pending_render_scale_update: Option<f32>,
+    /// Pending transient `F11` render debug view change, applied on next `render()`.
+    pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
     pub(in crate::live_game) msaa_synced_from_engine: bool,
     /// Last visual interpolation `alpha` held seamlessly across manual pause/freeze frames.
@@ -300,6 +302,7 @@ impl LiveGameSession {
         ui.dev_menu.sync_from_openkor(&ui.options);
         renderer.no_lod = ui.options.openkor.no_lod;
         renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
+        renderer.clustered_lighting = ui.options.openkor.clustered_lighting;
         let pacing = PresentationPacing {
             vsync: ui.options.openkor.vsync,
             max_fps: ui.options.openkor.max_fps.min(1000),
@@ -462,6 +465,7 @@ impl LiveGameSession {
             pending_pacing_update: None,
             pending_msaa_update: None,
             pending_render_scale_update: None,
+            pending_render_debug_view: None,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
             in_step_sim: false,
@@ -1988,6 +1992,12 @@ impl LiveGameSession {
         }
         if let Some(req_scale) = self.pending_render_scale_update.take() {
             engine.set_render_scale(req_scale);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        if let Some(dbg_view) = self.pending_render_debug_view.take() {
+            engine.set_render_debug_view(dbg_view);
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }

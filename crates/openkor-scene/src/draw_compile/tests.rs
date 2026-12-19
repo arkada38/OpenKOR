@@ -2487,3 +2487,382 @@ fn antiparallel_wheel_tread_normals_repaired_to_smooth_radial_outward_normals() 
         );
     }
 }
+
+#[test]
+fn procedural_tree_emits_spherical_crown_normals_and_switches_baked_vs_lit_mode() {
+    use crate::draw_compile::compile_procedural_tree_batch_with_sway;
+    use crate::graph::SceneMaterial;
+    use crate::visibility::PortalViewState;
+    use openkor_formats::scene_res::MaterialSpec;
+
+    let pal = Palette256::default();
+    let mats = vec![SceneMaterial {
+        name: "tree01".into(),
+        spec: MaterialSpec {
+            flags: 1,
+            tex_idx: 0,
+            ..MaterialSpec::default()
+        },
+    }];
+    let cam = VisibilityCamera {
+        view_mat: Mat3x4::translation(Vec3::new(0.0, 20.0, 2.0)),
+        proj_mat: Mat3x4::IDENTITY,
+        near_z: 1.0,
+        far_z: 200.0,
+        ..VisibilityCamera::default()
+    };
+    let view = PortalViewState::from_camera(&cam);
+    let fog_amb = CompiledFogAmbient {
+        fog_enable: false,
+        fog_mode: 0,
+        fog_start: 100.0,
+        fog_end: 500.0,
+        fog_color_argb: 0,
+        ambient_color_argb: 0xFF40_4040,
+    };
+
+    for still in [false, true] {
+        // Classic baked mode (`lit_procedural_trees == false`)
+        let baked_opts = DrawCompileOptions {
+            sky_rgb: Some([0.2, 0.3, 0.5]),
+            lit_procedural_trees: false,
+            ..DrawCompileOptions::default()
+        };
+        let baked = compile_procedural_tree_batch_with_sway(
+            ClusterId(0),
+            NodeId(1),
+            0,
+            Mat3x4::IDENTITY,
+            Vec3::new(0.0, 0.0, 0.0),
+            12.0,
+            1 << 8, // shape 1 has both trunk prism and crown
+            still,
+            255,
+            false,
+            [0.0, 0.0],
+            &mats,
+            &view,
+            &pal,
+            &fog_amb,
+            &[],
+            &baked_opts,
+            |_| TextureSlotMeta::default(),
+        )
+        .expect("baked tree must compile");
+        assert!(!baked.material.lighting_enable);
+
+        // Clustered lit mode (`lit_procedural_trees == true`)
+        let lit_opts = DrawCompileOptions {
+            sky_rgb: Some([0.2, 0.3, 0.5]),
+            lit_procedural_trees: true,
+            ..DrawCompileOptions::default()
+        };
+        let lit = compile_procedural_tree_batch_with_sway(
+            ClusterId(0),
+            NodeId(1),
+            0,
+            Mat3x4::IDENTITY,
+            Vec3::new(0.0, 0.0, 0.0),
+            12.0,
+            1 << 8,
+            still,
+            255,
+            false,
+            [0.0, 0.0],
+            &mats,
+            &view,
+            &pal,
+            &fog_amb,
+            &[],
+            &lit_opts,
+            |_| TextureSlotMeta::default(),
+        )
+        .expect("lit tree must compile");
+        assert!(lit.material.lighting_enable);
+        assert!(
+            lit.material.color_vertex,
+            "lit procedural tree must keep color_vertex=true for vertical AO"
+        );
+        let (verts, _) = lit.dynamic_geometry().expect("dynamic geometry");
+        let mut has_non_z_normal = false;
+        let mut has_neutral_white_top = false;
+        for v in verts {
+            let len =
+                (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
+                    .sqrt();
+            assert!(
+                len.is_finite() && (len - 1.0).abs() < 1e-3,
+                "tree normal must be finite unit length, got {:?}",
+                v.normal
+            );
+            if v.normal[0].abs() > 0.05 || v.normal[1].abs() > 0.05 {
+                has_non_z_normal = true;
+            }
+            let r = (v.color >> 16) & 0xFF;
+            let g = (v.color >> 8) & 0xFF;
+            let b = v.color & 0xFF;
+            assert_eq!(r, g, "lit tree vertical AO must be neutral grayscale");
+            assert_eq!(g, b, "lit tree vertical AO must be neutral grayscale");
+            if r == 255 {
+                has_neutral_white_top = true;
+            }
+        }
+        assert!(
+            has_non_z_normal,
+            "tree crown/trunk normals must point outward radially, not flat +Z"
+        );
+        assert!(
+            has_neutral_white_top,
+            "lit tree crown top must use neutral 1.0 vertical AO"
+        );
+    }
+}
+
+#[test]
+fn road_normal_repair_fixes_embankment_bleed_and_inverted_normals_only_on_road_surfaces() {
+    use openkor_formats::b3d::B3dTriFace;
+
+    let pal = Palette256::default();
+    let mut g = SceneGraph::new();
+    let cid = g.add_empty_cluster("ae_test");
+    let mat = MaterialSpec {
+        flags: 1,
+        tex_idx: 0,
+        ..MaterialSpec::default()
+    };
+    g.cluster_mut(cid).unwrap().materials = vec![
+        SceneMaterial {
+            name: "mat_road3".into(),
+            spec: mat.clone(),
+        },
+        SceneMaterial {
+            name: "mat_grass_1".into(),
+            spec: mat,
+        },
+    ];
+
+    // Flat horizontal quad `(p1 - p0) x (p2 - p0) = +Z`:
+    // v0: valid gentle 5° camber (must stay untouched)
+    // v1: 80° embankment-smoothed normal like `ae.b3d`/`af.b3d` (must be repaired to +Z)
+    // v2, v3: valid +Z normal
+    let gentle = [0.087_f32, 0.0, 0.996];
+    let bad_side = [0.986_f32, 0.0, 0.164];
+    let inverted = [0.0_f32, 0.0, -1.0];
+    let up = [0.0_f32, 0.0, 1.0];
+    let vg = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "vg_road".into(),
+        raw_kind: 37,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 20.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 2,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [0.0, 0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(gentle),
+                },
+                B3dVertexKey {
+                    pos: [10.0, 0.0, 0.0],
+                    uv: [1.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(bad_side),
+                },
+                B3dVertexKey {
+                    pos: [10.0, 10.0, 0.0],
+                    uv: [1.0, 1.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(up),
+                },
+                B3dVertexKey {
+                    pos: [0.0, 10.0, 0.0],
+                    uv: [0.0, 1.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(up),
+                },
+            ],
+        },
+    });
+    // Separate road mesh where every vertex is uniformly inverted `(0, 0, -1)` (matching `bd.b3d`
+    // `mat_troad2`, where `dot(n_i, n_j) = +1` so antiparallel repair does not trigger).
+    let vg_inv = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "vg_road_inv".into(),
+        raw_kind: 37,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 20.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 2,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [0.0, 0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(inverted),
+                },
+                B3dVertexKey {
+                    pos: [10.0, 0.0, 0.0],
+                    uv: [1.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(inverted),
+                },
+                B3dVertexKey {
+                    pos: [10.0, 10.0, 0.0],
+                    uv: [1.0, 1.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal(inverted),
+                },
+            ],
+        },
+    });
+    let tris = vec![
+        B3dTriFace {
+            flags: 0x10,
+            tex_scale: 1.0,
+            mat_idx: 32767,
+            aux_idx: 0,
+            vert_count: 3,
+            indices: [0, 1, 2],
+        },
+        B3dTriFace {
+            flags: 0x10,
+            tex_scale: 1.0,
+            mat_idx: 32767,
+            aux_idx: 0,
+            vert_count: 3,
+            indices: [0, 2, 3],
+        },
+    ];
+    let mesh_road = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "road_mesh".into(),
+        raw_kind: 35,
+        parent: Some(vg),
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 20.0),
+        slots: Vec::new(),
+        kind: SceneNodeKind::Mesh {
+            mesh_kind: 35,
+            mat_idx: 0,
+            faces: B3dMeshFaces::Triangles(tris.clone()),
+        },
+    });
+    let mesh_road_inv = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "road_mesh_inv".into(),
+        raw_kind: 35,
+        parent: Some(vg_inv),
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 20.0),
+        slots: Vec::new(),
+        kind: SceneNodeKind::Mesh {
+            mesh_kind: 35,
+            mat_idx: 0,
+            faces: B3dMeshFaces::Triangles(vec![tris[0]]),
+        },
+    });
+    let mesh_grass = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "grass_mesh".into(),
+        raw_kind: 35,
+        parent: Some(vg),
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 20.0),
+        slots: Vec::new(),
+        kind: SceneNodeKind::Mesh {
+            mesh_kind: 35,
+            mat_idx: 1,
+            faces: B3dMeshFaces::Triangles(tris),
+        },
+    });
+
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let key_road = StaticMeshKey {
+        cluster: cid,
+        node: mesh_road,
+        vertex_group: vg,
+        sub_face: None,
+        intensity_enabled: true,
+        palette_decoupled_unlit: false,
+        stage0_coord_idx: Some(0),
+        stage1_coord_idx: None,
+    };
+    assert!(compile_static_mesh_into(
+        &g,
+        key_road,
+        &pal,
+        &mut verts,
+        &mut indices
+    ));
+    assert!(
+        (verts[0].normal[0] - gentle[0]).abs() < 1e-4,
+        "valid 5 deg road camber must stay untouched: {:?}",
+        verts[0].normal
+    );
+    assert!(
+        verts[1].normal[2] > 0.999 && verts[1].normal[0].abs() < 1e-4,
+        "80 deg embankment-smoothed road normal must repair to +Z: {:?}",
+        verts[1].normal
+    );
+
+    let key_road_inv = StaticMeshKey {
+        node: mesh_road_inv,
+        vertex_group: vg_inv,
+        ..key_road
+    };
+    assert!(compile_static_mesh_into(
+        &g,
+        key_road_inv,
+        &pal,
+        &mut verts,
+        &mut indices
+    ));
+    for (i, v) in verts.iter().enumerate() {
+        assert!(
+            v.normal[2] > 0.999,
+            "uniformly inverted bd.b3d road vertex {i} must repair to +Z: {:?}",
+            v.normal
+        );
+    }
+
+    // Non-road material (`mat_grass_1`) must keep its original normals untouched.
+    let key_grass = StaticMeshKey {
+        node: mesh_grass,
+        ..key_road
+    };
+    assert!(compile_static_mesh_into(
+        &g,
+        key_grass,
+        &pal,
+        &mut verts,
+        &mut indices
+    ));
+    assert!(
+        (verts[1].normal[0] - bad_side[0]).abs() < 1e-4,
+        "non-road material normals must stay untouched: {:?}",
+        verts[1].normal
+    );
+}

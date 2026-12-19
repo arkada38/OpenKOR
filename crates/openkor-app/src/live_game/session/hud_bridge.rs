@@ -798,7 +798,7 @@ impl LiveGameSession {
         snap.free_cam_speed = self.free_cam.speed;
         snap.draw_calls_3d = self.renderer.last_draw_calls;
         snap.lit_draw_calls_3d = self.renderer.last_draw_calls;
-        snap.active_lights_count = self.renderer.last_lights.len() as u32;
+        snap.active_lights_count = self.renderer.last_active_lights_count;
         snap.dev_vehicles = Arc::clone(&self.cached_dm_vehicles);
         snap.dev_trailers = Arc::clone(&self.cached_dm_trailers);
         if self.ui.dev_menu.open {

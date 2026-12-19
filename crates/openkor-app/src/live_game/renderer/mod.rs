@@ -1,20 +1,21 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
-    CabDashboardParts, ChasePanelParts, ClearFlags, EffectsQualityTable, FrameRenderParams,
-    MAX_PROFILED_PASSES, MarineRenderer, PrecipitationVisuals, RenderEngine, RenderError,
-    SceneAssetBank, SceneSubmitter, ScissorRect, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer,
-    VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
-    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
-    WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
-    build_mirror_camera, build_perspective_proj, room_geometry_bounds,
+    CabDashboardParts, ChasePanelParts, ClearFlags, ClusteredViewDesc, EffectsQualityTable,
+    FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES, MarineRenderer, PixelViewport,
+    PrecipitationLiveInput, PrecipitationVisuals, RenderEngine, RenderError, SceneAssetBank,
+    SceneSubmitter, ScissorRect, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer, VehicleCarParts,
+    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
+    WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera,
+    WorldVehicleRenderDesc, build_mirror_camera, build_perspective_proj, map_scene_light,
+    room_geometry_bounds,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, FrustumClipFlags,
-    LayeredOverrides, LodConfig, NodeId, PortalViewState, SceneLightDesc, SceneLightType,
-    SceneOverrides, VehGlowTable, VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
-    collect_visible_interpolated_with_overrides, compile_fog_ambient,
-    compile_procedural_tree_batch, compile_scene_draws_with_overrides, compute_backdrop_strips,
-    view_sphere_clip,
+    LayeredOverrides, LodConfig, NodeId, PortalViewState, SceneOverrides, VehGlowTable,
+    VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
+    collect_cluster_lights_in_frustum, collect_visible_interpolated_with_overrides,
+    compile_fog_ambient, compile_procedural_tree_batch, compile_scene_draws_with_overrides,
+    compute_backdrop_strips, view_sphere_clip,
 };
 use openkor_ui::{DevLightInspectRow, PassTimingEntry, SideMirrorOverlay, UiRect};
 use openkor_world::decals::{DecalVertex, SurfaceRecord, build_object_decal};
@@ -67,6 +68,7 @@ struct VehicleRenderItem {
     rock_y: f32,
     headlights_on: bool,
     brakes_on: bool,
+    taillights_on: bool,
     reversing: bool,
     siren_on: bool,
     siren_phase: f32,
@@ -134,6 +136,8 @@ pub struct LiveWorldRenderer {
     pub no_lod: bool,
     /// Deviation DEV-032: draw-distance & fog multiplier (`1.0..=2.0`, default `1.0`).
     pub draw_distance_scale: f32,
+    /// Deviation DEV-034: when `true`, renders main world, mirrors, and cab via Clustered Forward+.
+    pub clustered_lighting: bool,
     /// Retail Cab-view `xpyramid` FOV scale (`1.2..=2.0`, adjusted with `Home`/`End`).
     pub cab_xpyramid: f32,
     /// Exact column-major 4×4 `(view_4x4, proj_4x4)` from the last main 3D render pass
@@ -143,6 +147,7 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) last_top_mirror_rect: Option<UiRect>,
     pub(in crate::live_game) last_side_mirrors: Vec<SideMirrorOverlay>,
     pub(in crate::live_game) last_draw_calls: u32,
+    pub(in crate::live_game) last_active_lights_count: u32,
     pub(in crate::live_game) last_lights: Vec<DevLightInspectRow>,
     pub(in crate::live_game) last_pass_timings: Vec<PassTimingEntry>,
     material_overrides_loaded: bool,
@@ -256,11 +261,13 @@ impl LiveWorldRenderer {
             quality_level: 100,
             no_lod: false,
             draw_distance_scale: 1.0,
+            clustered_lighting: false,
             cab_xpyramid: 2.0,
             last_main_view_proj: None,
             last_top_mirror_rect: None,
             last_side_mirrors: Vec::new(),
             last_draw_calls: 0,
+            last_active_lights_count: 0,
             last_lights: Vec::new(),
             last_pass_timings: Vec::new(),
             material_overrides_loaded: false,
@@ -678,11 +685,13 @@ impl LiveWorldRenderer {
             logical_size: (mirror_rect.width, mirror_rect.height),
             wireframe: self.wireframe,
             fog_override_disabled: self.fog_disabled,
+            is_sky_pass: false,
         };
         let mirror_compile_opts = DrawCompileOptions {
             frame_time,
             camera_world_pos: mirror_cam_pos,
             camera_yaw: mirror_cam_yaw,
+            lit_procedural_trees: self.clustered_lighting,
             ..DrawCompileOptions::default()
         };
         let mirror_emit_ctx = WorldEmitterCamera {
@@ -729,264 +738,316 @@ impl LiveWorldRenderer {
             batches += stats.batches_submitted;
         }
 
-        // 2. Collect mirrored B3D visibility first so we know whether `room_aa_000` is visited,
-        //    then render Almazny heightfield terrain BEFORE rooms so translucent `mat_water` lakes
-        //    blend cleanly over the terrain lakebed in mirrors as well.
+        // 2. Begin per-mirror Clustered Forward+ view strictly AFTER mirrored sky dome (DEV-034).
         let base_layered = LayeredOverrides::single(ctx.base_overrides);
-        let vis = collect_visible_interpolated_with_overrides(
-            &host.env.scene.graph,
-            base_layered,
-            mirror_root,
-            &mirror_cam,
-            eff_alpha,
-        );
-        let mut mirror_seen_rooms: BTreeSet<NodeId> = vis.visited_rooms.iter().copied().collect();
-        for pkt in &vis.packets {
-            mirror_seen_rooms.insert(host.env.scene.graph.node_root(pkt.node));
-        }
+        let mirror_clustered_active = if let Some(cl) = mirror_ctx.clustered {
+            let mirror_scene_lamps = collect_cluster_lights_in_frustum(
+                &host.env.scene.graph,
+                base_layered,
+                &cl.exclude_clusters,
+                &mirror_cam,
+                mirror_cam.far_z as f32,
+                eff_alpha,
+            );
+            let mut mirror_local_lights: Vec<LightDesc> =
+                Vec::with_capacity(cl.dynamic_lights.len() + mirror_scene_lamps.len());
+            for &l in &cl.dynamic_lights {
+                let lp = Vec3::new(l.position[0], l.position[1], l.position[2]);
+                let reach = mirror_far_z + f64::from(l.range.max(0.0));
+                if (lp - mirror_cam_pos).length() <= reach {
+                    mirror_local_lights.push(l);
+                }
+            }
+            for lamp in &mirror_scene_lamps {
+                mirror_local_lights.push(map_scene_light(lamp));
+            }
+            prioritize_clustered_local_lights(&mut mirror_local_lights, mirror_cam_pos);
+            let mirror_root_view = PortalViewState::from_camera(&mirror_cam);
+            let mirror_dev_vp =
+                mirror_root_view.to_device_viewport(&mirror_root_view, mirror_params.win_rect);
+            let (mirror_view_4x4, _) = build_d3d_camera_matrices(
+                &mirror_root_view.cam_view_mat,
+                &mirror_root_view.proj_mat,
+                mirror_root_view.near_z,
+                None,
+            );
+            engine.begin_clustered_view(&ClusteredViewDesc {
+                view_matrix: mirror_view_4x4,
+                proj_matrix: mirror_dev_vp.proj_4x4,
+                pixel_viewport: PixelViewport {
+                    x: mirror_dev_vp.rect[0],
+                    y: mirror_dev_vp.rect[1],
+                    width: mirror_dev_vp.rect[2],
+                    height: mirror_dev_vp.rect[3],
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                near_z: mirror_cam.near_z as f32,
+                far_z: mirror_cam.far_z as f32,
+                sky_ambient: cl.sky_ambient,
+                ground_ambient: cl.ground_ambient,
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &cl.directional_lights,
+                local_lights: &mirror_local_lights,
+            });
+            true
+        } else {
+            false
+        };
 
-        // 3b. Mirrored heightfield terrain (`aa` in SP or `tr` in MP Trial / `terrain0..2.raw`;
-        //     `TerrainRenderer` already flips culling on `mirror_parity`).
-        if self.show_world_emitters
-            && let Some((terrain_clu, terrain_room)) = Self::active_terrain_target(host)
-            && let Some(terrain) = self.terrain.as_mut()
-        {
-            let terrain_visible =
-                host.env
-                    .scene
-                    .graph
-                    .find_by_name(terrain_room)
-                    .is_none_or(|rid| {
-                        mirror_seen_rooms.contains(&rid) || all_seen_rooms.contains(&rid)
-                    });
-            if terrain_visible {
-                let tris = terrain.render(
+        let mirror_world_res = (|| -> Result<usize, RenderError> {
+            let mut world_batches = 0usize;
+            // Collect mirrored B3D visibility first so we know whether `room_aa_000` is visited,
+            // then render Almazny heightfield terrain BEFORE rooms so translucent `mat_water` lakes
+            // blend cleanly over the terrain lakebed in mirrors as well.
+            let vis = collect_visible_interpolated_with_overrides(
+                &host.env.scene.graph,
+                base_layered,
+                mirror_root,
+                &mirror_cam,
+                eff_alpha,
+            );
+            let mut mirror_seen_rooms: BTreeSet<NodeId> =
+                vis.visited_rooms.iter().copied().collect();
+            for pkt in &vis.packets {
+                mirror_seen_rooms.insert(host.env.scene.graph.node_root(pkt.node));
+            }
+
+            // 3b. Mirrored heightfield terrain (`aa` in SP or `tr` in MP Trial / `terrain0..2.raw`;
+            //     `TerrainRenderer` already flips culling on `mirror_parity`).
+            if self.show_world_emitters
+                && let Some((terrain_clu, terrain_room)) = Self::active_terrain_target(host)
+                && let Some(terrain) = self.terrain.as_mut()
+            {
+                let terrain_visible =
+                    host.env
+                        .scene
+                        .graph
+                        .find_by_name(terrain_room)
+                        .is_none_or(|rid| {
+                            mirror_seen_rooms.contains(&rid) || all_seen_rooms.contains(&rid)
+                        });
+                if terrain_visible {
+                    let tris = terrain.render(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        terrain_clu,
+                        &mirror_emit_ctx,
+                        true,
+                        Some(vfs),
+                    )?;
+                    if tris > 0 {
+                        world_batches += 1;
+                    }
+                }
+            }
+
+            // 4. Mirrored B3D rooms.
+            if !vis.packets.is_empty() {
+                let compiled = compile_scene_draws_with_overrides(
+                    &host.env.scene.graph,
+                    base_layered,
+                    &vis,
+                    None,
+                    &[],
+                    &[],
+                    extra_lights,
+                    None,
+                    &mirror_compile_opts,
+                    |c| self.assets.palette_for_cluster(c),
+                    |c, idx| self.assets.tex_meta(c, idx),
+                    |c, idx| self.assets.mask_dims(c, idx),
+                );
+                let stats = self.submitter.submit_compiled_frame(
                     engine,
                     &mut self.assets,
                     &host.env.scene.graph,
-                    terrain_clu,
+                    &vis,
+                    &compiled,
+                    &mirror_params,
+                    Some(vfs),
+                )?;
+                world_batches += stats.batches_submitted;
+            }
+
+            // 4b. Mirrored coastal sea (`Gf_Sea`: `bd`/`be`/`bf`/`bg`, drawn AFTER rooms to match
+            //     retail `View_RenderFrame` foreground `MarineNode` depth-test order).
+            if self.show_world_emitters
+                && let Some(sea_clu) = active_sea_cluster(host, false, mirror_cam_pos)
+            {
+                let (tris, _) = self.marine.render(
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    sea_clu,
+                    common_cluster,
                     &mirror_emit_ctx,
-                    true,
                     Some(vfs),
                 )?;
                 if tris > 0 {
-                    batches += 1;
+                    world_batches += 1;
                 }
             }
-        }
 
-        // 4. Mirrored B3D rooms.
-        if !vis.packets.is_empty() {
-            let compiled = compile_scene_draws_with_overrides(
-                &host.env.scene.graph,
-                base_layered,
-                &vis,
-                None,
-                &[],
-                &[],
-                extra_lights,
-                None,
-                &mirror_compile_opts,
-                |c| self.assets.palette_for_cluster(c),
-                |c, idx| self.assets.tex_meta(c, idx),
-                |c, idx| self.assets.mask_dims(c, idx),
-            );
-            let stats = self.submitter.submit_compiled_frame(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &vis,
-                &compiled,
-                &mirror_params,
-                Some(vfs),
-            )?;
-            batches += stats.batches_submitted;
-        }
-
-        // 4b. Mirrored coastal sea (`Gf_Sea`: `bd`/`be`/`bf`/`bg`, drawn AFTER rooms to match
-        //     retail `View_RenderFrame` foreground `MarineNode` depth-test order).
-        if self.show_world_emitters
-            && let Some(sea_clu) = active_sea_cluster(host, false, mirror_cam_pos)
-        {
-            let (tris, _) = self.marine.render(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                sea_clu,
-                common_cluster,
-                &mirror_emit_ctx,
-                Some(vfs),
-            )?;
-            if tris > 0 {
-                batches += 1;
-            }
-        }
-
-        // 5. Mirrored live vehicles (keeping player tractor + hitched semitrailer when `!hide_player`).
-        let mirror_mvp = mirror_cam.view_mat.mul_mat(&mirror_cam.proj_mat);
-        for item in vehicle_items {
-            let is_own_rig = item.is_player || item.is_player_trailer;
-            if is_own_rig && hide_player {
-                continue;
-            }
-            if !is_own_rig && item.hidden_in_retail_cam {
-                continue;
-            }
-            let car_pos = Vec3::new(
-                item.visual_world_mat.m[9],
-                item.visual_world_mat.m[10],
-                item.visual_world_mat.m[11],
-            );
-            if !is_own_rig
-                && view_sphere_clip(
-                    &mirror_mvp,
-                    mirror_cam.near_z,
-                    mirror_cam.far_z,
-                    true,
-                    BoundingSphere::new(car_pos, 18.0),
-                ) == FrustumClipFlags::OUTSIDE
-            {
-                continue;
-            }
-            let parts = self.car_parts_cache.get(&item.car_type);
-            let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
-            let cab_node = parts.and_then(|p| p.cab_node);
-            let desc = WorldVehicleRenderDesc {
-                body_node: item.body_node,
-                model_idx: item.model_idx,
-                sub_model: item.sub_model,
-                visual_world_mat: item.visual_world_mat,
-                wheel_nodes,
-                wheel_mats: &item.wheel_mats,
-                wheel_count: item.wheel_count,
-                cab_node,
-                rock_x: item.rock_x,
-                rock_y: item.rock_y,
-                headlights_on: item.headlights_on,
-                brakes_on: item.brakes_on,
-                is_copter: item.is_copter,
-                draw_shadow: false,
-                shadow_z_local: None,
-                shadow_ground_plane: None,
-                switch_overrides: &item.switch_overrides,
-                hidden_overrides: &item.hidden_overrides,
-                matrix_overrides: &item.matrix_overrides,
-                shadow_mesh_verts: None,
-            };
-            let vstats = self.vehicles.render_world_vehicle_with_overrides(
-                &mut self.submitter,
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                ctx.base_overrides,
-                &desc,
-                &mirror_cam,
-                extra_lights,
-                &[],
-                &mirror_compile_opts,
-                &mirror_params,
-                Some(vfs),
-            )?;
-            batches += vstats.batches_submitted;
-            if item.siren_on
-                && let Some(parts) = self.car_parts_cache.get(&item.car_type)
-            {
-                batches += self.vehicles.render_police_siren_glows(
+            // 5. Mirrored live vehicles (keeping player tractor + hitched semitrailer when `!hide_player`).
+            let mirror_mvp = mirror_cam.view_mat.mul_mat(&mirror_cam.proj_mat);
+            for item in vehicle_items {
+                let is_own_rig = item.is_player || item.is_player_trailer;
+                if is_own_rig && hide_player {
+                    continue;
+                }
+                if !is_own_rig && item.hidden_in_retail_cam {
+                    continue;
+                }
+                let car_pos = Vec3::new(
+                    item.visual_world_mat.m[9],
+                    item.visual_world_mat.m[10],
+                    item.visual_world_mat.m[11],
+                );
+                if !is_own_rig
+                    && view_sphere_clip(
+                        &mirror_mvp,
+                        mirror_cam.near_z,
+                        mirror_cam.far_z,
+                        true,
+                        BoundingSphere::new(car_pos, 18.0),
+                    ) == FrustumClipFlags::OUTSIDE
+                {
+                    continue;
+                }
+                let parts = self.car_parts_cache.get(&item.car_type);
+                let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
+                let cab_node = parts.and_then(|p| p.cab_node);
+                let desc = WorldVehicleRenderDesc {
+                    body_node: item.body_node,
+                    model_idx: item.model_idx,
+                    sub_model: item.sub_model,
+                    visual_world_mat: item.visual_world_mat,
+                    wheel_nodes,
+                    wheel_mats: &item.wheel_mats,
+                    wheel_count: item.wheel_count,
+                    cab_node,
+                    rock_x: item.rock_x,
+                    rock_y: item.rock_y,
+                    headlights_on: item.headlights_on,
+                    brakes_on: item.brakes_on,
+                    is_copter: item.is_copter,
+                    draw_shadow: false,
+                    shadow_z_local: None,
+                    shadow_ground_plane: None,
+                    switch_overrides: &item.switch_overrides,
+                    hidden_overrides: &item.hidden_overrides,
+                    matrix_overrides: &item.matrix_overrides,
+                    shadow_mesh_verts: None,
+                };
+                let vstats = self.vehicles.render_world_vehicle_with_overrides(
                     &mut self.submitter,
                     engine,
                     &mut self.assets,
                     &host.env.scene.graph,
-                    parts,
-                    &item.visual_world_mat,
-                    mirror_cam_pos,
-                    item.siren_phase,
+                    ctx.base_overrides,
+                    &desc,
                     &mirror_cam,
+                    extra_lights,
+                    &[],
                     &mirror_compile_opts,
                     &mirror_params,
                     Some(vfs),
                 )?;
+                world_batches += vstats.batches_submitted;
+                if item.siren_on
+                    && let Some(parts) = self.car_parts_cache.get(&item.car_type)
+                {
+                    world_batches += self.vehicles.render_police_siren_glows(
+                        &mut self.submitter,
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        parts,
+                        &item.visual_world_mat,
+                        mirror_cam_pos,
+                        item.siren_phase,
+                        &mirror_cam,
+                        &mirror_compile_opts,
+                        &mirror_params,
+                        Some(vfs),
+                    )?;
+                }
             }
-        }
 
-        // 6. Mirrored rain/snow streaks, road splashes, sparks, tracers, exhaust, rain spray,
-        //    braking tire smoke, and dirt-road dust clouds.
-        if let Some(common_clu) = common_cluster {
-            if self.show_world_emitters
-                && let Some(pin) = precip_in
-            {
-                let tris = self.precipitation.render_only(
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    common_clu,
-                    &mirror_emit_ctx,
-                    pin,
-                    Some(vfs),
-                )?;
-                if tris > 0 {
-                    batches += 1;
-                }
-            }
-            if self.show_world_emitters {
-                let mirror_bright =
-                    (((fog_scope.ambient[0] + fog_scope.ambient[1] + fog_scope.ambient[2]) / 3.0)
-                        as f32)
-                        .clamp(0.15, 1.0);
-                let wtris = self.wind_particles.render_only(
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    common_clu,
-                    &mirror_emit_ctx,
-                    mirror_bright,
-                    Some(vfs),
-                )?;
-                if wtris > 0 {
-                    batches += 1;
-                }
-            }
-            if self.show_world_emitters {
-                let wv = WeatherVisuals::default();
-                let mirror_weather = RenderWeatherFrameOutput {
-                    preset: WeatherPreset::Storm,
-                    sky_clear_color,
-                    sky_idx,
-                    fog_scope,
-                    directional_light: extra_lights.first().copied().unwrap_or(SceneLightDesc {
-                        light_type: SceneLightType::Directional,
-                        diffuse: [1.0; 4],
-                        specular: [1.0; 4],
-                        ambient: [0.0; 4],
-                        position: Vec3::ZERO,
-                        direction: Vec3::new(0.0, 0.0, -1.0),
-                        range: 10_000.0,
-                        falloff: 1.0,
-                        attenuation: [1.0, 0.0, 0.0],
-                        theta: 0.0,
-                        phi: 0.0,
-                        fader_priority: 210,
-                    }),
-                    lightning_flash_active: !self.lightning_bolts.is_empty(),
-                };
-                for bolt in &self.lightning_bolts {
-                    if wv.render_lightning_bolt_world(
+            // 6. Mirrored rain/snow streaks, road splashes, sparks, tracers, exhaust, rain spray,
+            //    braking tire smoke, and dirt-road dust clouds.
+            if let Some(common_clu) = common_cluster {
+                if self.show_world_emitters
+                    && let Some(pin) = precip_in
+                {
+                    let tris = self.precipitation.render_only(
                         engine,
                         &mut self.assets,
                         &host.env.scene.graph,
                         common_clu,
                         &mirror_emit_ctx,
-                        &mirror_weather,
-                        bolt.pos,
-                        bolt.age,
+                        pin,
                         Some(vfs),
-                    )? {
-                        batches += 1;
+                    )?;
+                    if tris > 0 {
+                        world_batches += 1;
                     }
                 }
+                if self.show_world_emitters {
+                    let mirror_bright =
+                        (((fog_scope.ambient[0] + fog_scope.ambient[1] + fog_scope.ambient[2])
+                            / 3.0) as f32)
+                            .clamp(0.15, 1.0);
+                    let wtris = self.wind_particles.render_only(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        common_clu,
+                        &mirror_emit_ctx,
+                        mirror_bright,
+                        Some(vfs),
+                    )?;
+                    if wtris > 0 {
+                        world_batches += 1;
+                    }
+                }
+                if self.show_world_emitters {
+                    let wv = WeatherVisuals::default();
+                    let mirror_weather = RenderWeatherFrameOutput {
+                        preset: WeatherPreset::Storm,
+                        sky_clear_color,
+                        sky_idx,
+                        fog_scope,
+                        directional_light: ctx.weather_out.directional_light,
+                        lightning_flash_active: !self.lightning_bolts.is_empty(),
+                    };
+                    for bolt in &self.lightning_bolts {
+                        if wv.render_lightning_bolt_world(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            common_clu,
+                            &mirror_emit_ctx,
+                            &mirror_weather,
+                            bolt.pos,
+                            bolt.age,
+                            Some(vfs),
+                        )? {
+                            world_batches += 1;
+                        }
+                    }
+                }
+                world_batches +=
+                    self.render_fx_overlay(engine, host, common_clu, &mirror_emit_ctx, vfs, false)?;
             }
-            batches +=
-                self.render_fx_overlay(engine, host, common_clu, &mirror_emit_ctx, vfs, false)?;
+            Ok(world_batches)
+        })();
+        if mirror_clustered_active {
+            engine.end_clustered_view();
         }
+        batches += mirror_world_res?;
         Ok(batches)
     }
 
@@ -1296,6 +1357,7 @@ impl LiveWorldRenderer {
                 logical_size: (w, h),
                 wireframe: self.wireframe,
                 fog_override_disabled: self.fog_disabled,
+                is_sky_pass: false,
             };
             let compile_opts = DrawCompileOptions {
                 frame_time,
@@ -1303,6 +1365,7 @@ impl LiveWorldRenderer {
                 camera_yaw: cam_yaw,
                 sky_rgb: Some(live_weather.sky_color_rgb),
                 tree_wind_sway: (1.0 + rain_wind_y.abs() * 0.25).clamp(0.5, 3.5),
+                lit_procedural_trees: self.clustered_lighting,
                 ..DrawCompileOptions::default()
             };
 
@@ -1414,47 +1477,7 @@ impl LiveWorldRenderer {
                 total_batches += stats.batches_submitted;
             }
 
-            // Pass 2: Gather external lights.
-            let extra_lights = self.gather_frame_lights(host, &frame_ctx, &vehicle_items);
-
-            // Pass 3: Storm lightning backdrop (`m_528` drawn before rooms, matching retail
-            //         `View_PrepareOverlay`; `TerrainRenderer` and `MarineRenderer` run with/after
-            //         Pass 4 rooms so opaque roads and tunnels populate depth first).
-            let emit_ctx = WorldEmitterCamera {
-                camera: &main_cam,
-                camera_world_pos: cam_pos,
-                camera_yaw: cam_yaw,
-                fog_scope: scaled_fog_scope,
-                global_lights: &extra_lights,
-                frame_time_secs: frame_time,
-                params,
-            };
-            if self.show_world_emitters
-                && let Some(common_clu) = common_cluster
-            {
-                let wv = WeatherVisuals::default();
-                for bolt in &self.lightning_bolts {
-                    if wv.render_lightning_bolt_world(
-                        engine,
-                        &mut self.assets,
-                        &host.env.scene.graph,
-                        common_clu,
-                        &emit_ctx,
-                        weather_out,
-                        bolt.pos,
-                        bolt.age,
-                        Some(vfs),
-                    )? {
-                        total_batches += 1;
-                    }
-                }
-            }
-
-            // Pass 4: Streamed map rooms (camera room first, plus frustum-filtered nearby rooms
-            //         for Free Cam). Track `visited_full_rooms` ONLY for full-viewport roots
-            //         (`view_idx == 0`) so a room merely glimpsed through a narrow portal never
-            //         suppresses rendering that room at full viewport (eliminates vertical cuts
-            //         and height-dependent holes when moving vertically in Free Cam).
+            // Pass 2: Gather external lights (Classic 8-light path vs Clustered Forward+ DEV-034).
             let main_mvp = main_cam.view_mat.mul_mat(&main_cam.proj_mat);
             let main_root_view = PortalViewState::from_camera(&main_cam);
             let main_dev_vp = main_root_view.to_device_viewport(&main_root_view, params.win_rect);
@@ -1466,286 +1489,416 @@ impl LiveWorldRenderer {
             );
             self.last_main_view_proj = Some((main_view_4x4, main_dev_vp.proj_4x4));
             engine.set_primary_camera_matrices(&main_view_4x4, &main_dev_vp.proj_4x4);
-            self.last_lights = extra_lights
-                .iter()
-                .enumerate()
-                .take(8)
-                .map(|(slot, l)| DevLightInspectRow {
-                    slot,
-                    kind: match l.light_type {
-                        openkor_scene::SceneLightType::Directional => "DIR",
-                        openkor_scene::SceneLightType::Spot => "SPOT",
-                        openkor_scene::SceneLightType::Point => "PNT",
-                    },
-                    diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
-                    range: l.range,
-                    pos_or_dir: [l.position.x, l.position.y, l.position.z],
-                })
-                .collect();
-            let active_roots = select_live_roots(
-                host,
-                cam_pos,
-                in_free_cam,
-                &main_mvp,
-                main_cam.near_z,
-                main_cam.far_z,
-            );
-            // Pass 4a: Collect visible room graphs across active roots first so `all_seen_rooms`
-            //          tracks `vis.visited_rooms` (including `room_aa_000` even when no localized
-            //          B3D tree/lake mesh is in frustum, since `AATerrain` emits 0 `DrawPacket`s).
-            let mut visited_full_rooms: BTreeSet<NodeId> = BTreeSet::new();
-            let mut all_seen_rooms: BTreeSet<NodeId> = BTreeSet::new();
-            let mut seen_sound_nodes: BTreeSet<NodeId> = BTreeSet::new();
-            self.last_visible_sound_sources.clear();
-            let welding_tick = sim_game_time > self.last_welding_spark_time;
-            let mut collected_vis: Vec<VisibilityFrame> = Vec::with_capacity(active_roots.len());
-            for &root in &active_roots {
-                if !visited_full_rooms.insert(root) {
-                    continue;
-                }
-                all_seen_rooms.insert(root);
-                let vis = collect_visible_interpolated_with_overrides(
+
+            let (extra_lights, clustered_frame, main_scene_lamps) = if self.clustered_lighting {
+                let clustered =
+                    self.gather_clustered_frame_lights(host, &frame_ctx, &vehicle_items);
+                let scene_lamps: Vec<LightDesc> = collect_cluster_lights_in_frustum(
                     &host.env.scene.graph,
                     base_layered,
-                    root,
+                    &clustered.exclude_clusters,
                     &main_cam,
+                    main_cam.far_z as f32,
                     eff_alpha,
-                );
-                for &rid in &vis.visited_rooms {
-                    all_seen_rooms.insert(rid);
-                }
-                for ss in &vis.sound_sources {
-                    if seen_sound_nodes.insert(ss.node) {
-                        self.last_visible_sound_sources.push(ss.clone());
-                    }
-                }
-                // Retail `$$WeldingSparkles` (`Fx_ScrapeSpark`): 40% burst on advancing sim frames.
-                if welding_tick {
-                    for w in &vis.welding_emitters {
-                        if Self::next_fx_unit(&mut self.bullet_fx_rng) > 0.6 {
-                            let scale =
-                                16.0 * (0.2 + Self::next_fx_unit(&mut self.bullet_fx_rng) * 0.4);
-                            self.push_skid_sparks(
-                                SkidFxVisualEvent {
-                                    point: w.world_pos,
-                                    vel: w.dir * scale,
-                                },
-                                frame_time,
-                            );
+                )
+                .iter()
+                .map(map_scene_light)
+                .collect();
+                let mut main_local_lights =
+                    Vec::with_capacity(clustered.dynamic_lights.len() + scene_lamps.len());
+                main_local_lights.extend_from_slice(&clustered.dynamic_lights);
+                main_local_lights.extend_from_slice(&scene_lamps);
+                prioritize_clustered_local_lights(&mut main_local_lights, cam_pos);
+                self.last_active_lights_count =
+                    (clustered.directional_lights.len() + main_local_lights.len()) as u32;
+                self.last_lights = clustered
+                    .directional_lights
+                    .iter()
+                    .chain(main_local_lights.iter())
+                    .enumerate()
+                    .take(32)
+                    .map(|(slot, l)| DevLightInspectRow {
+                        slot,
+                        kind: match l.kind {
+                            LightType::Directional => "DIR",
+                            LightType::Spot => "SPOT",
+                            LightType::Point => "PNT",
+                        },
+                        diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                        range: l.range,
+                        pos_or_dir: if l.kind == LightType::Directional {
+                            l.direction
+                        } else {
+                            l.position
+                        },
+                    })
+                    .collect();
+                engine.begin_clustered_view(&ClusteredViewDesc {
+                    view_matrix: main_view_4x4,
+                    proj_matrix: main_dev_vp.proj_4x4,
+                    pixel_viewport: PixelViewport {
+                        x: main_dev_vp.rect[0],
+                        y: main_dev_vp.rect[1],
+                        width: main_dev_vp.rect[2],
+                        height: main_dev_vp.rect[3],
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    },
+                    near_z: main_cam.near_z as f32,
+                    far_z: main_cam.far_z as f32,
+                    sky_ambient: clustered.sky_ambient,
+                    ground_ambient: clustered.ground_ambient,
+                    hemi_up: [0.0, 0.0, 1.0],
+                    directional_lights: &clustered.directional_lights,
+                    local_lights: &main_local_lights,
+                });
+                (Vec::new(), Some(clustered), scene_lamps)
+            } else {
+                let classic_lights = self.gather_frame_lights(host, &frame_ctx, &vehicle_items);
+                self.last_active_lights_count = classic_lights.len() as u32;
+                self.last_lights = classic_lights
+                    .iter()
+                    .enumerate()
+                    .take(8)
+                    .map(|(slot, l)| DevLightInspectRow {
+                        slot,
+                        kind: match l.light_type {
+                            openkor_scene::SceneLightType::Directional => "DIR",
+                            openkor_scene::SceneLightType::Spot => "SPOT",
+                            openkor_scene::SceneLightType::Point => "PNT",
+                        },
+                        diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                        range: l.range,
+                        pos_or_dir: [l.position.x, l.position.y, l.position.z],
+                    })
+                    .collect();
+                (classic_lights, None, Vec::new())
+            };
+
+            struct MainWorldPassOut {
+                active_roots: Vec<NodeId>,
+                all_seen_rooms: BTreeSet<NodeId>,
+                frame_precip_in: Option<PrecipitationLiveInput>,
+            }
+            let main_world_res = (|| -> Result<MainWorldPassOut, RenderError> {
+                // Pass 3: Storm lightning backdrop (`m_528` drawn before rooms, matching retail
+                //         `View_PrepareOverlay`; `TerrainRenderer` and `MarineRenderer` run with/after
+                //         Pass 4 rooms so opaque roads and tunnels populate depth first).
+                let emit_ctx = WorldEmitterCamera {
+                    camera: &main_cam,
+                    camera_world_pos: cam_pos,
+                    camera_yaw: cam_yaw,
+                    fog_scope: scaled_fog_scope,
+                    global_lights: &extra_lights,
+                    frame_time_secs: frame_time,
+                    params,
+                };
+                if self.show_world_emitters
+                    && let Some(common_clu) = common_cluster
+                {
+                    let wv = WeatherVisuals::default();
+                    for bolt in &self.lightning_bolts {
+                        if wv.render_lightning_bolt_world(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            common_clu,
+                            &emit_ctx,
+                            weather_out,
+                            bolt.pos,
+                            bolt.age,
+                            Some(vfs),
+                        )? {
+                            total_batches += 1;
                         }
                     }
                 }
-                for pkt in &vis.packets {
-                    let r = host.env.scene.graph.node_root(pkt.node);
-                    all_seen_rooms.insert(r);
-                    if pkt.view_idx == 0 {
-                        visited_full_rooms.insert(r);
-                    }
-                }
-                if !vis.packets.is_empty() {
-                    collected_vis.push(vis);
-                }
-            }
-            if welding_tick {
-                self.last_welding_spark_time = sim_game_time;
-            }
 
-            // Pass 4b: Heightfield terrain (`aa` in SP or `tr` in MP Trial / `terrain0..2.raw`),
-            //          drawn BEFORE Pass 4c room geometry whenever `room_aa_000`/`room_tr_000` is
-            //          visited (or Free Cam is near the plateau) so `mat_water` lakes blend over
-            //          the terrain lakebed instead of Z-occluding it, while staying hidden inside
-            //          `da` tunnels where `room_aa_000` is not visited.
-            let mut terrain_solid_trees_sync: Option<Vec<[f32; 6]>> = None;
-            if self.show_world_emitters
-                && let Some((terrain_clu, terrain_room)) = Self::active_terrain_target(host)
-                && let Some(terrain) = self.terrain.as_mut()
-            {
-                let terrain_room_visible = host
-                    .env
-                    .scene
-                    .graph
-                    .find_by_name(terrain_room)
-                    .is_none_or(|rid| all_seen_rooms.contains(&rid));
-                let near_plateau = in_free_cam
-                    && cam_pos.x >= TERRAIN_GRID_BOUNDS.origin_x - 500.0
-                    && cam_pos.x <= TERRAIN_GRID_BOUNDS.max_x + 500.0
-                    && cam_pos.y >= TERRAIN_GRID_BOUNDS.origin_y - 500.0
-                    && cam_pos.y <= TERRAIN_GRID_BOUNDS.max_y + 500.0;
-                if terrain_room_visible || near_plateau {
-                    terrain.foliage_detail =
-                        (f32::from(self.detail_level) / 100.0).clamp(0.25, 1.0);
-                    let tris = terrain.render(
-                        engine,
-                        &mut self.assets,
-                        &host.env.scene.graph,
-                        terrain_clu,
-                        &emit_ctx,
-                        true,
-                        Some(vfs),
-                    )?;
-                    if tris > 0 {
-                        total_batches += 1;
-                    }
-                    terrain_solid_trees_sync = Some(terrain.last_solid_trees.clone());
-                }
-            }
-            if !skip_terrain_solid_trees && let Some(ref trees) = terrain_solid_trees_sync {
-                host.env.scene.sync_terrain_solid_trees(trees);
-            }
-
-            // Pass 4c: Compile and submit visible room geometry. Retail never attaches synthetic
-            //          glare sprites onto invisible room `Point` fill lights (e.g. gas station
-            //          canopy lights); actual physical lamp glares live in B3D scene geometry.
-            let tree_sway_arg =
-                (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
-            for vis in &collected_vis {
-                let compiled = compile_scene_draws_with_overrides(
-                    &host.env.scene.graph,
-                    base_layered,
-                    vis,
-                    None,
-                    &[],
-                    &[],
-                    &extra_lights,
-                    tree_sway_arg,
-                    &compile_opts,
-                    |c| self.assets.palette_for_cluster(c),
-                    |c, idx| self.assets.tex_meta(c, idx),
-                    |c, idx| self.assets.mask_dims(c, idx),
+                // Pass 4: Streamed map rooms (camera room first, plus frustum-filtered nearby rooms
+                //         for Free Cam). Track `visited_full_rooms` ONLY for full-viewport roots
+                //         (`view_idx == 0`) so a room merely glimpsed through a narrow portal never
+                //         suppresses rendering that room at full viewport (eliminates vertical cuts
+                //         and height-dependent holes when moving vertically in Free Cam).
+                let active_roots = select_live_roots(
+                    host,
+                    cam_pos,
+                    in_free_cam,
+                    &main_mvp,
+                    main_cam.near_z,
+                    main_cam.far_z,
                 );
-                let stats = self.submitter.submit_compiled_frame(
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    vis,
-                    &compiled,
-                    &params,
-                    Some(vfs),
-                )?;
-                total_batches += stats.batches_submitted;
-            }
-
-            // Pass 4d: Coastal sea (`MarineRenderer`, retail `View_RenderFrame`: foreground `m_524`
-            //          `MarineNode` runs AFTER rooms with Z-test enabled, gated strictly on retail
-            //          `Gf_Sea` active modules `bd`/`be`/`bf`/`bg`).
-            let sea_active =
-                active_sea_cluster(host, free_cam.is_some_and(|fc| fc.active), cam_pos);
-            if self.show_world_emitters
-                && let Some(sea_clu) = sea_active
-            {
-                let (tris, _) = self.marine.render(
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    sea_clu,
-                    common_cluster,
-                    &emit_ctx,
-                    Some(vfs),
-                )?;
-                if tris > 0 {
-                    total_batches += 1;
-                }
-            }
-
-            // Pass 4.5: Simulated physical `MoverKind::FallingTree` bodies (`Object_HandToHook` ->
-            // `TreeBox_CreateHost` -> `ftree_run`), drawn from each mover's real `MovingBody` matrix.
-            if !host.env.falling_trees.is_empty() {
-                let root_view = PortalViewState::from_camera(&main_cam);
-                let mut tree_frame = CompiledSceneFrame::default();
-                let tree_vis = VisibilityFrame {
-                    views: vec![root_view],
-                    ..VisibilityFrame::default()
-                };
-                for (&mover_id, ft) in &host.env.falling_trees {
-                    let Some(body) = host.world.core.fleet.get(mover_id) else {
-                        continue;
-                    };
-                    let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
-                    let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
-                    if (tree_pos - cam_pos).length() > 600.0 {
+                // Pass 4a: Collect visible room graphs across active roots first so `all_seen_rooms`
+                //          tracks `vis.visited_rooms` (including `room_aa_000` even when no localized
+                //          B3D tree/lake mesh is in frustum, since `AATerrain` emits 0 `DrawPacket`s).
+                let mut visited_full_rooms: BTreeSet<NodeId> = BTreeSet::new();
+                let mut all_seen_rooms: BTreeSet<NodeId> = BTreeSet::new();
+                let mut seen_sound_nodes: BTreeSet<NodeId> = BTreeSet::new();
+                self.last_visible_sound_sources.clear();
+                let welding_tick = sim_game_time > self.last_welding_spark_time;
+                let mut collected_vis: Vec<VisibilityFrame> =
+                    Vec::with_capacity(active_roots.len());
+                for &root in &active_roots {
+                    if !visited_full_rooms.insert(root) {
                         continue;
                     }
-                    let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
-                        continue;
-                    };
-                    let pal = self.assets.palette_for_cluster(ft.cluster);
-                    let fog_ambient = compile_fog_ambient(&scaled_fog_scope, &pal);
-                    if let Some(batch) = compile_procedural_tree_batch(
-                        ft.cluster,
-                        ft.tree_node,
-                        0,
-                        world_mat,
-                        Vec3::ZERO,
-                        ft.height,
-                        ft.flags,
-                        true,
-                        255,
-                        false,
-                        &cl.materials,
-                        &root_view,
-                        &pal,
-                        &fog_ambient,
+                    all_seen_rooms.insert(root);
+                    let vis = collect_visible_interpolated_with_overrides(
+                        &host.env.scene.graph,
+                        base_layered,
+                        root,
+                        &main_cam,
+                        eff_alpha,
+                    );
+                    for &rid in &vis.visited_rooms {
+                        all_seen_rooms.insert(rid);
+                    }
+                    for ss in &vis.sound_sources {
+                        if seen_sound_nodes.insert(ss.node) {
+                            self.last_visible_sound_sources.push(ss.clone());
+                        }
+                    }
+                    // Retail `$$WeldingSparkles` (`Fx_ScrapeSpark`): 40% burst on advancing sim frames.
+                    if welding_tick {
+                        for w in &vis.welding_emitters {
+                            if Self::next_fx_unit(&mut self.bullet_fx_rng) > 0.6 {
+                                let scale = 16.0
+                                    * (0.2 + Self::next_fx_unit(&mut self.bullet_fx_rng) * 0.4);
+                                self.push_skid_sparks(
+                                    SkidFxVisualEvent {
+                                        point: w.world_pos,
+                                        vel: w.dir * scale,
+                                    },
+                                    frame_time,
+                                );
+                            }
+                        }
+                    }
+                    for pkt in &vis.packets {
+                        let r = host.env.scene.graph.node_root(pkt.node);
+                        all_seen_rooms.insert(r);
+                        if pkt.view_idx == 0 {
+                            visited_full_rooms.insert(r);
+                        }
+                    }
+                    if !vis.packets.is_empty() {
+                        collected_vis.push(vis);
+                    }
+                }
+                if welding_tick {
+                    self.last_welding_spark_time = sim_game_time;
+                }
+
+                // Pass 4b: Heightfield terrain (`aa` in SP or `tr` in MP Trial / `terrain0..2.raw`),
+                //          drawn BEFORE Pass 4c room geometry whenever `room_aa_000`/`room_tr_000` is
+                //          visited (or Free Cam is near the plateau) so `mat_water` lakes blend over
+                //          the terrain lakebed instead of Z-occluding it, while staying hidden inside
+                //          `da` tunnels where `room_aa_000` is not visited.
+                let mut terrain_solid_trees_sync: Option<Vec<[f32; 6]>> = None;
+                if self.show_world_emitters
+                    && let Some((terrain_clu, terrain_room)) = Self::active_terrain_target(host)
+                    && let Some(terrain) = self.terrain.as_mut()
+                {
+                    let terrain_room_visible = host
+                        .env
+                        .scene
+                        .graph
+                        .find_by_name(terrain_room)
+                        .is_none_or(|rid| all_seen_rooms.contains(&rid));
+                    let near_plateau = in_free_cam
+                        && cam_pos.x >= TERRAIN_GRID_BOUNDS.origin_x - 500.0
+                        && cam_pos.x <= TERRAIN_GRID_BOUNDS.max_x + 500.0
+                        && cam_pos.y >= TERRAIN_GRID_BOUNDS.origin_y - 500.0
+                        && cam_pos.y <= TERRAIN_GRID_BOUNDS.max_y + 500.0;
+                    if terrain_room_visible || near_plateau {
+                        terrain.foliage_detail =
+                            (f32::from(self.detail_level) / 100.0).clamp(0.25, 1.0);
+                        let tris = terrain.render(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            terrain_clu,
+                            &emit_ctx,
+                            true,
+                            Some(vfs),
+                        )?;
+                        if tris > 0 {
+                            total_batches += 1;
+                        }
+                        terrain_solid_trees_sync = Some(terrain.last_solid_trees.clone());
+                    }
+                }
+                if !skip_terrain_solid_trees && let Some(ref trees) = terrain_solid_trees_sync {
+                    host.env.scene.sync_terrain_solid_trees(trees);
+                }
+
+                // Pass 4c: Compile and submit visible room geometry. Retail never attaches synthetic
+                //          glare sprites onto invisible room `Point` fill lights (e.g. gas station
+                //          canopy lights); actual physical lamp glares live in B3D scene geometry.
+                let tree_sway_arg =
+                    (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
+                for vis in &collected_vis {
+                    let compiled = compile_scene_draws_with_overrides(
+                        &host.env.scene.graph,
+                        base_layered,
+                        vis,
+                        None,
+                        &[],
+                        &[],
                         &extra_lights,
+                        tree_sway_arg,
                         &compile_opts,
-                        |idx| self.assets.tex_meta(ft.cluster, idx),
-                    ) {
-                        tree_frame.batches.push(batch);
-                    }
-                }
-                if !tree_frame.batches.is_empty() {
+                        |c| self.assets.palette_for_cluster(c),
+                        |c, idx| self.assets.tex_meta(c, idx),
+                        |c, idx| self.assets.mask_dims(c, idx),
+                    );
                     let stats = self.submitter.submit_compiled_frame(
                         engine,
                         &mut self.assets,
                         &host.env.scene.graph,
-                        &tree_vis,
-                        &tree_frame,
+                        vis,
+                        &compiled,
                         &params,
                         Some(vfs),
                     )?;
                     total_batches += stats.batches_submitted;
                 }
-            }
 
-            // Pass 5: Live simulated vehicles (player, AI traffic, trailers, police, helicopters).
-            total_batches += self.render_live_vehicles_pass(
-                engine,
-                host,
-                &frame_ctx,
-                &vehicle_items,
-                &main_mvp,
-                &extra_lights,
-            )?;
+                // Pass 4d: Coastal sea (`MarineRenderer`, retail `View_RenderFrame`: foreground `m_524`
+                //          `MarineNode` runs AFTER rooms with Z-test enabled, gated strictly on retail
+                //          `Gf_Sea` active modules `bd`/`be`/`bf`/`bg`).
+                let sea_active =
+                    active_sea_cluster(host, free_cam.is_some_and(|fc| fc.active), cam_pos);
+                if self.show_world_emitters
+                    && let Some(sea_clu) = sea_active
+                {
+                    let (tris, _) = self.marine.render(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        sea_clu,
+                        common_cluster,
+                        &emit_ctx,
+                        Some(vfs),
+                    )?;
+                    if tris > 0 {
+                        total_batches += 1;
+                    }
+                }
 
-            // Pass 5.1: Full 3-layer headlights (road beams + volumetric cones).
-            total_batches +=
-                self.render_headlight_beams_pass(engine, host, &frame_ctx, &vehicle_items)?;
+                // Pass 4.5: Simulated physical `MoverKind::FallingTree` bodies (`Object_HandToHook` ->
+                // `TreeBox_CreateHost` -> `ftree_run`), drawn from each mover's real `MovingBody` matrix.
+                if !host.env.falling_trees.is_empty() {
+                    let root_view = PortalViewState::from_camera(&main_cam);
+                    let mut tree_frame = CompiledSceneFrame::default();
+                    let tree_vis = VisibilityFrame {
+                        views: vec![root_view],
+                        ..VisibilityFrame::default()
+                    };
+                    for (&mover_id, ft) in &host.env.falling_trees {
+                        let Some(body) = host.world.core.fleet.get(mover_id) else {
+                            continue;
+                        };
+                        let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
+                        let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
+                        if (tree_pos - cam_pos).length() > 600.0 {
+                            continue;
+                        }
+                        let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
+                            continue;
+                        };
+                        let pal = self.assets.palette_for_cluster(ft.cluster);
+                        let fog_ambient = compile_fog_ambient(&scaled_fog_scope, &pal);
+                        if let Some(batch) = compile_procedural_tree_batch(
+                            ft.cluster,
+                            ft.tree_node,
+                            0,
+                            world_mat,
+                            Vec3::ZERO,
+                            ft.height,
+                            ft.flags,
+                            true,
+                            255,
+                            false,
+                            &cl.materials,
+                            &root_view,
+                            &pal,
+                            &fog_ambient,
+                            &extra_lights,
+                            &compile_opts,
+                            |idx| self.assets.tex_meta(ft.cluster, idx),
+                        ) {
+                            tree_frame.batches.push(batch);
+                        }
+                    }
+                    if !tree_frame.batches.is_empty() {
+                        let stats = self.submitter.submit_compiled_frame(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            &tree_vis,
+                            &tree_frame,
+                            &params,
+                            Some(vfs),
+                        )?;
+                        total_batches += stats.batches_submitted;
+                    }
+                }
 
-            // Pass 5.1b + 5.1c: Parked-car, TrashBox, and procedural tree ground shadows.
-            total_batches += self.render_parked_and_tree_shadows_pass(
-                engine,
-                host,
-                &frame_ctx,
-                &collected_vis,
-                terrain_solid_trees_sync.as_deref(),
-            )?;
+                // Pass 5: Live simulated vehicles (player, AI traffic, trailers, police, helicopters).
+                total_batches += self.render_live_vehicles_pass(
+                    engine,
+                    host,
+                    &frame_ctx,
+                    &vehicle_items,
+                    &main_mvp,
+                    &extra_lights,
+                )?;
 
-            // Pass 5.2: 3D precipitation (rain, snow, splashes) and ambient wind leaves/dust.
-            let (precip_batches, frame_precip_in) = self.render_precipitation_and_wind_pass(
-                engine,
-                host,
-                &frame_ctx,
-                &emit_ctx,
-                player_car,
-                sea_active.is_some(),
-            )?;
-            total_batches += precip_batches;
-
-            // Pass 5.25: 3D sparks, helicopter gunfire tracers, ground bullet dust, and vehicle
-            // particles (exhaust smoke, rain wheel spray, braking smoke, dirt-road wheel dust).
-            if let Some(common_clu) = common_cluster {
+                // Pass 5.1: Full 3-layer headlights (road beams in Classic + volumetric cones).
                 total_batches +=
-                    self.render_fx_overlay(engine, host, common_clu, &emit_ctx, vfs, true)?;
+                    self.render_headlight_beams_pass(engine, host, &frame_ctx, &vehicle_items)?;
+
+                // Pass 5.1b + 5.1c: Parked-car, TrashBox, and procedural tree ground shadows.
+                total_batches += self.render_parked_and_tree_shadows_pass(
+                    engine,
+                    host,
+                    &frame_ctx,
+                    &collected_vis,
+                    terrain_solid_trees_sync.as_deref(),
+                )?;
+
+                // Pass 5.2: 3D precipitation (rain, snow, splashes) and ambient wind leaves/dust.
+                let (precip_batches, frame_precip_in) = self.render_precipitation_and_wind_pass(
+                    engine,
+                    host,
+                    &frame_ctx,
+                    &emit_ctx,
+                    player_car,
+                    sea_active.is_some(),
+                )?;
+                total_batches += precip_batches;
+
+                // Pass 5.25: 3D sparks, helicopter gunfire tracers, ground bullet dust, and vehicle
+                // particles (exhaust smoke, rain wheel spray, braking smoke, dirt-road wheel dust).
+                if let Some(common_clu) = common_cluster {
+                    total_batches +=
+                        self.render_fx_overlay(engine, host, common_clu, &emit_ctx, vfs, true)?;
+                }
+
+                Ok(MainWorldPassOut {
+                    active_roots,
+                    all_seen_rooms,
+                    frame_precip_in,
+                })
+            })();
+            if clustered_frame.is_some() {
+                engine.end_clustered_view();
             }
+            let MainWorldPassOut {
+                active_roots,
+                all_seen_rooms,
+                frame_precip_in,
+            } = main_world_res?;
 
             // Pass 5.26: Foreground sun/lens flare rings.
             total_batches += self.render_foreground_lens_flare_pass(engine, host, &frame_ctx)?;
@@ -1760,6 +1913,7 @@ impl LiveWorldRenderer {
             let mirror_ctx = active_roots.first().map(|&mirror_root| MirrorPassCtx {
                 mirror_root,
                 extra_lights: &extra_lights,
+                clustered: clustered_frame.as_ref(),
                 frame_precip_in: frame_precip_in.as_ref(),
                 all_seen_rooms: &all_seen_rooms,
                 vehicle_items: &vehicle_items,
@@ -1787,8 +1941,10 @@ impl LiveWorldRenderer {
                     host,
                     &frame_ctx,
                     cab,
-                    player_car,
                     &mut windscreen,
+                    clustered_frame
+                        .as_ref()
+                        .map(|cl| (cl, main_scene_lamps.as_slice())),
                 )?;
             }
 
@@ -1818,6 +1974,35 @@ impl LiveWorldRenderer {
 
         render_result
     }
+}
+
+/// Maximum local point/spot lights dispatched to a single Clustered Forward+ view (DEV-034).
+pub(super) const MAX_CLUSTERED_LOCAL_LIGHTS: usize = 512;
+
+/// Deterministically ranks a view's local lights by squared distance to `cam_pos` (preserving
+/// original order on ties) and caps the list to [`MAX_CLUSTERED_LOCAL_LIGHTS`] so nearby
+/// vehicle/street lights always fill the 63-light per-cluster slots before distant town lamps.
+pub(super) fn prioritize_clustered_local_lights(lights: &mut Vec<LightDesc>, cam_pos: Vec3) {
+    if lights.len() <= 1 {
+        return;
+    }
+    let mut indexed: Vec<(f64, usize, LightDesc)> = lights
+        .drain(..)
+        .enumerate()
+        .map(|(idx, l)| {
+            let lp = Vec3::new(l.position[0], l.position[1], l.position[2]);
+            let d2 = (lp - cam_pos).length_sq();
+            let key = if d2.is_finite() { d2 } else { f64::INFINITY };
+            (key, idx, l)
+        })
+        .collect();
+    indexed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    lights.extend(
+        indexed
+            .into_iter()
+            .take(MAX_CLUSTERED_LOCAL_LIGHTS)
+            .map(|(_, _, l)| l),
+    );
 }
 
 pub(super) fn select_live_roots(

@@ -238,6 +238,7 @@ impl LiveGameSession {
         let now = self.host.env.world_loaded;
         if self.world_loaded && !now {
             self.ui.dev_menu.on_world_unloaded();
+            self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         }
         self.world_loaded = now;
     }
@@ -501,6 +502,7 @@ impl LiveGameSession {
         self.cached_context_panel = None;
         self.ui.economy = None;
         self.ui.dev_menu.on_world_unloaded();
+        self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         self.free_cam.active = false;
         self.reset_touch_input_session();
         self.prev_gear_shift_flag = 0;
@@ -658,6 +660,7 @@ impl LiveGameSession {
         if self.world_loaded && !self.host.env.world_loaded {
             self.world_loaded = false;
             self.ui.dev_menu.on_world_unloaded();
+            self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         }
         match kind {
             PendingWorldLoadKind::NewGame { .. } => {
