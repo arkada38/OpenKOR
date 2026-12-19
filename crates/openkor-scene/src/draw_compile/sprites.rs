@@ -244,6 +244,7 @@ where
         material: mat_state,
         fog_ambient: *fog_ambient,
         lights: Vec::new(),
+        unlit_tint_rgba: None,
         geometry: SceneBatchGeometry::Dynamic { vertices, indices },
     })
 }
@@ -618,6 +619,7 @@ where
         material: mat_state,
         fog_ambient: *fog_ambient,
         lights: Vec::new(),
+        unlit_tint_rgba: None,
         geometry: SceneBatchGeometry::Dynamic { vertices, indices },
     })
 }
@@ -1017,6 +1019,7 @@ pub(super) fn compile_people_billboard_batch(
         cull_mode: SceneCullMode::None,
         primitive: ScenePrimitive::TriangleList,
         lights: Vec::new(),
+        unlit_tint_rgba: None,
         geometry: SceneBatchGeometry::Dynamic {
             vertices,
             indices: vec![0, 1, 2, 0, 2, 3],

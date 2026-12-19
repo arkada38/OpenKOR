@@ -1,0 +1,758 @@
+//! Unified `FramePipeline` owning all WGSL shader modules, bind group layouts, pipeline caches,
+//! MSAA pipeline rebuilds, and loading-screen core PSO warmup (`#![forbid(unsafe_code)]`).
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
+use crate::math::{GpuTopology, NormBlendFactor, ScenePipelineKey};
+use crate::shaders::{
+    BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE,
+    MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE,
+    clear_wgsl, overlay_wgsl, resolve_blit_wgsl, scene_3d_wgsl, ui_2d_wgsl,
+};
+use crate::types::CompareFunc;
+
+use super::init::{
+    VERTEX_3D_BUFFER_LAYOUT, create_blit_pipeline, create_clear_pipeline, create_overlay_pipeline,
+    create_ui_2d_pipeline,
+};
+use super::{SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
+
+/// Owns all compiled shader modules, bind group layouts, pipeline layouts, and cached pipelines.
+pub(crate) struct FramePipeline {
+    pub(crate) scene_shader: wgpu::ShaderModule,
+    pub(crate) scene_frame_bgl: wgpu::BindGroupLayout,
+    pub(crate) scene_tex_bgl: wgpu::BindGroupLayout,
+    pub(crate) scene_obj_mat_bgl: wgpu::BindGroupLayout,
+    pub(crate) scene_pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) scene_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
+
+    pub(crate) ui_2d_shader: wgpu::ShaderModule,
+    pub(crate) ui_2d_uniform_bgl: wgpu::BindGroupLayout,
+    pub(crate) ui_2d_pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) ui_2d_hdr_opaque: wgpu::RenderPipeline,
+    pub(crate) ui_2d_hdr_blend: wgpu::RenderPipeline,
+    pub(crate) ui_2d_ldr_opaque: wgpu::RenderPipeline,
+    pub(crate) ui_2d_ldr_blend: wgpu::RenderPipeline,
+
+    pub(crate) clear_shader: wgpu::ShaderModule,
+    pub(crate) clear_uniform_bgl: wgpu::BindGroupLayout,
+    pub(crate) clear_pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) clear_color_pipeline: wgpu::RenderPipeline,
+    pub(crate) clear_depth_pipeline: wgpu::RenderPipeline,
+    pub(crate) clear_both_pipeline: wgpu::RenderPipeline,
+
+    pub(crate) blit_shader: wgpu::ShaderModule,
+    pub(crate) blit_uniform_bgl: wgpu::BindGroupLayout,
+    pub(crate) blit_tex_bgl: wgpu::BindGroupLayout,
+    pub(crate) blit_pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) blit_hdr_msaa_pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) blit_readback_pipeline: wgpu::RenderPipeline,
+    pub(crate) blit_glass_srgb_pipeline: wgpu::RenderPipeline,
+    pub(crate) present_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+
+    pub(crate) overlay_uniform_bgl: wgpu::BindGroupLayout,
+    pub(crate) overlay_tex_bgl: wgpu::BindGroupLayout,
+    pub(crate) overlay_pipeline: wgpu::RenderPipeline,
+}
+
+impl FramePipeline {
+    pub(crate) fn new(device: &wgpu::Device, msaa_samples: u32) -> Self {
+        // 1. Main 3D linear-HDR scene shader + 3 stage-split bind group layouts.
+        let scene_src = scene_3d_wgsl();
+        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-scene-3d-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(scene_src.into()),
+        });
+        let scene_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-scene-frame-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(FRAME_UNIFORMS_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(GPU_LIGHT_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(4),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let scene_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-scene-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let scene_obj_mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-scene-obj-mat-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(OBJECT_INSTANCE_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(MATERIAL_UNIFORMS_SIZE),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let scene_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-scene-pl"),
+                bind_group_layouts: &[
+                    Some(&scene_frame_bgl),
+                    Some(&scene_tex_bgl),
+                    Some(&scene_obj_mat_bgl),
+                ],
+                immediate_size: 0,
+            });
+
+        // 2. Dedicated 2D UI / HUD / sprite shader & dual HDR/LDR pipelines.
+        let ui_2d_src = ui_2d_wgsl();
+        let ui_2d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-ui-2d-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(ui_2d_src.into()),
+        });
+        let ui_2d_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-ui-2d-uniform-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(UI_2D_UNIFORMS_SIZE),
+                },
+                count: None,
+            }],
+        });
+        let ui_2d_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-ui-2d-pl"),
+                bind_group_layouts: &[Some(&ui_2d_uniform_bgl), Some(&scene_tex_bgl)],
+                immediate_size: 0,
+            });
+        let ui_2d_hdr_opaque = create_ui_2d_pipeline(
+            device,
+            &ui_2d_pipeline_layout,
+            &ui_2d_shader,
+            true,
+            false,
+            msaa_samples,
+        );
+        let ui_2d_hdr_blend = create_ui_2d_pipeline(
+            device,
+            &ui_2d_pipeline_layout,
+            &ui_2d_shader,
+            true,
+            true,
+            msaa_samples,
+        );
+        let ui_2d_ldr_opaque = create_ui_2d_pipeline(
+            device,
+            &ui_2d_pipeline_layout,
+            &ui_2d_shader,
+            false,
+            false,
+            1,
+        );
+        let ui_2d_ldr_blend = create_ui_2d_pipeline(
+            device,
+            &ui_2d_pipeline_layout,
+            &ui_2d_shader,
+            false,
+            true,
+            1,
+        );
+
+        // 3. Clear shader & 3 write-mask pipelines.
+        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-clear-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(clear_wgsl().into()),
+        });
+        let clear_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-clear-uniform-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(CLEAR_UNIFORMS_SIZE),
+                },
+                count: None,
+            }],
+        });
+        let clear_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-clear-pl"),
+                bind_group_layouts: &[Some(&clear_uniform_bgl)],
+                immediate_size: 0,
+            });
+        let clear_color_pipeline = create_clear_pipeline(
+            device,
+            &clear_pipeline_layout,
+            &clear_shader,
+            true,
+            false,
+            msaa_samples,
+        );
+        let clear_depth_pipeline = create_clear_pipeline(
+            device,
+            &clear_pipeline_layout,
+            &clear_shader,
+            false,
+            true,
+            msaa_samples,
+        );
+        let clear_both_pipeline = create_clear_pipeline(
+            device,
+            &clear_pipeline_layout,
+            &clear_shader,
+            true,
+            true,
+            msaa_samples,
+        );
+
+        // 4. Resolve / Blit shader & pipelines.
+        let blit_src = resolve_blit_wgsl();
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-resolve-blit-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(blit_src.into()),
+        });
+        let blit_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-blit-uniform-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(BLIT_UNIFORMS_SIZE),
+                },
+                count: None,
+            }],
+        });
+        let blit_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-blit-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("openkor-blit-pl"),
+            bind_group_layouts: &[Some(&blit_uniform_bgl), Some(&blit_tex_bgl)],
+            immediate_size: 0,
+        });
+        let blit_hdr_msaa_pipeline = (msaa_samples > 1).then(|| {
+            create_blit_pipeline(
+                device,
+                &blit_pipeline_layout,
+                &blit_shader,
+                SCENE_HDR_FORMAT,
+                true,
+                msaa_samples,
+            )
+        });
+        let blit_readback_pipeline = create_blit_pipeline(
+            device,
+            &blit_pipeline_layout,
+            &blit_shader,
+            SCENE_LDR_FORMAT,
+            false,
+            1,
+        );
+        let blit_glass_srgb_pipeline = create_blit_pipeline(
+            device,
+            &blit_pipeline_layout,
+            &blit_shader,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            false,
+            1,
+        );
+
+        // 5. Overlay shader, layouts, pipeline.
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-overlay-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(overlay_wgsl().into()),
+        });
+        let overlay_uniform_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("openkor-overlay-uniform-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(OVERLAY_UNIFORMS_SIZE),
+                    },
+                    count: None,
+                }],
+            });
+        let overlay_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-overlay-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let overlay_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-overlay-pl"),
+                bind_group_layouts: &[Some(&overlay_uniform_bgl), Some(&overlay_tex_bgl)],
+                immediate_size: 0,
+            });
+        let overlay_pipeline =
+            create_overlay_pipeline(device, &overlay_pipeline_layout, &overlay_shader);
+
+        Self {
+            scene_shader,
+            scene_frame_bgl,
+            scene_tex_bgl,
+            scene_obj_mat_bgl,
+            scene_pipeline_layout,
+            scene_pipelines: BTreeMap::new(),
+            ui_2d_shader,
+            ui_2d_uniform_bgl,
+            ui_2d_pipeline_layout,
+            ui_2d_hdr_opaque,
+            ui_2d_hdr_blend,
+            ui_2d_ldr_opaque,
+            ui_2d_ldr_blend,
+            clear_shader,
+            clear_uniform_bgl,
+            clear_pipeline_layout,
+            clear_color_pipeline,
+            clear_depth_pipeline,
+            clear_both_pipeline,
+            blit_shader,
+            blit_uniform_bgl,
+            blit_tex_bgl,
+            blit_pipeline_layout,
+            blit_hdr_msaa_pipeline,
+            blit_readback_pipeline,
+            blit_glass_srgb_pipeline,
+            present_pipelines: Vec::new(),
+            overlay_uniform_bgl,
+            overlay_tex_bgl,
+            overlay_pipeline,
+        }
+    }
+
+    /// Rebuilds MSAA-dependent HDR pipelines when `msaa_samples` changes while leaving
+    /// `1×` LDR and present pipelines untouched.
+    pub(crate) fn rebuild_for_msaa(&mut self, device: &wgpu::Device, sample_count: u32) {
+        self.clear_color_pipeline = create_clear_pipeline(
+            device,
+            &self.clear_pipeline_layout,
+            &self.clear_shader,
+            true,
+            false,
+            sample_count,
+        );
+        self.clear_depth_pipeline = create_clear_pipeline(
+            device,
+            &self.clear_pipeline_layout,
+            &self.clear_shader,
+            false,
+            true,
+            sample_count,
+        );
+        self.clear_both_pipeline = create_clear_pipeline(
+            device,
+            &self.clear_pipeline_layout,
+            &self.clear_shader,
+            true,
+            true,
+            sample_count,
+        );
+        self.blit_hdr_msaa_pipeline = (sample_count > 1).then(|| {
+            create_blit_pipeline(
+                device,
+                &self.blit_pipeline_layout,
+                &self.blit_shader,
+                SCENE_HDR_FORMAT,
+                true,
+                sample_count,
+            )
+        });
+        self.ui_2d_hdr_opaque = create_ui_2d_pipeline(
+            device,
+            &self.ui_2d_pipeline_layout,
+            &self.ui_2d_shader,
+            true,
+            false,
+            sample_count,
+        );
+        self.ui_2d_hdr_blend = create_ui_2d_pipeline(
+            device,
+            &self.ui_2d_pipeline_layout,
+            &self.ui_2d_shader,
+            true,
+            true,
+            sample_count,
+        );
+        self.scene_pipelines.clear();
+    }
+
+    /// Ensures the 3D scene `RenderPipeline` for `key` is compiled and cached.
+    pub(crate) fn ensure_scene_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        key: ScenePipelineKey,
+        msaa_samples: u32,
+    ) {
+        if self.scene_pipelines.contains_key(&key) {
+            return;
+        }
+        let cull_mode = match key.cull_mode {
+            1 => Some(wgpu::Face::Back),
+            2 => Some(wgpu::Face::Front),
+            _ => None,
+        };
+        let depth_compare = match key.z_func {
+            1 => wgpu::CompareFunction::Never,
+            2 => wgpu::CompareFunction::Greater,
+            3 => wgpu::CompareFunction::Equal,
+            4 => wgpu::CompareFunction::GreaterEqual,
+            5 => wgpu::CompareFunction::Less,
+            6 => wgpu::CompareFunction::NotEqual,
+            7 => wgpu::CompareFunction::LessEqual,
+            _ => wgpu::CompareFunction::Always,
+        };
+        let blend = if key.blend_enable {
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: key.src_blend.to_wgpu(),
+                    dst_factor: key.dst_blend.to_wgpu(),
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: key.src_blend.to_wgpu(),
+                    dst_factor: key.dst_blend.to_wgpu(),
+                    operation: wgpu::BlendOperation::Add,
+                },
+            })
+        } else {
+            None
+        };
+        let bias = if key.decal_depth_bias {
+            // Positive Reversed-Z depth bias tuned for `Depth32Float` (near = 1.0, far = 0.0).
+            wgpu::DepthBiasState {
+                constant: 4,
+                slope_scale: 1.5,
+                clamp: 0.0,
+            }
+        } else {
+            wgpu::DepthBiasState::default()
+        };
+        let strip_index_format = if key.strip_indexed {
+            Some(wgpu::IndexFormat::Uint32)
+        } else {
+            None
+        };
+        let eff_a2c = key.alpha_to_coverage && msaa_samples > 1;
+        let frag_constants = [("ALPHA_TO_COVERAGE", if eff_a2c { 1.0 } else { 0.0 })];
+
+        let pl = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("openkor-scene-pso"),
+            layout: Some(&self.scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.scene_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(VERTEX_3D_BUFFER_LAYOUT)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: key.topology.to_wgpu(),
+                strip_index_format,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                unclipped_depth: false,
+                polygon_mode: if key.wireframe {
+                    wgpu::PolygonMode::Line
+                } else {
+                    wgpu::PolygonMode::Fill
+                },
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SCENE_DEPTH_FORMAT,
+                depth_write_enabled: Some(key.z_write_enable),
+                depth_compare: Some(depth_compare),
+                stencil: wgpu::StencilState::default(),
+                bias,
+            }),
+            multisample: wgpu::MultisampleState {
+                count: msaa_samples,
+                mask: !0,
+                alpha_to_coverage_enabled: eff_a2c,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.scene_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &frag_constants,
+                    zero_initialize_workgroup_memory: true,
+                },
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.scene_pipelines.insert(key, pl);
+    }
+
+    /// Ensures a swapchain present pipeline for `surf_format` is cached and returns it.
+    pub(crate) fn ensure_present_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        surf_format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
+        if !self
+            .present_pipelines
+            .iter()
+            .any(|(f, _)| *f == surf_format)
+        {
+            let pl = create_blit_pipeline(
+                device,
+                &self.blit_pipeline_layout,
+                &self.blit_shader,
+                surf_format,
+                false,
+                1,
+            );
+            self.present_pipelines.push((surf_format, pl));
+        }
+        self.present_pipelines
+            .iter()
+            .find(|(f, _)| *f == surf_format)
+            .map(|(_, pl)| pl)
+            .expect("present pipeline cached")
+    }
+
+    /// Pre-compiles the core set of 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
+    /// `IS_DECAL`, `Translucent`, additive FX, sky/uncurled) during the loading screen to avoid
+    /// first-frame shader compilation hitches (strictly zero `unsafe` pipeline caches).
+    ///
+    /// Returns the total number of cached 3D scene pipelines after warmup.
+    pub(crate) fn warmup_core_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        msaa_samples: u32,
+    ) -> usize {
+        let le = CompareFunc::LessEqual as u8;
+        let always = CompareFunc::Always as u8;
+        let mut keys = Vec::with_capacity(20);
+
+        // 1. Opaque world / vehicle / terrain / mirror triangles (None / Back / Front culling).
+        for cull in [0u8, 1u8, 2u8] {
+            for topology in [GpuTopology::TriangleList, GpuTopology::TriangleStrip] {
+                keys.push(ScenePipelineKey {
+                    topology,
+                    strip_indexed: false,
+                    cull_mode: cull,
+                    wireframe: false,
+                    z_write_enable: true,
+                    z_func: le,
+                    decal_depth_bias: false,
+                    alpha_to_coverage: false,
+                    blend_enable: false,
+                    src_blend: NormBlendFactor::One,
+                    dst_blend: NormBlendFactor::Zero,
+                });
+            }
+        }
+
+        // 2. Cutout foliage / fences (MSAA alpha_to_coverage when MSAA > 1x).
+        if msaa_samples > 1 {
+            for cull in [0u8, 1u8, 2u8] {
+                keys.push(ScenePipelineKey {
+                    topology: GpuTopology::TriangleList,
+                    strip_indexed: false,
+                    cull_mode: cull,
+                    wireframe: false,
+                    z_write_enable: true,
+                    z_func: le,
+                    decal_depth_bias: false,
+                    alpha_to_coverage: true,
+                    blend_enable: false,
+                    src_blend: NormBlendFactor::One,
+                    dst_blend: NormBlendFactor::Zero,
+                });
+            }
+        }
+
+        // 3. Road / shadow decals (`IS_DECAL` depth bias, alpha-blended & opaque).
+        for cull in [0u8, 1u8] {
+            keys.push(ScenePipelineKey {
+                topology: GpuTopology::TriangleList,
+                strip_indexed: false,
+                cull_mode: cull,
+                wireframe: false,
+                z_write_enable: false,
+                z_func: le,
+                decal_depth_bias: true,
+                alpha_to_coverage: false,
+                blend_enable: true,
+                src_blend: NormBlendFactor::SrcAlpha,
+                dst_blend: NormBlendFactor::OneMinusSrcAlpha,
+            });
+            keys.push(ScenePipelineKey {
+                topology: GpuTopology::TriangleList,
+                strip_indexed: false,
+                cull_mode: cull,
+                wireframe: false,
+                z_write_enable: false,
+                z_func: le,
+                decal_depth_bias: true,
+                alpha_to_coverage: false,
+                blend_enable: true,
+                src_blend: NormBlendFactor::SrcAlpha,
+                dst_blend: NormBlendFactor::One,
+            });
+        }
+
+        // 4. Translucent glass / water / precipitation / headlight cones / flares.
+        for (src, dst) in [
+            (NormBlendFactor::SrcAlpha, NormBlendFactor::OneMinusSrcAlpha),
+            (NormBlendFactor::SrcAlpha, NormBlendFactor::One),
+            (NormBlendFactor::One, NormBlendFactor::One),
+        ] {
+            for cull in [0u8, 1u8] {
+                keys.push(ScenePipelineKey {
+                    topology: GpuTopology::TriangleList,
+                    strip_indexed: false,
+                    cull_mode: cull,
+                    wireframe: false,
+                    z_write_enable: false,
+                    z_func: le,
+                    decal_depth_bias: false,
+                    alpha_to_coverage: false,
+                    blend_enable: true,
+                    src_blend: src,
+                    dst_blend: dst,
+                });
+            }
+        }
+
+        // 5. Sky dome / lens flare (no depth write, depth Always).
+        keys.push(ScenePipelineKey {
+            topology: GpuTopology::TriangleList,
+            strip_indexed: false,
+            cull_mode: 0,
+            wireframe: false,
+            z_write_enable: false,
+            z_func: always,
+            decal_depth_bias: false,
+            alpha_to_coverage: false,
+            blend_enable: false,
+            src_blend: NormBlendFactor::One,
+            dst_blend: NormBlendFactor::Zero,
+        });
+
+        for key in keys {
+            self.ensure_scene_pipeline(device, key, msaa_samples);
+        }
+        self.scene_pipelines.len()
+    }
+}

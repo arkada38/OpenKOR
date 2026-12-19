@@ -12,20 +12,25 @@ pub mod formats_upload;
 pub mod math;
 pub mod pixels;
 pub mod scene_submit;
+pub mod semantic_material;
 pub mod shaders;
 pub mod types;
 pub mod ui_renderer;
 pub mod world_emitters;
 
-pub use engine::RenderEngine;
+pub use engine::{MAX_PROFILED_PASSES, PassTimingSample, RenderEngine};
 pub use formats_upload::{
-    BackdropTexture, MaskTexture, SceneAssetBank, upload_fon_atlas, upload_msk, upload_sft_atlas,
-    upload_txr,
+    BackdropTexture, MaskTexture, SceneAssetBank, upload_fon_atlas, upload_msk,
+    upload_msk_with_space, upload_sft_atlas, upload_txr, upload_txr_with_space,
 };
 pub use scene_submit::{
     FrameRenderParams, SceneSubmitStats, SceneSubmitter, build_mirror_camera,
     build_perspective_proj, find_best_rooms_for_point, map_scene_light, mat3x4_to_col_major_4x4,
     room_geometry_bounds,
+};
+pub use semantic_material::{
+    MaterialOverrideRule, MaterialOverrides, SemanticMaterial, SurfaceClass, SurfaceFlags,
+    is_retail_decal_name,
 };
 pub use types::*;
 pub use ui_renderer::UiRenderer;

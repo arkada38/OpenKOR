@@ -1,7 +1,7 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
-    ClearFlags, EffectsQualityTable, FrameRenderParams, GpuVertex, PrecipitationLiveInput,
-    RenderEngine, RenderError, ScissorRect, UiRenderer, VehicleLampGeometry, VehicleVisuals,
+    ClearFlags, EffectsQualityTable, FrameRenderParams, PrecipitationLiveInput, RenderEngine,
+    RenderError, ScissorRect, UiRenderer, VehicleLampGeometry, VehicleVisuals, Vertex3D,
     WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WindParticlesLiveInput,
     WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
     compute_chase_panel_local_offset, compute_odometer_digits, project_vehicle_shadow_quad,
@@ -9,10 +9,11 @@ use openkor_render::{
     retail_tree_shadow_spec,
 };
 use openkor_scene::{
-    BoundingSphere, ClusterId, DrawCompileOptions, FrustumClipFlags, GlowConeMode, MatrixApplyMode,
-    NodeId, PortalViewState, SceneLightDesc, SceneLightType, ScopedLightInstance, VisibilityCamera,
-    VisibilityFrame, build_d3d_camera_matrices, collect_visible, collect_visible_interpolated,
-    compile_scene_draws_with_lights, compile_scene_light, view_sphere_clip,
+    BoundingSphere, ClusterId, DrawCompileOptions, FrustumClipFlags, GlowConeMode,
+    LayeredOverrides, NodeId, PortalViewState, SceneLightDesc, SceneLightType, SceneOverrides,
+    ScopedLightInstance, VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
+    collect_visible_interpolated_with_overrides, compile_scene_draws_with_overrides,
+    compile_scene_light, view_sphere_clip,
 };
 use openkor_ui::{LogicalCanvas, SideMirrorOverlay, UiColor, UiDrawList, UiImageRef, UiRect};
 use openkor_vfs::Vfs;
@@ -109,6 +110,8 @@ pub(super) struct RenderFrameCtx<'a> {
     pub(super) rain_wind_y: f32,
     pub(super) live_weather: &'a WeatherLiveParams,
     pub(super) weather_out: &'a RenderWeatherFrameOutput,
+    pub(super) base_overrides: &'a SceneOverrides,
+    pub(super) observer_node_and_mat: Option<(NodeId, Mat3x4)>,
     pub(super) main_cam: &'a VisibilityCamera,
     pub(super) params: FrameRenderParams,
     pub(super) compile_opts: &'a DrawCompileOptions,
@@ -122,7 +125,6 @@ pub(super) struct MirrorPassCtx<'a> {
     pub(super) frame_precip_in: Option<&'a PrecipitationLiveInput>,
     pub(super) all_seen_rooms: &'a BTreeSet<NodeId>,
     pub(super) vehicle_items: &'a [VehicleRenderItem],
-    pub(super) saved_inst_hidden: &'a [(NodeId, bool, bool)],
     pub(super) player_mirror: Option<&'a PlayerMirrorGeom>,
 }
 
@@ -339,7 +341,7 @@ impl LiveWorldRenderer {
             let mut rear_siren_lamps: Vec<(Vec3, Vec3, f32, bool)> = Vec::new();
             let mut stop_lamp_locals: [Option<Vec3>; 2] = [None, None];
             let mut rev_lamp_locals: [Option<Vec3>; 2] = [None, None];
-            let mut shadow_mesh_verts: Vec<GpuVertex> = Vec::new();
+            let mut shadow_mesh_verts: Vec<Vertex3D> = Vec::new();
             if !is_copter {
                 let dark = (ds.sync_flags_20900 & 0x80) == 0;
                 let left_rear_ok = dark || ds.damage_steps[7] == 0;
@@ -989,7 +991,7 @@ impl LiveWorldRenderer {
     pub(super) fn render_live_vehicles_pass(
         &mut self,
         engine: &mut RenderEngine,
-        host: &mut NativeWorldHost,
+        host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         vehicle_items: &[VehicleRenderItem],
         main_mvp: &Mat3x4,
@@ -1081,11 +1083,12 @@ impl LiveWorldRenderer {
                 shadow_mesh_verts: (!item.shadow_mesh_verts.is_empty())
                     .then_some(item.shadow_mesh_verts.as_slice()),
             };
-            let stats = self.vehicles.render_world_vehicle(
+            let stats = self.vehicles.render_world_vehicle_with_overrides(
                 &mut self.submitter,
                 engine,
                 &mut self.assets,
-                &mut host.env.scene.graph,
+                &host.env.scene.graph,
+                ctx.base_overrides,
                 &desc,
                 ctx.main_cam,
                 extra_lights,
@@ -1725,15 +1728,24 @@ impl LiveWorldRenderer {
             && !ctx.live_weather.sun_flare_hide_all
             && !ctx.live_weather.sun_flare_glow1_hidden
         {
-            let fg_vis = collect_visible(&host.env.scene.graph, fg_root, ctx.main_cam);
+            let base_layered = LayeredOverrides::single(ctx.base_overrides);
+            let fg_vis = collect_visible_interpolated_with_overrides(
+                &host.env.scene.graph,
+                base_layered,
+                fg_root,
+                ctx.main_cam,
+                1.0,
+            );
             if !fg_vis.packets.is_empty() {
-                let fg_compiled = compile_scene_draws_with_lights(
+                let fg_compiled = compile_scene_draws_with_overrides(
                     &host.env.scene.graph,
+                    base_layered,
                     &fg_vis,
                     None,
                     &[],
                     &[],
                     &[],
+                    None,
                     ctx.compile_opts,
                     |c| self.assets.palette_for_cluster(c),
                     |c, idx| self.assets.tex_meta(c, idx),
@@ -1812,7 +1824,7 @@ impl LiveWorldRenderer {
     pub(super) fn render_cab_side_mirrors_pass(
         &mut self,
         engine: &mut RenderEngine,
-        host: &mut NativeWorldHost,
+        host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         mirror_ctx: &MirrorPassCtx<'_>,
         cab: &CabRenderInfo,
@@ -1926,121 +1938,72 @@ impl LiveWorldRenderer {
     }
 
     /// Pass 5.5: 3D interior truck cabin (`COMMON/CABINES.B3D`, `Cab_Update` parity) when driving
-    /// in Cab view (`camera_mode_1400 == 0`). Saves and unconditionally restores every touched node.
+    /// in Cab view (`camera_mode_1400 == 0`). Traverses `&SceneGraph` strictly read-only using
+    /// layered [`SceneOverrides`] with zero graph mutations.
     pub(super) fn render_cab_interior_pass(
         &mut self,
         engine: &mut RenderEngine,
-        host: &mut NativeWorldHost,
+        host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         cab: &CabRenderInfo,
         player_car: Option<TruckCarId>,
         windscreen: &mut Option<&mut WindscreenRainState>,
     ) -> Result<usize, RenderError> {
-        let prev_cab_hidden = host.env.scene.graph.is_node_hidden(cab.cab_root);
-        let prev_rule_mat = cab
-            .rule_node
-            .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-        let prev_tacho_mat = cab
-            .tacho_node
-            .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-        let prev_speed_mat = cab
-            .speed_node
-            .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-        let prev_fuel_mat = cab
-            .fuel_node
-            .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-        let prev_dmg_slot = cab
-            .damage_fc_node
-            .map(|id| (id, host.env.scene.graph.selected_switch(id)));
-        let prev_rd_slot = cab
-            .rd_key_node
-            .map(|id| (id, host.env.scene.graph.selected_switch(id)));
-        let prev_rd_lamp_slot = cab
-            .rd_lamp_node
-            .map(|id| (id, host.env.scene.graph.selected_switch(id)));
-        let glass_key_node = host.env.scene.graph.find_by_name("GlassKey");
-        let prev_glass_slot =
-            glass_key_node.map(|id| (id, host.env.scene.graph.selected_switch(id)));
+        let graph = &host.env.scene.graph;
+        let mut cab_ov = SceneOverrides::default();
+        let glass_key_node = graph.find_by_name("GlassKey");
         let wiper_spaces = [
-            host.env.scene.graph.find_by_name("WiperSpace"),
-            host.env.scene.graph.find_by_name("Wiper1Space"),
-            host.env.scene.graph.find_by_name("Wiper2Space"),
-        ];
-        let prev_wiper_mats = [
-            wiper_spaces[0].and_then(|id| host.env.scene.graph.node_local_matrix(id)),
-            wiper_spaces[1].and_then(|id| host.env.scene.graph.node_local_matrix(id)),
-            wiper_spaces[2].and_then(|id| host.env.scene.graph.node_local_matrix(id)),
+            graph.find_by_name("WiperSpace"),
+            graph.find_by_name("Wiper1Space"),
+            graph.find_by_name("Wiper2Space"),
         ];
         let wiper_meshes = [
-            host.env.scene.graph.find_by_name("Wiper"),
-            host.env.scene.graph.find_by_name("Wiper1"),
-            host.env.scene.graph.find_by_name("Wiper2"),
-            host.env.scene.graph.find_by_name("WWiper"),
-            host.env.scene.graph.find_by_name("WWiper1"),
-            host.env.scene.graph.find_by_name("WWiper2"),
-        ];
-        let prev_wiper_hidden = [
-            wiper_meshes[0].map(|id| (id, host.env.scene.graph.is_node_hidden(id))),
-            wiper_meshes[1].map(|id| (id, host.env.scene.graph.is_node_hidden(id))),
-            wiper_meshes[2].map(|id| (id, host.env.scene.graph.is_node_hidden(id))),
-            wiper_meshes[3].map(|id| (id, host.env.scene.graph.is_node_hidden(id))),
-            wiper_meshes[4].map(|id| (id, host.env.scene.graph.is_node_hidden(id))),
-            wiper_meshes[5].map(|id| (id, host.env.scene.graph.is_node_hidden(id))),
+            graph.find_by_name("Wiper"),
+            graph.find_by_name("Wiper1"),
+            graph.find_by_name("Wiper2"),
+            graph.find_by_name("WWiper"),
+            graph.find_by_name("WWiper1"),
+            graph.find_by_name("WWiper2"),
         ];
 
-        let _ = host.env.scene.graph.set_node_hidden(cab.cab_root, false);
+        cab_ov.set_hidden(cab.cab_root, false);
         for id in wiper_meshes.into_iter().flatten() {
-            let _ = host.env.scene.graph.set_node_hidden(id, false);
+            cab_ov.set_hidden(id, false);
         }
         if let Some(ws) = windscreen.as_deref_mut() {
-            if let Some(cab_node) = host.env.scene.graph.node(cab.cab_root) {
+            if let Some(cab_node) = graph.node(cab.cab_root) {
                 let _ = ws.upload_textures(engine, &mut self.assets, cab_node.cluster);
             }
             if let Some(gid) = glass_key_node {
-                let _ = host
-                    .env
-                    .scene
-                    .graph
-                    .select_switch(gid, i32::from(ws.show_glass()));
+                cab_ov.set_switch(graph, gid, i32::from(ws.show_glass()));
             }
             let wiper_ry = Mat3x4::rotation_y(cab.interp_wiper_rot_y);
-            for (sid_opt, rest_opt) in wiper_spaces.into_iter().zip(prev_wiper_mats) {
-                if let (Some(sid), Some(rest_mat)) = (sid_opt, rest_opt) {
-                    let _ = host.env.scene.graph.apply_matrix(
-                        sid,
-                        wiper_ry.mul_mat(&rest_mat),
-                        MatrixApplyMode::Overwrite,
-                        true,
-                    );
+            for sid in wiper_spaces.into_iter().flatten() {
+                if let Some(rest_mat) = graph.node_local_matrix(sid) {
+                    cab_ov.set_matrix(graph, sid, wiper_ry.mul_mat(&rest_mat));
                 }
             }
         }
-        if let (Some(rid), Some(rest_rule)) = (cab.rule_node, prev_rule_mat) {
+        if let Some(rid) = cab.rule_node
+            && let Some(rest_rule) = graph.node_local_matrix(rid)
+        {
             let rz = Mat3x4::rotation_z(cab.steer_pedal * core::f32::consts::FRAC_PI_2);
-            let _ = host.env.scene.graph.apply_matrix(
-                rid,
-                rz.mul_mat(&rest_rule),
-                MatrixApplyMode::Overwrite,
-                true,
-            );
+            cab_ov.set_matrix(graph, rid, rz.mul_mat(&rest_rule));
         }
-        for (nid_opt, rest_opt, angle) in [
-            (cab.tacho_node, prev_tacho_mat, cab.tacho_ang),
-            (cab.speed_node, prev_speed_mat, cab.speed_ang),
-            (cab.fuel_node, prev_fuel_mat, cab.fuel_ang),
+        for (nid_opt, angle) in [
+            (cab.tacho_node, cab.tacho_ang),
+            (cab.speed_node, cab.speed_ang),
+            (cab.fuel_node, cab.fuel_ang),
         ] {
-            if let (Some(nid), Some(rest_mat)) = (nid_opt, rest_opt) {
+            if let Some(nid) = nid_opt
+                && let Some(rest_mat) = graph.node_local_matrix(nid)
+            {
                 let ry = Mat3x4::rotation_y(angle);
-                let _ = host.env.scene.graph.apply_matrix(
-                    nid,
-                    ry.mul_mat(&rest_mat),
-                    MatrixApplyMode::Overwrite,
-                    true,
-                );
+                cab_ov.set_matrix(graph, nid, ry.mul_mat(&rest_mat));
             }
         }
         if let Some(did) = cab.damage_fc_node {
-            let _ = host.env.scene.graph.select_switch(did, cab.damage_fc_slot);
+            cab_ov.set_switch(graph, did, cab.damage_fc_slot);
         }
         let rd_slot = i32::from(cab.radar_active);
         let rd_lamp_slot = if cab.radar_active && cab.radar_signal > 0.0 {
@@ -2049,10 +2012,10 @@ impl LiveWorldRenderer {
             0
         };
         if let Some(id) = cab.rd_key_node {
-            let _ = host.env.scene.graph.select_switch(id, rd_slot);
+            cab_ov.set_switch(graph, id, rd_slot);
         }
         if let Some(id) = cab.rd_lamp_node {
-            let _ = host.env.scene.graph.select_switch(id, rd_lamp_slot);
+            cab_ov.set_switch(graph, id, rd_lamp_slot);
         }
         // Drive all 10 retail interior dashboard switches (`Dash_Setup` / `Car_SetGauges`):
         // `GearKey`, `AvtoKey` (inverted!), `ParkKey`, `FuelLampKey`, `TrailerKey`, and
@@ -2060,8 +2023,7 @@ impl LiveWorldRenderer {
         let dash_parts = *self
             .cab_dash_cache
             .entry(cab.cab_root)
-            .or_insert_with(|| resolve_cab_dashboard_parts(&host.env.scene.graph, cab.cab_root));
-        let mut prev_dash_switches: Vec<(NodeId, i32)> = Vec::with_capacity(10);
+            .or_insert_with(|| resolve_cab_dashboard_parts(graph, cab.cab_root));
         if let Some(pcar) = player_car
             && let Some(ss) = host.world.vehicle_sound_snapshot(pcar)
         {
@@ -2081,148 +2043,99 @@ impl LiveWorldRenderer {
             ];
             for (opt_id, slot) in pairs {
                 if let Some(sid) = opt_id {
-                    prev_dash_switches.push((sid, host.env.scene.graph.selected_switch(sid)));
-                    let _ = host.env.scene.graph.select_switch(sid, slot);
+                    cab_ov.set_switch(graph, sid, slot);
                 }
             }
         }
 
-        let cab_pass_res = (|| -> Result<usize, RenderError> {
-            engine.clear(ClearFlags::DEPTH, [0.0, 0.0, 0.0, 0.0], 1.0, None);
-            // Retail `Cab_Update` (`src/truck/vehicle.cpp:1162-1168`): daylight cab ambient.
-            let k = retail_cab_daylight_scale(cab.weather_hour);
-            let cab_cam = VisibilityCamera {
-                view_mat: cab.cab_view_mat,
-                proj_mat: ctx.proj_mat,
-                viewport_width: ctx.w as i32,
-                viewport_height: ctx.h as i32,
-                near_z: 0.05,
-                far_z: 50.0,
-                has_d3d_device: true,
-                fog_start: 1000.0,
-                fog_end: 2000.0,
-                fog_palette_idx: ctx.weather_out.fog_scope.fog_palette_idx,
-                ambient: [k, k, k],
-                ..VisibilityCamera::default()
-            };
-            let mut cab_sun = ctx.weather_out.directional_light;
-            let sd = cab_sun.direction;
-            let m = &cab.truck_inv_rot.m;
-            let local_sd = Vec3::new(
-                sd.x * m[0] + sd.y * m[3] + sd.z * m[6],
-                sd.x * m[1] + sd.y * m[4] + sd.z * m[7],
-                sd.x * m[2] + sd.y * m[5] + sd.z * m[8],
-            );
-            if local_sd.length() > 1e-4 {
-                cab_sun.direction = local_sd.normalized();
-            }
-            let vis = collect_visible_interpolated(
-                &host.env.scene.graph,
-                cab.cab_root,
-                &cab_cam,
-                ctx.eff_alpha,
-            );
-            // Match retail `Cab_Update` (`src/truck/vehicle.cpp:1160`): forward `sub_model`
-            // into `pb548->v84` so the interior hood (`DamageFCKey` -> `Zil_kapot1..4`)
-            // matches the truck's active paint color!
-            let mut cab_compile_opts = DrawCompileOptions {
-                frame_time: ctx.frame_time,
-                camera_world_pos: Vec3::ZERO,
-                camera_yaw: 0.0,
-                ..DrawCompileOptions::default()
-            };
-            cab_compile_opts.material_caps.quality_level =
-                usize::try_from(cab.cab_sub_model).unwrap_or(0);
-            let mut compiled = compile_scene_draws_with_lights(
-                &host.env.scene.graph,
-                &vis,
-                None,
-                &[],
-                &[],
-                &[cab_sun],
-                &cab_compile_opts,
-                |c| self.assets.palette_for_cluster(c),
-                |c, idx| self.assets.tex_meta(c, idx),
-                |c, idx| self.assets.mask_dims(c, idx),
-            );
-            // Retail `*Cab` nodes list non-Z-buffered (`z_enable = false`) interior layers
-            // front-to-back (`*Rule` steering wheel first, dashboard/wipers/hood last);
-            // reversing draws them in exact back-to-front painter's order so the steering
-            // wheel sits cleanly in front of the dashboard and gauges.
-            compiled.batches.reverse();
-            let cab_params = FrameRenderParams {
-                fog_override_disabled: true,
-                ..ctx.params
-            };
-            let stats = self.submitter.submit_compiled_frame(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &vis,
-                &compiled,
-                &cab_params,
-                Some(ctx.vfs),
-            )?;
-            Ok(stats.batches_submitted)
-        })();
-
-        if let Some((id, prev_slot)) = prev_glass_slot {
-            let _ = host.env.scene.graph.restore_switch_slot(id, prev_slot);
+        let layered = LayeredOverrides::layered(ctx.base_overrides, &cab_ov);
+        engine.clear(ClearFlags::DEPTH, [0.0, 0.0, 0.0, 0.0], 1.0, None);
+        // Retail `Cab_Update` (`src/truck/vehicle.cpp:1162-1168`): daylight cab ambient.
+        let k = retail_cab_daylight_scale(cab.weather_hour);
+        let cab_cam = VisibilityCamera {
+            view_mat: cab.cab_view_mat,
+            proj_mat: ctx.proj_mat,
+            viewport_width: ctx.w as i32,
+            viewport_height: ctx.h as i32,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            fog_start: 1000.0,
+            fog_end: 2000.0,
+            fog_palette_idx: ctx.weather_out.fog_scope.fog_palette_idx,
+            ambient: [k, k, k],
+            ..VisibilityCamera::default()
+        };
+        let mut cab_sun = ctx.weather_out.directional_light;
+        let sd = cab_sun.direction;
+        let m = &cab.truck_inv_rot.m;
+        let local_sd = Vec3::new(
+            sd.x * m[0] + sd.y * m[3] + sd.z * m[6],
+            sd.x * m[1] + sd.y * m[4] + sd.z * m[7],
+            sd.x * m[2] + sd.y * m[5] + sd.z * m[8],
+        );
+        if local_sd.length() > 1e-4 {
+            cab_sun.direction = local_sd.normalized();
         }
-        for (sid_opt, rest_opt) in wiper_spaces.into_iter().zip(prev_wiper_mats) {
-            if let (Some(sid), Some(rest_mat)) = (sid_opt, rest_opt) {
-                let _ = host.env.scene.graph.apply_matrix(
-                    sid,
-                    rest_mat,
-                    MatrixApplyMode::Overwrite,
-                    true,
-                );
-            }
-        }
-        for (id, was_hidden) in prev_wiper_hidden.into_iter().flatten() {
-            let _ = host.env.scene.graph.set_node_hidden(id, was_hidden);
-        }
-        for (sid, prev_slot) in prev_dash_switches.into_iter().rev() {
-            let _ = host.env.scene.graph.restore_switch_slot(sid, prev_slot);
-        }
-        if let Some((id, prev_slot)) = prev_rd_lamp_slot {
-            let _ = host.env.scene.graph.restore_switch_slot(id, prev_slot);
-        }
-        if let Some((id, prev_slot)) = prev_rd_slot {
-            let _ = host.env.scene.graph.restore_switch_slot(id, prev_slot);
-        }
-        if let Some((did, prev_slot)) = prev_dmg_slot {
-            let _ = host.env.scene.graph.restore_switch_slot(did, prev_slot);
-        }
-        for (nid_opt, rest_opt) in [
-            (cab.fuel_node, prev_fuel_mat),
-            (cab.speed_node, prev_speed_mat),
-            (cab.tacho_node, prev_tacho_mat),
-            (cab.rule_node, prev_rule_mat),
-        ] {
-            if let (Some(nid), Some(rest_mat)) = (nid_opt, rest_opt) {
-                let _ = host.env.scene.graph.apply_matrix(
-                    nid,
-                    rest_mat,
-                    MatrixApplyMode::Overwrite,
-                    true,
-                );
-            }
-        }
-        let _ = host
-            .env
-            .scene
-            .graph
-            .set_node_hidden(cab.cab_root, prev_cab_hidden);
-        cab_pass_res
+        let vis = collect_visible_interpolated_with_overrides(
+            graph,
+            layered,
+            cab.cab_root,
+            &cab_cam,
+            ctx.eff_alpha,
+        );
+        // Match retail `Cab_Update` (`src/truck/vehicle.cpp:1160`): forward `sub_model`
+        // into `pb548->v84` so the interior hood (`DamageFCKey` -> `Zil_kapot1..4`)
+        // matches the truck's active paint color!
+        let mut cab_compile_opts = DrawCompileOptions {
+            frame_time: ctx.frame_time,
+            camera_world_pos: Vec3::ZERO,
+            camera_yaw: 0.0,
+            ..DrawCompileOptions::default()
+        };
+        cab_compile_opts.material_caps.quality_level =
+            usize::try_from(cab.cab_sub_model).unwrap_or(0);
+        let mut compiled = compile_scene_draws_with_overrides(
+            graph,
+            layered,
+            &vis,
+            None,
+            &[],
+            &[],
+            &[cab_sun],
+            None,
+            &cab_compile_opts,
+            |c| self.assets.palette_for_cluster(c),
+            |c, idx| self.assets.tex_meta(c, idx),
+            |c, idx| self.assets.mask_dims(c, idx),
+        );
+        // Retail `*Cab` nodes list non-Z-buffered (`z_enable = false`) interior layers
+        // front-to-back (`*Rule` steering wheel first, dashboard/wipers/hood last);
+        // reversing draws them in exact back-to-front painter's order so the steering
+        // wheel sits cleanly in front of the dashboard and gauges.
+        compiled.batches.reverse();
+        let cab_params = FrameRenderParams {
+            fog_override_disabled: true,
+            ..ctx.params
+        };
+        let stats = self.submitter.submit_compiled_frame(
+            engine,
+            &mut self.assets,
+            graph,
+            &vis,
+            &compiled,
+            &cab_params,
+            Some(ctx.vfs),
+        )?;
+        Ok(stats.batches_submitted)
     }
 
     /// Pass 5.6: Outside-cab chase-view 3D mini-panel (`Panel` / `PanelSpace`) rendered in
-    /// bottom-left camera space. Saves and unconditionally restores every touched node.
+    /// bottom-left camera space. Traverses `&SceneGraph` strictly read-only via [`SceneOverrides`].
     pub(super) fn render_chase_panel_pass(
         &mut self,
         engine: &mut RenderEngine,
-        host: &mut NativeWorldHost,
+        host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         player_car: Option<TruckCarId>,
         interp_player_gauges: Option<(f32, f32, f32, f32, f32, f32)>,
@@ -2234,31 +2147,15 @@ impl LiveWorldRenderer {
             && let Some(ss) = host.world.vehicle_sound_snapshot(pcar)
             && let Some(v) = host.world.core.vehicles.get(pcar)
         {
+            let graph = &host.env.scene.graph;
             if self.chase_panel_parts.is_none() {
-                self.chase_panel_parts = resolve_chase_panel_parts(&host.env.scene.graph);
+                self.chase_panel_parts = resolve_chase_panel_parts(graph);
             }
             if let Some(cp) = self.chase_panel_parts {
-                let prev_hidden = host.env.scene.graph.is_node_hidden(cp.panel_root);
-                let prev_space_mat = host.env.scene.graph.node_local_matrix(cp.panel_space);
-                let prev_tacho = cp
-                    .tacho_space
-                    .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-                let prev_speed = cp
-                    .speed_space
-                    .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-                let prev_fuel = cp
-                    .fuel_space
-                    .and_then(|id| host.env.scene.graph.node_local_matrix(id));
-                let mut prev_sw: Vec<(NodeId, i32)> = Vec::with_capacity(9);
-
-                let _ = host.env.scene.graph.set_node_hidden(cp.panel_root, false);
+                let mut panel_ov = SceneOverrides::default();
+                panel_ov.set_hidden(cp.panel_root, false);
                 let off = compute_chase_panel_local_offset(ctx.native_w, ctx.native_h);
-                let _ = host.env.scene.graph.apply_matrix(
-                    cp.panel_space,
-                    Mat3x4::translation(off),
-                    MatrixApplyMode::Overwrite,
-                    true,
-                );
+                panel_ov.set_matrix(graph, cp.panel_space, Mat3x4::translation(off));
                 let (_, interp_fwd_mps, interp_rpm, interp_fuel, _, _) = interp_player_gauges
                     .unwrap_or((
                         0.0,
@@ -2272,18 +2169,15 @@ impl LiveWorldRenderer {
                 let tacho_rad = (interp_rpm * 0.094_247_78).clamp(0.0, 3.8);
                 let speed_rad = (speed_kmh * 0.039_269_91).clamp(0.0, 4.7);
                 let fuel_rad = (interp_fuel * 2.356_194_5).clamp(0.0, 2.5);
-                for (opt_id, prev_m, ang) in [
-                    (cp.tacho_space, prev_tacho, tacho_rad),
-                    (cp.speed_space, prev_speed, speed_rad),
-                    (cp.fuel_space, prev_fuel, fuel_rad),
+                for (opt_id, ang) in [
+                    (cp.tacho_space, tacho_rad),
+                    (cp.speed_space, speed_rad),
+                    (cp.fuel_space, fuel_rad),
                 ] {
-                    if let (Some(nid), Some(rest)) = (opt_id, prev_m) {
-                        let _ = host.env.scene.graph.apply_matrix(
-                            nid,
-                            Mat3x4::rotation_y(ang).mul_mat(&rest),
-                            MatrixApplyMode::Overwrite,
-                            true,
-                        );
+                    if let Some(nid) = opt_id
+                        && let Some(rest) = graph.node_local_matrix(nid)
+                    {
+                        panel_ov.set_matrix(graph, nid, Mat3x4::rotation_y(ang).mul_mat(&rest));
                     }
                 }
                 let od = compute_odometer_digits(ss.odo_20980, true);
@@ -2299,43 +2193,43 @@ impl LiveWorldRenderer {
                     (cp.switches.kmeter_keys[0], od[4]),
                 ] {
                     if let Some(sid) = opt_id {
-                        prev_sw.push((sid, host.env.scene.graph.selected_switch(sid)));
-                        let _ = host.env.scene.graph.select_switch(sid, slot);
+                        panel_ov.set_switch(graph, sid, slot);
                     }
                 }
 
-                let panel_res = (|| -> Result<usize, RenderError> {
-                    engine.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
-                    let panel_cam = VisibilityCamera {
-                        view_mat: Mat3x4::IDENTITY,
-                        proj_mat: ctx.proj_mat,
-                        viewport_width: ctx.w as i32,
-                        viewport_height: ctx.h as i32,
-                        near_z: 0.05,
-                        far_z: 20.0,
-                        has_d3d_device: true,
-                        fog_start: 1000.0,
-                        fog_end: 2000.0,
-                        fog_palette_idx: ctx.weather_out.fog_scope.fog_palette_idx,
-                        ambient: [0.85, 0.85, 0.85],
-                        ..VisibilityCamera::default()
-                    };
-                    let vis = collect_visible_interpolated(
-                        &host.env.scene.graph,
-                        cp.panel_root,
-                        &panel_cam,
-                        ctx.eff_alpha,
-                    );
-                    if vis.packets.is_empty() {
-                        return Ok(0);
-                    }
-                    let compiled = compile_scene_draws_with_lights(
-                        &host.env.scene.graph,
+                let layered = LayeredOverrides::layered(ctx.base_overrides, &panel_ov);
+                engine.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
+                let panel_cam = VisibilityCamera {
+                    view_mat: Mat3x4::IDENTITY,
+                    proj_mat: ctx.proj_mat,
+                    viewport_width: ctx.w as i32,
+                    viewport_height: ctx.h as i32,
+                    near_z: 0.05,
+                    far_z: 20.0,
+                    has_d3d_device: true,
+                    fog_start: 1000.0,
+                    fog_end: 2000.0,
+                    fog_palette_idx: ctx.weather_out.fog_scope.fog_palette_idx,
+                    ambient: [0.85, 0.85, 0.85],
+                    ..VisibilityCamera::default()
+                };
+                let vis = collect_visible_interpolated_with_overrides(
+                    graph,
+                    layered,
+                    cp.panel_root,
+                    &panel_cam,
+                    ctx.eff_alpha,
+                );
+                if !vis.packets.is_empty() {
+                    let compiled = compile_scene_draws_with_overrides(
+                        graph,
+                        layered,
                         &vis,
                         None,
                         &[],
                         &[],
                         &[ctx.weather_out.directional_light],
+                        None,
                         &DrawCompileOptions {
                             frame_time: ctx.frame_time,
                             ..DrawCompileOptions::default()
@@ -2351,39 +2245,14 @@ impl LiveWorldRenderer {
                     let stats = self.submitter.submit_compiled_frame(
                         engine,
                         &mut self.assets,
-                        &host.env.scene.graph,
+                        graph,
                         &vis,
                         &compiled,
                         &panel_params,
                         Some(ctx.vfs),
                     )?;
-                    Ok(stats.batches_submitted)
-                })();
-
-                for (sid, prev_slot) in prev_sw.into_iter().rev() {
-                    let _ = host.env.scene.graph.restore_switch_slot(sid, prev_slot);
+                    total_batches += stats.batches_submitted;
                 }
-                for (opt_id, prev_m) in [
-                    (cp.fuel_space, prev_fuel),
-                    (cp.speed_space, prev_speed),
-                    (cp.tacho_space, prev_tacho),
-                    (Some(cp.panel_space), prev_space_mat),
-                ] {
-                    if let (Some(nid), Some(rest)) = (opt_id, prev_m) {
-                        let _ = host.env.scene.graph.apply_matrix(
-                            nid,
-                            rest,
-                            MatrixApplyMode::Overwrite,
-                            true,
-                        );
-                    }
-                }
-                let _ = host
-                    .env
-                    .scene
-                    .graph
-                    .set_node_hidden(cp.panel_root, prev_hidden);
-                total_batches += panel_res?;
             }
         }
 
@@ -2395,7 +2264,7 @@ impl LiveWorldRenderer {
     pub(super) fn render_top_mirror_pass(
         &mut self,
         engine: &mut RenderEngine,
-        host: &mut NativeWorldHost,
+        host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         mirror_ctx: &MirrorPassCtx<'_>,
     ) -> Result<usize, RenderError> {

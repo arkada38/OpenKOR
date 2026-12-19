@@ -1,6 +1,62 @@
 //! Pure CPU pixel-format conversion, edge dilation, mipmap generation, and readback packing.
 
+use std::sync::OnceLock;
+
 use crate::types::{PixelFormat, ReadbackFormat, RenderError, ScissorRect};
+
+/// Exact IEC 61966-2-1 sRGB EOTF (`[0, 1]` -> linear `[0, 1]`).
+#[inline]
+#[must_use]
+pub fn srgb_to_linear_f32(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB OETF (linear `[0, 1]` -> sRGB `[0, 1]`).
+#[inline]
+#[must_use]
+pub fn linear_to_srgb_f32(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Converts an `[r, g, b, a]` color from sRGB RGB + linear alpha to linear RGBA.
+#[inline]
+#[must_use]
+pub fn srgb_rgba_to_linear(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear_f32(rgba[0]),
+        srgb_to_linear_f32(rgba[1]),
+        srgb_to_linear_f32(rgba[2]),
+        rgba[3],
+    ]
+}
+
+fn srgb_u8_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = srgb_to_linear_f32(i as f32 * (1.0 / 255.0));
+        }
+        table
+    })
+}
+
+/// Quantizes a linear `[0, 1]` channel to an sRGB `u8` (`0..=255`).
+#[inline]
+#[must_use]
+pub fn linear_to_srgb_u8(c: f32) -> u8 {
+    (linear_to_srgb_f32(c) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
 
 /// Maximum valid mip levels for a `width x height` 2D texture (`>= 1`).
 #[inline]
@@ -300,6 +356,65 @@ pub fn generate_rgba8_mipmaps(base: &[u8], width: u32, height: u32) -> Vec<(u32,
                         + 2;
                     next[dst + c] = (sum / 4) as u8;
                 }
+            }
+        }
+        chain.push((next_w, next_h, next));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    chain
+}
+
+/// Generates a deterministic 2x2 box-filter RGBA8 mipmap chain in **sRGB-correct linear light**
+/// starting from level 0: RGB channels are decoded via a 256-entry `sRGB -> linear` LUT,
+/// box-averaged in linear space, and re-encoded to sRGB, while alpha is box-averaged linearly
+/// (`(a00 + a10 + a01 + a11 + 2) / 4`).
+pub fn generate_rgba8_mip_srgb(base: &[u8], width: u32, height: u32) -> Vec<(u32, u32, Vec<u8>)> {
+    let levels = max_mip_levels(width, height);
+    if levels == 0 || base.len() < (width as usize) * (height as usize) * 4 {
+        return Vec::new();
+    }
+
+    let lut = srgb_u8_lut();
+    let mut chain = Vec::with_capacity(levels as usize);
+    let mut cur_w = width;
+    let mut cur_h = height;
+    chain.push((
+        cur_w,
+        cur_h,
+        base[..(width as usize) * (height as usize) * 4].to_vec(),
+    ));
+
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+        let cur = &chain[chain.len() - 1].2;
+        for y in 0..next_h {
+            let sy0 = (y * 2) as usize;
+            let sy1 = ((y * 2 + 1).min(cur_h - 1)) as usize;
+            for x in 0..next_w {
+                let sx0 = (x * 2) as usize;
+                let sx1 = ((x * 2 + 1).min(cur_w - 1)) as usize;
+                let p00 = (sy0 * cur_w as usize + sx0) * 4;
+                let p10 = (sy0 * cur_w as usize + sx1) * 4;
+                let p01 = (sy1 * cur_w as usize + sx0) * 4;
+                let p11 = (sy1 * cur_w as usize + sx1) * 4;
+                let dst = (y as usize * next_w as usize + x as usize) * 4;
+                for c in 0..3 {
+                    let lin_avg = 0.25
+                        * (lut[cur[p00 + c] as usize]
+                            + lut[cur[p10 + c] as usize]
+                            + lut[cur[p01 + c] as usize]
+                            + lut[cur[p11 + c] as usize]);
+                    next[dst + c] = linear_to_srgb_u8(lin_avg);
+                }
+                let a_sum = u32::from(cur[p00 + 3])
+                    + u32::from(cur[p10 + 3])
+                    + u32::from(cur[p01 + 3])
+                    + u32::from(cur[p11 + 3])
+                    + 2;
+                next[dst + 3] = (a_sum / 4) as u8;
             }
         }
         chain.push((next_w, next_h, next));
@@ -764,5 +879,30 @@ mod tests {
         // Mutating a sampled row pixel (row 2 = height/3) must change hash
         buf[2 * 12 + 3] ^= 0x55;
         assert_ne!(hash_framebuffer_sample(&buf, 4, 6, 12, 2), h1);
+    }
+
+    #[test]
+    fn srgb_mipmap_averages_rgb_in_linear_light_and_alpha_linearly() {
+        // 2x2 black/white checkerboard with mixed alpha (0, 255, 0, 255):
+        // Linear RGB average is 0.5 -> sRGB ~188/255 (NOT 128/255!).
+        // Alpha average stays linear: (0 + 255 + 0 + 255 + 2) / 4 = 128.
+        let base = [
+            0u8, 0, 0, 0, // (0, 0) black, alpha 0
+            255, 255, 255, 255, // (1, 0) white, alpha 255
+            255, 255, 255, 0, // (0, 1) white, alpha 0
+            0, 0, 0, 255, // (1, 1) black, alpha 255
+        ];
+        let chain = generate_rgba8_mip_srgb(&base, 2, 2);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[1].0, 1);
+        assert_eq!(chain[1].1, 1);
+        let mip1 = &chain[1].2;
+        for (ch, &val) in mip1.iter().enumerate().take(3) {
+            assert!(
+                (i32::from(val) - 188).abs() <= 1,
+                "sRGB mip channel {ch} expected ~188, got {val}"
+            );
+        }
+        assert_eq!(mip1[3], 128, "alpha channel must average linearly to 128");
     }
 }

@@ -14,8 +14,9 @@ use crate::graph::{SceneGraph, SceneNodeKind, SceneShape};
 use crate::ids::{
     BoundingSphere, ClusterId, NodeId, exact_sphere_union, ge_or_nan, gt_or_nan, le_or_nan,
 };
+use crate::overrides::LayeredOverrides;
 use crate::spatial::volume_contains;
-use crate::transform::{MatrixMode, node_world_matrix_interpolated};
+use crate::transform::{MatrixMode, node_world_matrix_with_overrides};
 
 /// `sqrt(2) * 0.5` (`g_fr702990` in `src/engine/renderer.cpp:5439`).
 const FRUSTUM_SQRT2_HALF: f64 = core::f64::consts::FRAC_1_SQRT_2;
@@ -990,6 +991,25 @@ pub fn collect_visible_interpolated(
     camera: &VisibilityCamera,
     pose_alpha: f32,
 ) -> VisibilityFrame {
+    collect_visible_interpolated_with_overrides(
+        graph,
+        LayeredOverrides::empty(),
+        root,
+        camera,
+        pose_alpha,
+    )
+}
+
+/// Performs read-only visibility traversal with [`LayeredOverrides`] (matrices, switches, hidden
+/// flags, `EnvFog`, and `Light` overrides) without mutating [`SceneGraph`].
+#[must_use]
+pub fn collect_visible_interpolated_with_overrides(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    root: NodeId,
+    camera: &VisibilityCamera,
+    pose_alpha: f32,
+) -> VisibilityFrame {
     let root_view = PortalViewState::from_camera(camera);
     let mut frame = VisibilityFrame {
         packets: Vec::new(),
@@ -1013,6 +1033,7 @@ pub fn collect_visible_interpolated(
     visited_portal_pass.insert(root);
     GlobalLightWalk {
         graph,
+        overrides,
         pose_alpha,
         visited_rooms: &mut visited_portal_pass,
         out: &mut frame.global_lights,
@@ -1035,6 +1056,7 @@ pub fn collect_visible_interpolated(
     };
     VisibilityWalk {
         graph,
+        overrides,
         lod_cfg: camera.lod_config,
         env_map_slot: camera.env_map_slot,
         visited_rooms: &mut visited_rooms,
@@ -1061,6 +1083,7 @@ fn find_root_node(graph: &SceneGraph, mut cur: NodeId) -> NodeId {
 /// without frustum culling across non-mirror portals within `1000.0` units.
 struct GlobalLightWalk<'a> {
     graph: &'a SceneGraph,
+    overrides: LayeredOverrides<'a>,
     pose_alpha: f32,
     visited_rooms: &'a mut BTreeSet<NodeId>,
     out: &'a mut Vec<ScopedLightInstance>,
@@ -1094,11 +1117,15 @@ impl GlobalLightWalk<'_> {
             return;
         }
         let graph = self.graph;
+        let overrides = self.overrides;
         let pose_alpha = self.pose_alpha;
         let Some(node) = graph.node(node_id) else {
             return;
         };
-        if node.is_hidden() {
+        if overrides
+            .hidden(node_id)
+            .unwrap_or_else(|| node.is_hidden())
+        {
             return;
         }
 
@@ -1110,7 +1137,8 @@ impl GlobalLightWalk<'_> {
                 }
             }
             SceneNodeKind::Matrix { .. } => {
-                let (w, mode) = node_world_matrix_interpolated(graph, node_id, pose_alpha);
+                let (w, mode) =
+                    node_world_matrix_with_overrides(graph, overrides, node_id, pose_alpha);
                 let next = state.push_model(&w, mode);
                 self.descend_slot(node_id, 0, &next, switch_inst, depth);
             }
@@ -1118,7 +1146,8 @@ impl GlobalLightWalk<'_> {
             | SceneNodeKind::VertexGroup2 { world_node, .. } => {
                 let next = match *world_node {
                     Some(xid) => {
-                        let (w, mode) = node_world_matrix_interpolated(graph, xid, pose_alpha);
+                        let (w, mode) =
+                            node_world_matrix_with_overrides(graph, overrides, xid, pose_alpha);
                         state.push_model(&w, mode)
                     }
                     None => *state,
@@ -1136,7 +1165,8 @@ impl GlobalLightWalk<'_> {
                 };
                 let next = match *transform_node {
                     Some(xid) => {
-                        let (w, mode) = node_world_matrix_interpolated(graph, xid, pose_alpha);
+                        let (w, mode) =
+                            node_world_matrix_with_overrides(graph, overrides, xid, pose_alpha);
                         state.push_model(&w, mode)
                     }
                     None => *state,
@@ -1153,18 +1183,13 @@ impl GlobalLightWalk<'_> {
                 refer_node,
                 ..
             } => {
-                let mut idx = *active_slot;
-                if let Some(ref_id) = *refer_node
-                    && let Some(SceneNodeKind::Switch { active_slot: s, .. }) =
-                        graph.node(ref_id).map(|n| &n.kind)
-                {
-                    idx = *s;
-                }
-                if let Some(ov) =
-                    graph.resolve_instance_switch_override(switch_inst, node_id, *refer_node)
-                {
-                    idx = ov;
-                }
+                let idx = overrides.resolve_switch_slot(
+                    graph,
+                    switch_inst,
+                    node_id,
+                    *active_slot,
+                    *refer_node,
+                );
                 if idx >= 0 {
                     self.descend_slot(node_id, idx as usize, state, switch_inst, depth);
                 }
@@ -1178,7 +1203,11 @@ impl GlobalLightWalk<'_> {
                 i136, global_pass, ..
             } => {
                 self.descend_slot(node_id, 0, state, switch_inst, depth);
-                if *global_pass && *i136 != 0 {
+                let eff_enabled = overrides
+                    .light(node_id)
+                    .and_then(|o| o.enabled)
+                    .unwrap_or(*i136);
+                if *global_pass && eff_enabled != 0 {
                     self.out.push(ScopedLightInstance {
                         node: node_id,
                         cluster: node.cluster,
@@ -1230,6 +1259,7 @@ impl GlobalLightWalk<'_> {
 
 struct VisibilityWalk<'a> {
     graph: &'a SceneGraph,
+    overrides: LayeredOverrides<'a>,
     lod_cfg: LodConfig,
     env_map_slot: i32,
     visited_rooms: &'a mut BTreeSet<NodeId>,
@@ -1245,6 +1275,7 @@ impl VisibilityWalk<'_> {
         depth: usize,
     ) {
         let graph = self.graph;
+        let overrides = self.overrides;
         let lod_cfg = self.lod_cfg;
         let env_map_slot = self.env_map_slot;
         if depth >= 64 {
@@ -1253,7 +1284,10 @@ impl VisibilityWalk<'_> {
         let Some(node) = graph.node(node_id) else {
             return;
         };
-        if node.is_hidden() {
+        if overrides
+            .hidden(node_id)
+            .unwrap_or_else(|| node.is_hidden())
+        {
             return;
         }
 
@@ -1315,12 +1349,22 @@ impl VisibilityWalk<'_> {
                     return;
                 }
                 let fog_idx = self.frame.fog_scopes.len();
-                self.frame.fog_scopes.push(ScopedFogAmbient {
-                    fog_start: *d56,
-                    fog_end: *d64,
-                    fog_palette_idx: *i96,
-                    ambient: [*d72, *d80, *d88],
-                });
+                let fog_entry = if let Some(ov) = overrides.env_fog(node_id) {
+                    ScopedFogAmbient {
+                        fog_start: ov.d56,
+                        fog_end: ov.d64,
+                        fog_palette_idx: ov.i96,
+                        ambient: [ov.d72, ov.d80, ov.d88],
+                    }
+                } else {
+                    ScopedFogAmbient {
+                        fog_start: *d56,
+                        fog_end: *d64,
+                        fog_palette_idx: *i96,
+                        ambient: [*d72, *d80, *d88],
+                    }
+                };
+                self.frame.fog_scopes.push(fog_entry);
                 let mut next_scope = scope;
                 next_scope.fog_idx = fog_idx;
                 if node.name.starts_with("noz") {
@@ -1364,15 +1408,20 @@ impl VisibilityWalk<'_> {
                 }
             }
             SceneNodeKind::Matrix { .. } => {
-                let (w, mode) = node_world_matrix_interpolated(graph, node_id, scope.pose_alpha);
+                let (w, mode) =
+                    node_world_matrix_with_overrides(graph, overrides, node_id, scope.pose_alpha);
                 let next_state = state.push_model(&w, mode);
                 self.visit_slot(node_id, 0, &next_state, scope, depth + 1);
             }
             SceneNodeKind::TransformGroup { world_node, .. } => {
                 let next_state = match *world_node {
                     Some(xid) => {
-                        let (w, mode) =
-                            node_world_matrix_interpolated(graph, xid, scope.pose_alpha);
+                        let (w, mode) = node_world_matrix_with_overrides(
+                            graph,
+                            overrides,
+                            xid,
+                            scope.pose_alpha,
+                        );
                         state.push_model(&w, mode)
                     }
                     None => *state,
@@ -1397,8 +1446,12 @@ impl VisibilityWalk<'_> {
             SceneNodeKind::VertexGroup2 { world_node, .. } => {
                 let next_state = match *world_node {
                     Some(xid) => {
-                        let (w, mode) =
-                            node_world_matrix_interpolated(graph, xid, scope.pose_alpha);
+                        let (w, mode) = node_world_matrix_with_overrides(
+                            graph,
+                            overrides,
+                            xid,
+                            scope.pose_alpha,
+                        );
                         state.push_model(&w, mode)
                     }
                     None => *state,
@@ -1445,8 +1498,12 @@ impl VisibilityWalk<'_> {
                 };
                 let mut next_state = match *transform_node {
                     Some(xid) => {
-                        let (w, mode) =
-                            node_world_matrix_interpolated(graph, xid, scope.pose_alpha);
+                        let (w, mode) = node_world_matrix_with_overrides(
+                            graph,
+                            overrides,
+                            xid,
+                            scope.pose_alpha,
+                        );
                         state.push_model(&w, mode)
                     }
                     None => *state,
@@ -1500,20 +1557,13 @@ impl VisibilityWalk<'_> {
                 refer_node,
                 ..
             } => {
-                let mut idx = *active_slot;
-                if let Some(ref_id) = *refer_node
-                    && let Some(SceneNodeKind::Switch { active_slot: s, .. }) =
-                        graph.node(ref_id).map(|n| &n.kind)
-                {
-                    idx = *s;
-                }
-                if let Some(ov) = graph.resolve_instance_switch_override(
+                let idx = overrides.resolve_switch_slot(
+                    graph,
                     scope.switch_override_inst,
                     node_id,
+                    *active_slot,
                     *refer_node,
-                ) {
-                    idx = ov;
-                }
+                );
                 if idx >= 0 {
                     self.visit_slot(node_id, idx as usize, state, scope, depth + 1);
                 }
@@ -1608,7 +1658,11 @@ impl VisibilityWalk<'_> {
                 // `Sce_5f3920` (`scene.cpp:982-994`): local lights are NOT frustum-culled by `ln->sphere`;
                 // they apply lexically around slot 0 only when `i136 != 0`.
                 let mut next_scope = scope;
-                if *i136 != 0 {
+                let eff_enabled = overrides
+                    .light(node_id)
+                    .and_then(|o| o.enabled)
+                    .unwrap_or(*i136);
+                if eff_enabled != 0 {
                     let l_idx = self.frame.scoped_lights.len();
                     if let Ok(idx_u16) = u16::try_from(l_idx)
                         && (next_scope.local_light_count as usize) < MAX_SCOPED_PACKET_LIGHTS

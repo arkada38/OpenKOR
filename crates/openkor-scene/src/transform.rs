@@ -5,6 +5,7 @@ use openkor_math::{Mat3x4, Vec3};
 
 use crate::graph::{SceneGraph, SceneNodeKind};
 use crate::ids::NodeId;
+use crate::overrides::LayeredOverrides;
 
 /// Transform composition mode matching `SceMatrixNode::on56` (`scene.cpp:213`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +48,26 @@ pub fn node_world_matrix_interpolated(
     node_id: NodeId,
     alpha: f32,
 ) -> (Mat3x4, MatrixMode) {
-    node_world_matrix_inner(graph, node_id, alpha, 0)
+    node_world_matrix_with_overrides(graph, LayeredOverrides::empty(), node_id, alpha)
+}
+
+/// Evaluates `node_world_matrix` with read-only [`LayeredOverrides`]: checks `overrides.matrix` at
+/// every recursive `matrix_parent` hop (bypassing `DynamicPoseSlot::interpolate` when overridden,
+/// matching `snap_pose: true`) and normalizes `Instance` nodes via [`SceneGraph::resolve_matrix_node`].
+#[must_use]
+pub fn node_world_matrix_with_overrides(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    node_id: NodeId,
+    alpha: f32,
+) -> (Mat3x4, MatrixMode) {
+    let resolved = graph.resolve_matrix_node(node_id).unwrap_or(node_id);
+    node_world_matrix_inner(graph, overrides, resolved, alpha, 0)
 }
 
 fn node_world_matrix_inner(
     graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
     node_id: NodeId,
     alpha: f32,
     depth: usize,
@@ -65,7 +81,9 @@ fn node_world_matrix_inner(
     let SceneNodeKind::Matrix { pose, mode } = &node.kind else {
         return (Mat3x4::IDENTITY, MatrixMode::WorldOnly);
     };
-    let local = pose.interpolate(alpha);
+    let local = overrides
+        .matrix(node_id)
+        .unwrap_or_else(|| pose.interpolate(alpha));
 
     let matrix_parent = node.parent.filter(|&pid| {
         matches!(
@@ -75,7 +93,8 @@ fn node_world_matrix_inner(
     });
 
     if let Some(pid) = matrix_parent {
-        let (mut parent_world, root_mode) = node_world_matrix_inner(graph, pid, alpha, depth + 1);
+        let (mut parent_world, root_mode) =
+            node_world_matrix_inner(graph, overrides, pid, alpha, depth + 1);
         parent_world.pre_multiply(&local);
         (parent_world, root_mode)
     } else {

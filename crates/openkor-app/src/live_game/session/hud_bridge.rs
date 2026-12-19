@@ -803,6 +803,7 @@ impl LiveGameSession {
         snap.dev_trailers = Arc::clone(&self.cached_dm_trailers);
         if self.ui.dev_menu.open {
             snap.dev_light_inspector = self.renderer.last_lights.clone();
+            snap.pass_timings = self.renderer.last_pass_timings.clone();
         }
 
         if let Some((view_4x4, proj_4x4)) = self.renderer.last_main_view_proj {

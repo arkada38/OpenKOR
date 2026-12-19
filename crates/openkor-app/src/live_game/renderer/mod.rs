@@ -1,21 +1,22 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
     CabDashboardParts, ChasePanelParts, ClearFlags, EffectsQualityTable, FrameRenderParams,
-    GpuVertex, MarineRenderer, PrecipitationVisuals, RenderEngine, RenderError, SceneAssetBank,
-    SceneSubmitter, ScissorRect, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer, VehicleCarParts,
-    VehicleLampGeometry, VehicleVisuals, WeatherFrameOutput as RenderWeatherFrameOutput,
-    WeatherGraphBackup, WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesVisuals,
-    WorldEmitterCamera, WorldVehicleRenderDesc, build_mirror_camera, build_perspective_proj,
-    room_geometry_bounds,
+    MAX_PROFILED_PASSES, MarineRenderer, PrecipitationVisuals, RenderEngine, RenderError,
+    SceneAssetBank, SceneSubmitter, ScissorRect, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer,
+    VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
+    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
+    WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
+    build_mirror_camera, build_perspective_proj, room_geometry_bounds,
 };
 use openkor_scene::{
-    BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, FrustumClipFlags, LodConfig,
-    MatrixApplyMode, NodeId, PortalViewState, SceneLightDesc, SceneLightType, VehGlowTable,
-    VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices, collect_visible_interpolated,
-    compile_fog_ambient, compile_procedural_tree_batch, compile_scene_draws_with_lights,
-    compile_scene_draws_with_tree_sway, compute_backdrop_strips, view_sphere_clip,
+    BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, FrustumClipFlags,
+    LayeredOverrides, LodConfig, NodeId, PortalViewState, SceneLightDesc, SceneLightType,
+    SceneOverrides, VehGlowTable, VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
+    collect_visible_interpolated_with_overrides, compile_fog_ambient,
+    compile_procedural_tree_batch, compile_scene_draws_with_overrides, compute_backdrop_strips,
+    view_sphere_clip,
 };
-use openkor_ui::{DevLightInspectRow, SideMirrorOverlay, UiRect};
+use openkor_ui::{DevLightInspectRow, PassTimingEntry, SideMirrorOverlay, UiRect};
 use openkor_world::decals::{DecalVertex, SurfaceRecord, build_object_decal};
 use openkor_world::ids::TruckCarId;
 use openkor_world::native_host::{NativeWorldHost, SkidFxVisualEvent};
@@ -76,11 +77,19 @@ struct VehicleRenderItem {
     stop_lamp_locals: [Option<Vec3>; 2],
     rev_lamp_locals: [Option<Vec3>; 2],
     shadow_ground_plane: Option<(Vec3, Vec3)>,
-    shadow_mesh_verts: Vec<GpuVertex>,
+    shadow_mesh_verts: Vec<Vertex3D>,
     rear_siren_lamps: Vec<(Vec3, Vec3, f32, bool)>,
     switch_overrides: Vec<(NodeId, i32)>,
     hidden_overrides: Vec<(NodeId, bool)>,
     matrix_overrides: Vec<(NodeId, Mat3x4)>,
+}
+
+/// Immutable per-frame presentation overrides populated ahead of read-only `SceneGraph` passes.
+pub(super) struct PreparedRenderFrame {
+    pub(super) base_overrides: SceneOverrides,
+    pub(super) weather_out: RenderWeatherFrameOutput,
+    pub(super) prev_palette4: [u8; 3],
+    pub(super) observer_node_and_mat: Option<(NodeId, Mat3x4)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +144,8 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) last_side_mirrors: Vec<SideMirrorOverlay>,
     pub(in crate::live_game) last_draw_calls: u32,
     pub(in crate::live_game) last_lights: Vec<DevLightInspectRow>,
+    pub(in crate::live_game) last_pass_timings: Vec<PassTimingEntry>,
+    material_overrides_loaded: bool,
     /// Single-frame retail antiradar signal captured in `sync_audio_after_step` before clearing
     /// `v.sync.player_dist_20952` (`Vehicle_Sounds`, `vehicle.cpp:3430, 3724`).
     pub(in crate::live_game) last_radar_signal: f32,
@@ -191,20 +202,20 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) vehicle_particles: VecDeque<VehicleParticle>,
     particle_tick: u32,
     scratch_spark_segs: Vec<SparkLineSegment>,
-    scratch_fx_lines: Vec<GpuVertex>,
-    scratch_dust_quads: Vec<GpuVertex>,
-    scratch_parked_shadows: Vec<GpuVertex>,
-    scratch_tree_shadows_0: Vec<GpuVertex>,
-    scratch_tree_shadows_1: Vec<GpuVertex>,
+    scratch_fx_lines: Vec<Vertex3D>,
+    scratch_dust_quads: Vec<Vertex3D>,
+    scratch_parked_shadows: Vec<Vertex3D>,
+    scratch_tree_shadows_0: Vec<Vertex3D>,
+    scratch_tree_shadows_1: Vec<Vertex3D>,
     tree_shadow_ground_cache: BTreeMap<NodeId, (Vec3, Vec3)>,
     /// Presentation-only 6-plane volumetric lamp cone table (`VehGlowManager`, Layer 3).
     veh_glow_table: VehGlowTable,
-    scratch_stop_beams: Vec<GpuVertex>,
-    scratch_rvrs_beams: Vec<GpuVertex>,
+    scratch_stop_beams: Vec<Vertex3D>,
+    scratch_rvrs_beams: Vec<Vertex3D>,
     /// Presentation-only `Sign_Swing` spring sway states & current crown offsets per tree node.
     tree_springs: BTreeMap<NodeId, TreeSpringState>,
     pub(in crate::live_game) tree_sway_offsets: BTreeMap<NodeId, [f32; 2]>,
-    scratch_particle_buckets: [Vec<GpuVertex>; 15],
+    scratch_particle_buckets: [Vec<Vertex3D>; 15],
 }
 
 impl Default for LiveWorldRenderer {
@@ -251,6 +262,8 @@ impl LiveWorldRenderer {
             last_side_mirrors: Vec::new(),
             last_draw_calls: 0,
             last_lights: Vec::new(),
+            last_pass_timings: Vec::new(),
+            material_overrides_loaded: false,
             last_radar_signal: 0.0,
             last_radar_lamp_slot: 0,
             bullet_sparks: SparksPool::default(),
@@ -356,6 +369,7 @@ impl LiveWorldRenderer {
             terrain.clear_gpu_assets(engine);
         }
         self.registered_clusters.clear();
+        self.material_overrides_loaded = false;
         self.vehicles = VehicleVisuals::default();
         self.car_parts_cache.clear();
         self.cab_dash_cache.clear();
@@ -482,17 +496,24 @@ impl LiveWorldRenderer {
         }
     }
 
-    /// Returns `true` if `COMMON/TRUCKS.B3D` vehicle templates or `COMMON.B3D` sky roots still
-    /// need one-time discovery.
+    /// Returns `true` if `COMMON/TRUCKS.B3D` vehicle templates, `COMMON.B3D` sky roots, or
+    /// `materials.ini` semantic overrides still need one-time discovery.
     #[must_use]
     pub fn needs_visuals_or_sky_discovery(&self, host: &NativeWorldHost) -> bool {
-        (self.vehicles.trucks_cluster.is_none()
-            && host.env.scene.common_cluster_id("trucks").is_some())
+        !self.material_overrides_loaded
+            || (self.vehicles.trucks_cluster.is_none()
+                && host.env.scene.common_cluster_id("trucks").is_some())
             || (self.sky_root.is_none() && host.env.scene.common_cluster_id("common").is_some())
     }
 
-    /// Discovers `COMMON/TRUCKS.B3D` vehicle templates and `COMMON.B3D` sky dome once mounted.
+    /// Discovers `COMMON/TRUCKS.B3D` vehicle templates, `COMMON.B3D` sky dome, and optional
+    /// `materials.ini` semantic material overrides once mounted.
     pub fn discover_visuals_and_sky(&mut self, host: &NativeWorldHost) {
+        if !self.material_overrides_loaded {
+            self.assets
+                .load_material_overrides_from_vfs(host.env.vfs.as_ref(), "materials.ini");
+            self.material_overrides_loaded = true;
+        }
         if self.vehicles.trucks_cluster.is_none()
             && let Some(trucks_cid) = host.env.scene.common_cluster_id("trucks")
         {
@@ -561,13 +582,28 @@ impl LiveWorldRenderer {
         self.init_terrain_renderer_if_needed(host);
     }
 
+    /// Copies the latest bounded [`PassProfiler`] timing samples from [`RenderEngine`] into
+    /// `self.last_pass_timings` for the `F11` Dev Menu Tab 5 Pass Timings table.
+    pub fn sync_pass_timings(&mut self, engine: &RenderEngine) {
+        self.last_pass_timings = engine
+            .last_pass_timings()
+            .iter()
+            .take(MAX_PROFILED_PASSES)
+            .map(|s| PassTimingEntry {
+                label: s.label.clone(),
+                cpu_ms: s.cpu_ms,
+                gpu_ms: s.gpu_ms,
+            })
+            .collect();
+    }
+
     /// Renders one complete mirror sub-viewport (sky dome + marine sea + B3D rooms +
     /// Almazny heightfield terrain + live vehicles + precipitation & particle FX) strictly
-    /// clipped to `mirror_rect`.
+    /// clipped to `mirror_rect`, traversing `host.env.scene.graph` read-only via [`SceneOverrides`].
     fn render_mirror_subview(
         &mut self,
         engine: &mut RenderEngine,
-        host: &mut NativeWorldHost,
+        host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         mirror_ctx: &MirrorPassCtx<'_>,
         spec: MirrorSubviewSpec,
@@ -594,12 +630,8 @@ impl LiveWorldRenderer {
         let precip_in = mirror_ctx.frame_precip_in;
         let all_seen_rooms = mirror_ctx.all_seen_rooms;
         let vehicle_items = mirror_ctx.vehicle_items;
-        let saved_inst_hidden = mirror_ctx.saved_inst_hidden;
-        // Hide raw scene-graph vehicle instances during mirror world passes (live animated
-        // vehicles + hitched trailers are submitted cleanly below).
-        for &(inst_id, _, _) in saved_inst_hidden {
-            let _ = host.env.scene.graph.set_node_hidden(inst_id, true);
-        }
+        // Raw scene-graph vehicle instances are already hidden in `ctx.base_overrides` so
+        // mirrored world passes never double-draw static instances alongside live animated vehicles.
         engine.clear(
             ClearFlags::COLOR_AND_DEPTH,
             sky_clear_color,
@@ -665,31 +697,22 @@ impl LiveWorldRenderer {
 
         let mut batches = 0usize;
 
-        // 1. Mirrored sky dome: shift `Observer`'s translation (preserving its rotation) to
-        //    `mirror_cam_pos` so `sun_g0`, `moon_g0`, and `sky_lamp*` (12.5 m / 10 m from
-        //    `Observer`) stay centered on the mirror camera without ~10 deg parallax shift.
+        // 1. Mirrored sky dome: layer `Observer`'s translation (preserving its rotation) at
+        //    `mirror_cam_pos` via `SceneOverrides` so `sun_g0`, `moon_g0`, and `sky_lamp*`
+        //    stay centered on the mirror camera without ~10 deg parallax shift or graph mutation.
         if let Some(sky_root) = self.sky_root {
-            let saved_obs = host
-                .env
-                .scene
-                .graph
-                .find_by_name("Observer")
-                .and_then(|id| host.env.scene.graph.node_local_matrix(id).map(|m| (id, m)));
-            if let Some((obs_id, mut obs_mat)) = saved_obs {
+            let mut mirror_sky_ov = SceneOverrides::default();
+            if let Some((obs_id, mut obs_mat)) = ctx.observer_node_and_mat {
                 obs_mat.m[9] = mirror_cam_pos.x;
                 obs_mat.m[10] = mirror_cam_pos.y;
                 obs_mat.m[11] = mirror_cam_pos.z;
-                let _ = host.env.scene.graph.apply_matrix(
-                    obs_id,
-                    obs_mat,
-                    MatrixApplyMode::Overwrite,
-                    true,
-                );
+                mirror_sky_ov.set_matrix(&host.env.scene.graph, obs_id, obs_mat);
             }
-            let sky_res = self.submitter.render_sky_pass_with_parallax(
+            let stats = self.submitter.render_sky_pass_with_overrides(
                 engine,
                 &mut self.assets,
-                &mut host.env.scene.graph,
+                &host.env.scene.graph,
+                LayeredOverrides::layered(ctx.base_overrides, &mirror_sky_ov),
                 sky_root,
                 self.sky_space,
                 self.sky_key,
@@ -702,24 +725,17 @@ impl LiveWorldRenderer {
                 &mirror_compile_opts,
                 &mirror_params,
                 Some(vfs),
-            );
-            if let Some((obs_id, prev_obs)) = saved_obs {
-                let _ = host.env.scene.graph.apply_matrix(
-                    obs_id,
-                    prev_obs,
-                    MatrixApplyMode::Overwrite,
-                    true,
-                );
-            }
-            let stats = sky_res?;
+            )?;
             batches += stats.batches_submitted;
         }
 
         // 2. Collect mirrored B3D visibility first so we know whether `room_aa_000` is visited,
         //    then render Almazny heightfield terrain BEFORE rooms so translucent `mat_water` lakes
         //    blend cleanly over the terrain lakebed in mirrors as well.
-        let vis = collect_visible_interpolated(
+        let base_layered = LayeredOverrides::single(ctx.base_overrides);
+        let vis = collect_visible_interpolated_with_overrides(
             &host.env.scene.graph,
+            base_layered,
             mirror_root,
             &mirror_cam,
             eff_alpha,
@@ -761,13 +777,15 @@ impl LiveWorldRenderer {
 
         // 4. Mirrored B3D rooms.
         if !vis.packets.is_empty() {
-            let compiled = compile_scene_draws_with_lights(
+            let compiled = compile_scene_draws_with_overrides(
                 &host.env.scene.graph,
+                base_layered,
                 &vis,
                 None,
                 &[],
                 &[],
                 extra_lights,
+                None,
                 &mirror_compile_opts,
                 |c| self.assets.palette_for_cluster(c),
                 |c, idx| self.assets.tex_meta(c, idx),
@@ -855,11 +873,12 @@ impl LiveWorldRenderer {
                 matrix_overrides: &item.matrix_overrides,
                 shadow_mesh_verts: None,
             };
-            let vstats = self.vehicles.render_world_vehicle(
+            let vstats = self.vehicles.render_world_vehicle_with_overrides(
                 &mut self.submitter,
                 engine,
                 &mut self.assets,
-                &mut host.env.scene.graph,
+                &host.env.scene.graph,
+                ctx.base_overrides,
                 &desc,
                 &mirror_cam,
                 extra_lights,
@@ -1157,19 +1176,73 @@ impl LiveWorldRenderer {
         let interp_player_gauges = cab_snap.interp_gauges;
         let cab_render_info = cab_snap.cab_info;
 
-        // 4. Save all `SceneGraph` state touched for presentation and run render inside a closure
-        //    so restoration ALWAYS executes before returning (even on `RenderError::SurfaceLost`).
-        let (weather_out, weather_backup): (_, WeatherGraphBackup) =
-            WeatherVisuals::apply_live(&mut host.env.scene.graph, &mut self.assets, &live_weather);
-        let mut saved_inst_hidden: Vec<(NodeId, bool, bool)> =
-            Vec::with_capacity(vehicle_items.len());
+        // 4. Build immutable `PreparedRenderFrame` (`SceneOverrides` for weather, road materials,
+        //    hidden exterior vehicle instances, and `Faza8Key` switches) so every 3D pass below
+        //    reads `&host.env.scene.graph` with zero save/restore graph mutations.
+        let mut base_overrides = SceneOverrides::default();
+        let (weather_out, prev_palette4) = WeatherVisuals::populate_overrides(
+            &host.env.scene.graph,
+            &mut self.assets,
+            &live_weather,
+            &mut base_overrides,
+        );
         for item in &vehicle_items {
             if let Some(inst_id) = item.inst_node {
-                let prev = host.env.scene.graph.is_node_hidden(inst_id);
-                saved_inst_hidden.push((inst_id, prev, item.hidden_in_retail_cam));
-                let _ = host.env.scene.graph.set_node_hidden(inst_id, true);
+                base_overrides.set_hidden(inst_id, true);
             }
         }
+        // Presentation-only `SwitchAnimator("Faza8Key", 8, 1.0)` (`Wob5a3e00`, `effects.rs:1149`):
+        // 8 frames per 1.0 s cycle (8 Hz) over cached `"Faza8Key"` switch nodes without mutating sim RNG.
+        let faza_phase = faza8_phase_for_time(render_frame_time);
+        let alive_cluster_sig = host
+            .env
+            .scene
+            .graph
+            .clusters()
+            .iter()
+            .filter(|c| c.alive)
+            .fold(0u64, |acc, c| {
+                acc.wrapping_mul(131).wrapping_add(u64::from(c.id.0) + 1)
+            });
+        let faza_sig = (
+            host.env.scene.graph.nodes().len(),
+            host.env.scene.graph.clusters().len(),
+            alive_cluster_sig,
+        );
+        if self.faza8_cache_sig != faza_sig {
+            self.faza8_cache_sig = faza_sig;
+            self.tree_shadow_ground_cache.clear();
+            self.tree_springs.clear();
+            self.tree_sway_offsets.clear();
+            self.faza8_cached_nodes.clear();
+            self.faza8_cached_nodes
+                .extend(host.env.scene.graph.nodes().iter().filter_map(|n| {
+                    (n.alive
+                        && matches!(n.kind, openkor_scene::SceneNodeKind::Switch { .. })
+                        && n.name.eq_ignore_ascii_case("Faza8Key"))
+                    .then_some(n.id)
+                }));
+        }
+        for &nid in &self.faza8_cached_nodes {
+            base_overrides.set_switch(&host.env.scene.graph, nid, faza_phase);
+        }
+        let observer_node_and_mat = host
+            .env
+            .scene
+            .graph
+            .find_by_name("Observer")
+            .and_then(|id| {
+                base_overrides
+                    .effective_local_matrix(&host.env.scene.graph, id)
+                    .map(|m| (id, m))
+            });
+        let prepared = PreparedRenderFrame {
+            base_overrides,
+            weather_out,
+            prev_palette4,
+            observer_node_and_mat,
+        };
+        let weather_out = &prepared.weather_out;
 
         let vfs_arc = Arc::clone(&host.env.vfs);
         let render_result = (|| -> Result<usize, RenderError> {
@@ -1252,7 +1325,9 @@ impl LiveWorldRenderer {
                 under_roof,
                 rain_wind_y,
                 live_weather: &live_weather,
-                weather_out: &weather_out,
+                weather_out,
+                base_overrides: &prepared.base_overrides,
+                observer_node_and_mat: prepared.observer_node_and_mat,
                 main_cam: &main_cam,
                 params,
                 compile_opts: &compile_opts,
@@ -1315,12 +1390,14 @@ impl LiveWorldRenderer {
                 }
             }
 
-            // Pass 1: Sky dome (`render_sky_pass_with_parallax` saves and restores `SkyDomeSpace`/`SkyDomeKey`).
+            // Pass 1: Sky dome (read-only `&SceneGraph` via `SceneOverrides`).
+            let base_layered = LayeredOverrides::single(&prepared.base_overrides);
             if let Some(sky_root) = self.sky_root {
-                let stats = self.submitter.render_sky_pass_with_parallax(
+                let stats = self.submitter.render_sky_pass_with_overrides(
                     engine,
                     &mut self.assets,
-                    &mut host.env.scene.graph,
+                    &host.env.scene.graph,
+                    base_layered,
                     sky_root,
                     self.sky_space,
                     self.sky_key,
@@ -1363,7 +1440,7 @@ impl LiveWorldRenderer {
                         &host.env.scene.graph,
                         common_clu,
                         &emit_ctx,
-                        &weather_out,
+                        weather_out,
                         bolt.pos,
                         bolt.age,
                         Some(vfs),
@@ -1388,6 +1465,7 @@ impl LiveWorldRenderer {
                 None,
             );
             self.last_main_view_proj = Some((main_view_4x4, main_dev_vp.proj_4x4));
+            engine.set_primary_camera_matrices(&main_view_4x4, &main_dev_vp.proj_4x4);
             self.last_lights = extra_lights
                 .iter()
                 .enumerate()
@@ -1415,42 +1493,6 @@ impl LiveWorldRenderer {
             // Pass 4a: Collect visible room graphs across active roots first so `all_seen_rooms`
             //          tracks `vis.visited_rooms` (including `room_aa_000` even when no localized
             //          B3D tree/lake mesh is in frustum, since `AATerrain` emits 0 `DrawPacket`s).
-            // Presentation-only `SwitchAnimator("Faza8Key", 8, 1.0)` (`Wob5a3e00`, `effects.rs:1149`):
-            // 8 frames per 1.0 s cycle (8 Hz) over cached `"Faza8Key"` switch nodes without mutating sim RNG.
-            let faza_phase = faza8_phase_for_time(frame_time);
-            let alive_cluster_sig = host
-                .env
-                .scene
-                .graph
-                .clusters()
-                .iter()
-                .filter(|c| c.alive)
-                .fold(0u64, |acc, c| {
-                    acc.wrapping_mul(131).wrapping_add(u64::from(c.id.0) + 1)
-                });
-            let faza_sig = (
-                host.env.scene.graph.nodes().len(),
-                host.env.scene.graph.clusters().len(),
-                alive_cluster_sig,
-            );
-            if self.faza8_cache_sig != faza_sig {
-                self.faza8_cache_sig = faza_sig;
-                self.tree_shadow_ground_cache.clear();
-                self.tree_springs.clear();
-                self.tree_sway_offsets.clear();
-                self.faza8_cached_nodes.clear();
-                self.faza8_cached_nodes
-                    .extend(host.env.scene.graph.nodes().iter().filter_map(|n| {
-                        (n.alive
-                            && matches!(n.kind, openkor_scene::SceneNodeKind::Switch { .. })
-                            && n.name.eq_ignore_ascii_case("Faza8Key"))
-                        .then_some(n.id)
-                    }));
-            }
-            for &nid in &self.faza8_cached_nodes {
-                let _ = host.env.scene.graph.select_switch(nid, faza_phase);
-            }
-
             let mut visited_full_rooms: BTreeSet<NodeId> = BTreeSet::new();
             let mut all_seen_rooms: BTreeSet<NodeId> = BTreeSet::new();
             let mut seen_sound_nodes: BTreeSet<NodeId> = BTreeSet::new();
@@ -1462,8 +1504,13 @@ impl LiveWorldRenderer {
                     continue;
                 }
                 all_seen_rooms.insert(root);
-                let vis =
-                    collect_visible_interpolated(&host.env.scene.graph, root, &main_cam, eff_alpha);
+                let vis = collect_visible_interpolated_with_overrides(
+                    &host.env.scene.graph,
+                    base_layered,
+                    root,
+                    &main_cam,
+                    eff_alpha,
+                );
                 for &rid in &vis.visited_rooms {
                     all_seen_rooms.insert(rid);
                 }
@@ -1552,8 +1599,9 @@ impl LiveWorldRenderer {
             let tree_sway_arg =
                 (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
             for vis in &collected_vis {
-                let compiled = compile_scene_draws_with_tree_sway(
+                let compiled = compile_scene_draws_with_overrides(
                     &host.env.scene.graph,
+                    base_layered,
                     vis,
                     None,
                     &[],
@@ -1715,7 +1763,6 @@ impl LiveWorldRenderer {
                 frame_precip_in: frame_precip_in.as_ref(),
                 all_seen_rooms: &all_seen_rooms,
                 vehicle_items: &vehicle_items,
-                saved_inst_hidden: &saved_inst_hidden,
                 player_mirror: player_mirror_geom.as_ref(),
             });
 
@@ -1763,11 +1810,11 @@ impl LiveWorldRenderer {
             Ok(total_batches)
         })();
 
-        // 5. Unconditional restore of every touched `SceneGraph` node (even on error).
-        for (inst_id, prev_hidden, _) in saved_inst_hidden {
-            let _ = host.env.scene.graph.set_node_hidden(inst_id, prev_hidden);
-        }
-        weather_backup.restore_with_assets(&mut host.env.scene.graph, &mut self.assets);
+        // 5. Unconditional restore of shared palette slot 4 (zero `SceneGraph` mutation occurred)
+        //    and sync latest bounded `PassProfiler` timings for `dev_menu` Tab 5.
+        self.assets
+            .set_shared_palette_entry(4, prepared.prev_palette4);
+        self.sync_pass_timings(engine);
 
         render_result
     }
@@ -1968,14 +2015,10 @@ pub(super) fn faza8_phase_for_time(frame_time: f64) -> i32 {
 /// Triangulates a Z-strip ordered `parked_car_shadow_quad` (`c0, c1, c2, c3`) into two
 /// non-overlapping triangles on the ground contact plane `ground_z`.
 #[must_use]
-pub(super) fn parked_shadow_quad_vertices(corners: [[f32; 3]; 4], ground_z: f32) -> [GpuVertex; 6] {
+pub(super) fn parked_shadow_quad_vertices(corners: [[f32; 3]; 4], ground_z: f32) -> [Vertex3D; 6] {
     let col = [0.0, 0.0, 0.0, 0.55];
-    let mk = |pt: [f32; 3], uv: [f32; 2]| GpuVertex {
-        pos: [pt[0], pt[1], ground_z, 1.0],
-        color: col,
-        uv0: uv,
-        uv1: uv,
-        ..GpuVertex::default()
+    let mk = |pt: [f32; 3], uv: [f32; 2]| {
+        Vertex3D::from_f32_color([pt[0], pt[1], ground_z], [0.0, 0.0, 1.0], col, uv, uv)
     };
     [
         mk(corners[0], [0.0, 0.0]),
@@ -2161,7 +2204,7 @@ pub(super) fn build_vehicle_shadow_mesh(
     rows: u32,
     shadow_alpha: f32,
     records: &[SurfaceRecord],
-) -> Vec<GpuVertex> {
+) -> Vec<Vertex3D> {
     build_vehicle_shadow_mesh_with_terrain(corners, height_k, rows, shadow_alpha, records, None)
 }
 
@@ -2210,7 +2253,7 @@ pub(super) fn build_vehicle_shadow_mesh_with_terrain(
     shadow_alpha: f32,
     records: &[SurfaceRecord],
     terrain: Option<&TerrainRenderer>,
-) -> Vec<GpuVertex> {
+) -> Vec<Vertex3D> {
     const SHADOW_COLS: usize = 6;
     const MAX_SHADOW_ROWS: usize = 16;
     const MEAN_H_TOL: f32 = 3.0;
@@ -2293,14 +2336,13 @@ pub(super) fn build_vehicle_shadow_mesh_with_terrain(
         let end_dist = dv.v.min(1.0 - dv.v);
         let row_feather = 0.55_f32 + 0.45_f32 * (end_dist / 0.20_f32).clamp(0.0, 1.0);
         let a = (base_alpha * col_feather[rx] * row_feather).clamp(0.0, 1.0);
-        GpuVertex {
-            pos: [dv.pos[0], dv.pos[1], dv.pos[2], 1.0],
-            normal: dv.normal,
-            color: [1.0, 1.0, 1.0, a],
-            uv0: [dv.u, dv.v],
-            uv1: [dv.u, dv.v],
-            ..GpuVertex::default()
-        }
+        Vertex3D::from_f32_color(
+            [dv.pos[0], dv.pos[1], dv.pos[2]],
+            dv.normal,
+            [1.0, 1.0, 1.0, a],
+            [dv.u, dv.v],
+            [dv.u, dv.v],
+        )
     };
     for ry in 0..(rows_usize - 1) {
         for rx in 0..(SHADOW_COLS - 1) {

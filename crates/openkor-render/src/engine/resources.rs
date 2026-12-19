@@ -3,23 +3,24 @@ use std::sync::{Arc, Mutex};
 
 use crate::math::{SamplerKey, ScenePipelineKey, clamp_scissor_rect};
 use crate::pixels::{
-    convert_surface_to_rgba8, generate_rgba8_mipmaps, max_mip_levels, mip_dimensions,
-    pack_rgba8_readback, validate_readback_dst,
+    convert_surface_to_rgba8, generate_rgba8_mip_srgb, generate_rgba8_mipmaps, max_mip_levels,
+    mip_dimensions, pack_rgba8_readback, validate_readback_dst,
 };
 use crate::shaders::{
-    BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, DRAW_UNIFORMS_SIZE, GPU_VERTEX_FLOATS,
-    OVERLAY_UNIFORMS_SIZE, pack_blit_uniforms, pack_blit_uniforms_ext, push_gpu_vertices,
+    BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE,
+    GlassRefractMode, MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE,
+    UI_2D_UNIFORMS_SIZE, VERTEX_3D_WORDS, pack_blit_uniforms, pack_blit_uniforms_mode,
+    push_vertex_3d,
 };
 use crate::types::{
-    GpuVertex, ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect,
-    StaticBufferId, TextureId, TextureMipLevel, TextureUploadDesc,
+    ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect, StaticBufferId,
+    TextureColorSpace, TextureId, TextureMipLevel, TextureUploadDesc, Vertex3D,
 };
 
-use super::init::{GPU_VERTEX_BUFFER_LAYOUT, align_up_u64, create_r8_atlas};
+use super::init::{align_up_u64, create_r8_atlas};
 use super::{
-    GpuStaticBuffer, GpuTexture, MAX_TEX_BIND_GROUPS, PendingOp, RenderEngine, SCENE_DEPTH_FORMAT,
-    SCENE_HDR_FORMAT, SCENE_LDR_FORMAT, StaticBufferSlot, TexBindGroupKey, TexBindTarget,
-    TextureSlot,
+    GpuStaticBuffer, GpuTexture, MAX_TEX_BIND_GROUPS, PendingOp, RenderEngine, SCENE_LDR_FORMAT,
+    StaticBufferSlot, TexBindGroupKey, TexBindTarget, TextureSlot,
 };
 
 impl RenderEngine {
@@ -89,24 +90,50 @@ impl RenderEngine {
             && base.width >= 4
             && base.height >= 4
         {
-            uploaded_levels = generate_rgba8_mipmaps(&base_rgba, base.width, base.height);
+            uploaded_levels = match desc.color_space {
+                TextureColorSpace::Srgb => {
+                    generate_rgba8_mip_srgb(&base_rgba, base.width, base.height)
+                }
+                TextureColorSpace::Linear => {
+                    generate_rgba8_mipmaps(&base_rgba, base.width, base.height)
+                }
+            };
         } else {
             uploaded_levels.push((base.width, base.height, base_rgba));
         }
 
         let has_color_key = desc.color_key.is_some();
-        self.upload_rgba8_levels_inner(existing, &uploaded_levels, has_color_key)
+        self.upload_rgba8_levels_inner(existing, &uploaded_levels, has_color_key, desc.color_space)
     }
 
-    /// Allocates or updates a texture from pre-decoded tightly packed `RGBA8` mip levels
-    /// (e.g. from `openkor-formats` `TxrImage::to_rgba8_mip` or `MskImage::to_rgba8`), preserving
-    /// `has_color_key` cutout alpha-test metadata and mipmap suppression rules.
+    /// Allocates or updates a linear (`Rgba8Unorm`) texture from pre-decoded tightly packed
+    /// `RGBA8` mip levels.
     pub fn upload_rgba8_mips(
         &mut self,
         existing: TextureId,
         levels: &[Rgba8MipLevel<'_>],
         has_color_key: bool,
         generate_mipmaps: bool,
+    ) -> Result<TextureId, RenderError> {
+        self.upload_rgba8_mips_with_space(
+            existing,
+            levels,
+            has_color_key,
+            generate_mipmaps,
+            TextureColorSpace::Linear,
+        )
+    }
+
+    /// Allocates or updates a texture from pre-decoded tightly packed `RGBA8` mip levels in the
+    /// requested [`TextureColorSpace`] (`Rgba8UnormSrgb` for `Srgb`, `Rgba8Unorm` for `Linear`),
+    /// preserving `has_color_key` cutout alpha-test metadata and mipmap suppression rules.
+    pub fn upload_rgba8_mips_with_space(
+        &mut self,
+        existing: TextureId,
+        levels: &[Rgba8MipLevel<'_>],
+        has_color_key: bool,
+        generate_mipmaps: bool,
+        color_space: TextureColorSpace,
     ) -> Result<TextureId, RenderError> {
         if levels.is_empty() {
             return Err(RenderError::InvalidInput(
@@ -158,13 +185,19 @@ impl RenderEngine {
                 uploaded_levels.push((mip.width, mip.height, mip.data[..req].to_vec()));
             }
         } else if generate_mipmaps && !has_color_key && base.width >= 4 && base.height >= 4 {
-            uploaded_levels =
-                generate_rgba8_mipmaps(&base.data[..expected_base], base.width, base.height);
+            uploaded_levels = match color_space {
+                TextureColorSpace::Srgb => {
+                    generate_rgba8_mip_srgb(&base.data[..expected_base], base.width, base.height)
+                }
+                TextureColorSpace::Linear => {
+                    generate_rgba8_mipmaps(&base.data[..expected_base], base.width, base.height)
+                }
+            };
         } else {
             uploaded_levels.push((base.width, base.height, base.data[..expected_base].to_vec()));
         }
 
-        self.upload_rgba8_levels_inner(existing, &uploaded_levels, has_color_key)
+        self.upload_rgba8_levels_inner(existing, &uploaded_levels, has_color_key, color_space)
     }
 
     fn upload_rgba8_levels_inner(
@@ -172,6 +205,7 @@ impl RenderEngine {
         existing: TextureId,
         uploaded_levels: &[(u32, u32, Vec<u8>)],
         has_color_key: bool,
+        color_space: TextureColorSpace,
     ) -> Result<TextureId, RenderError> {
         let (base_width, base_height, _) = uploaded_levels[0];
         let mip_count = uploaded_levels.len() as u32;
@@ -202,7 +236,10 @@ impl RenderEngine {
             self.alloc_texture_slot()
         };
 
-        let target_format = SCENE_LDR_FORMAT;
+        let target_format = match color_space {
+            TextureColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            TextureColorSpace::Linear => SCENE_LDR_FORMAT,
+        };
         let needs_recreate = match &self.textures[slot_idx].entry {
             Some(cur) => {
                 cur.width != base_width
@@ -308,11 +345,16 @@ impl RenderEngine {
             .map(|t| (t.width, t.height, t.mip_count, t.has_color_key))
     }
 
-    /// Uploads an immutable GPU-resident vertex + `u32` index slab buffer, validating non-empty
-    /// slices, `max_buffer_size`, and index bounds once at upload time.
+    /// Returns the GPU `wgpu::TextureFormat` (`Rgba8UnormSrgb` or `Rgba8Unorm`) for a live `TextureId`.
+    pub fn texture_format(&self, id: TextureId) -> Option<wgpu::TextureFormat> {
+        self.get_texture(id).map(|t| t.format)
+    }
+
+    /// Uploads an immutable GPU-resident 36-byte [`Vertex3D`] + `u32` index slab buffer, validating
+    /// non-empty slices, `max_buffer_size`, and index bounds once at upload time.
     pub fn upload_static_buffer(
         &mut self,
-        vertices: &[GpuVertex],
+        vertices: &[Vertex3D],
         indices: &[u32],
     ) -> Result<StaticBufferId, RenderError> {
         if vertices.is_empty() || indices.is_empty() {
@@ -331,14 +373,11 @@ impl RenderEngine {
                 )));
             }
         }
-        let vb_floats = vertices
-            .len()
-            .checked_mul(GPU_VERTEX_FLOATS)
-            .ok_or_else(|| {
-                RenderError::InvalidInput("static vertex buffer byte length overflow".into())
-            })?;
-        let vb_bytes = (vb_floats as u64)
-            .checked_mul(core::mem::size_of::<f32>() as u64)
+        let vb_words = vertices.len().checked_mul(VERTEX_3D_WORDS).ok_or_else(|| {
+            RenderError::InvalidInput("static vertex buffer byte length overflow".into())
+        })?;
+        let vb_bytes = (vb_words as u64)
+            .checked_mul(core::mem::size_of::<u32>() as u64)
             .ok_or_else(|| {
                 RenderError::InvalidInput("static vertex buffer byte length overflow".into())
             })?;
@@ -354,8 +393,8 @@ impl RenderEngine {
             )));
         }
 
-        let mut packed_verts = Vec::with_capacity(vb_floats);
-        push_gpu_vertices(vertices, &mut packed_verts);
+        let mut packed_verts = Vec::with_capacity(vb_words);
+        push_vertex_3d(vertices, &mut packed_verts);
         let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-static-vb"),
             size: vb_bytes.max(4),
@@ -452,7 +491,7 @@ impl RenderEngine {
         self.overlay_atlas = create_r8_atlas(
             &self.device,
             &self.queue,
-            &self.overlay_tex_bgl,
+            &self.pipeline.overlay_tex_bgl,
             &self.overlay_sampler,
             width,
             height,
@@ -465,8 +504,10 @@ impl RenderEngine {
     ///
     /// Auto-resolves `scene_hdr` → `scene_ldr` (preserving depth/MSAA) if `hdr_dirty` is set.
     pub fn snapshot_scene(&mut self) {
-        let needs_recreate = match &self.grabbed_scene {
-            Some((_, _, gw, gh, _)) => *gw != self.scene_width || *gh != self.scene_height,
+        let needs_recreate = match &self.targets.grabbed_scene {
+            Some((_, _, gw, gh, _)) => {
+                *gw != self.targets.scene_width || *gh != self.targets.scene_height
+            }
             None => true,
         };
         if needs_recreate {
@@ -474,8 +515,8 @@ impl RenderEngine {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("openkor-grabbed-scene"),
                 size: wgpu::Extent3d {
-                    width: self.scene_width,
-                    height: self.scene_height,
+                    width: self.targets.scene_width,
+                    height: self.targets.scene_height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -494,7 +535,7 @@ impl RenderEngine {
             let bg = create_tex_sampler_bg(
                 &self.device,
                 "openkor-grabbed-blit-bg",
-                &self.blit_tex_bgl,
+                &self.pipeline.blit_tex_bgl,
                 &view,
                 &self.blit_linear_sampler,
             );
@@ -502,12 +543,18 @@ impl RenderEngine {
                 !matches!(k.t0, TexBindTarget::GrabbedScene(_))
                     && !matches!(k.t1, TexBindTarget::GrabbedScene(_))
             });
-            self.grabbed_scene = Some((tex, view, self.scene_width, self.scene_height, vgen));
-            self.grabbed_blit_bg = Some(bg);
+            self.targets.grabbed_scene = Some((
+                tex,
+                view,
+                self.targets.scene_width,
+                self.targets.scene_height,
+                vgen,
+            ));
+            self.targets.grabbed_blit_bg = Some(bg);
         }
 
         self.auto_resolve_hdr_if_dirty(false);
-        self.grabbed_valid = true;
+        self.targets.grabbed_valid = true;
         self.pending_ops.push(PendingOp::SnapshotScene);
     }
 
@@ -519,7 +566,8 @@ impl RenderEngine {
     }
 
     /// Captures the live resolved `scene_hdr` backbuffer through retail `Dial_Update` wavy
-    /// refraction into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU.
+    /// refraction into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU,
+    /// matching `target`'s `TextureFormat` (`Rgba8UnormSrgb` or `Rgba8Unorm`) without double-gamma.
     pub fn capture_glass_refraction(&mut self, target: TextureId) -> bool {
         let Some((tw, th, fmt)) = self
             .get_texture(target)
@@ -527,15 +575,21 @@ impl RenderEngine {
         else {
             return false;
         };
-        if tw == 0 || th == 0 || fmt != SCENE_LDR_FORMAT {
+        if tw == 0
+            || th == 0
+            || !matches!(
+                fmt,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+            )
+        {
             return false;
         }
-        let needs_recreate = match &self.glass_env_target {
-            Some((_, _, ew, eh)) => *ew != tw || *eh != th,
+        let needs_recreate = match &self.targets.glass_env_target {
+            Some((_, _, ew, eh, efmt)) => *ew != tw || *eh != th || *efmt != fmt,
             None => true,
         };
         if needs_recreate {
-            if self.glass_env_target.is_some() {
+            if self.targets.glass_env_target.is_some() {
                 self.flush();
             }
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -548,17 +602,27 @@ impl RenderEngine {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_LDR_FORMAT,
+                format: fmt,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.glass_env_target = Some((tex, view, tw, th));
+            self.targets.glass_env_target = Some((tex, view, tw, th, fmt));
         }
         self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
         // Retail `Dial_Update` (`weather.cpp:1871-1880`) crops ~2.5% X / ~8.3% Y margins.
-        let packed = pack_blit_uniforms_ext([0.025, 0.083, 0.975, 0.917], true, false, true);
+        let refract_mode = if fmt.has_srgb_suffix() {
+            GlassRefractMode::ToSrgbHardwareEncoded
+        } else {
+            GlassRefractMode::ToUnormSrgbEncoded
+        };
+        let packed = pack_blit_uniforms_mode(
+            [0.025, 0.083, 0.975, 0.917],
+            true,
+            BlitColorMode::LdrIdentity,
+            refract_mode,
+        );
         let uniform_offset = push_aligned_uniform(
             &mut self.staging.blit_uniforms,
             self.small_uniform_stride_words,
@@ -592,17 +656,17 @@ impl RenderEngine {
         self.flush();
         let (src_w, src_h, raw, padded_row) = match source {
             ReadbackSource::Scene => {
-                let (w, h) = (self.scene_width, self.scene_height);
+                let (w, h) = (self.targets.scene_width, self.targets.scene_height);
                 let (buf, row) = self.copy_scene_texture_to_cpu(false, w, h)?;
                 (w, h, buf, row)
             }
             ReadbackSource::GrabbedScene => {
-                if !self.grabbed_valid {
+                if !self.targets.grabbed_valid {
                     return Err(RenderError::ResourceUnavailable(
                         "GrabbedScene has not been captured".into(),
                     ));
                 }
-                let (_, _, w, h, _) = self.grabbed_scene.as_ref().ok_or_else(|| {
+                let (_, _, w, h, _) = self.targets.grabbed_scene.as_ref().ok_or_else(|| {
                     RenderError::ResourceUnavailable("GrabbedScene texture missing".into())
                 })?;
                 let (w, h) = (*w, *h);
@@ -636,14 +700,14 @@ impl RenderEngine {
         self.flush();
 
         let (src_w, src_h) = match source {
-            ReadbackSource::Scene => (self.scene_width, self.scene_height),
+            ReadbackSource::Scene => (self.targets.scene_width, self.targets.scene_height),
             ReadbackSource::GrabbedScene => {
-                if !self.grabbed_valid {
+                if !self.targets.grabbed_valid {
                     return Err(RenderError::ResourceUnavailable(
                         "GrabbedScene has not been captured".into(),
                     ));
                 }
-                let (_, _, w, h, _) = self.grabbed_scene.as_ref().ok_or_else(|| {
+                let (_, _, w, h, _) = self.targets.grabbed_scene.as_ref().ok_or_else(|| {
                     RenderError::ResourceUnavailable("GrabbedScene texture missing".into())
                 })?;
                 (*w, *h)
@@ -719,10 +783,12 @@ impl RenderEngine {
         self.queue.write_buffer(ub, 0, u_bytes);
 
         let src_bg = match source {
-            ReadbackSource::Scene => &self.scene_ldr_blit_bg,
-            ReadbackSource::GrabbedScene => self.grabbed_blit_bg.as_ref().ok_or_else(|| {
-                RenderError::ResourceUnavailable("GrabbedScene bind group missing".into())
-            })?,
+            ReadbackSource::Scene => &self.targets.scene_ldr_blit_bg,
+            ReadbackSource::GrabbedScene => {
+                self.targets.grabbed_blit_bg.as_ref().ok_or_else(|| {
+                    RenderError::ResourceUnavailable("GrabbedScene bind group missing".into())
+                })?
+            }
         };
 
         let (rb_tex, rb_view, _, _) = self.readback_target.as_ref().expect("readback_target");
@@ -752,7 +818,7 @@ impl RenderEngine {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.blit_readback_pipeline);
+            pass.set_pipeline(&self.pipeline.blit_readback_pipeline);
             pass.set_bind_group(0, ub_bg, &[0]);
             pass.set_bind_group(1, src_bg, &[]);
             pass.draw(0..3, 0..1);
@@ -815,12 +881,13 @@ impl RenderEngine {
 
         let src_tex = if from_grabbed {
             &self
+                .targets
                 .grabbed_scene
                 .as_ref()
                 .ok_or_else(|| RenderError::ResourceUnavailable("GrabbedScene missing".into()))?
                 .0
         } else {
-            &self.scene_ldr
+            &self.targets.scene_ldr
         };
 
         let mut encoder = self
@@ -992,7 +1059,7 @@ impl RenderEngine {
         let s1 = self.samplers.get(&key.s1).expect("s1 cached");
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-scene-tex-bg"),
-            layout: &self.scene_tex_bgl,
+            layout: &self.pipeline.scene_tex_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1019,6 +1086,7 @@ impl RenderEngine {
         match target {
             TexBindTarget::White => &self.white_view,
             TexBindTarget::GrabbedScene(_) => self
+                .targets
                 .grabbed_scene
                 .as_ref()
                 .map_or(&self.white_view, |(_, v, _, _, _)| v),
@@ -1029,94 +1097,8 @@ impl RenderEngine {
     }
 
     pub(super) fn ensure_scene_pipeline(&mut self, key: ScenePipelineKey) {
-        if self.scene_pipelines.contains_key(&key) {
-            return;
-        }
-        let cull_mode = match key.cull_mode {
-            1 => Some(wgpu::Face::Back),  // D3DCULL_CW
-            2 => Some(wgpu::Face::Front), // D3DCULL_CCW
-            _ => None,
-        };
-        let blend = if key.blend_enable {
-            let comp = wgpu::BlendComponent {
-                src_factor: key.src_blend.to_wgpu(),
-                dst_factor: key.dst_blend.to_wgpu(),
-                operation: wgpu::BlendOperation::Add,
-            };
-            Some(wgpu::BlendState {
-                color: comp,
-                alpha: comp,
-            })
-        } else {
-            None
-        };
-        let bias = if key.decal_depth_bias {
-            // Positive Reversed-Z depth bias tuned for `Depth32Float` (near = 1.0, far = 0.0).
-            wgpu::DepthBiasState {
-                constant: 4,
-                slope_scale: 1.5,
-                clamp: 0.0,
-            }
-        } else {
-            wgpu::DepthBiasState::default()
-        };
-        let depth_compare = map_compare(key.z_func);
-        let strip_index_format = if key.strip_indexed {
-            Some(wgpu::IndexFormat::Uint32)
-        } else {
-            None
-        };
-
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("openkor-scene-pipeline"),
-                layout: Some(&self.scene_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &self.scene_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(GPU_VERTEX_BUFFER_LAYOUT)],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.scene_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_HDR_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: key.topology.to_wgpu(),
-                    strip_index_format,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    polygon_mode: if key.wireframe {
-                        wgpu::PolygonMode::Line
-                    } else {
-                        wgpu::PolygonMode::Fill
-                    },
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: SCENE_DEPTH_FORMAT,
-                    depth_write_enabled: Some(key.z_write_enable),
-                    depth_compare: Some(depth_compare),
-                    stencil: wgpu::StencilState::default(),
-                    bias,
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: self.msaa_samples,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
-            });
-        self.scene_pipelines.insert(key, pipeline);
+        self.pipeline
+            .ensure_scene_pipeline(&self.device, key, self.targets.msaa_samples);
     }
 
     pub(super) fn ensure_scene_vb(&mut self, needed: usize) {
@@ -1141,23 +1123,134 @@ impl RenderEngine {
         );
     }
 
-    pub(super) fn ensure_draw_ub(&mut self, needed: usize) {
+    pub(super) fn ensure_ui_2d_vb(&mut self, needed: usize) {
+        ensure_raw_buffer(
+            &self.device,
+            &mut self.buffers.ui_2d_vb,
+            needed,
+            32 * 1024,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            "openkor-ui-2d-vb",
+        );
+    }
+
+    pub(super) fn ensure_ui_2d_ub(&mut self, needed: usize) {
         ensure_uniform_buffer(
             &self.device,
-            &mut self.buffers.draw_ub,
-            &self.scene_uniform_bgl,
+            &mut self.buffers.ui_2d_ub,
+            &self.pipeline.ui_2d_uniform_bgl,
             needed,
-            64 * 1024,
-            DRAW_UNIFORMS_SIZE,
-            "openkor-draw-ub",
+            16 * 1024,
+            UI_2D_UNIFORMS_SIZE,
+            "openkor-ui-2d-ub",
         );
+    }
+
+    /// Grows `frame_ub` and/or `lights_sb` independently and recreates `@group(0)` `frame_bg`
+    /// whenever either member buffer grows or is not yet bound.
+    pub(super) fn ensure_frame_buffers_and_bg(&mut self, frame_bytes: usize, lights_bytes: usize) {
+        let frame_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.frame_ub,
+            frame_bytes.max(FRAME_UNIFORMS_SIZE as usize),
+            16 * 1024,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "openkor-frame-ub",
+        );
+        let lights_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.lights_sb,
+            lights_bytes.max(GPU_LIGHT_SIZE as usize),
+            16 * 1024,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "openkor-lights-sb",
+        );
+        if frame_grew || lights_grew || self.buffers.frame_bg.is_none() {
+            let (frame_buf, _) = self.buffers.frame_ub.as_ref().expect("frame_ub allocated");
+            let (lights_buf, _) = self
+                .buffers
+                .lights_sb
+                .as_ref()
+                .expect("lights_sb allocated");
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-scene-frame-bg"),
+                layout: &self.pipeline.scene_frame_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: frame_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(FRAME_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.buffers.cluster_data_sb.as_entire_binding(),
+                    },
+                ],
+            });
+            self.buffers.frame_bg = Some(bg);
+        }
+    }
+
+    /// Grows `objects_sb` and/or `mat_ub` independently and recreates `@group(2)` `obj_mat_bg`
+    /// whenever either member buffer grows or is not yet bound.
+    pub(super) fn ensure_obj_mat_buffers_and_bg(&mut self, objects_bytes: usize, mat_bytes: usize) {
+        let obj_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.objects_sb,
+            objects_bytes.max(OBJECT_INSTANCE_SIZE as usize),
+            64 * 1024,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "openkor-objects-sb",
+        );
+        let mat_grew = ensure_raw_buffer_grown(
+            &self.device,
+            &mut self.buffers.mat_ub,
+            mat_bytes.max(MATERIAL_UNIFORMS_SIZE as usize),
+            64 * 1024,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "openkor-mat-ub",
+        );
+        if obj_grew || mat_grew || self.buffers.obj_mat_bg.is_none() {
+            let (obj_buf, _) = self
+                .buffers
+                .objects_sb
+                .as_ref()
+                .expect("objects_sb allocated");
+            let (mat_buf, _) = self.buffers.mat_ub.as_ref().expect("mat_ub allocated");
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-scene-obj-mat-bg"),
+                layout: &self.pipeline.scene_obj_mat_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: obj_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: mat_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(MATERIAL_UNIFORMS_SIZE),
+                        }),
+                    },
+                ],
+            });
+            self.buffers.obj_mat_bg = Some(bg);
+        }
     }
 
     pub(super) fn ensure_clear_ub(&mut self, needed: usize) {
         ensure_uniform_buffer(
             &self.device,
             &mut self.buffers.clear_ub,
-            &self.clear_uniform_bgl,
+            &self.pipeline.clear_uniform_bgl,
             needed,
             4096,
             CLEAR_UNIFORMS_SIZE,
@@ -1169,7 +1262,7 @@ impl RenderEngine {
         ensure_uniform_buffer(
             &self.device,
             &mut self.buffers.blit_ub,
-            &self.blit_uniform_bgl,
+            &self.pipeline.blit_uniform_bgl,
             needed,
             4096,
             BLIT_UNIFORMS_SIZE,
@@ -1181,7 +1274,7 @@ impl RenderEngine {
         ensure_uniform_buffer(
             &self.device,
             &mut self.buffers.overlay_ub,
-            &self.overlay_uniform_bgl,
+            &self.pipeline.overlay_uniform_bgl,
             needed,
             4096,
             OVERLAY_UNIFORMS_SIZE,
@@ -1255,20 +1348,6 @@ pub(super) fn create_tex_sampler_bg(
     })
 }
 
-fn map_compare(raw: u8) -> wgpu::CompareFunction {
-    // Invert order comparisons for hardware Reversed-Z (`1.0` near, `0.0` far).
-    match raw {
-        1 => wgpu::CompareFunction::Never,
-        2 => wgpu::CompareFunction::Greater,
-        3 => wgpu::CompareFunction::Equal,
-        4 => wgpu::CompareFunction::GreaterEqual,
-        5 => wgpu::CompareFunction::Less,
-        6 => wgpu::CompareFunction::NotEqual,
-        7 => wgpu::CompareFunction::LessEqual,
-        _ => wgpu::CompareFunction::Always,
-    }
-}
-
 fn map_address(raw: u8) -> wgpu::AddressMode {
     match raw {
         2 => wgpu::AddressMode::MirrorRepeat,
@@ -1285,8 +1364,19 @@ fn ensure_raw_buffer(
     usage: wgpu::BufferUsages,
     label: &str,
 ) {
+    let _ = ensure_raw_buffer_grown(device, slot, needed, min_cap, usage, label);
+}
+
+fn ensure_raw_buffer_grown(
+    device: &wgpu::Device,
+    slot: &mut Option<(wgpu::Buffer, usize)>,
+    needed: usize,
+    min_cap: usize,
+    usage: wgpu::BufferUsages,
+    label: &str,
+) -> bool {
     if slot.as_ref().is_some_and(|(_, cap)| *cap >= needed) {
-        return;
+        return false;
     }
     let cap = needed.max(min_cap).next_power_of_two();
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1296,6 +1386,7 @@ fn ensure_raw_buffer(
         mapped_at_creation: false,
     });
     *slot = Some((buf, cap));
+    true
 }
 
 fn ensure_uniform_buffer(

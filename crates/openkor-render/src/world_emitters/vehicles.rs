@@ -1,13 +1,15 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
 use crate::scene_submit::{FrameRenderParams, SceneSubmitStats, SceneSubmitter};
-use crate::types::{BlendFactor, CullMode, GpuVertex, RenderError, TexAddress};
+use crate::types::{BlendFactor, CullMode, RenderError, TexAddress, Vertex3D};
 use openkor_math::{Mat3x4, Vec3};
 use openkor_scene::{
-    BoundingSphere, ClusterId, DrawCompileOptions, GlareEmitterDesc, MatrixApplyMode, NodeId,
-    PortalViewState, SceneGraph, SceneLightDesc, SceneLightType, ScopedFogAmbient,
-    ScopedLightInstance, VisibilityCamera, build_d3d_camera_matrices, collect_visible,
-    compile_fog_ambient, compile_scene_draws_with_lights, compile_scene_light,
+    BoundingSphere, ClusterId, DrawCompileOptions, GlareEmitterDesc, LayeredOverrides,
+    MatrixApplyMode, NodeId, PortalViewState, SceneGraph, SceneLightDesc, SceneLightType,
+    SceneOverrides, ScopedFogAmbient, ScopedLightInstance, VisibilityCamera,
+    build_d3d_camera_matrices, collect_visible, collect_visible_interpolated_with_overrides,
+    compile_fog_ambient, compile_scene_draws_with_lights, compile_scene_draws_with_overrides,
+    compile_scene_light,
 };
 use openkor_vfs::Vfs;
 
@@ -260,7 +262,7 @@ pub struct WorldVehicleRenderDesc<'a> {
     /// every entry is unconditionally restored after submission.
     pub matrix_overrides: &'a [(NodeId, Mat3x4)],
     /// Optional prebuilt conforming ground shadow triangles (`TriangleList`, `effect_Shadow`).
-    pub shadow_mesh_verts: Option<&'a [GpuVertex]>,
+    pub shadow_mesh_verts: Option<&'a [Vertex3D]>,
 }
 
 /// Pure-Rust `COMMON/TRUCKS.B3D` vehicle model catalog and per-instance presenter.
@@ -1078,7 +1080,7 @@ impl VehicleVisuals {
         cam_up: Vec3,
         high_beam: bool,
         intensity: f32,
-        out: &mut Vec<GpuVertex>,
+        out: &mut Vec<Vertex3D>,
     ) {
         let intensity = intensity.clamp(0.0, 1.0);
         if intensity <= 0.01 {
@@ -1152,13 +1154,13 @@ impl VehicleVisuals {
                     (p11, [1.0, 0.0]),
                     (p01, [0.0, 0.0]),
                 ] {
-                    out.push(GpuVertex {
-                        pos: [pt.x, pt.y, pt.z, 1.0],
-                        color: col,
-                        uv0: uv,
-                        uv1: uv,
-                        ..GpuVertex::default()
-                    });
+                    out.push(Vertex3D::from_f32_color(
+                        [pt.x, pt.y, pt.z],
+                        [0.0, 0.0, 1.0],
+                        col,
+                        uv,
+                        uv,
+                    ));
                 }
             }
         }
@@ -1180,7 +1182,7 @@ impl VehicleVisuals {
         tint: [f32; 3],
         intensity: f32,
         max_len: Option<f32>,
-        out: &mut Vec<GpuVertex>,
+        out: &mut Vec<Vertex3D>,
     ) -> bool {
         let intensity = intensity.clamp(0.0, 1.0);
         if intensity <= 0.01 || dir.length_sq() < 1e-4 {
@@ -1247,13 +1249,13 @@ impl VehicleVisuals {
                 (pts[2], [1.0, 0.0]),
                 (pts[3], [0.0, 0.0]),
             ] {
-                out.push(GpuVertex {
-                    pos: [pt.x, pt.y, pt.z, 1.0],
-                    color: col,
-                    uv0: uv,
-                    uv1: uv,
-                    ..GpuVertex::default()
-                });
+                out.push(Vertex3D::from_f32_color(
+                    [pt.x, pt.y, pt.z],
+                    [0.0, 0.0, 1.0],
+                    col,
+                    uv,
+                    uv,
+                ));
             }
             emitted = true;
         }
@@ -1269,7 +1271,7 @@ impl VehicleVisuals {
         ground_z: f32,
         high_beam: bool,
         intensity: f32,
-        out: &mut Vec<GpuVertex>,
+        out: &mut Vec<Vertex3D>,
     ) {
         Self::append_road_headlight_cone_quads_clipped(
             visual_world_mat,
@@ -1291,7 +1293,7 @@ impl VehicleVisuals {
         high_beam: bool,
         intensity: f32,
         max_len: Option<f32>,
-        out: &mut Vec<GpuVertex>,
+        out: &mut Vec<Vertex3D>,
     ) {
         let intensity = intensity.clamp(0.0, 1.0);
         if intensity <= 0.01 {
@@ -1355,13 +1357,13 @@ impl VehicleVisuals {
                 (fr, col_far, [1.0, 0.0]),
                 (fl, col_far, [0.0, 0.0]),
             ] {
-                out.push(GpuVertex {
-                    pos: [pt.x, pt.y, pt.z, 1.0],
-                    color: col,
-                    uv0: uv,
-                    uv1: uv,
-                    ..GpuVertex::default()
-                });
+                out.push(Vertex3D::from_f32_color(
+                    [pt.x, pt.y, pt.z],
+                    [0.0, 0.0, 1.0],
+                    col,
+                    uv,
+                    uv,
+                ));
             }
         }
     }
@@ -1375,7 +1377,7 @@ impl VehicleVisuals {
         engine: &mut RenderEngine,
         assets: &mut SceneAssetBank,
         graph: &SceneGraph,
-        shadow_verts: &[GpuVertex],
+        shadow_verts: &[Vertex3D],
         camera: &VisibilityCamera,
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
@@ -1405,7 +1407,7 @@ impl VehicleVisuals {
         graph: &SceneGraph,
         material_cluster: ClusterId,
         material_name: &str,
-        shadow_verts: &[GpuVertex],
+        shadow_verts: &[Vertex3D],
         camera: &VisibilityCamera,
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
@@ -1461,7 +1463,7 @@ impl VehicleVisuals {
         engine: &mut RenderEngine,
         assets: &mut SceneAssetBank,
         graph: &SceneGraph,
-        beam_verts: &[GpuVertex],
+        beam_verts: &[Vertex3D],
         camera: &VisibilityCamera,
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
@@ -1489,7 +1491,7 @@ impl VehicleVisuals {
         graph: &SceneGraph,
         material_name: &str,
         fallback_color: [f32; 4],
-        beam_verts: &[GpuVertex],
+        beam_verts: &[Vertex3D],
         camera: &VisibilityCamera,
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
@@ -1828,6 +1830,94 @@ impl VehicleVisuals {
         result
     }
 
+    /// Read-only Phase 2 twin of [`Self::render_world_vehicle`]: layers a tiny per-vehicle
+    /// [`SceneOverrides`] (`< 12` entries) over `base_overrides` via [`LayeredOverrides`] so
+    /// shared `TRUCKS.B3D` templates render strictly from `&SceneGraph` with zero graph mutations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_vehicle_with_overrides(
+        &self,
+        submitter: &mut SceneSubmitter,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: &SceneOverrides,
+        desc: &WorldVehicleRenderDesc<'_>,
+        camera: &VisibilityCamera,
+        extra_lights: &[SceneLightDesc],
+        glares: &[GlareEmitterDesc],
+        opts: &DrawCompileOptions,
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<SceneSubmitStats, RenderError> {
+        let model = desc.model_idx.and_then(|idx| self.models.get(idx));
+        let mut veh_ov = SceneOverrides::default();
+
+        if !desc.is_copter {
+            let n_wheels = desc
+                .wheel_count
+                .min(desc.wheel_nodes.len())
+                .min(desc.wheel_mats.len());
+            for i in 0..n_wheels {
+                veh_ov.set_matrix(graph, desc.wheel_nodes[i], desc.wheel_mats[i]);
+            }
+            if let Some((cid, rest)) = desc.cab_node.or_else(|| model.and_then(|m| m.cab_node)) {
+                let rock = Mat3x4::rotation_x(desc.rock_x)
+                    .mul_mat(&Mat3x4::rotation_y(desc.rock_y))
+                    .mul_mat(&rest);
+                veh_ov.set_matrix(graph, cid, rock);
+            }
+            if desc.switch_overrides.is_empty()
+                && let Some(m) = model
+            {
+                for &sid in &m.headlight_switches {
+                    veh_ov.set_switch(graph, sid, i32::from(desc.headlights_on));
+                }
+                for &sid in &m.brake_switches {
+                    veh_ov.set_switch(graph, sid, i32::from(desc.brakes_on));
+                }
+            }
+        }
+
+        for &(raw_sid, slot) in desc.switch_overrides {
+            veh_ov.set_switch(graph, raw_sid, slot);
+        }
+        for &(nid, hidden) in desc.hidden_overrides {
+            veh_ov.set_hidden(nid, hidden);
+        }
+        for &(nid, mat) in desc.matrix_overrides {
+            veh_ov.set_matrix(graph, nid, mat);
+        }
+
+        let shadow_bounds = (desc.draw_shadow && !desc.is_copter)
+            .then(|| model.map(|m| (m.bounds_min, m.bounds_max)))
+            .flatten();
+        let mut veh_opts = *opts;
+        veh_opts.material_caps.quality_level = usize::try_from(desc.sub_model).unwrap_or(0);
+        let layered = LayeredOverrides {
+            base: base_overrides,
+            top: Some(&veh_ov),
+        };
+        self.submit_vehicle_subtree_and_shadow_with_overrides(
+            submitter,
+            engine,
+            assets,
+            graph,
+            layered,
+            desc.body_node,
+            &desc.visual_world_mat,
+            shadow_bounds,
+            desc.shadow_z_local,
+            desc.shadow_ground_plane,
+            desc.shadow_mesh_verts,
+            camera,
+            extra_lights,
+            glares,
+            &veh_opts,
+            params,
+            vfs,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_vehicle_subtree_and_shadow(
         &self,
@@ -1840,7 +1930,49 @@ impl VehicleVisuals {
         shadow_bounds: Option<(Vec3, Vec3)>,
         shadow_z_local: Option<f32>,
         shadow_ground_plane: Option<(Vec3, Vec3)>,
-        shadow_mesh_verts: Option<&[GpuVertex]>,
+        shadow_mesh_verts: Option<&[Vertex3D]>,
+        camera: &VisibilityCamera,
+        extra_lights: &[SceneLightDesc],
+        glares: &[GlareEmitterDesc],
+        opts: &DrawCompileOptions,
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<SceneSubmitStats, RenderError> {
+        self.submit_vehicle_subtree_and_shadow_with_overrides(
+            submitter,
+            engine,
+            assets,
+            graph,
+            LayeredOverrides::empty(),
+            root,
+            instance_world,
+            shadow_bounds,
+            shadow_z_local,
+            shadow_ground_plane,
+            shadow_mesh_verts,
+            camera,
+            extra_lights,
+            glares,
+            opts,
+            params,
+            vfs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_vehicle_subtree_and_shadow_with_overrides(
+        &self,
+        submitter: &mut SceneSubmitter,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        overrides: LayeredOverrides<'_>,
+        root: NodeId,
+        instance_world: &Mat3x4,
+        shadow_bounds: Option<(Vec3, Vec3)>,
+        shadow_z_local: Option<f32>,
+        shadow_ground_plane: Option<(Vec3, Vec3)>,
+        shadow_mesh_verts: Option<&[Vertex3D]>,
         camera: &VisibilityCamera,
         extra_lights: &[SceneLightDesc],
         glares: &[GlareEmitterDesc],
@@ -1850,7 +1982,8 @@ impl VehicleVisuals {
     ) -> Result<SceneSubmitStats, RenderError> {
         let mut local_cam = *camera;
         local_cam.view_mat = instance_world.mul_mat(&camera.view_mat);
-        let mut vis = collect_visible(graph, root, &local_cam);
+        let mut vis =
+            collect_visible_interpolated_with_overrides(graph, overrides, root, &local_cam, 1.0);
         if vis.packets.is_empty() && glares.is_empty() {
             return Ok(SceneSubmitStats::default());
         }
@@ -1939,13 +2072,14 @@ impl VehicleVisuals {
                     )
                 };
                 let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                let shadow_verts: [GpuVertex; 4] = core::array::from_fn(|i| GpuVertex {
-                    pos: [corners[i].x, corners[i].y, corners[i].z, 1.0],
-                    normal: shadow_normal,
-                    color: [1.0, 1.0, 1.0, 0.68],
-                    uv0: uvs[i],
-                    uv1: uvs[i],
-                    ..GpuVertex::default()
+                let shadow_verts: [Vertex3D; 4] = core::array::from_fn(|i| {
+                    Vertex3D::from_f32_color(
+                        [corners[i].x, corners[i].y, corners[i].z],
+                        shadow_normal,
+                        [1.0, 1.0, 1.0, 0.68],
+                        uvs[i],
+                        uvs[i],
+                    )
                 });
                 if engine
                     .draw_3d(&st_sh, &shadow_verts, Some(&[0, 1, 2, 0, 2, 3]))
@@ -1956,13 +2090,15 @@ impl VehicleVisuals {
             }
         }
 
-        let compiled = compile_scene_draws_with_lights(
+        let compiled = compile_scene_draws_with_overrides(
             graph,
+            overrides,
             &vis,
             None,
             &[],
             glares,
             extra_lights,
+            None,
             opts,
             |c| assets.palette_for_cluster(c),
             |c, idx| assets.tex_meta(c, idx),
@@ -2063,7 +2199,7 @@ pub const fn retail_tree_shadow_spec(tree_flags: u32) -> (bool, f32) {
 /// Emits a ground-conforming retail tree shadow quad (`Shadow_Attach` +
 /// `Obj_BillboardDraw`, `src/engine/media.cpp:3684-3690, 4725-4766`) into `out`.
 pub fn append_tree_shadow_quad(
-    out: &mut Vec<GpuVertex>,
+    out: &mut Vec<Vertex3D>,
     ground_pos: Vec3,
     ground_normal: Vec3,
     size: f32,
@@ -2116,13 +2252,8 @@ pub fn append_tree_shadow_quad(
     let v1 = p - a - b;
     let v2 = p + a + b;
     let v3 = p + a - b;
-    let mk = |pt: Vec3, uv: [f32; 2]| GpuVertex {
-        pos: [pt.x, pt.y, pt.z, 1.0],
-        normal: [n.x, n.y, n.z],
-        color: col,
-        uv0: uv,
-        uv1: uv,
-        ..GpuVertex::default()
+    let mk = |pt: Vec3, uv: [f32; 2]| {
+        Vertex3D::from_f32_color([pt.x, pt.y, pt.z], [n.x, n.y, n.z], col, uv, uv)
     };
     out.extend_from_slice(&[
         mk(v0, [0.0, 1.0]),

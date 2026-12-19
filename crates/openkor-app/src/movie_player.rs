@@ -9,8 +9,8 @@ use openkor_audio::{AudioEngine, AviAudioFormat, WorldAudioPresenter};
 use openkor_formats::video::avi::AviDemuxer;
 use openkor_formats::video::{VideoDecoder, VideoError, create_decoder};
 use openkor_render::{
-    Draw2DBatchDesc, FilterMode, GpuVertex, Quad2DSource, RenderEngine, RenderError, Rgba8MipLevel,
-    ScissorRect, TextureId,
+    Draw2DBatchDesc, FilterMode, Quad2DSource, RenderEngine, RenderError, Rgba8MipLevel,
+    ScissorRect, TextureId, Vertex2D,
 };
 use openkor_vfs::{Vfs, VfsReadSeek};
 
@@ -404,10 +404,10 @@ impl MoviePlayer {
         };
         let fw = self.width as f32;
         let fh = self.height as f32;
-        let v = |x: f32, y: f32, u: f32, v: f32| GpuVertex {
-            pos: [x, y, 0.0, 1.0],
-            uv0: [u, v],
-            ..GpuVertex::default()
+        let v = |x: f32, y: f32, u: f32, v: f32| Vertex2D {
+            pos: [x, y],
+            uv: [u, v],
+            ..Vertex2D::default()
         };
         let verts = [
             v(0.0, 0.0, 0.0, 0.0),

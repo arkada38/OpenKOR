@@ -1,11 +1,11 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::types::{BlendFactor, CullMode, GpuVertex, RenderError};
+use crate::types::{BlendFactor, CullMode, RenderError, Vertex3D};
 use openkor_math::{Mat3x4, Vec3};
 use openkor_scene::{
-    ClusterId, MatrixApplyMode, NodeId, PortalViewState, SceneGraph, SceneLightDesc,
-    SceneLightType, SceneNodeKind, ScopedFogAmbient, build_d3d_camera_matrices,
-    compile_fog_ambient,
+    ClusterId, EnvFogOverride, MatrixApplyMode, NodeId, PortalViewState, SceneGraph,
+    SceneLightDesc, SceneLightType, SceneNodeKind, SceneOverrides, ScopedFogAmbient,
+    build_d3d_camera_matrices, compile_fog_ambient,
 };
 use openkor_vfs::Vfs;
 
@@ -704,6 +704,278 @@ impl WeatherVisuals {
         (out, backup)
     }
 
+    /// Read-only Phase 2 twin of [`Self::apply_live`]: populates per-frame [`SceneOverrides`]
+    /// (`mat_refl_road`, `road_materials`, `Observer`, `sun_g0`/`moon_g0`/`sun_g1`, `sun_s0..8`,
+    /// `rain_key`, `rain_node`, `sky_sw`, `skyMirrorKey`, `sky_env`, `sun_lamp`/`sky_lamp`/
+    /// `sky_lamp1`/`moon_lamp`, `sky_space`, and `ILLUM_LEVEL_00..15`) strictly from `&SceneGraph`
+    /// with ZERO graph mutations, updates `SceneAssetBank` shared palette slots `4` and `8`, and
+    /// returns `(WeatherFrameOutput, prev_palette4)`.
+    pub fn populate_overrides(
+        graph: &SceneGraph,
+        assets: &mut SceneAssetBank,
+        params: &WeatherLiveParams,
+        overrides: &mut SceneOverrides,
+    ) -> (WeatherFrameOutput, [u8; 3]) {
+        const ILLUM_LEVEL_NAMES: [&str; 16] = [
+            "ILLUM_LEVEL_00",
+            "ILLUM_LEVEL_01",
+            "ILLUM_LEVEL_02",
+            "ILLUM_LEVEL_03",
+            "ILLUM_LEVEL_04",
+            "ILLUM_LEVEL_05",
+            "ILLUM_LEVEL_06",
+            "ILLUM_LEVEL_07",
+            "ILLUM_LEVEL_08",
+            "ILLUM_LEVEL_09",
+            "ILLUM_LEVEL_10",
+            "ILLUM_LEVEL_11",
+            "ILLUM_LEVEL_12",
+            "ILLUM_LEVEL_13",
+            "ILLUM_LEVEL_14",
+            "ILLUM_LEVEL_15",
+        ];
+
+        let clamp01 = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let mut sky_rgb = params.fog_palette_rgb;
+        let mut sky_clear = [
+            clamp01(params.sky_color_rgb[0]),
+            clamp01(params.sky_color_rgb[1]),
+            clamp01(params.sky_color_rgb[2]),
+            1.0,
+        ];
+        let mut ambient = [
+            f64::from(clamp01(params.env_amb_rgb[0])),
+            f64::from(clamp01(params.env_amb_rgb[1])),
+            f64::from(clamp01(params.env_amb_rgb[2])),
+        ];
+        if params.lightning_flash {
+            sky_rgb = [235, 235, 255];
+            sky_clear = [235.0 / 255.0, 235.0 / 255.0, 1.0, 1.0];
+            ambient = [0.9, 1.0, 1.0];
+        }
+
+        let raw_a = if params.fog_start.is_finite() && params.fog_start > 0.0 {
+            params.fog_start
+        } else {
+            120.0
+        };
+        let raw_b = if params.fog_end.is_finite() && params.fog_end > 0.0 {
+            params.fog_end
+        } else {
+            950.0
+        };
+        let fog_start = raw_a.min(raw_b).max(10.0);
+        let fog_end = raw_a.max(raw_b).max(fog_start + 50.0);
+
+        let sun_dir = if params.sun_dir.x.is_finite()
+            && params.sun_dir.y.is_finite()
+            && params.sun_dir.z.is_finite()
+            && params.sun_dir.length() > 1e-4
+        {
+            params.sun_dir.normalized()
+        } else {
+            Vec3::new(0.42, 0.35, -0.84).normalized()
+        };
+        let light_rgb = [
+            clamp01(params.sun_light_rgb[0]),
+            clamp01(params.sun_light_rgb[1]),
+            clamp01(params.sun_light_rgb[2]),
+            1.0,
+        ];
+
+        assets.set_shared_palette_entry(8, sky_rgb);
+        let prev_palette4 = assets.shared_palette_entry(4);
+        let g4 = params.root_palette_grey;
+        assets.set_shared_palette_entry(4, [g4, g4, g4]);
+
+        let road_refl = if params.reflections_enabled {
+            (clamp01(params.stillness) * 0.2).clamp(0.0, 0.2)
+        } else {
+            0.0
+        };
+        overrides.set_material_reflect_by_name(graph, "mat_refl_road", road_refl);
+        overrides.apply_road_material_color4(graph);
+
+        if let Some(obs_mat) = params.observer_world_mat
+            && let Some(obs) = graph.find_by_name("Observer")
+        {
+            overrides.set_matrix(graph, obs, obs_mat);
+        }
+        if let Some(g0) = graph.find_by_name("sun_g0") {
+            overrides.set_hidden(g0, params.sun_flare_hide_all);
+        }
+        if let Some(m0) = graph.find_by_name("moon_g0") {
+            overrides.set_hidden(m0, params.sun_flare_hide_all);
+        }
+        if let Some(g1) = graph.find_by_name("sun_g1") {
+            overrides.set_hidden(
+                g1,
+                params.sun_flare_hide_all || params.sun_flare_glow1_hidden,
+            );
+        }
+        if !params.sun_flare_hide_all
+            && let Some(flare0_mat) = params.sun_flare_mat
+        {
+            if let Some(s0) = graph.find_by_name("sun_s0") {
+                overrides.set_matrix(graph, s0, flare0_mat);
+            }
+            if !params.sun_flare_glow1_hidden {
+                const RING_NAMES: [&str; 8] = [
+                    "sun_s1", "sun_s2", "sun_s3", "sun_s4", "sun_s5", "sun_s6", "sun_s7", "sun_s8",
+                ];
+                let count = params.sun_flare_ring_count.min(RING_NAMES.len());
+                for (idx, name) in RING_NAMES.iter().enumerate().take(count) {
+                    if let Some(sn) = graph.find_by_name(name) {
+                        let off = params.sun_flare_ring_offsets[idx];
+                        overrides.set_matrix(
+                            graph,
+                            sn,
+                            Mat3x4::translation(Vec3::new(off[0], off[1], off[2])),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(id) = graph.find_by_name("rain_key") {
+            overrides.set_switch(graph, id, i32::from(params.raining));
+        }
+        if let Some(id) = graph.find_by_name("rain_node") {
+            overrides.set_hidden(id, !params.raining);
+        }
+        if let Some(id) = graph.find_by_name("sky_sw") {
+            overrides.set_switch(graph, id, params.sky_idx.max(0));
+        }
+        if graph.find_by_name("skyMirrorKey").is_some() {
+            let clamped_wave = f64::from(params.wave_value.clamp(0.0, 1.0));
+            for n in graph.nodes() {
+                if n.alive
+                    && n.name.eq_ignore_ascii_case("skyMirrorKey")
+                    && matches!(n.kind, SceneNodeKind::Switch { .. })
+                    && !n.slots.is_empty()
+                {
+                    let target = ((clamped_wave * n.slots.len() as f64) as i32)
+                        .clamp(0, n.slots.len() as i32 - 1);
+                    overrides.set_switch(graph, n.id, target);
+                }
+            }
+        }
+        if let Some(id) = graph.find_by_name("sky_env") {
+            let s_amb = if params.lightning_flash {
+                [0.9, 1.0, 1.0]
+            } else {
+                [
+                    f64::from(clamp01(params.sky_amb_rgb[0])),
+                    f64::from(clamp01(params.sky_amb_rgb[1])),
+                    f64::from(clamp01(params.sky_amb_rgb[2])),
+                ]
+            };
+            let sf_a = if params.sky_fog_d56.is_finite() && params.sky_fog_d56 > 0.0 {
+                params.sky_fog_d56
+            } else {
+                fog_start / 15.0
+            };
+            let sf_b = if params.sky_fog_d64.is_finite() && params.sky_fog_d64 > 0.0 {
+                params.sky_fog_d64
+            } else {
+                fog_end / 15.0
+            };
+            let d56 = sf_a.min(sf_b);
+            let d64 = sf_a.max(sf_b).max(d56 + 5.0);
+            overrides.set_env_fog(
+                id,
+                EnvFogOverride {
+                    d56,
+                    d64,
+                    d72: s_amb[0],
+                    d80: s_amb[1],
+                    d88: s_amb[2],
+                    i96: 8,
+                },
+            );
+        }
+        let mut set_scene_light =
+            |name: &str, rgb: [f32; 3], set_bright: bool, bright: i32, alpha: f32| {
+                if let Some(id) = graph.find_by_name(name) {
+                    overrides.set_light_alpha(id, clamp01(alpha));
+                    overrides
+                        .set_light_rgb(id, [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2])]);
+                    if set_bright {
+                        overrides.set_light_enabled(id, bright);
+                    }
+                }
+            };
+        set_scene_light(
+            "sun_lamp",
+            params.sun_light_rgb,
+            true,
+            params.sun_light_bright,
+            params.sun_light_alpha,
+        );
+        set_scene_light("sky_lamp", params.fill_light_rgb, false, 0, 1.0);
+        set_scene_light("sky_lamp1", params.rim_light_rgb, false, 0, 1.0);
+        set_scene_light(
+            "moon_lamp",
+            params.amb_light_rgb,
+            true,
+            params.amb_light_bright,
+            1.0,
+        );
+        if params.star_dome_rot_y.is_finite()
+            && let Some(id) = graph.find_by_name("sky_space")
+        {
+            overrides.set_matrix(graph, id, Mat3x4::rotation_y(params.star_dome_rot_y));
+        }
+        for (level, name) in ILLUM_LEVEL_NAMES.iter().enumerate() {
+            if let Some(id) = graph.find_by_name(name) {
+                overrides.set_switch(graph, id, i32::from(params.switch_states[level] != 0));
+            }
+        }
+
+        let preset = if params.lightning_flash {
+            WeatherPreset::Storm
+        } else if params.raining {
+            WeatherPreset::Rain
+        } else if params.is_night {
+            WeatherPreset::Night
+        } else {
+            WeatherPreset::Day
+        };
+        let directional_light = SceneLightDesc {
+            light_type: SceneLightType::Directional,
+            diffuse: light_rgb,
+            specular: light_rgb,
+            ambient: [0.0, 0.0, 0.0, 1.0],
+            position: Vec3::new(0.0, 0.0, 1000.0),
+            direction: sun_dir,
+            range: 10_000.0,
+            falloff: 1.0,
+            attenuation: [1.0, 0.0, 0.0],
+            theta: 0.0,
+            phi: 0.0,
+            fader_priority: 210,
+        };
+        let out = WeatherFrameOutput {
+            preset,
+            sky_clear_color: sky_clear,
+            sky_idx: params.sky_idx,
+            fog_scope: ScopedFogAmbient {
+                fog_start,
+                fog_end,
+                fog_palette_idx: 8,
+                ambient,
+            },
+            directional_light,
+            lightning_flash_active: params.lightning_flash,
+        };
+        (out, prev_palette4)
+    }
+
     /// Emits a `"flash"` lightning billboard quad (`flags |= 0x100` no-fog) when storm flash is active.
     #[allow(clippy::too_many_arguments)]
     pub fn render_lightning_quad(
@@ -740,50 +1012,50 @@ impl WeatherVisuals {
         let u1 = ((frame_idx + 1) as f32) / 8.0;
 
         let verts = [
-            GpuVertex {
-                pos: [
+            Vertex3D::new(
+                [
                     center.x - right.x * hw,
                     center.y - right.y * hw,
                     center.z - hh,
-                    1.0,
                 ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u0, 1.0],
-                ..GpuVertex::default()
-            },
-            GpuVertex {
-                pos: [
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u0, 1.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [
                     center.x + right.x * hw,
                     center.y + right.y * hw,
                     center.z - hh,
-                    1.0,
                 ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u1, 1.0],
-                ..GpuVertex::default()
-            },
-            GpuVertex {
-                pos: [
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u1, 1.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [
                     center.x + right.x * hw,
                     center.y + right.y * hw,
                     center.z + hh,
-                    1.0,
                 ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u1, 0.0],
-                ..GpuVertex::default()
-            },
-            GpuVertex {
-                pos: [
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u1, 0.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [
                     center.x - right.x * hw,
                     center.y - right.y * hw,
                     center.z + hh,
-                    1.0,
                 ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u0, 0.0],
-                ..GpuVertex::default()
-            },
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u0, 0.0],
+                [0.0, 0.0],
+            ),
         ];
 
         let mut st = build_named_material_draw_state(
@@ -856,30 +1128,34 @@ impl WeatherVisuals {
         let t0 = b0 + Vec3::new(0.0, 0.0, h);
         let t1 = b1 + Vec3::new(0.0, 0.0, h);
         let verts = [
-            GpuVertex {
-                pos: [b0.x, b0.y, b0.z, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u0, 1.0],
-                ..GpuVertex::default()
-            },
-            GpuVertex {
-                pos: [b1.x, b1.y, b1.z, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u1, 1.0],
-                ..GpuVertex::default()
-            },
-            GpuVertex {
-                pos: [t1.x, t1.y, t1.z, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u1, 0.0],
-                ..GpuVertex::default()
-            },
-            GpuVertex {
-                pos: [t0.x, t0.y, t0.z, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-                uv0: [u0, 0.0],
-                ..GpuVertex::default()
-            },
+            Vertex3D::new(
+                [b0.x, b0.y, b0.z],
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u0, 1.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [b1.x, b1.y, b1.z],
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u1, 1.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [t1.x, t1.y, t1.z],
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u1, 0.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [t0.x, t0.y, t0.z],
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u0, 0.0],
+                [0.0, 0.0],
+            ),
         ];
         let mut st = build_named_material_draw_state(
             engine,

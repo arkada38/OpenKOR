@@ -342,34 +342,36 @@ fn formats_upload_colorkey_cutout_msk_sft_backdrop_and_cluster_unload() {
         .unwrap();
 
     let rgba = read_rgba(&mut engine);
+    // In-world HDR 2D sprites/backdrops resolve via `ResolveLinear` (`k = 0.95`):
+    // `1.0` linear maps to `0.975` linear = `252/255` sRGB.
     assert_eq!(
         px(&rgba, 160, 10, 11),
-        [255, 0, 0, 255],
+        [252, 0, 0, 255],
         "skipped mask left stays red"
     );
     assert_eq!(
         px(&rgba, 160, 13, 11),
-        [0, 0, 255, 255],
+        [0, 0, 252, 255],
         "opaque mask right turns blue"
     );
     assert_eq!(
         px(&rgba, 160, 90, 11),
-        [255, 0, 0, 255],
+        [252, 0, 0, 255],
         "narrowed portal sprite left stays red"
     );
     assert_eq!(
         px(&rgba, 160, 93, 11),
-        [0, 0, 255, 255],
+        [0, 0, 252, 255],
         "narrowed portal sprite right must land un-squashed at x=93"
     );
     assert_eq!(
         px(&rgba, 160, 1, 41),
-        [255, 255, 0, 255],
+        [252, 252, 0, 255],
         "backdrop slice yellow"
     );
     assert_eq!(
         px(&rgba, 160, 80, 100),
-        [0, 0, 255, 255],
+        [0, 0, 252, 255],
         "bottom sampled band blue"
     );
 

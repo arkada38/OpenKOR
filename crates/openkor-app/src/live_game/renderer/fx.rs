@@ -1,8 +1,8 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::world_emitters::build_named_material_draw_state;
 use openkor_render::{
-    BlendFactor, CullMode, EffectsQualityTable, GpuVertex, PrimitiveType, RenderEngine,
-    RenderError, TexAddress, WorldEmitterCamera, rgb_to_hsl_mod,
+    BlendFactor, CullMode, EffectsQualityTable, PrimitiveType, RenderEngine, RenderError,
+    TexAddress, Vertex3D, WorldEmitterCamera, rgb_to_hsl_mod,
 };
 use openkor_scene::{ClusterId, PortalViewState, build_d3d_camera_matrices, compile_fog_ambient};
 use openkor_vfs::Vfs;
@@ -148,7 +148,7 @@ pub(in crate::live_game) fn wheel_dust_alpha_scale(age: f32, depth: f32) -> f32 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::live_game) struct SkidmarkQuadFx {
     pub(in crate::live_game) kind: u8,
-    pub(in crate::live_game) verts: [GpuVertex; 6],
+    pub(in crate::live_game) verts: [Vertex3D; 6],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -525,13 +525,14 @@ impl LiveWorldRenderer {
         let c2 = project(p1 - side1);
         let c3 = project(p1 + side1);
         let v_len = (seg_len / width.max(0.15)).clamp(0.15, 4.0);
-        let col = [1.0, 1.0, 1.0, 1.0];
-        let mk = |pt: Vec3, uv: [f32; 2]| GpuVertex {
-            pos: [pt.x, pt.y, pt.z, 1.0],
-            normal: [0.0, 0.0, 1.0],
-            color: col,
-            uv0: uv,
-            ..GpuVertex::default()
+        let mk = |pt: Vec3, uv: [f32; 2]| {
+            Vertex3D::new(
+                [pt.x, pt.y, pt.z],
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                uv,
+                [0.0, 0.0],
+            )
         };
         let verts = [
             mk(c1, [1.0, 0.0]),
@@ -1697,29 +1698,25 @@ impl LiveWorldRenderer {
         vfs: &dyn Vfs,
         skip_near_exhaust: bool,
     ) -> Result<usize, RenderError> {
-        let unpack_argb = |argb: u32| -> [f32; 4] {
-            [
-                ((argb >> 16) & 0xFF) as f32 / 255.0,
-                ((argb >> 8) & 0xFF) as f32 / 255.0,
-                (argb & 0xFF) as f32 / 255.0,
-                ((argb >> 24) & 0xFF) as f32 / 255.0,
-            ]
-        };
         self.scratch_fx_lines.clear();
         let append_sparks =
-            |pool: &SparksPool, segs: &mut Vec<SparkLineSegment>, out: &mut Vec<GpuVertex>| {
+            |pool: &SparksPool, segs: &mut Vec<SparkLineSegment>, out: &mut Vec<Vertex3D>| {
                 pool.export_line_segments(segs);
                 for seg in segs.iter() {
-                    out.push(GpuVertex {
-                        pos: [seg.x0, seg.y0, seg.z0, 1.0],
-                        color: unpack_argb(seg.c0),
-                        ..GpuVertex::default()
-                    });
-                    out.push(GpuVertex {
-                        pos: [seg.x1, seg.y1, seg.z1, 1.0],
-                        color: unpack_argb(seg.c1),
-                        ..GpuVertex::default()
-                    });
+                    out.push(Vertex3D::from_d3d_argb(
+                        [seg.x0, seg.y0, seg.z0],
+                        [0.0, 0.0, 1.0],
+                        seg.c0,
+                        [0.0, 0.0],
+                        [0.0, 0.0],
+                    ));
+                    out.push(Vertex3D::from_d3d_argb(
+                        [seg.x1, seg.y1, seg.z1],
+                        [0.0, 0.0, 1.0],
+                        seg.c1,
+                        [0.0, 0.0],
+                        [0.0, 0.0],
+                    ));
                 }
             };
         append_sparks(
@@ -1801,7 +1798,7 @@ impl LiveWorldRenderer {
             batches += 1;
         }
 
-        let append_flared_bowl_3x3 = |out: &mut Vec<GpuVertex>,
+        let append_flared_bowl_3x3 = |out: &mut Vec<Vertex3D>,
                                       pos: Vec3,
                                       age: f32,
                                       half_w: f32,
@@ -1837,12 +1834,13 @@ impl LiveWorldRenderer {
                     (t1, [u1, v_top]),
                     (t0, [u0, v_top]),
                 ] {
-                    out.push(GpuVertex {
-                        pos: [pt.x, pt.y, pt.z, 1.0],
-                        color: [1.0, 1.0, 1.0, 1.0],
-                        uv0: uv,
-                        ..GpuVertex::default()
-                    });
+                    out.push(Vertex3D::new(
+                        [pt.x, pt.y, pt.z],
+                        [0.0, 0.0, 1.0],
+                        [255, 255, 255, 255],
+                        uv,
+                        [0.0, 0.0],
+                    ));
                 }
             }
         };
@@ -1988,12 +1986,13 @@ impl LiveWorldRenderer {
                         (p11, [1.0, 0.0]),
                         (p01, [0.0, 0.0]),
                     ] {
-                        self.scratch_dust_quads.push(GpuVertex {
-                            pos: [pt.x, pt.y, pt.z, 1.0],
-                            color: col,
-                            uv0: uv,
-                            ..GpuVertex::default()
-                        });
+                        self.scratch_dust_quads.push(Vertex3D::from_f32_color(
+                            [pt.x, pt.y, pt.z],
+                            [0.0, 0.0, 1.0],
+                            col,
+                            uv,
+                            [0.0, 0.0],
+                        ));
                     }
                 }
                 if self.scratch_dust_quads.len() >= 3 {
@@ -2051,11 +2050,13 @@ impl LiveWorldRenderer {
                     1.0,
                 ];
                 for pt in [p00, p10, p11, p00, p11, p01] {
-                    self.scratch_dust_quads.push(GpuVertex {
-                        pos: [pt.x, pt.y, pt.z, 1.0],
-                        color: col,
-                        ..GpuVertex::default()
-                    });
+                    self.scratch_dust_quads.push(Vertex3D::from_f32_color(
+                        [pt.x, pt.y, pt.z],
+                        [0.0, 0.0, 1.0],
+                        col,
+                        [0.0, 0.0],
+                        [0.0, 0.0],
+                    ));
                 }
             }
             let mut st = build_named_material_draw_state(
@@ -2227,12 +2228,13 @@ impl LiveWorldRenderer {
                     (p11, uv11),
                     (p01, uv01),
                 ] {
-                    bucket.push(GpuVertex {
-                        pos: [pt.x, pt.y, pt.z, 1.0],
-                        color: col,
-                        uv0: uv,
-                        ..GpuVertex::default()
-                    });
+                    bucket.push(Vertex3D::from_f32_color(
+                        [pt.x, pt.y, pt.z],
+                        [0.0, 0.0, 1.0],
+                        col,
+                        uv,
+                        [0.0, 0.0],
+                    ));
                 }
             }
             for (mat_idx, &mat_name) in VEHICLE_PARTICLE_MATERIALS.iter().enumerate() {

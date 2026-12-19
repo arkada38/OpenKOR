@@ -19,9 +19,10 @@ use crate::effects::{EffectHandle, EffectPool};
 use crate::graph::{SceneGraph, SceneNodeKind};
 use crate::ids::{BoundingSphere, ClusterId, NodeId};
 use crate::lighting::{
-    CompiledFogAmbient, SceneLightDesc, compile_fog_ambient, compile_scene_light,
+    CompiledFogAmbient, SceneLightDesc, compile_fog_ambient, compile_scene_light_with_overrides,
 };
 use crate::material::{CompiledMaterialState, MaterialCaps, SceneCullMode, TextureSlotMeta};
+use crate::overrides::LayeredOverrides;
 use crate::visibility::{
     DrawPacketKind, FrustumClipFlags, PortalViewState, VisibilityFrame, view_sphere_clip,
 };
@@ -62,9 +63,9 @@ pub struct StaticMeshKey {
     /// `None` for `B3dMeshFaces::Triangles`; `Some(face_idx)` for `B3dMeshFaces::Polygons`.
     pub sub_face: Option<u32>,
     pub intensity_enabled: bool,
-    /// `None` when compiled vertex colors ignore `base_col` (lit with normals, or `vertex_kind == 1`);
-    /// `Some(0xAARRGGBB)` encoding `(base_col, base_alpha)` whenever any vertex reads `base_col`.
-    pub unlit_color_rgba: Option<u32>,
+    /// `true` when compiled unlit vertices bake grayscale intensity `k` (`mp_color([1,1,1], k, 1.0)`)
+    /// so live palette/material tint is applied on the GPU via [`SceneDrawBatch::unlit_tint_rgba`].
+    pub palette_decoupled_unlit: bool,
     /// `None` for `StageTextureSource::None` (`[0.0, 0.0]`); `Some(coord_idx)` for static UV sampling.
     pub stage0_coord_idx: Option<u8>,
     /// `None` for `StageTextureSource::None` or GPU-computed `planar_refl_active` (`[0.0, 0.0]`);
@@ -95,6 +96,9 @@ pub struct SceneDrawBatch {
     pub material: CompiledMaterialState,
     pub fog_ambient: CompiledFogAmbient,
     pub lights: Vec<SceneLightDesc>,
+    /// Optional per-batch sRGB RGBA tint (`[base_col.r, base_col.g, base_col.b, base_alpha]`)
+    /// applied on the GPU for palette-decoupled unlit static meshes (`StaticMeshKey::palette_decoupled_unlit`).
+    pub unlit_tint_rgba: Option<[f32; 4]>,
     pub geometry: SceneBatchGeometry,
 }
 
@@ -380,6 +384,45 @@ pub fn compile_scene_draws_with_tree_sway<P, T, B>(
     extra_global_lights: &[SceneLightDesc],
     tree_sway: Option<&BTreeMap<NodeId, [f32; 2]>>,
     opts: &DrawCompileOptions,
+    cluster_palette: P,
+    tex_meta: T,
+    bitmap_dims: B,
+) -> CompiledSceneFrame
+where
+    P: FnMut(ClusterId) -> Palette256,
+    T: FnMut(ClusterId, usize) -> TextureSlotMeta,
+    B: FnMut(ClusterId, usize) -> Option<(i32, i32)>,
+{
+    compile_scene_draws_with_overrides(
+        graph,
+        LayeredOverrides::empty(),
+        vis,
+        effects,
+        effect_bindings,
+        glares,
+        extra_global_lights,
+        tree_sway,
+        opts,
+        cluster_palette,
+        tex_meta,
+        bitmap_dims,
+    )
+}
+
+/// Like [`compile_scene_draws_with_tree_sway`], additionally honoring read-only
+/// [`LayeredOverrides`] for lights and stage-0/stage-1 mesh cluster materials without mutating
+/// [`SceneGraph`].
+#[allow(clippy::too_many_arguments)]
+pub fn compile_scene_draws_with_overrides<P, T, B>(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    vis: &VisibilityFrame,
+    effects: Option<&EffectPool>,
+    effect_bindings: &[EffectDrawBinding],
+    glares: &[GlareEmitterDesc],
+    extra_global_lights: &[SceneLightDesc],
+    tree_sway: Option<&BTreeMap<NodeId, [f32; 2]>>,
+    opts: &DrawCompileOptions,
     mut cluster_palette: P,
     mut tex_meta: T,
     mut bitmap_dims: B,
@@ -397,14 +440,14 @@ where
     let mut global_compiled: Vec<SceneLightDesc> = vis
         .global_lights
         .iter()
-        .filter_map(|inst| compile_scene_light(graph, inst))
+        .filter_map(|inst| compile_scene_light_with_overrides(graph, overrides, inst))
         .collect();
     global_compiled.extend_from_slice(extra_global_lights);
     // Pre-compile lexically scoped local lights (`Sce_5f3920`).
     let scoped_compiled: Vec<Option<SceneLightDesc>> = vis
         .scoped_lights
         .iter()
-        .map(|inst| compile_scene_light(graph, inst))
+        .map(|inst| compile_scene_light_with_overrides(graph, overrides, inst))
         .collect();
 
     let fixed_light_dir = fixed_vertex_light_dir();
@@ -462,6 +505,7 @@ where
                     pkt,
                     vg_id,
                     &cluster.materials,
+                    overrides,
                     *mat_idx,
                     faces,
                     vertex_kind,
@@ -608,6 +652,7 @@ where
                         material: mat_state,
                         fog_ambient,
                         lights: Vec::new(),
+                        unlit_tint_rgba: None,
                         geometry: SceneBatchGeometry::Dynamic {
                             vertices,
                             indices: Vec::new(),

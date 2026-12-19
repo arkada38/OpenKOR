@@ -204,6 +204,7 @@ pub fn build_named_material_draw_state(
         fog_color: unpack_d3d_argb(fog_amb.fog_color_argb | 0xFF00_0000),
         specular_enable: false,
         tex_factor: [1.0, 1.0, 1.0, 1.0],
+        semantic_material: assets.semantic_material_by_name(cluster, mat_name),
         ..Draw3DState::default()
     };
 

@@ -3,6 +3,8 @@
 //! `src/engine/renderer.cpp:947-955, 2432-2465, 2691-2862, 4697-4816`;
 //! `Mesh_TexCoords` in `src/engine/scene.cpp:4017-4231`).
 
+use std::borrow::Cow;
+
 use openkor_formats::plm::Palette256;
 use openkor_formats::scene_res::MaterialSpec;
 use openkor_formats::txr::TxrPixelFormat;
@@ -10,6 +12,7 @@ use openkor_math::{Mat3x4, Vec3, safe_acos};
 
 use crate::graph::SceneMaterial;
 use crate::ids::ClusterId;
+use crate::overrides::LayeredOverrides;
 use crate::visibility::RoomEnvMap;
 
 const MAX_MATERIAL_CHAIN_HOPS: usize = 16;
@@ -203,6 +206,67 @@ pub struct CompiledMaterialState {
     pub stages: [CompiledStageState; 2],
 }
 
+fn get_spec_with_overrides<'a>(
+    materials: &'a [SceneMaterial],
+    cluster_id: Option<ClusterId>,
+    idx: usize,
+    override_idx: usize,
+    override_spec: Option<&'a MaterialSpec>,
+    overrides: LayeredOverrides<'_>,
+) -> Option<Cow<'a, MaterialSpec>> {
+    if idx == override_idx
+        && let Some(ov) = override_spec
+    {
+        return Some(Cow::Borrowed(ov));
+    }
+    let base = &materials.get(idx)?.spec;
+    if let Some(cid) = cluster_id
+        && let Some(mat_ov) = overrides.material(cid, idx)
+    {
+        return Some(Cow::Owned(mat_ov.apply_to(base)));
+    }
+    Some(Cow::Borrowed(base))
+}
+
+fn resolve_quality_material_opt<'a>(
+    materials: &'a [SceneMaterial],
+    cluster_id: Option<ClusterId>,
+    start_idx: usize,
+    quality_level: usize,
+    override_spec: Option<&'a MaterialSpec>,
+    overrides: LayeredOverrides<'_>,
+) -> Option<(usize, Cow<'a, MaterialSpec>)> {
+    let mut idx = start_idx;
+    let mut cur = get_spec_with_overrides(
+        materials,
+        cluster_id,
+        idx,
+        start_idx,
+        override_spec,
+        overrides,
+    )?;
+    let max_steps = quality_level.min(MAX_MATERIAL_CHAIN_HOPS);
+    for _ in 0..max_steps {
+        if cur.par_idx < 0 {
+            break;
+        }
+        let next = cur.par_idx as usize;
+        let Some(spec) = get_spec_with_overrides(
+            materials,
+            cluster_id,
+            next,
+            start_idx,
+            override_spec,
+            overrides,
+        ) else {
+            break;
+        };
+        idx = next;
+        cur = spec;
+    }
+    Some((idx, cur))
+}
+
 /// Resolves `par_idx` quality fallback chain (`Material_Select`, `renderer.cpp:4718-4719`).
 #[must_use]
 pub fn resolve_quality_material(
@@ -210,42 +274,19 @@ pub fn resolve_quality_material(
     start_idx: usize,
     quality_level: usize,
 ) -> Option<(usize, &MaterialSpec)> {
-    resolve_quality_material_opt(materials, start_idx, quality_level, None)
-}
-
-fn get_spec_opt<'a>(
-    materials: &'a [SceneMaterial],
-    idx: usize,
-    override_idx: usize,
-    override_spec: Option<&'a MaterialSpec>,
-) -> Option<&'a MaterialSpec> {
-    if idx == override_idx
-        && let Some(ov) = override_spec
-    {
-        return Some(ov);
-    }
-    materials.get(idx).map(|m| &m.spec)
-}
-
-fn resolve_quality_material_opt<'a>(
-    materials: &'a [SceneMaterial],
-    start_idx: usize,
-    quality_level: usize,
-    override_spec: Option<&'a MaterialSpec>,
-) -> Option<(usize, &'a MaterialSpec)> {
     let mut idx = start_idx;
-    let mut cur = get_spec_opt(materials, idx, start_idx, override_spec)?;
+    let mut cur = &materials.get(idx)?.spec;
     let max_steps = quality_level.min(MAX_MATERIAL_CHAIN_HOPS);
     for _ in 0..max_steps {
         if cur.par_idx < 0 {
             break;
         }
         let next = cur.par_idx as usize;
-        let Some(spec) = get_spec_opt(materials, next, start_idx, override_spec) else {
+        let Some(m) = materials.get(next) else {
             break;
         };
         idx = next;
-        cur = spec;
+        cur = &m.spec;
     }
     Some((idx, cur))
 }
@@ -302,13 +343,61 @@ pub fn compile_material_state_with_override<F>(
     room_env: Option<RoomEnvMap>,
     palette: &Palette256,
     caps: MaterialCaps,
+    tex_meta: F,
+) -> Option<CompiledMaterialState>
+where
+    F: FnMut(usize) -> TextureSlotMeta,
+{
+    compile_material_state_with_overrides(
+        materials,
+        None,
+        material_idx,
+        override_spec,
+        LayeredOverrides::empty(),
+        lit,
+        color_mode,
+        lod_alpha,
+        noz_group_override,
+        fog_active,
+        room_env,
+        palette,
+        caps,
+        tex_meta,
+    )
+}
+
+/// Like [`compile_material_state_with_override`], additionally consulting read-only
+/// [`LayeredOverrides`] across `par_idx` quality chains and both stage-0 / stage-1 (`att_idx`)
+/// material links (e.g. wet-road `mat_refl_road` and `road_materials` color-4 overrides).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compile_material_state_with_overrides<F>(
+    materials: &[SceneMaterial],
+    cluster_id: Option<ClusterId>,
+    material_idx: usize,
+    override_spec: Option<&MaterialSpec>,
+    overrides: LayeredOverrides<'_>,
+    lit: bool,
+    color_mode: i32,
+    lod_alpha: u8,
+    noz_group_override: bool,
+    fog_active: bool,
+    room_env: Option<RoomEnvMap>,
+    palette: &Palette256,
+    caps: MaterialCaps,
     mut tex_meta: F,
 ) -> Option<CompiledMaterialState>
 where
     F: FnMut(usize) -> TextureSlotMeta,
 {
-    let (resolved_idx, m) =
-        resolve_quality_material_opt(materials, material_idx, caps.quality_level, override_spec)?;
+    let (resolved_idx, m) = resolve_quality_material_opt(
+        materials,
+        cluster_id,
+        material_idx,
+        caps.quality_level,
+        override_spec,
+        overrides,
+    )?;
     let rgb = palette.rgb[(m.color & 255) as usize];
 
     let mut a = (1.0 - f64::from(m.alpha)) * f64::from(lod_alpha) * f64::from(MT_INV_255_F32);
@@ -365,9 +454,11 @@ where
     // Skip unsupported `bumpcoord` (`0x80000`) / `V8U8` links and track local `wave` propagation (`scene.cpp:4227-4228`, `framework.cpp:7387-7388`).
     if let Some((st0_idx, st0_spec, st0_wave)) = skip_bumpcoord_links(
         materials,
+        cluster_id,
         resolved_idx,
         material_idx,
         override_spec,
+        overrides,
         &mut tex_meta,
     ) && (st0_spec.flags & 1) != 0
         && st0_spec.tex_idx >= 0
@@ -449,9 +540,11 @@ where
             && (st0_spec.flags & 0x2_0000) == 0
             && let Some((st1_idx, st1_spec, st1_from_bump)) = skip_bumpcoord_links(
                 materials,
+                cluster_id,
                 st0_spec.att_idx as usize,
                 material_idx,
                 override_spec,
+                overrides,
                 &mut tex_meta,
             )
             && (st1_spec.flags & 1) != 0
@@ -605,18 +698,28 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn skip_bumpcoord_links<'a, F>(
     materials: &'a [SceneMaterial],
+    cluster_id: Option<ClusterId>,
     start_idx: usize,
     override_idx: usize,
     override_spec: Option<&'a MaterialSpec>,
+    overrides: LayeredOverrides<'_>,
     tex_meta: &mut F,
-) -> Option<(usize, &'a MaterialSpec, bool)>
+) -> Option<(usize, Cow<'a, MaterialSpec>, bool)>
 where
     F: FnMut(usize) -> TextureSlotMeta,
 {
     let mut idx = start_idx;
-    let mut cur = get_spec_opt(materials, idx, override_idx, override_spec)?;
+    let mut cur = get_spec_with_overrides(
+        materials,
+        cluster_id,
+        idx,
+        override_idx,
+        override_spec,
+        overrides,
+    )?;
     let mut skipped_bump = false;
     for _ in 0..MAX_MATERIAL_CHAIN_HOPS {
         let is_v8u8 =
@@ -629,7 +732,14 @@ where
         }
         skipped_bump = true;
         idx = cur.att_idx as usize;
-        cur = get_spec_opt(materials, idx, override_idx, override_spec)?;
+        cur = get_spec_with_overrides(
+            materials,
+            cluster_id,
+            idx,
+            override_idx,
+            override_spec,
+            overrides,
+        )?;
     }
     None
 }

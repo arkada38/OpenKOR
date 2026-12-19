@@ -459,6 +459,14 @@ pub struct ReplayHudSnapshot {
     pub camera_led: u8,
 }
 
+/// Headless per-pass CPU + optional GPU frame timing telemetry displayed in `dev_menu` Tab 5.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassTimingEntry {
+    pub label: String,
+    pub cpu_ms: f32,
+    pub gpu_ms: Option<f32>,
+}
+
 /// Read-only snapshot populated by `openkor-app` from `NativeWorldHost` before UI input/draw.
 /// Reading this snapshot never mutates simulation state (Oracle invariance).
 #[derive(Debug, Clone, Default)]
@@ -599,6 +607,8 @@ pub struct HudSnapshot {
     pub dev_light_labels: Vec<DevProjectedLabel>,
     pub dev_light_inspector: Vec<DevLightInspectRow>,
     pub dev_scenario_banner: Option<DevScenarioBanner>,
+    /// Bounded per-pass CPU/GPU timings forwarded from `PassProfiler` for `dev_menu` Tab 5.
+    pub pass_timings: Vec<PassTimingEntry>,
     /// Live `.tr` replay playback HUD state (`MenuRecordHud`).
     pub replay: ReplayHudSnapshot,
 }

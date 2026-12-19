@@ -2077,6 +2077,7 @@ impl LiveGameSession {
             }
         }
 
+        self.renderer.sync_pass_timings(engine);
         let snap = self.build_hud_snapshot();
         let dl = self.ui.build_draw_list(vw, vh, &snap);
         if let Some(ur) = self.ui_renderer.as_mut() {

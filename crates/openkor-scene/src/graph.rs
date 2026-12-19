@@ -553,6 +553,11 @@ impl SceneGraph {
         self.clusters.get(id.0 as usize).filter(|c| c.alive)
     }
 
+    /// Iterates over all live mounted clusters in deterministic `ClusterId` ascending order.
+    pub fn clusters_iter(&self) -> impl Iterator<Item = &SceneCluster> {
+        self.clusters.iter().filter(|cl| cl.alive)
+    }
+
     /// Updates `spec.reflect` (`f104`) and sets retail reflection flag `0x2000`
     /// (`Copter_OnModuleLoad`, `helicopter.cpp:4218-4225`) on every live cluster material matching
     /// `name` (case-insensitive ASCII prefix), returning `(cluster, mat_idx, old_reflect, old_flags)`

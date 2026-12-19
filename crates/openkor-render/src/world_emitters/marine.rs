@@ -1,8 +1,7 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::pixels::unpack_d3d_argb;
 use crate::scene_submit::mat3x4_to_col_major_4x4;
-use crate::types::{CullMode, GpuVertex, PrimitiveType, RenderError};
+use crate::types::{CullMode, PrimitiveType, RenderError, Vertex3D};
 use openkor_marine::config::MarineStartupDefaults;
 use openkor_marine::motion::{
     MotionResponseState, WaveGridMotionInit, create_motion_response, step_motion_frame,
@@ -46,9 +45,9 @@ pub struct MarineRenderer {
     particles: Vec<MarineParticle>,
     quad_verts: Vec<MarineQuadVertex>,
     rng: DetRng,
-    pub(super) scratch_verts: Vec<GpuVertex>,
+    pub(super) scratch_verts: Vec<Vertex3D>,
     pub(super) scratch_indices: Vec<u32>,
-    scratch_foam: Vec<GpuVertex>,
+    scratch_foam: Vec<Vertex3D>,
 }
 
 /// Retail `MarineGrid_Outside` (`openkor-marine/src/refinement.rs:21-22`):
@@ -340,20 +339,14 @@ impl MarineRenderer {
         for iy in 0..=grid_ny {
             for ix in 0..=grid_nx {
                 let (mv, _) = update_vertex(&params, &trig_view, [ix, iy], &mut foam);
-                self.scratch_verts.push(GpuVertex {
-                    pos: [
-                        mv.position.x,
-                        mv.position.y,
-                        mv.position.z + SEA_BASE_Z,
-                        1.0,
-                    ],
-                    normal: [mv.normal.x, mv.normal.y, mv.normal.z],
-                    color: [1.0, 1.0, 1.0, 1.0],
+                self.scratch_verts.push(Vertex3D::new(
+                    [mv.position.x, mv.position.y, mv.position.z + SEA_BASE_Z],
+                    [mv.normal.x, mv.normal.y, mv.normal.z],
+                    [255, 255, 255, 255],
                     // Stage 0 = `mat_sea0` (`grid_u/v`), Stage 1 = `mat_refl_water` (`reflection_u/v`).
-                    uv0: [mv.grid_u, mv.grid_v],
-                    uv1: [mv.reflection_u, mv.reflection_v],
-                    ..GpuVertex::default()
-                });
+                    [mv.grid_u, mv.grid_v],
+                    [mv.reflection_u, mv.reflection_v],
+                ));
             }
         }
 
@@ -385,11 +378,14 @@ impl MarineRenderer {
         //    wave troughs never fail Z-test), split into 2 rectangles that strictly exclude
         //    the SW land cutout `x <= -1700 && y <= 3750` (never intruding into Bukhta's tunnel).
         let hor_z = SEA_BASE_Z - 2.5;
-        let mk_hor = |x: f32, y: f32, u: f32, v: f32| GpuVertex {
-            pos: [x, y, hor_z, 1.0],
-            normal: [0.0, 0.0, 1.0],
-            uv0: [u, v],
-            ..GpuVertex::default()
+        let mk_hor = |x: f32, y: f32, u: f32, v: f32| {
+            Vertex3D::new(
+                [x, y, hor_z],
+                [0.0, 0.0, 1.0],
+                [255, 255, 255, 255],
+                [u, v],
+                [0.0, 0.0],
+            )
         };
         let u_split = (SEA_EXCLUDE_MAX_X - SEA_MIN_X) / (SEA_MAX_X - SEA_MIN_X);
         let v_split = (SEA_EXCLUDE_MAX_Y - SEA_MIN_Y) / (SEA_MAX_Y - SEA_MIN_Y);
@@ -480,13 +476,13 @@ impl MarineRenderer {
             self.scratch_foam.clear();
             self.scratch_foam.reserve(self.quad_verts.len());
             for qv in &self.quad_verts {
-                let mut col = unpack_d3d_argb(qv.color);
-                col[3] = 1.0;
-                self.scratch_foam.push(GpuVertex {
-                    pos: [qv.x, qv.y, qv.z, 1.0],
-                    color: col,
-                    ..GpuVertex::default()
-                });
+                self.scratch_foam.push(Vertex3D::from_d3d_argb(
+                    [qv.x, qv.y, qv.z],
+                    [0.0, 0.0, 1.0],
+                    qv.color | 0xFF00_0000,
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                ));
             }
 
             for p in &mut self.particles {

@@ -6,11 +6,12 @@ use openkor_math::{Mat3x4, Vec3};
 use openkor_scene::{
     BackdropBandColor, BackdropStrip, BoundingSphere, ClusterId, CompiledMaterialState,
     CompiledSceneFrame, DrawCompileOptions, EffectDrawBinding, EffectPool, GlareEmitterDesc,
-    MatrixApplyMode, NodeId, PortalViewState, SceneAddressMode, SceneBatchGeometry,
-    SceneCompareFunc, SceneCullMode, SceneDrawBatch, SceneFilterMode, SceneGraph, SceneLightDesc,
-    SceneLightType, SceneNodeKind, ScenePrimitive, SceneStageOp, SceneVertex3D, ScopedFogAmbient,
-    StageTextureSource, VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
-    collect_visible, compile_scene_draws_with_lights, compile_static_mesh_into,
+    LayeredOverrides, MatrixApplyMode, NodeId, PortalViewState, SceneAddressMode,
+    SceneBatchGeometry, SceneCompareFunc, SceneCullMode, SceneDrawBatch, SceneFilterMode,
+    SceneGraph, SceneLightDesc, SceneLightType, SceneNodeKind, ScenePrimitive, SceneStageOp,
+    SceneVertex3D, ScopedFogAmbient, StageTextureSource, VisibilityCamera, VisibilityFrame,
+    build_d3d_camera_matrices, collect_visible, collect_visible_interpolated_with_overrides,
+    compile_scene_draws_with_lights, compile_scene_draws_with_overrides, compile_static_mesh_into,
     compute_sky_placement, sphere_merge,
 };
 use openkor_vfs::Vfs;
@@ -20,9 +21,9 @@ use crate::formats_upload::{SceneAssetBank, TextureAlphaKind};
 use crate::pixels::unpack_d3d_argb;
 use crate::types::{
     BlendFactor, ClearFlags, CompareFunc, CullMode, Draw2DBatchDesc, Draw3DState, FillMode,
-    FilterMode, GpuVertex, LightDesc, LightType, LogicalViewport, MAX_SHADER_LIGHTS, MaterialDesc,
+    FilterMode, LightDesc, LightType, LogicalViewport, MAX_SHADER_LIGHTS, MaterialDesc,
     PixelViewport, PrimitiveType, Quad2DSource, RenderError, ScissorRect, StageState, TexAddress,
-    TextureId,
+    TextureId, Vertex2D, Vertex3D,
 };
 
 /// Converts an `openkor-math` [`Mat3x4`] into a D3D7 / WGSL column-major 4×4 matrix
@@ -137,10 +138,10 @@ pub struct SceneSubmitStats {
 /// to avoid per-batch heap allocations in steady-state rendering.
 #[derive(Default)]
 pub struct SceneSubmitter {
-    scratch_verts: Vec<GpuVertex>,
+    scratch_verts: Vec<Vertex3D>,
     scratch_scene_verts: Vec<SceneVertex3D>,
     scratch_indices: Vec<u32>,
-    scratch_quads: Vec<GpuVertex>,
+    scratch_quads: Vec<Vertex2D>,
     scratch_people_order: Vec<(usize, f32)>,
     #[cfg(test)]
     pub(crate) force_dynamic_static_meshes: bool,
@@ -321,10 +322,11 @@ impl SceneSubmitter {
         {
             // Exact retail global D3D7 alpha-test (`renderer.cpp:2421-2423`: `ALPHATESTENABLE=1`,
             // `ALPHAREF=15`, `GREATER`) so solid `Argb4444` forest/horizon/fence cutouts write depth
-            // on opaque silhouettes while discarding transparent sky holes.
+            // on opaque silhouettes while discarding transparent sky holes (or using MSAA A2C at >1x).
             state.alpha_test_enable = true;
             state.alpha_func = CompareFunc::Greater;
             state.alpha_ref = 15;
+            state.alpha_to_coverage = state.semantic_material.wants_alpha_to_coverage();
         } else if pass == 1 {
             if is_people_cutout {
                 // Retail `Eff_DrawDecals` (`effects.cpp:3718`) + global D3D7 alpha-test
@@ -362,14 +364,9 @@ impl SceneSubmitter {
                 self.scratch_verts.clear();
                 self.scratch_verts.reserve(vertices.len());
                 for v in vertices {
-                    self.scratch_verts.push(GpuVertex {
-                        pos: [v.pos[0], v.pos[1], v.pos[2], 1.0],
-                        normal: v.normal,
-                        color: unpack_d3d_argb(v.color),
-                        spec: unpack_d3d_argb(v.specular),
-                        uv0: v.uv0,
-                        uv1: v.uv1,
-                    });
+                    self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                        v.pos, v.normal, v.color, v.uv0, v.uv1,
+                    ));
                 }
 
                 let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
@@ -411,14 +408,9 @@ impl SceneSubmitter {
                     self.scratch_verts.clear();
                     self.scratch_verts.reserve(self.scratch_scene_verts.len());
                     for v in &self.scratch_scene_verts {
-                        self.scratch_verts.push(GpuVertex {
-                            pos: [v.pos[0], v.pos[1], v.pos[2], 1.0],
-                            normal: v.normal,
-                            color: unpack_d3d_argb(v.color),
-                            spec: unpack_d3d_argb(v.specular),
-                            uv0: v.uv0,
-                            uv1: v.uv1,
-                        });
+                        self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                            v.pos, v.normal, v.color, v.uv0, v.uv1,
+                        ));
                     }
                     let idx_opt = (!self.scratch_indices.is_empty())
                         .then_some(self.scratch_indices.as_slice());
@@ -506,6 +498,9 @@ impl SceneSubmitter {
             fog_color: unpack_d3d_argb(batch.fog_ambient.fog_color_argb | 0xFF00_0000),
             specular_enable: false,
             tex_factor: unpack_d3d_argb(batch.material.texture_factor),
+            unlit_tint_rgba: batch.unlit_tint_rgba.unwrap_or([1.0, 1.0, 1.0, 1.0]),
+            semantic_material: assets
+                .semantic_material(batch.cluster, batch.material.resolved_material_idx),
             ..Draw3DState::default()
         };
 
@@ -773,6 +768,81 @@ impl SceneSubmitter {
         }
         if let Some((key_id, prev_slot)) = prev_key_slot {
             let _ = graph.restore_switch_slot(key_id, prev_slot);
+        }
+        result
+    }
+
+    /// Read-only variant of [`Self::render_sky_pass_with_parallax`] using [`SceneOverrides`]
+    /// layered over `base_overrides` with zero `&mut SceneGraph` mutations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sky_pass_with_overrides(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: LayeredOverrides<'_>,
+        sky_root: NodeId,
+        sky_space: Option<NodeId>,
+        sky_key: Option<NodeId>,
+        camera: &VisibilityCamera,
+        camera_world_pos: Vec3,
+        camera_sky_idx: i32,
+        room_sky_override: Option<i32>,
+        sky_zb: f32,
+        sky_fun: f32,
+        opts: &DrawCompileOptions,
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<SceneSubmitStats, RenderError> {
+        let placement = compute_sky_placement(
+            camera_world_pos,
+            camera_sky_idx,
+            room_sky_override,
+            f64::from(sky_zb),
+            f64::from(sky_fun),
+        );
+        let mut sky_ov = base_overrides.top_ref().cloned().unwrap_or_default();
+        if let Some(space_id) = sky_space {
+            sky_ov.set_matrix(
+                graph,
+                space_id,
+                Mat3x4::translation(placement.world_translation),
+            );
+        }
+        if let Some(key_id) = sky_key {
+            sky_ov.set_switch(graph, key_id, placement.active_switch_slot);
+        }
+        let layered = LayeredOverrides::layered(base_overrides.base_ref(), &sky_ov);
+
+        let sky_cam = VisibilityCamera {
+            far_z: placement.far_z,
+            ..*camera
+        };
+        let vis =
+            collect_visible_interpolated_with_overrides(graph, layered, sky_root, &sky_cam, 1.0);
+        let mut compiled = compile_scene_draws_with_overrides(
+            graph,
+            layered,
+            &vis,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            opts,
+            |c| assets.palette_for_cluster(c),
+            |c, idx| assets.tex_meta(c, idx),
+            |c, idx| assets.mask_dims(c, idx),
+        );
+        compiled.batches.reverse();
+        let sky_params = FrameRenderParams {
+            fog_override_disabled: !placement.fog_enabled,
+            ..*params
+        };
+        let result =
+            self.submit_compiled_frame(engine, assets, graph, &vis, &compiled, &sky_params, vfs);
+        if result.is_ok() {
+            engine.clear(ClearFlags::DEPTH, [0.0, 0.0, 0.0, 0.0], 1.0, None);
         }
         result
     }
@@ -1056,7 +1126,7 @@ fn resolve_backdrop_band_color(
 }
 
 fn push_2d_quad(
-    out: &mut Vec<GpuVertex>,
+    out: &mut Vec<Vertex2D>,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -1064,11 +1134,8 @@ fn push_2d_quad(
     uv: [f32; 4],
     color: [f32; 4],
 ) {
-    let mk = |x: f32, y: f32, u: f32, v: f32| GpuVertex {
-        pos: [x, y, 0.0, 1.0],
-        color,
-        uv0: [u, v],
-        ..GpuVertex::default()
+    let mk = |x: f32, y: f32, u: f32, v: f32| {
+        Vertex2D::from_f32_color([x, y], [u, v], color, [0.0, 0.0, 1.0, 1.0])
     };
     let tl = mk(x0, y0, uv[0], uv[1]);
     let tr = mk(x1, y0, uv[2], uv[1]);
@@ -1291,6 +1358,7 @@ mod tests {
             world_mat: Mat3x4::IDENTITY,
             primitive: ScenePrimitive::TriangleList,
             cull_mode: SceneCullMode::Ccw,
+            unlit_tint_rgba: None,
             material: CompiledMaterialState {
                 resolved_material_idx: 0,
                 diffuse: [1.0, 1.0, 1.0, 1.0],
@@ -1471,6 +1539,7 @@ mod tests {
             world_mat: Mat3x4::IDENTITY,
             primitive: ScenePrimitive::TriangleList,
             cull_mode: SceneCullMode::None,
+            unlit_tint_rgba: None,
             material: CompiledMaterialState {
                 resolved_material_idx: 0,
                 diffuse: [1.0, 1.0, 1.0, 1.0],
@@ -1584,26 +1653,34 @@ mod tests {
             ..Default::default()
         };
         let green_verts = [
-            GpuVertex {
-                pos: [-2.0, 7.0, -2.0, 1.0],
-                color: [0.0, 1.0, 0.0, 1.0],
-                ..Default::default()
-            },
-            GpuVertex {
-                pos: [2.0, 7.0, -2.0, 1.0],
-                color: [0.0, 1.0, 0.0, 1.0],
-                ..Default::default()
-            },
-            GpuVertex {
-                pos: [2.0, 7.0, 2.0, 1.0],
-                color: [0.0, 1.0, 0.0, 1.0],
-                ..Default::default()
-            },
-            GpuVertex {
-                pos: [-2.0, 7.0, 2.0, 1.0],
-                color: [0.0, 1.0, 0.0, 1.0],
-                ..Default::default()
-            },
+            Vertex3D::new(
+                [-2.0, 7.0, -2.0],
+                [0.0, 0.0, 1.0],
+                [0, 255, 0, 255],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [2.0, 7.0, -2.0],
+                [0.0, 0.0, 1.0],
+                [0, 255, 0, 255],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [2.0, 7.0, 2.0],
+                [0.0, 0.0, 1.0],
+                [0, 255, 0, 255],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ),
+            Vertex3D::new(
+                [-2.0, 7.0, 2.0],
+                [0.0, 0.0, 1.0],
+                [0, 255, 0, 255],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ),
         ];
         engine
             .draw_3d(&green_state, &green_verts, Some(&[0, 1, 2, 0, 2, 3]))
@@ -1753,6 +1830,7 @@ mod tests {
                 world_mat: Mat3x4::IDENTITY,
                 primitive: ScenePrimitive::TriangleList,
                 cull_mode: SceneCullMode::None,
+                unlit_tint_rgba: None,
                 material: CompiledMaterialState {
                     resolved_material_idx: tex_idx,
                     diffuse: [1.0, 1.0, 1.0, 1.0],
@@ -2015,6 +2093,7 @@ mod tests {
                 world_mat: Mat3x4::IDENTITY,
                 primitive: ScenePrimitive::TriangleList,
                 cull_mode: SceneCullMode::None,
+                unlit_tint_rgba: None,
                 material: CompiledMaterialState {
                     resolved_material_idx: 0,
                     diffuse: [1.0, 1.0, 1.0, 1.0],
@@ -2605,11 +2684,12 @@ mod tests {
             )
             .expect("initial slab submit");
         assert_eq!(assets.cached_static_slab_buffer_count(), 1);
-        assert_eq!(read_px(&mut engine, 16, 32), [255, 0, 0, 255]);
+        // `1.0` linear maps through `ResolveLinear` (`k = 0.95`) to `0.975` linear (`252/255` sRGB).
+        assert_eq!(read_px(&mut engine, 16, 32), [252, 0, 0, 255]);
         assert_eq!(read_px(&mut engine, 48, 32), [0, 0, 0, 255]);
 
-        // 2. Mutate shared palette `col 5` to green WITHOUT rebuilding the slab: `unlit_color_rgba`
-        // mismatch must fall back to dynamic staging and draw green, not stale baked red!
+        // 2. Mutate shared palette `col 5` to green WITHOUT rebuilding the slab: palette-decoupled
+        // unlit batches keep hitting the static slab while `ObjectInstance.tint_rgba` applies green!
         assets.set_shared_palette_entry(4, [0, 255, 0]);
         let comp_green = compile_scene_draws_with_lights(
             &g,
@@ -2623,6 +2703,13 @@ mod tests {
             |cid, tidx| assets.tex_meta(cid, tidx),
             |cid, midx| assets.mask_dims(cid, midx),
         );
+        assert!(
+            comp_green.batches.first().is_some_and(|b| matches!(
+                b.geometry,
+                openkor_scene::SceneBatchGeometry::Static(ref k) if k.palette_decoupled_unlit
+            )),
+            "unlit palette batch must stay palette-decoupled for static slab reuse"
+        );
         engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
         submitter
             .submit_compiled_frame(
@@ -2635,10 +2722,11 @@ mod tests {
                 None,
             )
             .expect("palette-mutated submit");
+        assert_eq!(assets.cached_static_slab_buffer_count(), 1);
         assert_eq!(
             read_px(&mut engine, 16, 32),
-            [0, 255, 0, 255],
-            "palette mutation must trigger dynamic fallback instead of stale red slab"
+            [0, 252, 0, 255],
+            "palette mutation must apply via per-object tint without stale red slab"
         );
 
         // 3. Draw the same mesh node instanced under non-parent `vg_right`: `vertex_group` mismatch
@@ -2672,11 +2760,207 @@ mod tests {
         assert_eq!(read_px(&mut engine, 16, 32), [0, 0, 0, 255]);
         assert_eq!(
             read_px(&mut engine, 48, 32),
-            [255, 0, 0, 255],
+            [252, 0, 0, 255],
             "non-parent vertex_group must trigger dynamic fallback onto right half"
         );
 
         assets.unload_all(&mut engine);
         assert_eq!(engine.active_static_buffer_count(), 0);
+    }
+
+    #[test]
+    fn opaque_cutout_honors_materials_ini_alpha_to_coverage_false() {
+        let _guard = crate::LIB_GPU_TEST_LOCK.lock().unwrap();
+        let Ok(mut engine) = RenderEngine::new_offscreen(crate::RenderConfig {
+            width: 32,
+            height: 32,
+            force_fallback_adapter: false,
+            vsync: false,
+            msaa_samples: 4,
+            render_scale: 1.0,
+        }) else {
+            return;
+        };
+        if engine.msaa_samples() <= 1 {
+            return;
+        }
+
+        let mut g = SceneGraph::new();
+        let cid = g.add_empty_cluster("foliage_a2c");
+        let mat_spec = openkor_formats::scene_res::MaterialSpec {
+            flags: 1,
+            tex_idx: 0,
+            ..openkor_formats::scene_res::MaterialSpec::default()
+        };
+        assert!(g.push_cluster_material(
+            cid,
+            openkor_scene::SceneMaterial {
+                name: "mat_tree_cut".into(),
+                spec: mat_spec.clone(),
+            },
+        ));
+        let vg = g.insert_node(openkor_scene::SceneNode {
+            id: NodeId(0),
+            cluster: cid,
+            alive: true,
+            name: "vg".into(),
+            raw_kind: 7,
+            parent: None,
+            flags: 0,
+            sphere: BoundingSphere::new(Vec3::new(0.0, 2.0, 0.0), 5.0),
+            slots: vec![Vec::new()],
+            kind: openkor_scene::SceneNodeKind::VertexGroup1 {
+                hit_ref: String::new(),
+                hit_node: None,
+                vertex_kind: 2,
+                extra_uv_count: 0,
+                vertices: vec![
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [-1.0, 2.0, -1.0],
+                        uv: [0.0, 0.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [1.0, 2.0, -1.0],
+                        uv: [1.0, 0.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [1.0, 2.0, 1.0],
+                        uv: [1.0, 1.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                ],
+            },
+        });
+        let mesh = g.insert_node(openkor_scene::SceneNode {
+            id: NodeId(0),
+            cluster: cid,
+            alive: true,
+            name: "leaf_mesh".into(),
+            raw_kind: 8,
+            parent: Some(vg),
+            flags: 0,
+            sphere: BoundingSphere::new(Vec3::new(0.0, 2.0, 0.0), 5.0),
+            slots: Vec::new(),
+            kind: openkor_scene::SceneNodeKind::Mesh {
+                mesh_kind: 35,
+                mat_idx: 0,
+                faces: openkor_formats::b3d::B3dMeshFaces::Triangles(vec![
+                    openkor_formats::b3d::B3dTriFace {
+                        flags: 0,
+                        tex_scale: 1.0,
+                        mat_idx: 0,
+                        aux_idx: 0,
+                        vert_count: 3,
+                        indices: [0, 1, 2],
+                    },
+                ]),
+            },
+        });
+
+        let mut assets = SceneAssetBank::new();
+        let vfs = openkor_vfs::MemoryVfs::new();
+        vfs.write(
+            "materials.ini",
+            b"[mat_tree_cut]\nalpha_to_coverage = false\n",
+        )
+        .unwrap();
+        let res = openkor_formats::scene_res::SceneResFile {
+            mode: openkor_formats::scene_res::SceneResMode::Text,
+            effects: Vec::new(),
+            sound_files: Vec::new(),
+            sounds: Vec::new(),
+            mask_files: Vec::new(),
+            palette_files: Vec::new(),
+            back_files: Vec::new(),
+            colors: Vec::new(),
+            texture_files: vec![openkor_formats::scene_res::TextureFileEntry {
+                name: "tree_leaf.txr".into(),
+                noload: false,
+                memfix: false,
+                bumpcoord: false,
+                extra_param: 0,
+                payload: None,
+            }],
+            materials: vec![openkor_formats::scene_res::MaterialEntry {
+                name: "mat_tree_cut".into(),
+                raw_spec: String::new(),
+                spec: mat_spec,
+            }],
+        };
+        assets.register_cluster_res(cid, res, Vec::new(), "", None, true);
+        assets.load_material_overrides_from_vfs(&vfs, "materials.ini");
+        assert!(
+            !assets.semantic_material(cid, 0).wants_alpha_to_coverage(),
+            "materials.ini alpha_to_coverage=false must clear SurfaceFlags::ALPHA_TO_COVERAGE"
+        );
+
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::IDENTITY,
+            proj_mat: build_perspective_proj(1.0, 1.0, false, Some(1.0)),
+            viewport_width: 32,
+            viewport_height: 32,
+            near_z: 0.5,
+            far_z: 50.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let mut vis = VisibilityFrame::default();
+        vis.views.push(PortalViewState::from_camera(&cam));
+        vis.fog_scopes.push(ScopedFogAmbient {
+            fog_start: 100.0,
+            fog_end: 500.0,
+            fog_palette_idx: -1,
+            ambient: [1.0, 1.0, 1.0],
+        });
+        vis.packets.push(openkor_scene::DrawPacket {
+            cluster: cid,
+            node: mesh,
+            kind: openkor_scene::DrawPacketKind::Mesh,
+            world_mat: Mat3x4::IDENTITY,
+            clip_flags: 0,
+            alpha: 255,
+            mirror_parity: false,
+            view_idx: 0,
+            fog_idx: 0,
+            noz_override: false,
+            active_vertex_group: Some(vg),
+            local_light_indices: [0; openkor_scene::MAX_SCOPED_PACKET_LIGHTS],
+            local_light_count: 0,
+            room_env_idx: None,
+        });
+        let compiled = compile_scene_draws_with_lights(
+            &g,
+            &vis,
+            None,
+            &[],
+            &[],
+            &[],
+            &DrawCompileOptions::default(),
+            |c| assets.palette_for_cluster(c),
+            |c, tidx| assets.tex_meta(c, tidx),
+            |c, midx| assets.mask_dims(c, midx),
+        );
+        assert_eq!(compiled.batches.len(), 1);
+
+        let submitter = SceneSubmitter::new();
+        let root_view = PortalViewState::from_camera(&cam);
+        let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, 32, 32]);
+        let (view_4x4, _) = build_d3d_camera_matrices(&cam.view_mat, &cam.proj_mat, 0.5, None);
+        let st = submitter.build_batch_draw_state(
+            &mut engine,
+            &mut assets,
+            &g,
+            &compiled.batches[0],
+            &dev_vp,
+            view_4x4,
+            &FrameRenderParams::full_target(32, 32),
+            None,
+        );
+        assert!(!st.semantic_material.wants_alpha_to_coverage());
     }
 }

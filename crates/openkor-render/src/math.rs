@@ -336,7 +336,7 @@ impl GpuTopology {
     }
 }
 
-/// Normalized `RenderPipeline` cache key for the D3D7 3D/2D scene shader.
+/// Normalized `RenderPipeline` cache key for the 3D linear-HDR scene shader (`scene_3d.wgsl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScenePipelineKey {
     pub topology: GpuTopology,
@@ -346,7 +346,10 @@ pub struct ScenePipelineKey {
     pub wireframe: bool,
     pub z_write_enable: bool,
     pub z_func: u8,
+    /// Scoped strictly to `SurfaceFlags::IS_DECAL` with `z_enable && !z_write_enable`.
     pub decal_depth_bias: bool,
+    /// Active strictly when `state.alpha_to_coverage && msaa_samples > 1` (forces `blend_enable = false`).
+    pub alpha_to_coverage: bool,
     pub blend_enable: bool,
     pub src_blend: NormBlendFactor,
     pub dst_blend: NormBlendFactor,
@@ -358,6 +361,7 @@ impl ScenePipelineKey {
         state: &Draw3DState,
         is_indexed: bool,
         supports_wireframe: bool,
+        msaa_samples: u32,
     ) -> Self {
         let topology = GpuTopology::from_d3d(state.primitive);
         let is_tri = topology.is_triangle();
@@ -377,7 +381,15 @@ impl ScenePipelineKey {
         let wireframe =
             is_tri && supports_wireframe && matches!(state.fill_mode, FillMode::Wireframe);
 
-        let decal_depth_bias = is_tri && !state.is_rhw && state.z_enable && !state.z_write_enable;
+        let decal_depth_bias = is_tri
+            && !state.is_rhw
+            && state.z_enable
+            && !state.z_write_enable
+            && state.semantic_material.is_decal();
+
+        let alpha_to_coverage =
+            is_tri && !state.is_rhw && state.alpha_to_coverage && msaa_samples > 1;
+        let blend_enable = state.alpha_blend_enable && !alpha_to_coverage;
 
         let z_func = if state.z_enable {
             state.z_func as u8
@@ -385,7 +397,7 @@ impl ScenePipelineKey {
             CompareFunc::Always as u8
         };
 
-        let (src_blend, dst_blend) = if state.alpha_blend_enable {
+        let (src_blend, dst_blend) = if blend_enable {
             normalize_blend_factors(state.src_blend, state.dst_blend)
         } else {
             (NormBlendFactor::One, NormBlendFactor::Zero)
@@ -400,33 +412,10 @@ impl ScenePipelineKey {
             z_write_enable: state.z_enable && state.z_write_enable,
             z_func,
             decal_depth_bias,
-            blend_enable: state.alpha_blend_enable,
+            alpha_to_coverage,
+            blend_enable,
             src_blend,
             dst_blend,
-        }
-    }
-
-    /// Key for batched 2D HUD/sprite quads (`draw_2d_quads`).
-    pub const fn for_2d_quads(color_key_blend: bool) -> Self {
-        Self {
-            topology: GpuTopology::TriangleList,
-            strip_indexed: false,
-            cull_mode: 0,
-            wireframe: false,
-            z_write_enable: false,
-            z_func: CompareFunc::Always as u8,
-            decal_depth_bias: false,
-            blend_enable: color_key_blend,
-            src_blend: if color_key_blend {
-                NormBlendFactor::SrcAlpha
-            } else {
-                NormBlendFactor::One
-            },
-            dst_blend: if color_key_blend {
-                NormBlendFactor::OneMinusSrcAlpha
-            } else {
-                NormBlendFactor::Zero
-            },
         }
     }
 }
@@ -681,35 +670,50 @@ mod tests {
             ..Default::default()
         };
 
-        let line_key = ScenePipelineKey::from_draw_state(&st, false, true);
+        let line_key = ScenePipelineKey::from_draw_state(&st, false, true, 1);
         assert_eq!(line_key.cull_mode, 0);
         assert!(!line_key.wireframe);
         assert!(!line_key.decal_depth_bias);
         assert_eq!(line_key.dst_blend, NormBlendFactor::One);
 
-        // BothSrcAlpha / BothInvSrcAlpha
+        // BothSrcAlpha / BothInvSrcAlpha: without IS_DECAL, transparent triangles do NOT get decal_depth_bias
         st.primitive = PrimitiveType::TriangleFan;
         st.src_blend = BlendFactor::BothInvSrcAlpha;
         st.dst_blend = BlendFactor::Zero;
-        let tri_key = ScenePipelineKey::from_draw_state(&st, false, false);
+        let tri_key = ScenePipelineKey::from_draw_state(&st, false, false, 1);
         assert_eq!(tri_key.topology, GpuTopology::TriangleList);
         assert!(!tri_key.wireframe); // adapter lacks wireframe -> fallback to Fill
-        assert!(tri_key.decal_depth_bias);
+        assert!(!tri_key.decal_depth_bias);
         assert_eq!(tri_key.src_blend, NormBlendFactor::OneMinusSrcAlpha);
         assert_eq!(tri_key.dst_blend, NormBlendFactor::SrcAlpha);
+
+        // Setting IS_DECAL activates decal_depth_bias strictly on z_enable && !z_write_enable triangles
+        st.semantic_material.flags |= crate::semantic_material::SurfaceFlags::IS_DECAL;
+        let decal_key = ScenePipelineKey::from_draw_state(&st, false, false, 1);
+        assert!(decal_key.decal_depth_bias);
+
+        // alpha_to_coverage is strictly gated on msaa_samples > 1 and disables alpha blending when active
+        st.alpha_to_coverage = true;
+        let a2c_1x = ScenePipelineKey::from_draw_state(&st, false, false, 1);
+        assert!(!a2c_1x.alpha_to_coverage);
+        assert!(a2c_1x.blend_enable);
+        let a2c_4x = ScenePipelineKey::from_draw_state(&st, false, false, 4);
+        assert!(a2c_4x.alpha_to_coverage);
+        assert!(!a2c_4x.blend_enable);
+        st.alpha_to_coverage = false;
 
         // Disabling ZENABLE must also suppress depth writes even when ZWRITEENABLE is true
         st.z_enable = false;
         st.z_write_enable = true;
         st.z_func = CompareFunc::Less;
-        let no_z_key = ScenePipelineKey::from_draw_state(&st, false, false);
+        let no_z_key = ScenePipelineKey::from_draw_state(&st, false, false, 1);
         assert!(!no_z_key.z_write_enable);
         assert_eq!(no_z_key.z_func, CompareFunc::Always as u8);
         assert!(!no_z_key.decal_depth_bias);
 
         // Point fill mode falls back cleanly to non-wireframe Fill
         st.fill_mode = FillMode::Point;
-        let pt_key = ScenePipelineKey::from_draw_state(&st, false, true);
+        let pt_key = ScenePipelineKey::from_draw_state(&st, false, true, 1);
         assert!(!pt_key.wireframe);
 
         // Depth range sanitization

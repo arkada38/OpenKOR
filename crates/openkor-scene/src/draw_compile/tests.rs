@@ -1321,6 +1321,7 @@ fn high_poly_mesh_exceeding_u16_max_and_dense_glows_compile_cleanly() {
         &tri_pkt,
         vg_nid,
         &mats,
+        LayeredOverrides::empty(),
         0,
         &tri_faces,
         0,
@@ -1358,6 +1359,7 @@ fn high_poly_mesh_exceeding_u16_max_and_dense_glows_compile_cleanly() {
         &tri_pkt,
         vg_nid,
         &mats,
+        LayeredOverrides::empty(),
         -1,
         &tri_faces,
         0,
@@ -1383,6 +1385,7 @@ fn high_poly_mesh_exceeding_u16_max_and_dense_glows_compile_cleanly() {
         &poly_pkt,
         vg_nid,
         &mats,
+        LayeredOverrides::empty(),
         0,
         &poly_faces,
         0,
@@ -1640,25 +1643,27 @@ fn static_mesh_classification_keys_planar_refl_and_dynamic_fallback() {
     );
     assert_eq!(compiled.batches.len(), 5);
 
-    // 0: textured static lit -> Static with stage0 = Some(0), stage1 = None, unlit_color = None
+    // 0: textured static lit -> Static with stage0 = Some(0), stage1 = None, not palette-decoupled
     let SceneBatchGeometry::Static(k_tex) = compiled.batches[0].geometry else {
         panic!("textured static mesh must emit Static");
     };
     assert_eq!(k_tex.vertex_group, vg_parent);
     assert_eq!(k_tex.stage0_coord_idx, Some(0));
     assert_eq!(k_tex.stage1_coord_idx, None);
-    assert_eq!(k_tex.unlit_color_rgba, None);
+    assert!(!k_tex.palette_decoupled_unlit);
+    assert_eq!(compiled.batches[0].unlit_tint_rgba, None);
 
-    // 1: untextured col 5 under vg_alt -> Static with stage0 = None (NOT Some(0)!), unlit_color = Some(...)
+    // 1: untextured col 5 under vg_alt -> Static with stage0 = None (NOT Some(0)!), palette-decoupled
     let SceneBatchGeometry::Static(k_col) = compiled.batches[1].geometry else {
         panic!("untextured static mesh must emit Static");
     };
     assert_eq!(k_col.vertex_group, vg_alt);
     assert_eq!(k_col.stage0_coord_idx, None);
     assert_eq!(k_col.stage1_coord_idx, None);
-    let col_before = k_col
-        .unlit_color_rgba
-        .expect("unlit col must track palette");
+    assert!(k_col.palette_decoupled_unlit);
+    let tint_before = compiled.batches[1]
+        .unlit_tint_rgba
+        .expect("unlit col must emit unlit_tint_rgba");
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     assert!(compile_static_mesh_into(
@@ -1673,6 +1678,11 @@ fn static_mesh_classification_keys_planar_refl_and_dynamic_fallback() {
         [0.0, 0.0],
         "StageTextureSource::None must yield [0,0] UV"
     );
+    assert_eq!(
+        verts[0].color >> 24,
+        255,
+        "palette-decoupled unlit slab must bake neutral alpha = 255"
+    );
     assert!(compile_static_mesh_into(
         &g,
         k_tex,
@@ -1686,7 +1696,7 @@ fn static_mesh_classification_keys_planar_refl_and_dynamic_fallback() {
         "ClusterTexture coord 0 must yield vk.uv"
     );
 
-    // Palette mutation changes `unlit_color_rgba` for unlit `col 5` (1-based -> palette[4])
+    // Palette mutation on slot 4 keeps `StaticMeshKey` INVARIANT while updating `unlit_tint_rgba`!
     let mut pal2 = pal;
     pal2.rgb[4] = [200, 150, 100];
     let compiled2 = compile_scene_draws(
@@ -1703,7 +1713,15 @@ fn static_mesh_classification_keys_planar_refl_and_dynamic_fallback() {
     let SceneBatchGeometry::Static(k_col2) = compiled2.batches[1].geometry else {
         panic!("untextured static mesh must emit Static after palette change");
     };
-    assert_ne!(k_col2.unlit_color_rgba.unwrap(), col_before);
+    assert_eq!(
+        k_col2, k_col,
+        "palette mutation on slot 4 must keep StaticMeshKey stable"
+    );
+    assert_ne!(
+        compiled2.batches[1].unlit_tint_rgba.unwrap(),
+        tint_before,
+        "unlit_tint_rgba must reflect updated palette"
+    );
 
     // 2: scrolling UV -> Dynamic
     assert!(matches!(
@@ -1849,7 +1867,16 @@ fn compile_static_mesh_matches_dynamic_with_intensity_disabled_non_z_normal() {
     pal.rgb[4] = [200, 160, 120];
     let fixed_dir = fixed_vertex_light_dir();
     let base_col = mesh_build_base_color(&g.cluster(cid).unwrap().materials[0].spec, &pal);
-    let expected_colors: Vec<u32> = vg_verts
+    let expected_grayscale_colors: Vec<u32> = vg_verts
+        .iter()
+        .map(|vk| {
+            let B3dVertexAttr::Normal(n) = vk.attr else {
+                unreachable!();
+            };
+            mp_color([1.0, 1.0, 1.0], bake_fixed_light(n, fixed_dir), 1.0)
+        })
+        .collect();
+    let expected_baked_colors: Vec<u32> = vg_verts
         .iter()
         .map(|vk| {
             let B3dVertexAttr::Normal(n) = vk.attr else {
@@ -1858,20 +1885,17 @@ fn compile_static_mesh_matches_dynamic_with_intensity_disabled_non_z_normal() {
             mp_color(base_col, bake_fixed_light(n, fixed_dir), 1.0)
         })
         .collect();
-    // Verify that +Y and -Y normals actually receive distinct baked colors under `fixed_vertex_light_dir()`.
-    assert_ne!(expected_colors[0], expected_colors[2]);
+    // Verify that +Y and -Y normals actually receive distinct baked intensities under `fixed_vertex_light_dir()`.
+    assert_ne!(expected_grayscale_colors[0], expected_grayscale_colors[2]);
 
     for (node, sub_face) in [(n_tri, None), (n_poly, Some(0))] {
-        let key = StaticMeshKey {
+        let decoupled_key = StaticMeshKey {
             cluster: cid,
             node,
             vertex_group: vg_id,
             sub_face,
             intensity_enabled: false,
-            unlit_color_rgba: Some(pack_base_col_alpha(
-                &g.cluster(cid).unwrap().materials[0].spec,
-                &pal,
-            )),
+            palette_decoupled_unlit: true,
             stage0_coord_idx: None,
             stage1_coord_idx: None,
         };
@@ -1879,15 +1903,587 @@ fn compile_static_mesh_matches_dynamic_with_intensity_disabled_non_z_normal() {
         let mut indices = Vec::new();
         assert!(compile_static_mesh_into(
             &g,
-            key,
+            decoupled_key,
             &pal,
             &mut verts,
             &mut indices
         ));
         let actual_colors: Vec<u32> = verts.iter().map(|v| v.color).collect();
         assert_eq!(
-            actual_colors, expected_colors,
-            "static mesh baked fixed-light colors must match dynamic fixed_vertex_light_dir bit-for-bit"
+            actual_colors, expected_grayscale_colors,
+            "palette-decoupled unlit static mesh must bake grayscale intensity k with neutral alpha 255"
+        );
+
+        let coupled_key = StaticMeshKey {
+            palette_decoupled_unlit: false,
+            ..decoupled_key
+        };
+        assert!(compile_static_mesh_into(
+            &g,
+            coupled_key,
+            &pal,
+            &mut verts,
+            &mut indices
+        ));
+        let actual_coupled: Vec<u32> = verts.iter().map(|v| v.color).collect();
+        assert_eq!(
+            actual_coupled, expected_baked_colors,
+            "non-decoupled static mesh baked fixed-light colors must match dynamic fixed_vertex_light_dir"
+        );
+    }
+}
+
+#[test]
+fn palette_decoupled_unlit_preserves_alpha_slots_4_and_8_and_mixed_vertex_kind1() {
+    let mut g = SceneGraph::new();
+    let cid = g.add_empty_cluster("weather_slab");
+    let mat_s4 = MaterialSpec {
+        flags: 32,   // untextured + explicit alpha
+        color: 4,    // palette[4]
+        alpha: 0.25, // base_alpha = 0.75
+        ..MaterialSpec::default()
+    };
+    let mat_s8 = MaterialSpec {
+        flags: 0,
+        color: 8, // palette[8]
+        ..MaterialSpec::default()
+    };
+    g.cluster_mut(cid).unwrap().materials = vec![
+        SceneMaterial {
+            name: "road_s4".into(),
+            spec: mat_s4,
+        },
+        SceneMaterial {
+            name: "sky_s8".into(),
+            spec: mat_s8,
+        },
+    ];
+
+    let vg_intensity = g.insert_node(SceneNode {
+        id: NodeId(0),
+        name: "vg_int".into(),
+        raw_kind: 7,
+        cluster: cid,
+        parent: None,
+        slots: vec![Vec::new()],
+        sphere: BoundingSphere::new(Vec3::ZERO, 10.0),
+        flags: 0,
+        alive: true,
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 0,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [0.0, 0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Intensity(0.5),
+                },
+                B3dVertexKey {
+                    pos: [1.0, 0.0, 0.0],
+                    uv: [1.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Intensity(1.0),
+                },
+                B3dVertexKey {
+                    pos: [0.0, 1.0, 0.0],
+                    uv: [0.0, 1.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Intensity(0.25),
+                },
+            ],
+        },
+    });
+    let vg_mixed_vk1 = g.insert_node(SceneNode {
+        id: NodeId(0),
+        name: "vg_vk1".into(),
+        raw_kind: 7,
+        cluster: cid,
+        parent: None,
+        slots: vec![Vec::new()],
+        sphere: BoundingSphere::new(Vec3::ZERO, 10.0),
+        flags: 0,
+        alive: true,
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 1,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [0.0, 0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([0.2, 0.4, 0.6]),
+                },
+                B3dVertexKey {
+                    pos: [1.0, 0.0, 0.0],
+                    uv: [1.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Intensity(0.5),
+                },
+                B3dVertexKey {
+                    pos: [0.0, 1.0, 0.0],
+                    uv: [0.0, 1.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([0.8, 0.2, 0.1]),
+                },
+            ],
+        },
+    });
+    let mk_tri = |g: &mut SceneGraph, name: &str, parent: NodeId, mat_idx: i32| {
+        g.insert_node(SceneNode {
+            id: NodeId(0),
+            name: name.into(),
+            raw_kind: 35,
+            cluster: cid,
+            parent: Some(parent),
+            slots: Vec::new(),
+            sphere: BoundingSphere::new(Vec3::ZERO, 5.0),
+            flags: 0,
+            alive: true,
+            kind: SceneNodeKind::Mesh {
+                mesh_kind: 35,
+                mat_idx,
+                faces: B3dMeshFaces::Triangles(vec![openkor_formats::b3d::B3dTriFace {
+                    flags: 0,
+                    tex_scale: 1.0,
+                    mat_idx: 0,
+                    aux_idx: 0,
+                    vert_count: 3,
+                    indices: [0, 1, 2],
+                }]),
+            },
+        })
+    };
+    let n_s4 = mk_tri(&mut g, "n_s4", vg_intensity, 0);
+    let n_s8 = mk_tri(&mut g, "n_s8", vg_intensity, 1);
+    let n_vk1 = mk_tri(&mut g, "n_vk1", vg_mixed_vk1, 0);
+
+    let mut vf = VisibilityFrame::default();
+    vf.views.push(PortalViewState::from_camera(
+        &crate::visibility::VisibilityCamera::default(),
+    ));
+    vf.fog_scopes.push(crate::visibility::ScopedFogAmbient {
+        fog_start: 100.0,
+        fog_end: 500.0,
+        fog_palette_idx: -1,
+        ambient: [0.5, 0.5, 0.5],
+    });
+    let mk_pkt = |node: NodeId, vg: NodeId| DrawPacket {
+        cluster: cid,
+        node,
+        kind: DrawPacketKind::Mesh,
+        world_mat: Mat3x4::IDENTITY,
+        clip_flags: 0,
+        alpha: 255,
+        mirror_parity: false,
+        active_vertex_group: Some(vg),
+        view_idx: 0,
+        fog_idx: 0,
+        noz_override: false,
+        room_env_idx: None,
+        local_light_indices: [0; crate::visibility::MAX_SCOPED_PACKET_LIGHTS],
+        local_light_count: 0,
+    };
+    vf.packets.push(mk_pkt(n_s4, vg_intensity));
+    vf.packets.push(mk_pkt(n_s8, vg_intensity));
+    vf.packets.push(mk_pkt(n_vk1, vg_mixed_vk1));
+
+    let mut pal_a = Palette256::default_retail();
+    pal_a.rgb[4] = [100, 120, 140];
+    pal_a.rgb[8] = [40, 80, 160];
+    let mut pal_b = pal_a;
+    pal_b.rgb[4] = [220, 200, 180];
+    pal_b.rgb[8] = [10, 20, 30];
+
+    let comp_a = compile_scene_draws(
+        &g,
+        &vf,
+        None,
+        &[],
+        &[],
+        &DrawCompileOptions::default(),
+        |_| pal_a,
+        |_, _| TextureSlotMeta::default(),
+        |_, _| None,
+    );
+    let comp_b = compile_scene_draws(
+        &g,
+        &vf,
+        None,
+        &[],
+        &[],
+        &DrawCompileOptions::default(),
+        |_| pal_b,
+        |_, _| TextureSlotMeta::default(),
+        |_, _| None,
+    );
+    assert_eq!(comp_a.batches.len(), 3);
+    assert_eq!(comp_b.batches.len(), 3);
+
+    // Slots 4 and 8 keep identical StaticMeshKey across palette mutations, while unlit_tint_rgba updates
+    // and preserves single-factor base_alpha = 0.75 (slab vertex alpha stays 255).
+    for idx in [0usize, 1usize] {
+        let SceneBatchGeometry::Static(ka) = comp_a.batches[idx].geometry else {
+            panic!("expected static key");
+        };
+        let SceneBatchGeometry::Static(kb) = comp_b.batches[idx].geometry else {
+            panic!("expected static key");
+        };
+        assert_eq!(
+            ka, kb,
+            "palette mutation on slot 4/8 must not change StaticMeshKey"
+        );
+        assert!(ka.palette_decoupled_unlit);
+        let ta = comp_a.batches[idx].unlit_tint_rgba.unwrap();
+        let tb = comp_b.batches[idx].unlit_tint_rgba.unwrap();
+        assert_ne!(ta[0..3], tb[0..3]);
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        assert!(compile_static_mesh_into(
+            &g,
+            ka,
+            &pal_a,
+            &mut verts,
+            &mut indices
+        ));
+        assert_eq!(verts[0].color >> 24, 255);
+        assert_ne!(
+            verts[0].color & 0xFF,
+            verts[1].color & 0xFF,
+            "per-vertex intensity k must be preserved"
+        );
+    }
+    assert!((comp_a.batches[0].unlit_tint_rgba.unwrap()[3] - 0.75).abs() < 1e-6);
+
+    // Mixed vertex_kind == 1 mesh must NOT be palette-decoupled (per-vertex RGB must stay un-tinted).
+    let SceneBatchGeometry::Static(k_vk1) = comp_a.batches[2].geometry else {
+        panic!("expected static key for vertex_kind 1");
+    };
+    assert!(!k_vk1.palette_decoupled_unlit);
+    assert_eq!(comp_a.batches[2].unlit_tint_rgba, None);
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    assert!(compile_static_mesh_into(
+        &g,
+        k_vk1,
+        &pal_a,
+        &mut verts,
+        &mut indices
+    ));
+    assert_eq!(verts[0].color, 0xFF33_6699); // pack_rgb_unit([0.2, 0.4, 0.6]) untouched
+}
+
+#[test]
+fn antiparallel_wheel_tread_normals_repaired_to_smooth_radial_outward_normals() {
+    use openkor_formats::b3d::B3dTriFace;
+    let mut g = SceneGraph::new();
+    let cid = g.add_empty_cluster("wheel_tread");
+    let mat = MaterialSpec {
+        flags: 1,
+        tex_idx: 0,
+        ..MaterialSpec::default()
+    };
+    g.cluster_mut(cid).unwrap().materials = vec![SceneMaterial {
+        name: "wheelPROT".into(),
+        spec: mat,
+    }];
+
+    // Exact retail `LNKTRK27_0` `part0_1` quarter-tire tread geometry with opposing sidewall normals
+    // `(+1, 0, 0)` on x=0 and `(-1, 0, 0)` on x=-0.28.
+    let vg_tread = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "part0_1".into(),
+        raw_kind: 37,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 2,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [0.0, -0.462, 0.267],
+                    uv: [0.0, 2.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([1.0, 0.0, 0.0]),
+                },
+                B3dVertexKey {
+                    pos: [-0.280, -0.533, 0.0],
+                    uv: [1.0, 3.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-1.0, 0.0, 0.0]),
+                },
+                B3dVertexKey {
+                    pos: [0.0, -0.533, 0.0],
+                    uv: [0.0, 3.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([1.0, 0.0, 0.0]),
+                },
+                B3dVertexKey {
+                    pos: [-0.280, -0.462, 0.267],
+                    uv: [1.0, 2.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-1.0, 0.0, 0.0]),
+                },
+            ],
+        },
+    });
+    let mesh_tread = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "tread_mesh".into(),
+        raw_kind: 35,
+        parent: Some(vg_tread),
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        slots: Vec::new(),
+        kind: SceneNodeKind::Mesh {
+            mesh_kind: 35,
+            mat_idx: 0,
+            faces: B3dMeshFaces::Triangles(vec![
+                B3dTriFace {
+                    flags: 0x10,
+                    tex_scale: 1.0,
+                    mat_idx: 32767,
+                    aux_idx: 0,
+                    vert_count: 3,
+                    indices: [0, 1, 2],
+                },
+                B3dTriFace {
+                    flags: 0x10,
+                    tex_scale: 1.0,
+                    mat_idx: 32767,
+                    aux_idx: 0,
+                    vert_count: 3,
+                    indices: [0, 3, 1],
+                },
+            ]),
+        },
+    });
+
+    // Normal valid quad (same outward normal on all 3 vertices) MUST stay untouched.
+    let vg_valid = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "sidewall".into(),
+        raw_kind: 37,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 2,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [-0.28, 0.0, 0.5],
+                    uv: [0.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-0.9, 0.1, 0.424]),
+                },
+                B3dVertexKey {
+                    pos: [-0.28, -0.5, 0.0],
+                    uv: [1.0, 0.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-0.9, 0.1, 0.424]),
+                },
+                B3dVertexKey {
+                    pos: [-0.28, 0.0, 0.0],
+                    uv: [1.0, 1.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-0.9, 0.1, 0.424]),
+                },
+            ],
+        },
+    });
+    let mesh_valid = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "sidewall_mesh".into(),
+        raw_kind: 35,
+        parent: Some(vg_valid),
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        slots: Vec::new(),
+        kind: SceneNodeKind::Mesh {
+            mesh_kind: 35,
+            mat_idx: 0,
+            faces: B3dMeshFaces::Triangles(vec![B3dTriFace {
+                flags: 0x10,
+                tex_scale: 1.0,
+                mat_idx: 32767,
+                aux_idx: 0,
+                vert_count: 3,
+                indices: [0, 1, 2],
+            }]),
+        },
+    });
+
+    let pal = Palette256::default();
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let key_tread = StaticMeshKey {
+        cluster: cid,
+        node: mesh_tread,
+        vertex_group: vg_tread,
+        sub_face: None,
+        intensity_enabled: true,
+        palette_decoupled_unlit: false,
+        stage0_coord_idx: Some(0),
+        stage1_coord_idx: None,
+    };
+    assert!(compile_static_mesh_into(
+        &g,
+        key_tread,
+        &pal,
+        &mut verts,
+        &mut indices
+    ));
+    assert_eq!(verts.len(), 4);
+    for (i, v) in verts.iter().enumerate() {
+        // Every vertex on the tread quad must now have outward radial normal `(0, -0.966, +0.259)`.
+        assert!(
+            v.normal[0].abs() < 1e-3 && v.normal[1] < -0.9 && v.normal[2] > 0.2,
+            "tread vertex {i} expected smooth radial outward normal, got {:?}",
+            v.normal
+        );
+    }
+
+    let key_valid = StaticMeshKey {
+        cluster: cid,
+        node: mesh_valid,
+        vertex_group: vg_valid,
+        sub_face: None,
+        intensity_enabled: true,
+        palette_decoupled_unlit: false,
+        stage0_coord_idx: Some(0),
+        stage1_coord_idx: None,
+    };
+    assert!(compile_static_mesh_into(
+        &g,
+        key_valid,
+        &pal,
+        &mut verts,
+        &mut indices
+    ));
+    assert_eq!(
+        verts[0].normal,
+        [-0.9, 0.1, 0.424],
+        "valid artist-authored smooth normals must not be altered"
+    );
+
+    // Exact retail `LNKTRK31_0` right-side wheel `MESH8` (`B3dMeshFaces::Polygons` strip,
+    // `flags = 0x91`, `vc = 4`) must ALSO repair opposing `(-1,0,0)`/`(+1,0,0)` normals to outward radial.
+    let vg_poly_tread = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "part0_1_poly".into(),
+        raw_kind: 37,
+        parent: None,
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        slots: vec![Vec::new()],
+        kind: SceneNodeKind::VertexGroup1 {
+            hit_ref: String::new(),
+            hit_node: None,
+            vertex_kind: 2,
+            extra_uv_count: 0,
+            vertices: vec![
+                B3dVertexKey {
+                    pos: [0.0, -0.533, 0.0],
+                    uv: [0.0, 3.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-1.0, 0.0, 0.0]),
+                },
+                B3dVertexKey {
+                    pos: [0.280, -0.533, 0.0],
+                    uv: [1.0, 3.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([1.0, 0.0, 0.0]),
+                },
+                B3dVertexKey {
+                    pos: [0.0, -0.462, 0.267],
+                    uv: [0.0, 2.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([-1.0, 0.0, 0.0]),
+                },
+                B3dVertexKey {
+                    pos: [0.280, -0.462, 0.267],
+                    uv: [1.0, 2.0],
+                    extra_uvs: Vec::new(),
+                    attr: B3dVertexAttr::Normal([1.0, 0.0, 0.0]),
+                },
+            ],
+        },
+    });
+    let mesh_poly_tread = g.insert_node(SceneNode {
+        id: NodeId(0),
+        cluster: cid,
+        alive: true,
+        name: "poly_tread_mesh".into(),
+        raw_kind: 8,
+        parent: Some(vg_poly_tread),
+        flags: 0,
+        sphere: BoundingSphere::new(Vec3::ZERO, 1.0),
+        slots: Vec::new(),
+        kind: SceneNodeKind::Mesh {
+            mesh_kind: 0,
+            mat_idx: 0,
+            faces: B3dMeshFaces::Polygons(vec![openkor_formats::b3d::B3dPolyFace {
+                flags: 0x91, // strip (0x80) | vertex normals (0x10) | lit (0x01)
+                tex_sets: 0,
+                intensity: 1.0,
+                mat_idx: 32767,
+                aux_idx: 0,
+                vertices: (0..4)
+                    .map(|idx| openkor_formats::b3d::B3dFaceVertex {
+                        index: idx,
+                        uvs: Vec::new(),
+                        normal: None,
+                        intensity: None,
+                    })
+                    .collect(),
+            }]),
+        },
+    });
+    let key_poly = StaticMeshKey {
+        cluster: cid,
+        node: mesh_poly_tread,
+        vertex_group: vg_poly_tread,
+        sub_face: Some(0),
+        intensity_enabled: true,
+        palette_decoupled_unlit: false,
+        stage0_coord_idx: Some(0),
+        stage1_coord_idx: None,
+    };
+    assert!(compile_static_mesh_into(
+        &g,
+        key_poly,
+        &pal,
+        &mut verts,
+        &mut indices
+    ));
+    assert_eq!(verts.len(), 4);
+    for (i, v) in verts.iter().enumerate() {
+        assert!(
+            v.normal[0].abs() < 1e-3 && v.normal[1] < -0.9 && v.normal[2] > 0.2,
+            "MESH8 right-wheel tread vertex {i} expected outward radial normal, got {:?}",
+            v.normal
         );
     }
 }

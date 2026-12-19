@@ -9,9 +9,9 @@ use openkor_net::records::{END_GAME_PHASE_EXIT_TO_MENU, END_GAME_PHASE_HOST_LEFT
 use openkor_net::session::SessionRole;
 use openkor_net::transport::SessionTransport;
 use openkor_render::{
-    CabDashboardParts, ChasePanelParts, GpuVertex, ReadbackFormat, ReadbackSource, RenderEngine,
-    TerrainRenderer, TextureId, VehicleCarParts, VehicleVisuals, WeatherLiveParams, WeatherVisuals,
-    build_perspective_proj, rgb_to_hsl_mod,
+    CabDashboardParts, ChasePanelParts, ReadbackFormat, ReadbackSource, RenderEngine,
+    TerrainRenderer, TextureId, VehicleCarParts, VehicleVisuals, Vertex3D, WeatherLiveParams,
+    WeatherVisuals, build_perspective_proj, rgb_to_hsl_mod,
 };
 use openkor_scene::{
     ClusterId, NodeId, PortalViewState, SceneLightType, ScopedLightInstance, VisibilityCamera,
@@ -3582,16 +3582,16 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
                 "unexpected z: {:?}",
                 v.pos
             );
+            let alpha_f = f32::from(v.color[3]) / 255.0;
             assert!(
-                v.color[3] > 0.15 && v.color[3] <= 0.69,
-                "shadow alpha must stay softened below 0.69, got {}",
-                v.color[3]
+                alpha_f > 0.15 && alpha_f <= 0.69,
+                "shadow alpha must stay softened below 0.69, got {alpha_f}"
             );
-            max_alpha = max_alpha.max(v.color[3]);
+            max_alpha = max_alpha.max(alpha_f);
         }
         assert!(
-            (max_alpha - 0.68).abs() < 1e-4,
-            "rows={rows} must reach full interior core alpha 0.68 without LOD pop, got {max_alpha}"
+            (max_alpha - 0.68).abs() < 0.01,
+            "rows={rows} must reach full interior core alpha ~0.68 without LOD pop, got {max_alpha}"
         );
     }
 
@@ -3984,7 +3984,7 @@ fn review_regressions_ini_faza8_shadow_quad_and_race_notices() {
     ];
     let verts = parked_shadow_quad_vertices(sq, 3.08);
     assert!(verts.iter().all(|v| (v.pos[2] - 3.08).abs() < 1e-6));
-    let tri_area = |a: GpuVertex, b: GpuVertex, c: GpuVertex| -> f32 {
+    let tri_area = |a: Vertex3D, b: Vertex3D, c: Vertex3D| -> f32 {
         ((b.pos[0] - a.pos[0]) * (c.pos[1] - a.pos[1])
             - (b.pos[1] - a.pos[1]) * (c.pos[0] - a.pos[0]))
             .abs()
@@ -6940,5 +6940,320 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
     assert_eq!(
         live.renderer.last_top_mirror_rect, top_rect_at_125,
         "native top mirror rect must remain invariant across render scales"
+    );
+}
+
+#[test]
+fn phase2_materials_ini_vfs_overlay_and_pass_timings_contract() {
+    use openkor_formats::scene_res::{
+        MaterialEntry, MaterialSpec, SceneResFile, SceneResMode, TextureFileEntry,
+    };
+    use openkor_render::{
+        ClearFlags, MAX_PROFILED_PASSES, RenderConfig, SceneAssetBank, SurfaceClass,
+    };
+    use openkor_vfs::{MemoryVfs, OverlayVfs};
+
+    // 1. VFS-layered `materials.ini` overrides semantic material classification cleanly, while
+    //    default `CarPaint` preserves grounded satin/matte roughness=0.55, clearcoat=0.0.
+    let base_vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    let mod_vfs = MemoryVfs::new();
+    mod_vfs
+        .write(
+            "materials.ini",
+            b"[mat_asphalt_01]\nclass = Asphalt\nroughness = 0.78\n\n[mat_chrome_bumper]\nclass = Chrome\nmetallic = 0.96\nroughness = 0.14\n",
+        )
+        .expect("write materials.ini");
+    let layered = OverlayVfs::new(vec![Arc::new(mod_vfs)], base_vfs);
+
+    let res = SceneResFile {
+        mode: SceneResMode::Text,
+        effects: Vec::new(),
+        sound_files: Vec::new(),
+        sounds: Vec::new(),
+        mask_files: Vec::new(),
+        palette_files: Vec::new(),
+        back_files: Vec::new(),
+        colors: Vec::new(),
+        texture_files: vec![
+            TextureFileEntry {
+                name: "txr\\road.txr".into(),
+                noload: false,
+                memfix: false,
+                bumpcoord: false,
+                extra_param: 0,
+                payload: None,
+            },
+            TextureFileEntry {
+                name: "txr\\zil_body.txr".into(),
+                noload: false,
+                memfix: false,
+                bumpcoord: false,
+                extra_param: 0,
+                payload: None,
+            },
+        ],
+        materials: vec![
+            MaterialEntry {
+                name: "mat_asphalt_01".into(),
+                raw_spec: String::new(),
+                spec: MaterialSpec {
+                    tex_idx: 0,
+                    ..MaterialSpec::default()
+                },
+            },
+            MaterialEntry {
+                name: "mat_chrome_bumper".into(),
+                raw_spec: String::new(),
+                spec: MaterialSpec {
+                    tex_idx: 1,
+                    ..MaterialSpec::default()
+                },
+            },
+            MaterialEntry {
+                name: "zil_body_paint".into(),
+                raw_spec: String::new(),
+                spec: MaterialSpec {
+                    tex_idx: 1,
+                    reflect: 0.25,
+                    ..MaterialSpec::default()
+                },
+            },
+        ],
+    };
+
+    let cid = ClusterId(0);
+    let mut bank = SceneAssetBank::new();
+    bank.register_cluster_res(cid, res, Vec::new(), "", None, true);
+    bank.load_material_overrides_from_vfs(&layered, "materials.ini");
+
+    let road = bank.semantic_material(cid, 0);
+    assert_eq!(road.class, SurfaceClass::Asphalt);
+    assert!((road.roughness - 0.78).abs() < 1e-5);
+
+    let chrome = bank.semantic_material(cid, 1);
+    assert_eq!(chrome.class, SurfaceClass::Chrome);
+    assert!((chrome.metallic - 0.96).abs() < 1e-5);
+    assert!((chrome.roughness - 0.14).abs() < 1e-5);
+
+    let paint = bank.semantic_material(cid, 2);
+    assert_eq!(paint.class, SurfaceClass::CarPaint);
+    assert!(
+        (paint.roughness - 0.55).abs() < 1e-5,
+        "default CarPaint roughness must be satin/matte 0.55, got {}",
+        paint.roughness
+    );
+    assert!(
+        paint.clearcoat.abs() < 1e-6,
+        "default CarPaint clearcoat must be 0.0, got {}",
+        paint.clearcoat
+    );
+
+    // 2. `RenderEngine::warmup_core_pipelines` + `PassProfiler` -> `LiveWorldRenderer::sync_pass_timings`.
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 160,
+        height: 120,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+    }) else {
+        return;
+    };
+    let warmed = engine.warmup_core_pipelines();
+    assert!(
+        warmed > 0,
+        "warmup_core_pipelines must precompile core PSOs"
+    );
+    assert!(engine.cached_scene_pipeline_count() >= warmed);
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.2, 0.3, 0.4, 1.0], 1.0, None);
+    engine.resolve_hdr_to_ldr();
+    let _ = engine.present();
+
+    let mut renderer = LiveWorldRenderer::new(false);
+    renderer.sync_pass_timings(&engine);
+    assert!(
+        !renderer.last_pass_timings.is_empty(),
+        "PassProfiler must populate pass timing entries after render+resolve"
+    );
+    assert!(renderer.last_pass_timings.len() <= MAX_PROFILED_PASSES);
+    assert!(
+        renderer
+            .last_pass_timings
+            .iter()
+            .all(|t| t.cpu_ms.is_finite() && t.cpu_ms >= 0.0),
+        "all pass CPU timings must be finite non-negative: {:?}",
+        renderer.last_pass_timings
+    );
+}
+
+#[test]
+fn phase2_immutable_scene_graph_during_live_render_and_dev_menu_pass_timings() {
+    use openkor_render::{MAX_PROFILED_PASSES, RenderConfig};
+    use openkor_scene::{SceneGraph, SceneNodeKind};
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 640,
+        height: 360,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+    }) else {
+        return;
+    };
+
+    #[derive(Debug, PartialEq)]
+    struct GraphPresentationSnapshot {
+        flags: Vec<u32>,
+        matrices: Vec<(usize, [u32; 12])>,
+        switches: Vec<(usize, i32)>,
+        lights: Vec<(usize, i32, [u32; 4], [u32; 3])>,
+        env_fogs: Vec<(usize, [u64; 5], i32)>,
+        mat_reflect_color: Vec<(usize, usize, u32, i32, u32)>,
+    }
+
+    fn snapshot_graph(g: &SceneGraph) -> GraphPresentationSnapshot {
+        let mut flags = Vec::with_capacity(g.nodes().len());
+        let mut matrices = Vec::new();
+        let mut switches = Vec::new();
+        let mut lights = Vec::new();
+        let mut env_fogs = Vec::new();
+        for (idx, n) in g.nodes().iter().enumerate() {
+            flags.push(n.flags);
+            match &n.kind {
+                SceneNodeKind::Matrix { pose, .. } => {
+                    matrices.push((idx, pose.curr.m.map(f32::to_bits)));
+                }
+                SceneNodeKind::Switch { active_slot, .. } => {
+                    switches.push((idx, *active_slot));
+                }
+                SceneNodeKind::Light {
+                    i136, color, extra, ..
+                } => {
+                    lights.push((idx, *i136, color.map(f32::to_bits), extra.map(f32::to_bits)));
+                }
+                SceneNodeKind::EnvFog {
+                    d56,
+                    d64,
+                    d72,
+                    d80,
+                    d88,
+                    i96,
+                } => {
+                    env_fogs.push((
+                        idx,
+                        [
+                            d56.to_bits(),
+                            d64.to_bits(),
+                            d72.to_bits(),
+                            d80.to_bits(),
+                            d88.to_bits(),
+                        ],
+                        *i96,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut mat_reflect_color = Vec::new();
+        for (cidx, cl) in g.clusters().iter().enumerate() {
+            for (midx, mat) in cl.materials.iter().enumerate() {
+                mat_reflect_color.push((
+                    cidx,
+                    midx,
+                    mat.spec.reflect.to_bits(),
+                    mat.spec.color,
+                    mat.spec.flags,
+                ));
+            }
+        }
+        GraphPresentationSnapshot {
+            flags,
+            matrices,
+            switches,
+            lights,
+            env_fogs,
+            mat_reflect_color,
+        }
+    }
+
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+
+    // Pre-sync world assets before taking the graph snapshot so `render()` exercises pure presentation.
+    live.renderer.sync_with_host(&mut engine, &live.host);
+    let before = snapshot_graph(&live.host.env.scene.graph);
+    let batches = live.render(&mut engine, 1.0).expect("live render");
+    assert!(batches > 0);
+    let after = snapshot_graph(&live.host.env.scene.graph);
+
+    assert_eq!(
+        before.flags, after.flags,
+        "Phase 2 render must not mutate any SceneGraph node flags/hidden bits"
+    );
+    assert_eq!(
+        before.matrices, after.matrices,
+        "Phase 2 render must not mutate any SceneGraph Matrix node"
+    );
+    assert_eq!(
+        before.switches, after.switches,
+        "Phase 2 render must not mutate any SceneGraph Switch node"
+    );
+    assert_eq!(
+        before.lights, after.lights,
+        "Phase 2 render must not mutate any SceneGraph Light node"
+    );
+    assert_eq!(
+        before.env_fogs, after.env_fogs,
+        "Phase 2 render must not mutate any SceneGraph EnvFog node"
+    );
+    assert_eq!(
+        before.mat_reflect_color, after.mat_reflect_color,
+        "Phase 2 render must not mutate any SceneGraph cluster material"
+    );
+
+    // Verify PassProfiler -> HudSnapshot bridge when dev_menu is closed vs open.
+    live.ui.dev_menu.open = false;
+    assert!(live.build_hud_snapshot().pass_timings.is_empty());
+    live.ui.dev_menu.open = true;
+    let snap_open = live.build_hud_snapshot();
+    assert!(
+        !snap_open.pass_timings.is_empty() && snap_open.pass_timings.len() <= MAX_PROFILED_PASSES,
+        "dev_menu Tab 5 must receive bounded pass timings, got {}",
+        snap_open.pass_timings.len()
+    );
+
+    // Oracle bit-exactness preserved across render ticks.
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Phase 2 rendering must remain 100% Oracle bit-exact"
     );
 }

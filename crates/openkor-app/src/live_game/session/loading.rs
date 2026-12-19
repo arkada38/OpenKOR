@@ -592,6 +592,7 @@ impl LiveGameSession {
                 self.renderer.init_terrain_renderer_if_needed(&self.host);
             }
             GpuLoadStep::WarmupGpuScene => {
+                let _ = engine.warmup_core_pipelines();
                 let batches = self.renderer.render_warmup(
                     engine,
                     &mut self.host,

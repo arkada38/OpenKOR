@@ -17,6 +17,7 @@ pub mod graph;
 pub mod ids;
 pub mod lighting;
 pub mod material;
+pub mod overrides;
 pub mod runtime;
 pub mod spatial;
 pub mod transform;
@@ -33,8 +34,9 @@ pub use draw_compile::{
     SceneDrawBatch, ScenePrimitive, SceneVertex3D, SkyPlacement, Sprite2DDrawCmd, StaticMeshKey,
     collect_cluster_static_mesh_keys, compile_procedural_tree_batch,
     compile_procedural_tree_batch_with_sway, compile_scene_draws, compile_scene_draws_with_lights,
-    compile_scene_draws_with_tree_sway, compile_static_mesh_into, compute_backdrop_strips,
-    compute_sky_light_rgb, compute_sky_placement,
+    compile_scene_draws_with_overrides, compile_scene_draws_with_tree_sway,
+    compile_static_mesh_into, compute_backdrop_strips, compute_sky_light_rgb,
+    compute_sky_placement,
 };
 pub use effects::{
     EffectFadeMode, EffectHandle, EffectInstance, EffectKind, EffectPool, EffectQuad,
@@ -52,13 +54,17 @@ pub use ids::{
 pub use lighting::{
     CompiledFogAmbient, MAX_ACTIVE_LIGHTS, SceneLightDesc, SceneLightType,
     build_d3d_camera_matrices, choose_top_lights, compile_fog_ambient, compile_scene_light,
-    light_reaches_sphere, score_light_priority,
+    compile_scene_light_with_overrides, light_reaches_sphere, score_light_priority,
 };
 pub use material::{
     CompiledMaterialState, CompiledStageState, MaterialCaps, SceneAddressMode, SceneCompareFunc,
     SceneCullMode, SceneFilterMode, SceneStageOp, StageTextureSource, TextureSlotMeta,
-    compile_material_state, compile_material_state_with_override, eval_distance_alpha_byte,
-    eval_layer_uv, project_point_xz, project_room_env_uv, resolve_quality_material,
+    compile_material_state, compile_material_state_with_override,
+    compile_material_state_with_overrides, eval_distance_alpha_byte, eval_layer_uv,
+    project_point_xz, project_room_env_uv, resolve_quality_material,
+};
+pub use overrides::{
+    EnvFogOverride, LayeredOverrides, LightOverride, MaterialOverride, SceneOverrides,
 };
 pub use runtime::{ClusterRefEdge, MatrixApplyMode};
 pub use spatial::{
@@ -68,13 +74,14 @@ pub use spatial::{
     volume_contains, wall_sweep_hit,
 };
 pub use transform::{
-    DynamicPoseSlot, MatrixMode, node_world_matrix, node_world_matrix_interpolated, node_world_pos,
-    node_world_pos_interpolated,
+    DynamicPoseSlot, MatrixMode, node_world_matrix, node_world_matrix_interpolated,
+    node_world_matrix_with_overrides, node_world_pos, node_world_pos_interpolated,
 };
 pub use visibility::{
     DeviceViewportProjection, DrawPacket, DrawPacketKind, FrustumClipFlags, LodConfig,
     LodSelection, MAX_SCOPED_PACKET_LIGHTS, PortalViewState, RoomEnvMap, ScopedFogAmbient,
     ScopedLightInstance, VisibilityCamera, VisibilityFrame, VisibleSoundSource,
     VisibleWeldingEmitter, clip_in_front, collect_visible, collect_visible_interpolated,
-    render_portal_view, select_lod_slot, select_volume_lod, view_sphere_clip,
+    collect_visible_interpolated_with_overrides, render_portal_view, select_lod_slot,
+    select_volume_lod, view_sphere_clip,
 };

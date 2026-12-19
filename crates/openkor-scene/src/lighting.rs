@@ -10,6 +10,7 @@ use openkor_math::{Mat3x4, Vec3, safe_sqrt};
 
 use crate::graph::{SceneGraph, SceneNodeKind};
 use crate::ids::BoundingSphere;
+use crate::overrides::LayeredOverrides;
 use crate::visibility::{ScopedFogAmbient, ScopedLightInstance};
 
 /// Maximum simultaneous hardware lights matching `openkor-render::MAX_SHADER_LIGHTS`.
@@ -79,6 +80,17 @@ pub fn compile_scene_light(
     graph: &SceneGraph,
     inst: &ScopedLightInstance,
 ) -> Option<SceneLightDesc> {
+    compile_scene_light_with_overrides(graph, LayeredOverrides::empty(), inst)
+}
+
+/// Like [`compile_scene_light`], honoring read-only [`LayeredOverrides`] for `enabled` (`i136`),
+/// `alpha` (`color[3]`), and `rgb` (`extra[0..3]`).
+#[must_use]
+pub fn compile_scene_light_with_overrides(
+    graph: &SceneGraph,
+    overrides: LayeredOverrides<'_>,
+    inst: &ScopedLightInstance,
+) -> Option<SceneLightDesc> {
     let node = graph.node(inst.node)?;
     let SceneNodeKind::Light {
         i136,
@@ -95,17 +107,22 @@ pub fn compile_scene_light(
     else {
         return None;
     };
-    if *i136 == 0 {
+    let ov = overrides.light(inst.node);
+    let eff_enabled = ov.and_then(|o| o.enabled).unwrap_or(*i136);
+    if eff_enabled == 0 {
         return None;
     }
 
     let world_pos = pos.transform_point(&inst.world_mat);
     let world_dir = dir.transform_dir(&inst.world_mat);
-    let k = f64::from(color[3]);
+    let k = f64::from(ov.and_then(|o| o.alpha).unwrap_or(color[3]));
+    let base_rgb = ov
+        .and_then(|o| o.rgb)
+        .unwrap_or([extra[0], extra[1], extra[2]]);
     let rgb = [
-        (f64::from(extra[0]) * k) as f32,
-        (f64::from(extra[1]) * k) as f32,
-        (f64::from(extra[2]) * k) as f32,
+        (f64::from(base_rgb[0]) * k) as f32,
+        (f64::from(base_rgb[1]) * k) as f32,
+        (f64::from(base_rgb[2]) * k) as f32,
         1.0,
     ];
 

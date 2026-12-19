@@ -1,6 +1,6 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::types::{BlendFactor, CullMode, Draw3DState, GpuVertex, RenderError, TexAddress};
+use crate::types::{BlendFactor, CullMode, Draw3DState, RenderError, TexAddress, Vertex3D};
 use openkor_math::Vec3;
 use openkor_scene::{
     ClusterId, PortalViewState, SceneGraph, build_d3d_camera_matrices, compile_fog_ambient,
@@ -149,9 +149,9 @@ pub struct PrecipitationVisuals {
     splash_probe_accum: f32,
     rng: DetRng,
     last_cam_pos: Option<Vec3>,
-    scratch_rain: Vec<GpuVertex>,
-    pub(super) scratch_snow: Vec<GpuVertex>,
-    scratch_drops: Vec<GpuVertex>,
+    scratch_rain: Vec<Vertex3D>,
+    pub(super) scratch_snow: Vec<Vertex3D>,
+    scratch_drops: Vec<Vertex3D>,
 }
 
 impl Default for PrecipitationVisuals {
@@ -476,24 +476,27 @@ impl PrecipitationVisuals {
                 let base = Vec3::new(p.pos.x, p.pos.y, p.pos.z - 0.05);
                 let v1 = base + right_xy * k;
                 let v2 = base - right_xy * k;
-                self.scratch_snow.push(GpuVertex {
-                    pos: [v0.x, v0.y, v0.z, 1.0],
-                    color: snow_color,
-                    uv0: [0.5, 0.0],
-                    ..GpuVertex::default()
-                });
-                self.scratch_snow.push(GpuVertex {
-                    pos: [v1.x, v1.y, v1.z, 1.0],
-                    color: snow_color,
-                    uv0: [1.0, 1.0],
-                    ..GpuVertex::default()
-                });
-                self.scratch_snow.push(GpuVertex {
-                    pos: [v2.x, v2.y, v2.z, 1.0],
-                    color: snow_color,
-                    uv0: [0.0, 1.0],
-                    ..GpuVertex::default()
-                });
+                self.scratch_snow.push(Vertex3D::from_f32_color(
+                    [v0.x, v0.y, v0.z],
+                    [0.0, 0.0, 1.0],
+                    snow_color,
+                    [0.5, 0.0],
+                    [0.0, 0.0],
+                ));
+                self.scratch_snow.push(Vertex3D::from_f32_color(
+                    [v1.x, v1.y, v1.z],
+                    [0.0, 0.0, 1.0],
+                    snow_color,
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                ));
+                self.scratch_snow.push(Vertex3D::from_f32_color(
+                    [v2.x, v2.y, v2.z],
+                    [0.0, 0.0, 1.0],
+                    snow_color,
+                    [0.0, 1.0],
+                    [0.0, 0.0],
+                ));
             } else {
                 // Exact retail `Fx_SmokeSheets` (`effects.cpp:7762-7804`).
                 let t = d * 0.025 + 0.25;
@@ -507,24 +510,27 @@ impl PrecipitationVisuals {
                 let half = cam_right * (0.1 * t);
                 let v1 = base + half;
                 let v2 = base - half;
-                self.scratch_rain.push(GpuVertex {
-                    pos: [v0.x, v0.y, v0.z, 1.0],
-                    color: rain_color,
-                    uv0: [0.5, 0.0],
-                    ..GpuVertex::default()
-                });
-                self.scratch_rain.push(GpuVertex {
-                    pos: [v1.x, v1.y, v1.z, 1.0],
-                    color: rain_color,
-                    uv0: [1.0, 1.0],
-                    ..GpuVertex::default()
-                });
-                self.scratch_rain.push(GpuVertex {
-                    pos: [v2.x, v2.y, v2.z, 1.0],
-                    color: rain_color,
-                    uv0: [0.0, 1.0],
-                    ..GpuVertex::default()
-                });
+                self.scratch_rain.push(Vertex3D::from_f32_color(
+                    [v0.x, v0.y, v0.z],
+                    [0.0, 0.0, 1.0],
+                    rain_color,
+                    [0.5, 0.0],
+                    [0.0, 0.0],
+                ));
+                self.scratch_rain.push(Vertex3D::from_f32_color(
+                    [v1.x, v1.y, v1.z],
+                    [0.0, 0.0, 1.0],
+                    rain_color,
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                ));
+                self.scratch_rain.push(Vertex3D::from_f32_color(
+                    [v2.x, v2.y, v2.z],
+                    [0.0, 0.0, 1.0],
+                    rain_color,
+                    [0.0, 1.0],
+                    [0.0, 0.0],
+                ));
             }
         }
 
@@ -540,24 +546,27 @@ impl PrecipitationVisuals {
             let v0 = Vec3::new(g.pos.x, g.pos.y, g.pos.z + Self::GROUND_SNOW_SIZE);
             let v1 = g.pos + ground_snow_off;
             let v2 = g.pos - ground_snow_off;
-            self.scratch_snow.push(GpuVertex {
-                pos: [v0.x, v0.y, v0.z, 1.0],
-                color: col,
-                uv0: [0.0, 0.0],
-                ..GpuVertex::default()
-            });
-            self.scratch_snow.push(GpuVertex {
-                pos: [v1.x, v1.y, v1.z, 1.0],
-                color: col,
-                uv0: [0.5, 1.0],
-                ..GpuVertex::default()
-            });
-            self.scratch_snow.push(GpuVertex {
-                pos: [v2.x, v2.y, v2.z, 1.0],
-                color: col,
-                uv0: [1.0, 0.0],
-                ..GpuVertex::default()
-            });
+            self.scratch_snow.push(Vertex3D::from_f32_color(
+                [v0.x, v0.y, v0.z],
+                [0.0, 0.0, 1.0],
+                col,
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ));
+            self.scratch_snow.push(Vertex3D::from_f32_color(
+                [v1.x, v1.y, v1.z],
+                [0.0, 0.0, 1.0],
+                col,
+                [0.5, 1.0],
+                [0.0, 0.0],
+            ));
+            self.scratch_snow.push(Vertex3D::from_f32_color(
+                [v2.x, v2.y, v2.z],
+                [0.0, 0.0, 1.0],
+                col,
+                [1.0, 0.0],
+                [0.0, 0.0],
+            ));
         }
 
         for s in &self.splashes {
@@ -581,24 +590,27 @@ impl PrecipitationVisuals {
             } else {
                 [0.0, 0.0]
             };
-            self.scratch_drops.push(GpuVertex {
-                pos: [v0.x, v0.y, v0.z, 1.0],
-                color: col,
-                uv0: top_uv,
-                ..GpuVertex::default()
-            });
-            self.scratch_drops.push(GpuVertex {
-                pos: [v1.x, v1.y, v1.z, 1.0],
-                color: col,
-                uv0: [1.0, 0.0],
-                ..GpuVertex::default()
-            });
-            self.scratch_drops.push(GpuVertex {
-                pos: [v2.x, v2.y, v2.z, 1.0],
-                color: col,
-                uv0: [0.0, 1.0],
-                ..GpuVertex::default()
-            });
+            self.scratch_drops.push(Vertex3D::from_f32_color(
+                [v0.x, v0.y, v0.z],
+                [0.0, 0.0, 1.0],
+                col,
+                top_uv,
+                [0.0, 0.0],
+            ));
+            self.scratch_drops.push(Vertex3D::from_f32_color(
+                [v1.x, v1.y, v1.z],
+                [0.0, 0.0, 1.0],
+                col,
+                [1.0, 0.0],
+                [0.0, 0.0],
+            ));
+            self.scratch_drops.push(Vertex3D::from_f32_color(
+                [v2.x, v2.y, v2.z],
+                [0.0, 0.0, 1.0],
+                col,
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ));
         }
 
         let root_view = PortalViewState::from_camera(ctx.camera);
@@ -613,7 +625,7 @@ impl PrecipitationVisuals {
         let fog_amb = compile_fog_ambient(&ctx.fog_scope, &pal);
 
         let mut total_tris = 0usize;
-        let passes: [(&str, &[GpuVertex]); 3] = [
+        let passes: [(&str, &[Vertex3D]); 3] = [
             ("rain", &self.scratch_rain),
             ("snow", &self.scratch_snow),
             ("drop", &self.scratch_drops),
@@ -747,8 +759,8 @@ pub struct WindParticlesVisuals {
     pub(super) puffs: Vec<WindDustPuff>,
     rng: DetRng,
     spawn_accum: f32,
-    scratch_leaf_verts: [Vec<GpuVertex>; 4],
-    scratch_puff_verts: Vec<GpuVertex>,
+    scratch_leaf_verts: [Vec<Vertex3D>; 4],
+    scratch_puff_verts: Vec<Vertex3D>,
 }
 
 impl Default for WindParticlesVisuals {
@@ -1129,7 +1141,7 @@ impl WindParticlesVisuals {
         size: f32,
         angle: f32,
         col: [f32; 4],
-    ) -> [GpuVertex; 6] {
+    ) -> [Vertex3D; 6] {
         let half = size * 0.5;
         let (s, c) = angle.sin_cos();
         let rx = (cam_right * c + cam_up * s) * half;
@@ -1138,13 +1150,8 @@ impl WindParticlesVisuals {
         let c1 = pos + rx - ry;
         let c2 = pos + rx + ry;
         let c3 = pos - rx + ry;
-        let mk = |p: Vec3, uv: [f32; 2]| GpuVertex {
-            pos: [p.x, p.y, p.z, 1.0],
-            normal: [0.0, 0.0, 1.0],
-            color: col,
-            uv0: uv,
-            uv1: uv,
-            ..GpuVertex::default()
+        let mk = |p: Vec3, uv: [f32; 2]| {
+            Vertex3D::from_f32_color([p.x, p.y, p.z], [0.0, 0.0, 1.0], col, uv, uv)
         };
         [
             mk(c0, [0.0, 1.0]),

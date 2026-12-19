@@ -5,10 +5,10 @@ use std::sync::{Mutex, MutexGuard};
 use openkor_render::pixels::unpack_d3d_argb;
 use openkor_render::{
     BlendFactor, ClearFlags, CompareFunc, CullMode, Draw2DBatchDesc, Draw3DState, FillMode,
-    FilterMode, GpuVertex, HudTransform, LightDesc, LightType, LogicalViewport, MaterialDesc,
-    OverlayVertex, PixelFormat, PixelViewport, PrimitiveType, Quad2DSource, ReadbackFormat,
-    ReadbackSource, RenderConfig, RenderEngine, ScissorRect, TexAddress, TextureId,
-    TextureMipLevel, TextureUploadDesc,
+    FilterMode, HudTransform, LightDesc, LightType, LogicalViewport, MaterialDesc, OverlayVertex,
+    PixelFormat, PixelViewport, PrimitiveType, Quad2DSource, ReadbackFormat, ReadbackSource,
+    RenderConfig, RenderEngine, ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress,
+    TextureColorSpace, TextureId, TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
 };
 
 // Serialize offscreen GPU tests in-process: Mesa Lavapipe's LLVM JIT is not thread-safe
@@ -78,32 +78,42 @@ fn px_rgba(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
 }
 
-fn rhw_quad_strip(x0: f32, y0: f32, x1: f32, y1: f32, z: f32, color: [f32; 4]) -> [GpuVertex; 4] {
+fn rgba_u8(c: [f32; 4]) -> [u8; 4] {
     [
-        GpuVertex {
-            pos: [x0, y0, z, 1.0],
-            color,
+        (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+    ]
+}
+
+fn rhw_quad_strip(x0: f32, y0: f32, x1: f32, y1: f32, z: f32, color: [f32; 4]) -> [Vertex3D; 4] {
+    let rgba = rgba_u8(color);
+    [
+        Vertex3D {
+            pos: [x0, y0, z],
+            color: rgba,
             uv0: [0.0, 0.0],
             uv1: [0.0, 0.0],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [x1, y0, z, 1.0],
-            color,
+        Vertex3D {
+            pos: [x1, y0, z],
+            color: rgba,
             uv0: [1.0, 0.0],
             uv1: [1.0, 0.0],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [x0, y1, z, 1.0],
-            color,
+        Vertex3D {
+            pos: [x0, y1, z],
+            color: rgba,
             uv0: [0.0, 1.0],
             uv1: [0.0, 1.0],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [x1, y1, z, 1.0],
-            color,
+        Vertex3D {
+            pos: [x1, y1, z],
+            color: rgba,
             uv0: [1.0, 1.0],
             uv1: [1.0, 1.0],
             ..Default::default()
@@ -193,9 +203,10 @@ fn clear_subrect_color_only_and_depth_only_preserve_untouched_channels() {
         .unwrap();
 
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 128, 32, 64), [0, 255, 0, 255]); // depth-cleared -> green won
-    assert_eq!(px_rgba(&rgba, 128, 96, 96), [255, 0, 0, 255]); // untouched bottom-right -> red
-    assert_eq!(px_rgba(&rgba, 128, 96, 32), [0, 0, 255, 255]); // color-cleared top-right, depth kept -> blue
+    // `ResolveLinear` (`k = 0.95`) maps linear `1.0` to `0.975` linear (`252/255` sRGB).
+    assert_eq!(px_rgba(&rgba, 128, 32, 64), [0, 252, 0, 255]); // depth-cleared -> green won
+    assert_eq!(px_rgba(&rgba, 128, 96, 96), [252, 0, 0, 255]); // untouched bottom-right -> red
+    assert_eq!(px_rgba(&rgba, 128, 96, 32), [0, 0, 252, 255]); // color-cleared top-right, depth kept -> blue
 }
 
 #[test]
@@ -205,19 +216,19 @@ fn xyz_depth_cull_modes_and_coplanar_decal_bias() {
 
     // Verify CullMode::Cw vs CullMode::Ccw on a visually CCW NDC triangle (A=(-0.5,-0.5), B=(0.5,-0.5), C=(0,0.5))
     let ccw_tri = [
-        GpuVertex {
-            pos: [-0.5, -0.5, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [-0.5, -0.5, 0.5],
+            color: [0, 255, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [0.5, -0.5, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [0.5, -0.5, 0.5],
+            color: [0, 255, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [0.0, 0.5, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [0.0, 0.5, 0.5],
+            color: [0, 255, 0, 255],
             ..Default::default()
         },
     ];
@@ -241,23 +252,27 @@ fn xyz_depth_cull_modes_and_coplanar_decal_bias() {
     st.cull_mode = CullMode::Cw;
     engine.draw_3d(&st, &ccw_tri, None).unwrap();
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 160, 80, 60), [0, 255, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 160, 80, 60), [0, 252, 0, 255]);
 
-    // Coplanar decal with ZENABLE && !ZWRITEENABLE must win via DepthBiasState
+    // Coplanar decal with `SurfaceFlags::IS_DECAL` + ZENABLE && !ZWRITEENABLE must win via DepthBiasState
     st.z_enable = true;
     st.z_write_enable = false;
     st.z_func = CompareFunc::LessEqual;
+    st.semantic_material = SemanticMaterial {
+        flags: SurfaceFlags::IS_DECAL,
+        ..SemanticMaterial::default()
+    };
     let mut red_decal = ccw_tri;
     for v in &mut red_decal {
-        v.color = [1.0, 0.0, 0.0, 1.0];
+        v.color = [255, 0, 0, 255];
     }
     engine.draw_3d(&st, &red_decal, None).unwrap();
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 160, 80, 60), [255, 0, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 160, 80, 60), [252, 0, 0, 255]);
 }
 
 #[test]
-fn rhw_logical_to_native_hud_transform_vertex_fog_and_unclamped_mirrors() {
+fn rhw_logical_to_native_hud_transform_and_unclamped_mirrors() {
     let mut engine = new_test_engine(320, 240);
     engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
 
@@ -275,13 +290,7 @@ fn rhw_logical_to_native_hud_transform_vertex_fog_and_unclamped_mirrors() {
         scale_x: 0.5,
         scale_y: 1.0,
     };
-    st.has_specular = true;
-    st.fog_enable = true;
-    st.fog_color = [0.0, 0.0, 1.0, 1.0];
-    let mut quad = rhw_quad_strip(40.0, 100.0, 240.0, 300.0, 0.5, [1.0, 0.0, 0.0, 1.0]);
-    for v in &mut quad {
-        v.spec = [0.0, 0.0, 0.0, 0.5]; // 50% vertex fog -> half red, half blue
-    }
+    let quad = rhw_quad_strip(40.0, 100.0, 240.0, 300.0, 0.5, [0.8, 0.0, 0.4, 1.0]);
     engine.draw_3d(&st, &quad, None).unwrap();
 
     // 2. Top + left negative-overhang unclamped mirror viewport: x=-20, y=-10, w=60, h=40
@@ -307,13 +316,16 @@ fn rhw_logical_to_native_hud_transform_vertex_fog_and_unclamped_mirrors() {
         .unwrap();
 
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    // Minimap quad inside scaled [16..56]: fogged purple ~(128, 0, 128)
+    // Minimap quad inside scaled [16..56]: sRGB [204, 0, 102] stays within <= 1 LSB in ResolveLinear identity band!
     let p_in = px_rgba(&rgba, 320, 36, 80);
-    assert!(p_in[0] >= 115 && p_in[0] <= 140 && p_in[1] == 0 && p_in[2] >= 115 && p_in[2] <= 140);
+    assert!(
+        (203..=205).contains(&p_in[0]) && p_in[1] == 0 && (101..=103).contains(&p_in[2]),
+        "scaled quad pixel: {p_in:?}"
+    );
     // Outside scaled width (logical x=200 -> native x=80): untouched black
     assert_eq!(px_rgba(&rgba, 320, 80, 80), [0, 0, 0, 255]);
     // Mirror visible quarter [10..40, 10..30]: green; [0..9, 0..9]: black; [45, 20]: black
-    assert_eq!(px_rgba(&rgba, 320, 25, 20), [0, 255, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 320, 25, 20), [0, 252, 0, 255]);
     assert_eq!(px_rgba(&rgba, 320, 4, 4), [0, 0, 0, 255]);
     assert_eq!(px_rgba(&rgba, 320, 45, 20), [0, 0, 0, 255]);
 }
@@ -327,34 +339,34 @@ fn triangle_fan_strips_lines_points_and_blend_normalizations() {
     let mut st = base_rhw_state(128, 128);
     st.primitive = PrimitiveType::TriangleFan;
     let fan = [
-        GpuVertex {
-            pos: [64.0, 64.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [64.0, 64.0, 0.5],
+            color: [255, 0, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [32.0, 32.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [32.0, 32.0, 0.5],
+            color: [255, 0, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [96.0, 32.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [96.0, 32.0, 0.5],
+            color: [255, 0, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [96.0, 96.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [96.0, 96.0, 0.5],
+            color: [255, 0, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [32.0, 96.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [32.0, 96.0, 0.5],
+            color: [255, 0, 0, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [32.0, 32.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
+        Vertex3D {
+            pos: [32.0, 32.0, 0.5],
+            color: [255, 0, 0, 255],
             ..Default::default()
         },
     ];
@@ -374,14 +386,14 @@ fn triangle_fan_strips_lines_points_and_blend_normalizations() {
     st.dst_blend = BlendFactor::SrcAlphaSat;
     st.fill_mode = FillMode::Wireframe;
     let line = [
-        GpuVertex {
-            pos: [10.0, 110.0, 0.5, 1.0],
-            color: [0.0, 0.0, 1.0, 1.0],
+        Vertex3D {
+            pos: [10.0, 110.0, 0.5],
+            color: [0, 0, 255, 255],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [118.0, 110.0, 0.5, 1.0],
-            color: [0.0, 0.0, 1.0, 1.0],
+        Vertex3D {
+            pos: [118.0, 110.0, 0.5],
+            color: [0, 0, 255, 255],
             ..Default::default()
         },
     ];
@@ -391,9 +403,9 @@ fn triangle_fan_strips_lines_points_and_blend_normalizations() {
     engine
         .draw_3d(
             &st,
-            &[GpuVertex {
-                pos: [10.0, 10.0, 0.5, 1.0],
-                color: [1.0, 1.0, 1.0, 1.0],
+            &[Vertex3D {
+                pos: [10.0, 10.0, 0.5],
+                color: [255, 255, 255, 255],
                 ..Default::default()
             }],
             None,
@@ -401,11 +413,14 @@ fn triangle_fan_strips_lines_points_and_blend_normalizations() {
         .unwrap();
 
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    // Bottom half of fan: pure red
-    assert_eq!(px_rgba(&rgba, 128, 64, 80), [255, 0, 0, 255]);
-    // Top half of fan blended 50% green over red: ~(128, 128, 0)
+    // Bottom half of fan: pure red through ResolveLinear (`252`)
+    assert_eq!(px_rgba(&rgba, 128, 64, 80), [252, 0, 0, 255]);
+    // Top half of fan blended 50% linear green over linear red: `0.5` linear -> `linear_to_srgb(0.5) ~= 188`
     let blended = px_rgba(&rgba, 128, 64, 48);
-    assert!(blended[0] >= 115 && blended[0] <= 140 && blended[1] >= 115 && blended[1] <= 140);
+    assert!(
+        (184..=192).contains(&blended[0]) && (184..=192).contains(&blended[1]),
+        "linear 50% blend must resolve near sRGB 188: {blended:?}"
+    );
 }
 
 #[test]
@@ -471,26 +486,27 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
         phi: 1.57,
     };
 
-    let make_wall = |x0: f32, x1: f32| -> [GpuVertex; 4] {
+    let make_wall = |x0: f32, x1: f32| -> [Vertex3D; 4] {
+        let n = [0.0, -1.0, 0.0];
         [
-            GpuVertex {
-                pos: [x0, 10.0, -1.5, 1.0],
-                normal: [0.0, -1.0, 0.0],
+            Vertex3D {
+                pos: [x0, 10.0, -1.5],
+                normal: n,
                 ..Default::default()
             },
-            GpuVertex {
-                pos: [x1, 10.0, -1.5, 1.0],
-                normal: [0.0, -1.0, 0.0],
+            Vertex3D {
+                pos: [x1, 10.0, -1.5],
+                normal: n,
                 ..Default::default()
             },
-            GpuVertex {
-                pos: [x0, 10.0, 1.5, 1.0],
-                normal: [0.0, -1.0, 0.0],
+            Vertex3D {
+                pos: [x0, 10.0, 1.5],
+                normal: n,
                 ..Default::default()
             },
-            GpuVertex {
-                pos: [x1, 10.0, 1.5, 1.0],
-                normal: [0.0, -1.0, 0.0],
+            Vertex3D {
+                pos: [x1, 10.0, 1.5],
+                normal: n,
                 ..Default::default()
             },
         ]
@@ -537,6 +553,7 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
             },
         )
         .unwrap();
@@ -568,27 +585,27 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
     road_st.stages[1].planar_refl_scale = [0.07, 0.07];
 
     let road_quad = [
-        GpuVertex {
-            pos: [-4.0, 5.0, 1.0, 1.0],
-            color: [0.0, 0.0, 1.0, 1.0],
+        Vertex3D {
+            pos: [-4.0, 5.0, 1.0],
+            color: [0, 0, 255, 255],
             uv1: [50.0, 50.0],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [4.0, 5.0, 1.0, 1.0],
-            color: [0.0, 0.0, 1.0, 1.0],
+        Vertex3D {
+            pos: [4.0, 5.0, 1.0],
+            color: [0, 0, 255, 255],
             uv1: [50.0, 50.0],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [-4.0, 15.0, 4.5, 1.0],
-            color: [0.0, 0.0, 1.0, 1.0],
+        Vertex3D {
+            pos: [-4.0, 15.0, 4.5],
+            color: [0, 0, 255, 255],
             uv1: [50.0, 50.0],
             ..Default::default()
         },
-        GpuVertex {
-            pos: [4.0, 15.0, 4.5, 1.0],
-            color: [0.0, 0.0, 1.0, 1.0],
+        Vertex3D {
+            pos: [4.0, 15.0, 4.5],
+            color: [0, 0, 255, 255],
             uv1: [50.0, 50.0],
             ..Default::default()
         },
@@ -598,7 +615,7 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
     let uphill = px_rgba(&rgba, 320, 160, 120);
     assert_eq!(
         uphill,
-        [0, 0, 255, 255],
+        [0, 0, 252, 255],
         "stabilized planar reflection must sample dark center"
     );
 
@@ -607,11 +624,11 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
     engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
     let mut red_road = road_quad;
     for v in &mut red_road {
-        v.color = [1.0, 0.0, 0.0, 1.0];
+        v.color = [255, 0, 0, 255];
     }
     engine.draw_3d(&road_st, &red_road, None).unwrap();
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 320, 160, 120), [255, 0, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 320, 160, 120), [252, 0, 0, 255]);
     engine.destroy_texture(refl_tex);
 }
 
@@ -641,6 +658,7 @@ fn sharp_2d_clamp_xrgb_vs_argb_cutout_dilation_texture_recreate_and_many_draws()
                 color_key: Some(0),
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -648,12 +666,11 @@ fn sharp_2d_clamp_xrgb_vs_argb_cutout_dilation_texture_recreate_and_many_draws()
     engine.clear(ClearFlags::COLOR, [0.0, 0.0, 0.0, 1.0], 1.0, None);
     // Blit left sub-rect [0..2, 0..4] onto [80..96, 40..56] with UV clamp [0.125, 0.125, 0.375, 0.875]
     let uv_clamp = [0.5 / 4.0, 0.5 / 4.0, 1.5 / 4.0, 3.5 / 4.0];
-    let mk = |x: f32, y: f32, u: f32, v: f32| GpuVertex {
-        pos: [x, y, 0.0, 1.0],
-        color: [1.0; 4],
-        spec: uv_clamp,
-        uv0: [u, v],
-        ..Default::default()
+    let mk = |x: f32, y: f32, u: f32, v: f32| Vertex2D {
+        pos: [x, y],
+        uv: [u, v],
+        color: [255, 255, 255, 255],
+        uv_clamp,
     };
     let quad = [
         mk(80.0, 40.0, 0.0, 0.0),
@@ -706,6 +723,7 @@ fn sharp_2d_clamp_xrgb_vs_argb_cutout_dilation_texture_recreate_and_many_draws()
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -740,7 +758,7 @@ fn sharp_2d_clamp_xrgb_vs_argb_cutout_dilation_texture_recreate_and_many_draws()
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
     assert_eq!(
         px_rgba(&rgba, 320, 160, 120),
-        [0, 0, 255, 255],
+        [0, 0, 252, 255],
         "XRGB8888 with zero high byte must render opaque blue and invalidate cached bind group"
     );
 
@@ -764,7 +782,7 @@ fn sharp_2d_clamp_xrgb_vs_argb_cutout_dilation_texture_recreate_and_many_draws()
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
     assert_eq!(
         px_rgba(&rgba, 320, 160, 120),
-        [0, 255, 0, 255],
+        [0, 252, 0, 255],
         "80 draws (>112 KB dynamic uniforms) in one flush must render cleanly"
     );
     engine.destroy_texture(tex_id);
@@ -957,6 +975,7 @@ fn snapshot_downsampled_readback_2d_letterbox_overlay_and_lifecycle() {
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -1029,29 +1048,26 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
             phi: 1.0,
         };
     }
+    let n = [0.0, 0.0, -1.0];
     let wall = [
-        GpuVertex {
-            pos: [-5.0, -5.0, 5.0, 1.0],
-            normal: [0.0, 0.0, -1.0],
-            spec: [0.0, 0.5, 0.0, 1.0],
+        Vertex3D {
+            pos: [-5.0, -5.0, 5.0],
+            normal: n,
             ..Default::default()
         },
-        GpuVertex {
-            pos: [5.0, -5.0, 5.0, 1.0],
-            normal: [0.0, 0.0, -1.0],
-            spec: [0.0, 0.5, 0.0, 1.0],
+        Vertex3D {
+            pos: [5.0, -5.0, 5.0],
+            normal: n,
             ..Default::default()
         },
-        GpuVertex {
-            pos: [-5.0, 5.0, 5.0, 1.0],
-            normal: [0.0, 0.0, -1.0],
-            spec: [0.0, 0.5, 0.0, 1.0],
+        Vertex3D {
+            pos: [-5.0, 5.0, 5.0],
+            normal: n,
             ..Default::default()
         },
-        GpuVertex {
-            pos: [5.0, 5.0, 5.0, 1.0],
-            normal: [0.0, 0.0, -1.0],
-            spec: [0.0, 0.5, 0.0, 1.0],
+        Vertex3D {
+            pos: [5.0, 5.0, 5.0],
+            normal: n,
             ..Default::default()
         },
     ];
@@ -1059,27 +1075,17 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
     engine.draw_3d(&st, &wall, None).unwrap();
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
     let lit = px_rgba(&rgba, 160, 80, 60);
-    // 4 directional lights (4 * 0.1 = 0.4) + 4 point lights at (0,0,2) hitting quad corners (±5,±5,5)
-    // (4 * 0.1 * 3/sqrt(59) ~= 0.156) -> ~0.556 * 255 ~= 142; hardware lighting zeroes vertex specular.
+    // Per-pixel linear lighting: 4 directional + 4 point lights directly overhead at (0,0,2)
+    // hitting (0,0,5) with ndotl=1.0 -> 8 * srgb_to_linear(0.1) ~= 0.0802 -> sRGB ~80.
     assert!(
-        (135..=150).contains(&lit[0]) && lit[1] == 0 && lit[2] == 0,
-        "8 lights lit result: {lit:?}"
+        (74..=86).contains(&lit[0]) && lit[1] == 0 && lit[2] == 0,
+        "8 lights per-pixel linear lit result: {lit:?}"
     );
-
-    // Unlit pre-lit vertex with specular_enable=true must add spec.rgb (0.5 green ~= 128)
-    let mut unlit_st = st.clone();
-    unlit_st.lighting_enable = false;
-    unlit_st.has_diffuse = true;
-    engine.clear(ClearFlags::COLOR, [0.0, 0.0, 0.0, 1.0], 1.0, None);
-    let mut unlit_wall = wall;
-    for v in &mut unlit_wall {
-        v.color = [0.5, 0.0, 0.0, 1.0];
-    }
-    engine.draw_3d(&unlit_st, &unlit_wall, None).unwrap();
-    let spec_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 160, 80, 60);
+    // Off-center corner has smaller point-light ndotl than center (proves per-pixel evaluation).
+    let corner_lit = px_rgba(&rgba, 160, 10, 10);
     assert!(
-        (120..=136).contains(&spec_px[0]) && (120..=136).contains(&spec_px[1]) && spec_px[2] == 0,
-        "unlit specular add must combine diffuse + spec.rgb: {spec_px:?}"
+        lit[0] > corner_lit[0],
+        "center pixel ({lit:?}) must be brighter than corner ({corner_lit:?}) under per-pixel point lights"
     );
 
     // Exercise Linear (3), Exp (1), Exp2 (2) table fog modes toward pure blue
@@ -1124,6 +1130,7 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
                 color_key: Some(0),
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
             },
         )
         .unwrap();
@@ -1189,6 +1196,7 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
             },
         )
         .unwrap();
@@ -1209,18 +1217,18 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
     assert_eq!(
         px_rgba(&rgba, 160, 80, 60),
-        [0, 0, 255, 255],
+        [0, 0, 252, 255],
         "ARGB8888 alpha=0 must be discarded by alpha-test"
     );
 
     // 3. Snapshot + draw_2d_quads(Quad2DSource::GrabbedScene) + 16bpp RGB565 present_2d
     engine.snapshot_scene();
     engine.clear(ClearFlags::COLOR, [1.0, 0.0, 0.0, 1.0], 1.0, None);
-    let mk = |x: f32, y: f32, u: f32, v: f32| GpuVertex {
-        pos: [x, y, 0.0, 1.0],
-        color: [1.0; 4],
-        uv0: [u, v],
-        ..Default::default()
+    let mk = |x: f32, y: f32, u: f32, v: f32| Vertex2D {
+        pos: [x, y],
+        uv: [u, v],
+        color: [255, 255, 255, 255],
+        uv_clamp: [0.0, 0.0, 1.0, 1.0],
     };
     let full_q = [
         mk(0.0, 0.0, 0.0, 0.0),
@@ -1247,10 +1255,10 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
         },
         &full_q,
     );
-    assert_eq!(
-        px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 160, 80, 60),
-        [0, 0, 255, 255],
-        "GrabbedScene 2D blit must restore blue snapshot over red scene"
+    let grabbed_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 160, 80, 60);
+    assert!(
+        grabbed_px[0] == 0 && grabbed_px[1] == 0 && grabbed_px[2] >= 248,
+        "GrabbedScene 2D blit must restore blue snapshot over red scene: {grabbed_px:?}"
     );
 
     // 16bpp RGB565 present_2d
@@ -1311,7 +1319,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
         .unwrap();
     assert_eq!(
         px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64),
-        [0, 255, 0, 255],
+        [0, 252, 0, 255],
         "z_enable=false must not overwrite depth buffer even when z_write_enable=true"
     );
 
@@ -1373,6 +1381,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -1396,7 +1405,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
     let no_mip_px = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 11, 11);
     assert_eq!(
         no_mip_px,
-        [255, 0, 0, 255],
+        [252, 0, 0, 255],
         "mip_enabled=false must clamp LOD to 0 and sample red base mip"
     );
 
@@ -1431,6 +1440,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
                 color_key: None,
                 palette: None,
                 generate_mipmaps: true,
+                color_space: TextureColorSpace::Srgb,
             },
         )
         .unwrap();
@@ -1457,6 +1467,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -1486,25 +1497,26 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
     ];
     tci_st.stages[0].address_u = TexAddress::Clamp;
     tci_st.stages[0].address_v = TexAddress::Clamp;
+    let n_x = [1.0, 0.0, 0.0];
     let tci_quad = [
-        GpuVertex {
-            pos: [-1.0, -1.0, 0.5, 1.0],
-            normal: [1.0, 0.0, 0.0],
+        Vertex3D {
+            pos: [-1.0, -1.0, 0.5],
+            normal: n_x,
             ..Default::default()
         },
-        GpuVertex {
-            pos: [1.0, -1.0, 0.5, 1.0],
-            normal: [1.0, 0.0, 0.0],
+        Vertex3D {
+            pos: [1.0, -1.0, 0.5],
+            normal: n_x,
             ..Default::default()
         },
-        GpuVertex {
-            pos: [-1.0, 1.0, 0.5, 1.0],
-            normal: [1.0, 0.0, 0.0],
+        Vertex3D {
+            pos: [-1.0, 1.0, 0.5],
+            normal: n_x,
             ..Default::default()
         },
-        GpuVertex {
-            pos: [1.0, 1.0, 0.5, 1.0],
-            normal: [1.0, 0.0, 0.0],
+        Vertex3D {
+            pos: [1.0, 1.0, 0.5],
+            normal: n_x,
             ..Default::default()
         },
     ];
@@ -1512,7 +1524,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
     engine.draw_3d(&tci_st, &tci_quad, None).unwrap();
     assert_eq!(
         px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 128, 64, 64),
-        [255, 255, 0, 255],
+        [252, 252, 0, 255],
         "TCI_CAMERASPACENORMAL + D3DTTFF_PROJECTED must sample right yellow texel"
     );
 
@@ -1544,7 +1556,7 @@ fn review_regressions_z_disabled_no_write_mip_lod_clamp_tci_projected_and_croppe
             ReadbackFormat::Rgba8,
         )
         .unwrap();
-    assert_eq!(px_rgba(&crop_out, 16, 8, 8), [0, 255, 255, 255]);
+    assert_eq!(px_rgba(&crop_out, 16, 8, 8), [0, 252, 252, 255]);
 
     // Undersized dst rejected upfront without panic
     let mut tiny = [0u8; 4];
@@ -1593,9 +1605,10 @@ fn full_frame_depth_only_clear_resets_depth_without_touching_color() {
         ..Default::default()
     };
     let mk_quad = |x0: f32, x1: f32, z: f32, color: [f32; 4]| {
-        let v = |x: f32, y: f32| GpuVertex {
-            pos: [x, y, z, 1.0],
-            color,
+        let rgba = rgba_u8(color);
+        let v = |x: f32, y: f32| Vertex3D {
+            pos: [x, y, z],
+            color: rgba,
             ..Default::default()
         };
         [
@@ -1618,8 +1631,8 @@ fn full_frame_depth_only_clear_resets_depth_without_touching_color() {
         .unwrap();
 
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 64, 16, 32), [255, 0, 0, 255]);
-    assert_eq!(px_rgba(&rgba, 64, 48, 32), [0, 255, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 64, 16, 32), [252, 0, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 64, 48, 32), [0, 252, 0, 255]);
 }
 
 #[test]
@@ -1640,6 +1653,7 @@ fn auto_mip_enables_trilinear_filtering_only_for_opaque_mipped_textures() {
                 color_key: None,
                 palette: None,
                 generate_mipmaps: true,
+                color_space: TextureColorSpace::Srgb,
             },
         )
         .unwrap();
@@ -1657,6 +1671,7 @@ fn auto_mip_enables_trilinear_filtering_only_for_opaque_mipped_textures() {
                 color_key: Some(0),
                 palette: None,
                 generate_mipmaps: true,
+                color_space: TextureColorSpace::Srgb,
             },
         )
         .unwrap();
@@ -1674,6 +1689,7 @@ fn auto_mip_enables_trilinear_filtering_only_for_opaque_mipped_textures() {
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -1694,12 +1710,11 @@ fn indexed_draw_3d_supports_vertex_indices_above_u16_max() {
     engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
 
     // Build 65,540 vertices with a full-screen green triangle placed strictly at indices >= 65536.
-    let mut verts = vec![GpuVertex::default(); 65_540];
-    let mk_rhw = |x: f32, y: f32| GpuVertex {
-        pos: [x, y, 0.5, 1.0],
+    let mut verts = vec![Vertex3D::default(); 65_540];
+    let mk_rhw = |x: f32, y: f32| Vertex3D {
+        pos: [x, y, 0.5],
         normal: [0.0, 0.0, 1.0],
-        color: [0.0, 1.0, 0.0, 1.0],
-        spec: [0.0; 4],
+        color: [0, 255, 0, 255],
         uv0: [0.0, 0.0],
         uv1: [0.0, 0.0],
     };
@@ -1727,7 +1742,7 @@ fn indexed_draw_3d_supports_vertex_indices_above_u16_max() {
         .expect("u32 indexed draw above u16::MAX");
 
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 64, 32, 32), [0, 255, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 64, 32, 32), [0, 252, 0, 255]);
 }
 
 #[test]
@@ -1805,25 +1820,25 @@ fn static_buffer_slab_only_flush_state_dedup_validation_and_active_destroy() {
         Err(openkor_render::RenderError::InvalidInput(_))
     ));
     let v_left = [
-        GpuVertex {
-            pos: [0.0, 0.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [0.0, 0.0, 0.5],
+            color: [255, 0, 0, 255],
+            ..Vertex3D::default()
         },
-        GpuVertex {
-            pos: [64.0, 0.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [64.0, 0.0, 0.5],
+            color: [255, 0, 0, 255],
+            ..Vertex3D::default()
         },
-        GpuVertex {
-            pos: [64.0, 128.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [64.0, 128.0, 0.5],
+            color: [255, 0, 0, 255],
+            ..Vertex3D::default()
         },
-        GpuVertex {
-            pos: [0.0, 128.0, 0.5, 1.0],
-            color: [1.0, 0.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [0.0, 128.0, 0.5],
+            color: [255, 0, 0, 255],
+            ..Vertex3D::default()
         },
     ];
     assert!(matches!(
@@ -1834,25 +1849,25 @@ fn static_buffer_slab_only_flush_state_dedup_validation_and_active_destroy() {
     // Pack two colored sub-meshes into ONE StaticBufferId with pre-offset u32 indices (`base_vertex == 0`).
     let mut combined_verts = Vec::from(v_left);
     combined_verts.extend_from_slice(&[
-        GpuVertex {
-            pos: [64.0, 0.0, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [64.0, 0.0, 0.5],
+            color: [0, 255, 0, 255],
+            ..Vertex3D::default()
         },
-        GpuVertex {
-            pos: [128.0, 0.0, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [128.0, 0.0, 0.5],
+            color: [0, 255, 0, 255],
+            ..Vertex3D::default()
         },
-        GpuVertex {
-            pos: [128.0, 128.0, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [128.0, 128.0, 0.5],
+            color: [0, 255, 0, 255],
+            ..Vertex3D::default()
         },
-        GpuVertex {
-            pos: [64.0, 128.0, 0.5, 1.0],
-            color: [0.0, 1.0, 0.0, 1.0],
-            ..GpuVertex::default()
+        Vertex3D {
+            pos: [64.0, 128.0, 0.5],
+            color: [0, 255, 0, 255],
+            ..Vertex3D::default()
         },
     ]);
     let combined_idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
@@ -1919,9 +1934,9 @@ fn static_buffer_slab_only_flush_state_dedup_validation_and_active_destroy() {
     );
 
     let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba, 128, 40, 64), [255, 0, 0, 255]);
-    assert_eq!(px_rgba(&rgba, 128, 16, 16), [0, 0, 255, 255]);
-    assert_eq!(px_rgba(&rgba, 128, 96, 64), [0, 255, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 128, 40, 64), [252, 0, 0, 255]);
+    assert_eq!(px_rgba(&rgba, 128, 16, 16), [0, 0, 252, 255]);
+    assert_eq!(px_rgba(&rgba, 128, 96, 64), [0, 252, 0, 255]);
 
     // Stale handle returns ResourceUnavailable without panicking.
     assert!(matches!(
@@ -1954,20 +1969,20 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
         let mut st = base_rhw_state(128, 128);
         st.primitive = PrimitiveType::TriangleList;
         let tri = [
-            GpuVertex {
-                pos: [16.0, 16.0, 0.5, 1.0],
-                color: [1.0, 0.0, 0.0, 1.0],
-                ..GpuVertex::default()
+            Vertex3D {
+                pos: [16.0, 16.0, 0.5],
+                color: [255, 0, 0, 255],
+                ..Vertex3D::default()
             },
-            GpuVertex {
-                pos: [112.0, 32.0, 0.5, 1.0],
-                color: [1.0, 0.0, 0.0, 1.0],
-                ..GpuVertex::default()
+            Vertex3D {
+                pos: [112.0, 32.0, 0.5],
+                color: [255, 0, 0, 255],
+                ..Vertex3D::default()
             },
-            GpuVertex {
-                pos: [32.0, 112.0, 0.5, 1.0],
-                color: [1.0, 0.0, 0.0, 1.0],
-                ..GpuVertex::default()
+            Vertex3D {
+                pos: [32.0, 112.0, 0.5],
+                color: [255, 0, 0, 255],
+                ..Vertex3D::default()
             },
         ];
         eng.draw_3d(&st, &tri, None).unwrap();
@@ -1992,6 +2007,7 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -2024,35 +2040,35 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
         color_key: false,
     };
     let q2d_verts = [
-        GpuVertex {
-            pos: [16.0, 96.0, 0.0, 1.0],
-            color: [0.0, 1.0, 1.0, 1.0],
-            ..GpuVertex::default()
+        Vertex2D {
+            pos: [16.0, 96.0],
+            color: [0, 255, 255, 255],
+            ..Vertex2D::default()
         },
-        GpuVertex {
-            pos: [28.0, 96.0, 0.0, 1.0],
-            color: [0.0, 1.0, 1.0, 1.0],
-            ..GpuVertex::default()
+        Vertex2D {
+            pos: [28.0, 96.0],
+            color: [0, 255, 255, 255],
+            ..Vertex2D::default()
         },
-        GpuVertex {
-            pos: [28.0, 108.0, 0.0, 1.0],
-            color: [0.0, 1.0, 1.0, 1.0],
-            ..GpuVertex::default()
+        Vertex2D {
+            pos: [28.0, 108.0],
+            color: [0, 255, 255, 255],
+            ..Vertex2D::default()
         },
-        GpuVertex {
-            pos: [16.0, 96.0, 0.0, 1.0],
-            color: [0.0, 1.0, 1.0, 1.0],
-            ..GpuVertex::default()
+        Vertex2D {
+            pos: [16.0, 96.0],
+            color: [0, 255, 255, 255],
+            ..Vertex2D::default()
         },
-        GpuVertex {
-            pos: [28.0, 108.0, 0.0, 1.0],
-            color: [0.0, 1.0, 1.0, 1.0],
-            ..GpuVertex::default()
+        Vertex2D {
+            pos: [28.0, 108.0],
+            color: [0, 255, 255, 255],
+            ..Vertex2D::default()
         },
-        GpuVertex {
-            pos: [16.0, 108.0, 0.0, 1.0],
-            color: [0.0, 1.0, 1.0, 1.0],
-            ..GpuVertex::default()
+        Vertex2D {
+            pos: [16.0, 108.0],
+            color: [0, 255, 255, 255],
+            ..Vertex2D::default()
         },
     ];
     engine.draw_2d_quads(&q2d_desc, &q2d_verts);
@@ -2083,18 +2099,18 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
     engine.overlay_draw_triangles(&ov, 128, 128, None);
 
     let rgba_msaa = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&rgba_msaa, 128, 96, 96), [0, 0, 255, 255]); // mirror clear
-    assert_eq!(px_rgba(&rgba_msaa, 128, 22, 102), [0, 255, 255, 255]); // 2D HUD quad
-    assert_eq!(px_rgba(&rgba_msaa, 128, 4, 2), [0, 255, 0, 255]); // overlay
+    assert_eq!(px_rgba(&rgba_msaa, 128, 96, 96), [0, 0, 252, 255]); // mirror clear
+    assert_eq!(px_rgba(&rgba_msaa, 128, 22, 102), [0, 252, 252, 255]); // 2D HUD quad on HDR
+    assert_eq!(px_rgba(&rgba_msaa, 128, 4, 2), [0, 255, 0, 255]); // overlay on LDR
     let grabbed_rgba = read_rgba(&mut engine, ReadbackSource::GrabbedScene);
-    assert_eq!(px_rgba(&grabbed_rgba, 128, 40, 40), [255, 0, 0, 255]);
+    assert_eq!(px_rgba(&grabbed_rgba, 128, 40, 40), [252, 0, 0, 255]);
 
     if eff > 1 {
         let intermediate_msaa = grabbed_rgba
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| px[0] > 0 && px[0] < 255)
+            .filter(|px| px[0] > 0 && px[0] < 252)
             .count();
         assert!(
             intermediate_msaa > 0,
@@ -2107,7 +2123,7 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
     let preserved_after_switch = read_rgba(&mut engine, ReadbackSource::Scene);
     assert_eq!(
         px_rgba(&preserved_after_switch, 128, 96, 96),
-        [0, 0, 255, 255]
+        [0, 0, 252, 255]
     );
     // Draw with Z-test `LessEqual` at z = 0.5 WITHOUT clearing depth first -> must pass because depth was cleared to 1.0!
     let mut zst = base_rhw_state(128, 128);
@@ -2124,7 +2140,7 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
     let after_z = read_rgba(&mut engine, ReadbackSource::Scene);
     assert_eq!(
         px_rgba(&after_z, 128, 96, 96),
-        [255, 255, 0, 255],
+        [252, 252, 0, 255],
         "fresh depth after set_msaa_samples must be 1.0 so z=0.5 passes LessEqual"
     );
 
@@ -2139,10 +2155,10 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
         )
         .unwrap();
     let after_up = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&after_up, 128, 64, 64), [255, 0, 255, 255]);
+    assert_eq!(px_rgba(&after_up, 128, 64, 64), [252, 0, 252, 255]);
     assert_eq!(
         px_rgba(&after_up, 128, 96, 96),
-        [255, 255, 0, 255],
+        [252, 252, 0, 255],
         "1x -> 4x partial LoadOp::Load draw must preserve prior scene_color pixels"
     );
 
@@ -2167,8 +2183,14 @@ fn msaa_4x_edges_snapshot_refraction_mirror_overlay_resize_and_clamping() {
         )
         .unwrap();
     let after_resize = read_rgba(&mut engine, ReadbackSource::Scene);
-    assert_eq!(px_rgba(&after_resize, 160, 30, 30), [255, 255, 255, 255]);
-    assert_eq!(px_rgba(&after_resize, 160, 140, 100), [51, 102, 153, 255]);
+    assert_eq!(px_rgba(&after_resize, 160, 30, 30), [252, 252, 252, 255]);
+    let bg_res = px_rgba(&after_resize, 160, 140, 100);
+    assert!(
+        (50..=52).contains(&bg_res[0])
+            && (101..=103).contains(&bg_res[1])
+            && (152..=154).contains(&bg_res[2]),
+        "midtone clear must stay within <= 1 LSB in ResolveLinear identity band: {bg_res:?}"
+    );
 
     engine.suspend_surface();
     assert!(engine.texture_info(glass_tex).is_some());
@@ -2196,6 +2218,7 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
                     color_key: None,
                     palette: None,
                     generate_mipmaps: false,
+                    color_space: TextureColorSpace::Linear,
                 },
             )
             .unwrap();
@@ -2225,7 +2248,7 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         // `readback` calls empty `flush()` -> must preserve `last_flush_stats()` and return exact resolved pixels.
         let px1 = read_rgba(&mut engine, ReadbackSource::Scene);
         assert_eq!(engine.last_flush_stats(), st_present);
-        assert_eq!(px_rgba(&px1, 128, 32, 32), [255, 0, 0, 255]);
+        assert_eq!(px_rgba(&px1, 128, 32, 32), [252, 0, 0, 255]);
         assert_eq!(px_rgba(&px1, 128, 80, 80), [0, 0, 0, 255]);
 
         // 2. Partial `LoadOp::Load` draw AFTER `present()` (without ClearFull) + `capture_glass_refraction`
@@ -2245,8 +2268,8 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         assert_eq!(st_reseed.msaa_seed_blits, has_msaa);
         assert_eq!(st_reseed.depth_discards, 0);
         let px2 = read_rgba(&mut engine, ReadbackSource::Scene);
-        assert_eq!(px_rgba(&px2, 128, 32, 32), [255, 0, 0, 255]);
-        assert_eq!(px_rgba(&px2, 128, 72, 72), [255, 255, 0, 255]);
+        assert_eq!(px_rgba(&px2, 128, 32, 32), [252, 0, 0, 255]);
+        assert_eq!(px_rgba(&px2, 128, 72, 72), [252, 252, 0, 255]);
 
         // Also confirm a post-present partial draw followed in the same flush by `present_2d`
         // leaves `staging.blit_uniforms` intact and renders the exact 2D framebuffer color.
@@ -2308,10 +2331,10 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         let px_split = read_rgba(&mut engine, ReadbackSource::Scene);
         assert_eq!(
             px_rgba(&px_split, 128, 64, 64),
-            [0, 255, 0, 255],
+            [0, 252, 0, 255],
             "cab quad at z=0.6 must pass depth test over world at z=0.2 after promoted depth clear"
         );
-        assert_eq!(px_rgba(&px_split, 128, 16, 16), [255, 0, 0, 255]);
+        assert_eq!(px_rgba(&px_split, 128, 16, 16), [252, 0, 0, 255]);
 
         // 4. ClearFull(COLOR) immediately followed by full-frame Clear(DEPTH) promotes to hardware depth clear.
         engine.clear(ClearFlags::COLOR, [0.0, 0.0, 1.0, 1.0], 1.0, None);
@@ -2330,8 +2353,8 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         assert_eq!(st_col_dep.depth_discards, 1);
         assert_eq!(st_col_dep.msaa_color_discards, has_msaa);
         let px_cd = read_rgba(&mut engine, ReadbackSource::Scene);
-        assert_eq!(px_rgba(&px_cd, 128, 64, 64), [255, 255, 255, 255]);
-        assert_eq!(px_rgba(&px_cd, 128, 8, 8), [0, 0, 255, 255]);
+        assert_eq!(px_rgba(&px_cd, 128, 64, 64), [252, 252, 252, 255]);
+        assert_eq!(px_rgba(&px_cd, 128, 8, 8), [0, 0, 252, 255]);
 
         // 5. Frozen-backdrop frame-1 path: Pass 1 (world) -> SnapshotScene -> Pass 2 (ClearFull modal) -> present().
         // Allocate `grabbed_scene` once so Pass 1 + SnapshotScene + Pass 2 coalesce into a single flush;
@@ -2362,9 +2385,9 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         assert_eq!(st_snap.depth_discards, 2);
         assert_eq!(st_snap.msaa_seed_blits, 0);
         let px_grab = read_rgba(&mut engine, ReadbackSource::GrabbedScene);
-        assert_eq!(px_rgba(&px_grab, 128, 64, 64), [0, 255, 255, 255]);
+        assert_eq!(px_rgba(&px_grab, 128, 64, 64), [0, 252, 252, 255]);
         let px_modal = read_rgba(&mut engine, ReadbackSource::Scene);
-        assert_eq!(px_rgba(&px_modal, 128, 64, 64), [255, 0, 255, 255]);
+        assert_eq!(px_rgba(&px_modal, 128, 64, 64), [252, 0, 252, 255]);
 
         // 6. Partial sub-rect depth clear at the start of Pass 2 must NOT be promoted: depth outside
         // the sub-rect stays intact (z=0.2 occludes z=0.6), while inside the sub-rect z=0.6 passes.
@@ -2403,12 +2426,12 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         let px_sub = read_rgba(&mut engine, ReadbackSource::Scene);
         assert_eq!(
             px_rgba(&px_sub, 128, 32, 64),
-            [255, 0, 0, 255],
+            [252, 0, 0, 255],
             "outside sub-rect depth clear must stay at z=0.2 and occlude green z=0.6"
         );
         assert_eq!(
             px_rgba(&px_sub, 128, 96, 64),
-            [0, 255, 0, 255],
+            [0, 252, 0, 255],
             "inside sub-rect depth clear must reset depth to 1.0 and let green z=0.6 pass"
         );
 
@@ -2448,10 +2471,11 @@ fn phase0_reversed_z_distant_separation_and_coplanar_decal_bias() {
         st.stages[0].color_op = 2; // SELECTARG1
         st.stages[0].color_arg1 = 0; // DIFFUSE
 
-        let quad = |z: f32, half: f32, color: [f32; 4]| -> [GpuVertex; 6] {
-            let v = |x: f32, y: f32| GpuVertex {
-                pos: [x, y, z, 1.0],
-                color,
+        let quad = |z: f32, half: f32, color: [f32; 4]| -> [Vertex3D; 6] {
+            let rgba = rgba_u8(color);
+            let v = |x: f32, y: f32| Vertex3D {
+                pos: [x, y, z],
+                color: rgba,
                 ..Default::default()
             };
             [
@@ -2474,9 +2498,13 @@ fn phase0_reversed_z_distant_separation_and_coplanar_decal_bias() {
             .draw_3d(&st, &quad(992.0, 800.0, [1.0, 0.0, 0.0, 1.0]), None)
             .unwrap();
 
-        // Draw coplanar road decal (z = 990 m, blue, Z-test on, Z-write off -> positive Reversed-Z bias).
+        // Draw coplanar road decal (z = 990 m, blue, IS_DECAL + Z-test on, Z-write off -> positive Reversed-Z bias).
         let mut decal_st = st.clone();
         decal_st.z_write_enable = false;
+        decal_st.semantic_material = SemanticMaterial {
+            flags: SurfaceFlags::IS_DECAL,
+            ..SemanticMaterial::default()
+        };
         engine
             .draw_3d(&decal_st, &quad(990.0, 300.0, [0.0, 0.0, 1.0, 1.0]), None)
             .unwrap();
@@ -2490,9 +2518,9 @@ fn phase0_reversed_z_distant_separation_and_coplanar_decal_bias() {
         let run_b = run_once(msaa);
         assert_eq!(run_a, run_b, "msaa={msaa} readbacks must be byte-identical");
         // Center covered by coplanar blue decal at z=990 m
-        assert_eq!(px_rgba(&run_a, 128, 64, 64), [0, 0, 255, 255]);
+        assert_eq!(px_rgba(&run_a, 128, 64, 64), [0, 0, 252, 255]);
         // Outer ring covered by green z=990 m occluding red z=992 m
-        assert_eq!(px_rgba(&run_a, 128, 24, 24), [0, 255, 0, 255]);
+        assert_eq!(px_rgba(&run_a, 128, 24, 24), [0, 252, 0, 255]);
     }
 }
 
@@ -2515,14 +2543,16 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
                     color_key: None,
                     palette: None,
                     generate_mipmaps: false,
+                    color_space: TextureColorSpace::Linear,
                 },
             )
             .unwrap();
 
-        let quad_2d = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| -> [GpuVertex; 6] {
-            let v = |x: f32, y: f32| GpuVertex {
-                pos: [x, y, 0.0, 1.0],
-                color,
+        let quad_2d = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| -> [Vertex2D; 6] {
+            let rgba = rgba_u8(color);
+            let v = |x: f32, y: f32| Vertex2D {
+                pos: [x, y],
+                color: rgba,
                 ..Default::default()
             };
             [
@@ -2649,10 +2679,11 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
             .unwrap();
         engine.resolve_hdr_to_ldr();
         let hdr_reseed_px = read_rgba(&mut engine, ReadbackSource::Scene);
-        // R = 2.0 * 0.5 = 1.0 (255), A = 0.5 * 0.5 + 1.0 * 0.5 = 0.75 (191).
+        // R = 2.0 * 0.5 = 1.0 linear -> 252 sRGB via ResolveLinear (clamped 1.0 * 0.5 would be ~188),
+        // A = 0.5 * 0.5 + 1.0 * 0.5 = 0.75 (191).
         assert_eq!(
             px_rgba(&hdr_reseed_px, 128, 64, 64),
-            [255, 0, 0, 191],
+            [252, 0, 0, 191],
             "MSAA seed pass must preserve HDR values > 1.0 without clamping before blending"
         );
 
@@ -2678,7 +2709,7 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
                 ReadbackFormat::Rgba8,
             )
             .unwrap();
-        assert_eq!(px_rgba(&thumb, 32, 16, 16), [0, 255, 0, 255]);
+        assert_eq!(px_rgba(&thumb, 32, 16, 16), [0, 252, 0, 255]);
         // Now draw farther quad (z = 0.7 > 0.3): must be occluded by preserved depth = 0.3!
         engine
             .draw_3d(
@@ -2690,7 +2721,7 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
         let after_ds = read_rgba(&mut engine, ReadbackSource::Scene);
         assert_eq!(
             px_rgba(&after_ds, 128, 64, 64),
-            [0, 255, 0, 255],
+            [0, 252, 0, 255],
             "mid-frame readback_downsampled(Scene) must preserve scene_depth for subsequent 3D draws"
         );
 
@@ -2716,27 +2747,34 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
         assert_eq!(scene_a, scene_b, "msaa={msaa} scene must be deterministic");
         assert_eq!(grab_a, grab_b, "msaa={msaa} grab must be deterministic");
 
-        // Left part of mirror bezel (x=24, y=32): visible yellow (not occluded by cab).
-        assert_eq!(px_rgba(&scene_a, 128, 24, 32), [255, 255, 0, 255]);
-        // Right part of mirror bezel (x=64, y=32): occluded by 3D red cab!
-        assert_eq!(px_rgba(&scene_a, 128, 64, 32), [204, 0, 0, 255]);
-        // Post-resolve blue UI quad (x=80, y=80): rendered ON TOP of red cab on scene_ldr!
+        // Left part of mirror bezel (x=24, y=32): visible yellow on HDR (ResolveLinear 252).
+        assert_eq!(px_rgba(&scene_a, 128, 24, 32), [252, 252, 0, 255]);
+        // Right part of mirror bezel (x=64, y=32): occluded by 3D red cab (`0.8` sRGB in identity band -> 204)!
+        let cab_px = px_rgba(&scene_a, 128, 64, 32);
+        assert!(
+            (203..=205).contains(&cab_px[0]) && cab_px[1] == 0 && cab_px[2] == 0,
+            "cab pixel: {cab_px:?}"
+        );
+        // Post-resolve blue UI quad (x=80, y=80): rendered ON TOP of red cab on scene_ldr (exact 255)!
         assert_eq!(px_rgba(&scene_a, 128, 80, 80), [0, 0, 255, 255]);
         // GrabbedScene captured BEFORE post-resolve blue UI -> still shows red cab at (80, 80)!
-        assert_eq!(px_rgba(&grab_a, 128, 80, 80), [204, 0, 0, 255]);
+        let grab_cab = px_rgba(&grab_a, 128, 80, 80);
+        assert!(
+            (203..=205).contains(&grab_cab[0]) && grab_cab[1] == 0 && grab_cab[2] == 0,
+            "grabbed cab pixel: {grab_cab:?}"
+        );
     }
 }
 
 #[test]
 fn decoupled_render_scale_resizes_hdr_targets_and_scales_cleanly_to_native_ldr() {
-    let quad_2d = |x0: f32, y0: f32, x1: f32, y1: f32, col: [f32; 4]| -> [GpuVertex; 6] {
-        let v = |x: f32, y: f32, u: f32, w: f32| GpuVertex {
-            pos: [x, y, 0.0, 1.0],
-            normal: [0.0, 0.0, 1.0],
-            color: col,
-            spec: [0.0; 4],
-            uv0: [u, w],
-            uv1: [0.0, 0.0],
+    let quad_2d = |x0: f32, y0: f32, x1: f32, y1: f32, col: [f32; 4]| -> [Vertex2D; 6] {
+        let rgba = rgba_u8(col);
+        let v = |x: f32, y: f32, u: f32, w: f32| Vertex2D {
+            pos: [x, y],
+            uv: [u, w],
+            color: rgba,
+            uv_clamp: [0.0, 0.0, 1.0, 1.0],
         };
         [
             v(x0, y0, 0.0, 0.0),
@@ -2778,6 +2816,7 @@ fn decoupled_render_scale_resizes_hdr_targets_and_scales_cleanly_to_native_ldr()
                 color_key: None,
                 palette: None,
                 generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
             },
         )
         .unwrap();
@@ -2869,14 +2908,14 @@ fn decoupled_render_scale_resizes_hdr_targets_and_scales_cleanly_to_native_ldr()
 
         let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
         assert_eq!(rgba.len(), 320 * 240 * 4);
-        // Left half: scaled red 3D quad.
-        assert_eq!(px_rgba(&rgba, 320, 80, 120), [255, 0, 0, 255]);
-        // Top-right corner: crisp yellow native LDR UI quad.
+        // Left half: scaled red 3D quad (ResolveLinear 252).
+        assert_eq!(px_rgba(&rgba, 320, 80, 120), [252, 0, 0, 255]);
+        // Top-right corner: crisp yellow native LDR UI quad (exact 255).
         assert_eq!(px_rgba(&rgba, 320, 280, 40), [255, 255, 0, 255]);
-        // Mid-right (above bottom-right quad, outside yellow UI): scaled blue HDR clear.
-        assert_eq!(px_rgba(&rgba, 320, 200, 40), [0, 0, 255, 255]);
-        // Bottom-right quadrant: scaled green textured in-world 2D quad.
-        assert_eq!(px_rgba(&rgba, 320, 240, 180), [0, 255, 0, 255]);
+        // Mid-right (above bottom-right quad, outside yellow UI): scaled blue HDR clear (252).
+        assert_eq!(px_rgba(&rgba, 320, 200, 40), [0, 0, 252, 255]);
+        // Bottom-right quadrant: scaled green textured in-world 2D quad (252).
+        assert_eq!(px_rgba(&rgba, 320, 240, 180), [0, 252, 0, 255]);
 
         // 4. Verify UiRenderer::submit with clear_black=true while hdr_dirty=true sizes to native LDR.
         engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.2, 0.2, 0.2, 1.0], 1.0, None);
@@ -2958,4 +2997,485 @@ fn decoupled_render_scale_resizes_hdr_targets_and_scales_cleanly_to_native_ldr()
     assert_eq!(engine.set_render_scale(3.0), 1.50);
     assert_eq!(engine.hdr_size(), (480, 360));
     engine.destroy_texture(tex);
+}
+
+#[test]
+fn phase2_resolve_linear_fidelity_hdr_rolloff_decal_scope_a2c_and_glass_srgb_parity() {
+    // 1. ResolveLinear [0, 0.95] linear (0..249/255 sRGB) fidelity <= 2 LSB + HDR > 1.0 rolloff.
+    {
+        let mut engine = new_test_engine(64, 64);
+        for &srgb_u8 in &[0u8, 32, 64, 128, 192, 224, 248] {
+            let f = f32::from(srgb_u8) / 255.0;
+            engine.clear(ClearFlags::COLOR, [f, f, f, 1.0], 1.0, None);
+            let p = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32);
+            assert!(
+                p[0].abs_diff(srgb_u8) <= 2
+                    && p[1].abs_diff(srgb_u8) <= 2
+                    && p[2].abs_diff(srgb_u8) <= 2,
+                "ResolveLinear identity band must preserve sRGB {srgb_u8} within <=2 LSB, got {p:?}"
+            );
+        }
+        // HDR rolloff: 1.0 -> 0.975 linear (~252), 4.0 -> 0.999 linear (~255), strictly monotonic.
+        engine.clear(ClearFlags::COLOR, [1.0, 0.0, 0.0, 1.0], 1.0, None);
+        let p_1 = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32)[0];
+        engine.clear(ClearFlags::COLOR, [2.0, 0.0, 0.0, 1.0], 1.0, None);
+        let p_2 = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32)[0];
+        engine.clear(ClearFlags::COLOR, [8.0, 0.0, 0.0, 1.0], 1.0, None);
+        let p_8 = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32)[0];
+        assert_eq!(p_1, 252);
+        assert!(
+            p_2 > p_1 && p_8 >= p_2,
+            "HDR shoulder must compress monotonically: p1={p_1}, p2={p_2}, p8={p_8}"
+        );
+    }
+
+    // 2. IS_DECAL-scoped depth bias: non-decal z_write_enable=false must NOT get pushed ahead
+    //    of an opaque surface at coplanar depth under strict `Less`, whereas IS_DECAL wins.
+    {
+        let mut engine = new_test_engine(64, 64);
+        let mut st = Draw3DState {
+            primitive: PrimitiveType::TriangleStrip,
+            is_rhw: false,
+            has_diffuse: true,
+            pixel_viewport: PixelViewport::full(64, 64),
+            cull_mode: CullMode::None,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::Less,
+            ..Default::default()
+        };
+        st.stages[0].color_op = 2; // SELECTARG1
+        st.stages[0].color_arg1 = 0; // DIFFUSE
+        let quad3d = |col: [u8; 4]| {
+            [
+                Vertex3D {
+                    pos: [-1.0, -1.0, 0.5],
+                    color: col,
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [1.0, -1.0, 0.5],
+                    color: col,
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [-1.0, 1.0, 0.5],
+                    color: col,
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [1.0, 1.0, 0.5],
+                    color: col,
+                    ..Default::default()
+                },
+            ]
+        };
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine
+            .draw_3d(&st, &quad3d([0, 255, 0, 255]), None)
+            .unwrap();
+
+        // Coplanar non-decal with `CompareFunc::Less` and `z_write_enable = false` -> NO bias -> fails Less!
+        let mut non_decal = st.clone();
+        non_decal.z_write_enable = false;
+        non_decal.semantic_material = SemanticMaterial::default();
+        engine
+            .draw_3d(&non_decal, &quad3d([255, 0, 0, 255]), None)
+            .unwrap();
+        let after_non_decal = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32);
+        assert_eq!(
+            after_non_decal,
+            [0, 252, 0, 255],
+            "non-decal must not receive coplanar depth bias under Less"
+        );
+
+        // Coplanar `IS_DECAL` with `CompareFunc::Less` and `z_write_enable = false` -> biased -> passes Less!
+        let mut decal = non_decal;
+        decal.semantic_material.flags = SurfaceFlags::IS_DECAL;
+        engine
+            .draw_3d(&decal, &quad3d([0, 0, 255, 255]), None)
+            .unwrap();
+        let after_decal = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32);
+        assert_eq!(
+            after_decal,
+            [0, 0, 252, 255],
+            "IS_DECAL must receive positive Reversed-Z depth bias and win coplanar Less test"
+        );
+    }
+
+    // 3. 1x vs 4x MSAA alpha_to_coverage + byte-identical determinism.
+    {
+        let mut grad = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let a = (x * 17).min(255) as u8;
+                let off = (y * 16 + x) * 4;
+                grad[off..off + 4].copy_from_slice(&[255, 255, 255, a]);
+            }
+        }
+        let run_a2c = |msaa: u32| -> (u32, Vec<u8>) {
+            let mut engine = new_test_engine_msaa(64, 64, msaa);
+            let eff = engine.msaa_samples();
+            let tex = engine
+                .upload_texture(
+                    TextureId::INVALID,
+                    &[TextureMipLevel {
+                        width: 16,
+                        height: 16,
+                        pitch: 64,
+                        data: &grad,
+                    }],
+                    TextureUploadDesc {
+                        format: PixelFormat::Rgba8,
+                        color_key: None,
+                        palette: None,
+                        generate_mipmaps: false,
+                        color_space: TextureColorSpace::Srgb,
+                    },
+                )
+                .unwrap();
+            engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            let mut st = Draw3DState {
+                primitive: PrimitiveType::TriangleStrip,
+                is_rhw: false,
+                has_diffuse: true,
+                pixel_viewport: PixelViewport::full(64, 64),
+                cull_mode: CullMode::None,
+                z_enable: false,
+                z_write_enable: false,
+                ..Default::default()
+            };
+            st.stages[0].texture = tex;
+            st.stages[0].color_op = 2; // SELECTARG1
+            st.stages[0].color_arg1 = 2; // TEXTURE
+            st.stages[0].alpha_op = 2;
+            st.stages[0].alpha_arg1 = 2;
+            st.stages[0].mag_filter = FilterMode::Linear;
+            st.stages[0].min_filter = FilterMode::Linear;
+            st.alpha_test_enable = true;
+            st.alpha_func = CompareFunc::GreaterEqual;
+            st.alpha_ref = 128;
+            st.alpha_to_coverage = true;
+            let quad3d = [
+                Vertex3D {
+                    pos: [-1.0, -1.0, 0.5],
+                    uv0: [0.0, 0.0],
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [1.0, -1.0, 0.5],
+                    uv0: [1.0, 0.0],
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [-1.0, 1.0, 0.5],
+                    uv0: [0.0, 1.0],
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [1.0, 1.0, 0.5],
+                    uv0: [1.0, 1.0],
+                    ..Default::default()
+                },
+            ];
+            engine.draw_3d(&st, &quad3d, None).unwrap();
+            let px = read_rgba(&mut engine, ReadbackSource::Scene);
+            engine.destroy_texture(tex);
+            (eff, px)
+        };
+        let (_, img1_a) = run_a2c(1);
+        let (_, img1_b) = run_a2c(1);
+        assert_eq!(
+            img1_a, img1_b,
+            "1x alpha_to_coverage fallback must be byte-identical"
+        );
+        // Left side (alpha < 0.5) discarded, right side (alpha > 0.5) solid white RGB.
+        assert_eq!(px_rgba(&img1_a, 64, 8, 32), [0, 0, 0, 255]);
+        assert_eq!(&px_rgba(&img1_a, 64, 56, 32)[..3], &[252, 252, 252]);
+
+        let (eff4, img4_a) = run_a2c(4);
+        let (_, img4_b) = run_a2c(4);
+        assert_eq!(
+            img4_a, img4_b,
+            "4x alpha_to_coverage must be byte-identical"
+        );
+        assert_eq!(px_rgba(&img4_a, 64, 8, 32), [0, 0, 0, 255]);
+        assert_eq!(&px_rgba(&img4_a, 64, 56, 32)[..3], &[252, 252, 252]);
+        if eff4 > 1 {
+            let seam_mid = img4_a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 0 && p[0] < 252)
+                .count();
+            assert!(
+                seam_mid > 0,
+                "4x MSAA alpha_to_coverage must emit intermediate coverage pixels along alpha seam"
+            );
+
+            // Regression check: `alpha_to_coverage = true` combined with `alpha_test_enable = true`
+            // and `alpha_ref = 0` MUST emit 0% coverage on fully transparent (`cur.a == 0`) pixels,
+            // never 50% ghost coverage.
+            let mut engine0 = new_test_engine_msaa(64, 64, 4);
+            let zero_alpha_pixels = [255u8, 255, 255, 0].repeat(4);
+            let tex0 = engine0
+                .upload_texture(
+                    TextureId::INVALID,
+                    &[TextureMipLevel {
+                        width: 2,
+                        height: 2,
+                        pitch: 8,
+                        data: &zero_alpha_pixels,
+                    }],
+                    TextureUploadDesc {
+                        format: PixelFormat::Rgba8,
+                        color_key: None,
+                        palette: None,
+                        generate_mipmaps: false,
+                        color_space: TextureColorSpace::Srgb,
+                    },
+                )
+                .unwrap();
+            engine0.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            let mut st0 = Draw3DState {
+                primitive: PrimitiveType::TriangleStrip,
+                is_rhw: false,
+                has_diffuse: true,
+                pixel_viewport: PixelViewport::full(64, 64),
+                cull_mode: CullMode::None,
+                z_enable: false,
+                z_write_enable: false,
+                alpha_test_enable: true,
+                alpha_func: CompareFunc::Greater,
+                alpha_ref: 0,
+                alpha_to_coverage: true,
+                ..Default::default()
+            };
+            st0.stages[0].texture = tex0;
+            st0.stages[0].color_op = 2;
+            st0.stages[0].color_arg1 = 2;
+            st0.stages[0].alpha_op = 2;
+            st0.stages[0].alpha_arg1 = 2;
+            let quad3d = [
+                Vertex3D {
+                    pos: [-1.0, -1.0, 0.5],
+                    uv0: [0.0, 0.0],
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [1.0, -1.0, 0.5],
+                    uv0: [1.0, 0.0],
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [-1.0, 1.0, 0.5],
+                    uv0: [0.0, 1.0],
+                    ..Default::default()
+                },
+                Vertex3D {
+                    pos: [1.0, 1.0, 0.5],
+                    uv0: [1.0, 1.0],
+                    ..Default::default()
+                },
+            ];
+            engine0.draw_3d(&st0, &quad3d, None).unwrap();
+            let px0 = read_rgba(&mut engine0, ReadbackSource::Scene);
+            assert_eq!(
+                px_rgba(&px0, 64, 32, 32),
+                [0, 0, 0, 255],
+                "A2C with alpha_ref=0 must emit 0% coverage on alpha==0 pixels"
+            );
+            engine0.destroy_texture(tex0);
+        }
+    }
+
+    // 4. capture_glass_refraction parity on both Linear (Rgba8Unorm) and Srgb (Rgba8UnormSrgb) targets.
+    {
+        let mut engine = new_test_engine(64, 64);
+        let zero = vec![0u8; 32 * 32 * 4];
+        let tex_unorm = engine
+            .upload_texture(
+                TextureId::INVALID,
+                &[TextureMipLevel {
+                    width: 32,
+                    height: 32,
+                    pitch: 128,
+                    data: &zero,
+                }],
+                TextureUploadDesc {
+                    format: PixelFormat::Rgba8,
+                    color_key: None,
+                    palette: None,
+                    generate_mipmaps: false,
+                    color_space: TextureColorSpace::Linear,
+                },
+            )
+            .unwrap();
+        let tex_srgb = engine
+            .upload_texture(
+                TextureId::INVALID,
+                &[TextureMipLevel {
+                    width: 32,
+                    height: 32,
+                    pitch: 128,
+                    data: &zero,
+                }],
+                TextureUploadDesc {
+                    format: PixelFormat::Rgba8,
+                    color_key: None,
+                    palette: None,
+                    generate_mipmaps: false,
+                    color_space: TextureColorSpace::Srgb,
+                },
+            )
+            .unwrap();
+
+        engine.clear(ClearFlags::COLOR, [0.5, 0.5, 0.5, 1.0], 1.0, None);
+        assert!(engine.capture_glass_refraction(tex_unorm));
+        assert!(engine.capture_glass_refraction(tex_srgb));
+
+        let q2d = [
+            Vertex2D {
+                pos: [0.0, 0.0],
+                uv: [0.0, 0.0],
+                ..Default::default()
+            },
+            Vertex2D {
+                pos: [64.0, 0.0],
+                uv: [1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex2D {
+                pos: [64.0, 64.0],
+                uv: [1.0, 1.0],
+                ..Default::default()
+            },
+            Vertex2D {
+                pos: [0.0, 0.0],
+                uv: [0.0, 0.0],
+                ..Default::default()
+            },
+            Vertex2D {
+                pos: [64.0, 64.0],
+                uv: [1.0, 1.0],
+                ..Default::default()
+            },
+            Vertex2D {
+                pos: [0.0, 64.0],
+                uv: [0.0, 1.0],
+                ..Default::default()
+            },
+        ];
+        let mut draw_tex = |tid: TextureId| -> [u8; 4] {
+            engine.clear_ldr([0.0, 0.0, 0.0, 1.0]);
+            engine.draw_2d_quads(
+                &Draw2DBatchDesc {
+                    source: Quad2DSource::Texture(tid),
+                    filter: FilterMode::Nearest,
+                    color_key: false,
+                    sharp_2d: false,
+                    output_box: ScissorRect {
+                        x: 0,
+                        y: 0,
+                        width: 64,
+                        height: 64,
+                    },
+                    logical_width: 64,
+                    logical_height: 64,
+                },
+                &q2d,
+            );
+            px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 64, 32, 32)
+        };
+        let p_unorm = draw_tex(tex_unorm);
+        let p_srgb = draw_tex(tex_srgb);
+        assert!(
+            p_unorm[0].abs_diff(p_srgb[0]) <= 2
+                && p_unorm[1].abs_diff(p_srgb[1]) <= 2
+                && p_unorm[2].abs_diff(p_srgb[2]) <= 2
+                && p_srgb[0] > 80,
+            "capture_glass_refraction must produce matching sRGB output on Rgba8Unorm ({p_unorm:?}) and Rgba8UnormSrgb ({p_srgb:?})"
+        );
+        engine.destroy_texture(tex_unorm);
+        engine.destroy_texture(tex_srgb);
+    }
+
+    // 5. Compact vertex byte strides contract.
+    assert_eq!(openkor_render::shaders::VERTEX_3D_STRIDE, 36);
+    assert_eq!(openkor_render::shaders::VERTEX_2D_STRIDE, 28);
+}
+
+#[test]
+fn phase2_frame_pipeline_warmup_and_pass_profiler_multi_flush_safety() {
+    let mut engine = new_test_engine_msaa(128, 128, 1);
+
+    // 1. Core PSO warmup populates cached 3D pipelines idempotently at 1x and 4x MSAA.
+    assert_eq!(engine.cached_scene_pipeline_count(), 0);
+    let warmed_1x = engine.warmup_core_pipelines();
+    assert!(
+        warmed_1x >= 16,
+        "1x warmup must pre-compile core opaque/decal/translucent/sky PSOs, got {warmed_1x}"
+    );
+    assert_eq!(engine.warmup_core_pipelines(), warmed_1x);
+
+    let eff_msaa = engine.set_msaa_samples(4);
+    assert_eq!(engine.cached_scene_pipeline_count(), 0);
+    let warmed_msaa = engine.warmup_core_pipelines();
+    if eff_msaa > 1 {
+        assert!(
+            warmed_msaa > warmed_1x,
+            "MSAA warmup must additionally compile alpha_to_coverage PSOs ({warmed_msaa} vs {warmed_1x})"
+        );
+    } else {
+        assert_eq!(warmed_msaa, warmed_1x);
+    }
+
+    // 2. Multi-flush PassProfiler ring stress: 6 flushes inside one frame (> 3 ring slots!)
+    //    across 5 frames must never panic ("Buffer is still mapped") and must stay <= MAX_PROFILED_PASSES.
+    let st = base_rhw_state(128, 128);
+    let mut saw_gpu_sample = false;
+    for frame in 0..5u32 {
+        for sub in 0..6u32 {
+            let col = if sub % 2 == 0 {
+                [0.8, 0.2, 0.1, 1.0]
+            } else {
+                [0.1, 0.6, 0.9, 1.0]
+            };
+            engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            engine
+                .draw_3d(&st, &rhw_quad_strip(0.0, 0.0, 128.0, 128.0, 0.5, col), None)
+                .unwrap();
+            engine.flush();
+        }
+        engine.present().unwrap();
+
+        let timings = engine.last_pass_timings();
+        assert!(
+            !timings.is_empty() && timings.len() <= openkor_render::MAX_PROFILED_PASSES,
+            "frame {frame} timings must be non-empty and bounded: len={}",
+            timings.len()
+        );
+        for sample in timings {
+            assert!(!sample.label.is_empty());
+            assert!(sample.cpu_ms.is_finite() && sample.cpu_ms >= 0.0);
+            if let Some(gpu_ms) = sample.gpu_ms {
+                assert!(engine.gpu_timestamps_enabled());
+                assert!(gpu_ms.is_finite() && gpu_ms >= 0.0);
+                saw_gpu_sample = true;
+            }
+        }
+    }
+
+    // 3. Target lifecycle under FrameTargets: resize + render_scale preserves valid profiler & readback.
+    engine.set_render_scale(0.75);
+    engine.resize(160, 120);
+    assert_eq!(engine.scene_size(), (160, 120));
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.2, 0.5, 0.8, 1.0], 1.0, None);
+    engine.present().unwrap();
+    let p = px_rgba(&read_rgba(&mut engine, ReadbackSource::Scene), 160, 80, 60);
+    assert!(
+        p[0].abs_diff(51) <= 2 && p[1].abs_diff(128) <= 2 && p[2].abs_diff(204) <= 2,
+        "resized FrameTargets readback: {p:?}"
+    );
+    let _ = saw_gpu_sample;
 }

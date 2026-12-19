@@ -1,7 +1,6 @@
 use crate::engine::RenderEngine;
 use crate::formats_upload::SceneAssetBank;
-use crate::pixels::unpack_d3d_argb;
-use crate::types::{CullMode, GpuVertex, RenderError, StaticBufferId};
+use crate::types::{CullMode, RenderError, StaticBufferId, Vertex3D};
 use openkor_scene::{
     BoundingSphere, ClusterId, PortalViewState, SceneGraph, build_d3d_camera_matrices,
     compile_fog_ambient,
@@ -42,7 +41,7 @@ pub struct TerrainRenderer {
     low_index_range: (u32, u32),
     high_index_range: (u32, u32),
     scratch_decal_lists: [Vec<DecalVertex>; DECAL_LIST_COUNT],
-    scratch_decal_gpu: Vec<GpuVertex>,
+    scratch_decal_gpu: Vec<Vertex3D>,
     /// Up to `MAX_SOLID_TREES` (`10`) near-camera solid procedural tree trunk bounds
     /// (`[x0, y0, z0, x1, y1, z1]`) populated by the most recent `with_foliage = true` render,
     /// consumed by `NativeSceneAdapter::sync_terrain_solid_trees` (`src/terrain/terrain.cpp:932-941`).
@@ -131,7 +130,7 @@ impl TerrainRenderer {
     /// step-4 checkerboard plateau matching `openkor_terrain::sample_height`.
     pub(super) fn build_compacted_plateau_meshes(
         &self,
-    ) -> (Vec<GpuVertex>, Vec<u32>, Vec<GpuVertex>, Vec<u32>) {
+    ) -> (Vec<Vertex3D>, Vec<u32>, Vec<Vertex3D>, Vec<u32>) {
         const STEP: u32 = 4;
         const QUADS: usize = 768 / STEP as usize;
         const STRIDE: usize = QUADS + 1;
@@ -157,22 +156,20 @@ impl TerrainRenderer {
                 let cell = sample_cell(&self.tiles, gx, gy);
                 let [u0, v0, u1, v1] = dirty_vertex_uvs(gx, gy, 0.0, 0.0);
                 heights.push(cell.height);
-                verts_low.push(GpuVertex {
-                    pos: [wx, wy, cell.height, 1.0],
-                    normal: cell.normal,
-                    color: [1.0; 4],
-                    uv0: [u1, v1],
-                    uv1: [u1, v1],
-                    ..GpuVertex::default()
-                });
-                verts_high.push(GpuVertex {
-                    pos: [wx, wy, cell.height, 1.0],
-                    normal: cell.normal,
-                    color: [1.0; 4],
-                    uv0: [u0, v0],
-                    uv1: [u1, v1],
-                    ..GpuVertex::default()
-                });
+                verts_low.push(Vertex3D::new(
+                    [wx, wy, cell.height],
+                    cell.normal,
+                    [255, 255, 255, 255],
+                    [u1, v1],
+                    [u1, v1],
+                ));
+                verts_high.push(Vertex3D::new(
+                    [wx, wy, cell.height],
+                    cell.normal,
+                    [255, 255, 255, 255],
+                    [u0, v0],
+                    [u1, v1],
+                ));
             }
         }
 
@@ -202,7 +199,7 @@ impl TerrainRenderer {
             }
         }
 
-        let compact = |verts: &mut Vec<GpuVertex>, indices: &mut [u32]| {
+        let compact = |verts: &mut Vec<Vertex3D>, indices: &mut [u32]| {
             let mut remap = vec![u32::MAX; verts.len()];
             let mut dense = Vec::with_capacity(verts.len() / 2);
             for idx in indices.iter_mut() {
@@ -446,14 +443,13 @@ impl TerrainRenderer {
                 self.scratch_decal_gpu.clear();
                 self.scratch_decal_gpu.reserve(list.len());
                 for dv in list {
-                    self.scratch_decal_gpu.push(GpuVertex {
-                        pos: [dv.pos[0], dv.pos[1], dv.pos[2], 1.0],
-                        normal: [0.0, 0.0, 1.0],
-                        color: unpack_d3d_argb(dv.color),
-                        uv0: [dv.u, dv.v],
-                        uv1: [dv.u, dv.v],
-                        ..GpuVertex::default()
-                    });
+                    self.scratch_decal_gpu.push(Vertex3D::from_d3d_argb(
+                        dv.pos,
+                        [0.0, 0.0, 1.0],
+                        dv.color,
+                        [dv.u, dv.v],
+                        [dv.u, dv.v],
+                    ));
                 }
                 let st = build_named_material_draw_state(
                     engine,

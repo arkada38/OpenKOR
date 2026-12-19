@@ -624,7 +624,7 @@ fn weather_apply_live_updates_and_restores_palette4_road_refl_and_cab_helpers() 
     );
     assert_eq!(tshad.len(), 6);
     assert!((tshad[0].pos[2] - 1.10).abs() < 1e-5);
-    assert!((tshad[0].color[3] - 0.80).abs() < 1e-5);
+    assert!((f32::from(tshad[0].color[3]) / 255.0 - 0.80).abs() < 0.01);
 
     // Retail odometer digits (`123_456` -> `[1, 2, 3, 4, 5]` for 100k..10s drums).
     assert_eq!(compute_odometer_digits(123_456.0, true), [1, 2, 3, 4, 5]);
@@ -880,8 +880,8 @@ fn precipitation_and_wind_dust_respect_snow_brightness_and_uv_spin() {
     // Night snow greyscale clamps at 0.25 (`(0.10 * 1.25).clamp(0.25, 0.76)`), vertex alpha 1.0
     // so falling snow uses unattenuated `snow.txr` alpha (`BlockSnow` `MATERIAL_HAS_TTX`).
     let sample_col = precip.scratch_snow[0].color;
-    assert!((sample_col[0] - 0.25).abs() < 1e-4);
-    assert!((sample_col[3] - 1.0).abs() < 1e-4);
+    assert!((f32::from(sample_col[0]) / 255.0 - 0.25).abs() < 0.01);
+    assert_eq!(sample_col[3], 255);
 
     // Daylight brightness clamps snow greyscale at retail 0.76 (`0xC0/0xC2`).
     let day_snow = PrecipitationLiveInput {
@@ -899,7 +899,7 @@ fn precipitation_and_wind_dust_respect_snow_brightness_and_uv_spin() {
             None,
         )
         .unwrap();
-    assert!((precip.scratch_snow[0].color[0] - 0.76).abs() < 1e-4);
+    assert!((f32::from(precip.scratch_snow[0].color[0]) / 255.0 - 0.76).abs() < 0.01);
 
     // Wind dust puffs spin continuously (`uv_ang` advances with `uv_rate`).
     let mut wp = WindParticlesVisuals::default();
@@ -1421,8 +1421,8 @@ fn ground_snow_is_stationary_019m_vertical_and_fades_over_1s_and_rain_splash_pre
         assert_eq!(tri[0].uv0, [0.0, 0.0]);
         assert_eq!(tri[1].uv0, [0.5, 1.0]);
         assert_eq!(tri[2].uv0, [1.0, 0.0]);
-        assert!((tri[0].color[0] - 0.76).abs() < 1e-4);
-        assert!((tri[0].color[3] - expected_alpha_full).abs() < 1e-4);
+        assert!((f32::from(tri[0].color[0]) / 255.0 - 0.76).abs() < 0.01);
+        assert!((f32::from(tri[0].color[3]) / 255.0 - expected_alpha_full).abs() < 0.01);
     }
 
     // 2. Disable further spawning and advance 0.5 s in 0.1 s steps: flakes stay stationary and
@@ -1473,7 +1473,8 @@ fn ground_snow_is_stationary_019m_vertical_and_fades_over_1s_and_rain_splash_pre
         )
         .unwrap();
     assert!(
-        (precip.scratch_snow[0].color[3] - 0.5 * expected_alpha_full).abs() < 1e-4,
+        (f32::from(precip.scratch_snow[0].color[3]) / 255.0 - 0.5 * expected_alpha_full).abs()
+            < 0.01,
         "alpha at 0.5 s must be half of 191.25/255"
     );
 

@@ -1587,7 +1587,9 @@ impl DevMenuState {
             DevMenuTab::Teleport => {
                 self.draw_tab_teleport(dl, UiRect::new(cx, cy, cw_in, ch_in), snap, caret_on)
             }
-            DevMenuTab::Debug => self.draw_tab_debug(dl, cx, cy, cw_in, snap, options),
+            DevMenuTab::Debug => {
+                self.draw_tab_debug(dl, UiRect::new(cx, cy, cw_in, ch_in), snap, options)
+            }
             DevMenuTab::Scenarios => {
                 self.draw_tab_scenarios(dl, UiRect::new(cx, cy, cw_in, ch_in), snap, caret_on)
             }
@@ -2285,12 +2287,16 @@ impl DevMenuState {
     fn draw_tab_debug(
         &self,
         dl: &mut UiDrawList,
-        cx: f32,
-        cy: f32,
-        cw_in: f32,
+        content: UiRect,
         snap: &HudSnapshot,
         options: &UiOptions,
     ) {
+        let UiRect {
+            x: cx,
+            y: cy,
+            w: cw_in,
+            h: ch_in,
+        } = content;
         let (px, py) = self.pointer_pos;
         let (left_w, rx, rw) = debug_tab_columns(cx, cw_in);
         let checks = [
@@ -2384,55 +2390,109 @@ impl DevMenuState {
             msaa_rect.contains(px, py),
         );
 
-        dl.text(
+        let bottom_gap = 10.0;
+        let half_w = ((cw_in - bottom_gap) * 0.5).floor();
+        let right_box_x = cx + half_w + bottom_gap;
+        let right_box_w = (cw_in - half_w - bottom_gap).max(80.0);
+        let box_y = cy + 216.0;
+        let box_h = (ch_in - 216.0).max(80.0);
+        let left_box = UiRect::new(cx, box_y, half_w, box_h);
+        let right_box = UiRect::new(right_box_x, box_y, right_box_w, box_h);
+
+        dl.text_clipped(
             UiFontId::Mono8x16,
-            cx,
+            left_box.x,
             cy + 196.0,
             1.0,
             UiColor::rgba(180, 215, 250, 255),
             TextAlign::Left,
+            left_box.w,
             format!(
-                "Инспектор света (wgpu): 3D draws={} (lit={}) | Active={}",
+                "Свет: 3D={} (lit={}) A={}",
                 snap.draw_calls_3d, snap.lit_draw_calls_3d, snap.active_lights_count
             ),
         );
+        dl.text_clipped(
+            UiFontId::Mono8x16,
+            right_box.x,
+            cy + 196.0,
+            1.0,
+            UiColor::rgba(180, 215, 250, 255),
+            TextAlign::Left,
+            right_box.w,
+            "Проходы (CPU / GPU мс):",
+        );
+
         dl.panel(
-            UiRect::new(cx, cy + 216.0, cw_in, 186.0),
+            left_box,
             UiColor::rgba(18, 21, 28, 240),
             UiColor::rgba(65, 74, 90, 230),
         );
+        dl.panel(
+            right_box,
+            UiColor::rgba(18, 21, 28, 240),
+            UiColor::rgba(65, 74, 90, 230),
+        );
+
+        let pad_top = 6.0;
+        let row_h = 18.0;
+        let vis_rows = ((box_h - pad_top * 2.0) / row_h).floor().max(1.0) as usize;
+
         if snap.dev_light_inspector.is_empty() {
-            dl.text(
+            dl.text_clipped(
                 UiFontId::Mono8x16,
-                cx + 8.0,
-                cy + 224.0,
+                left_box.x + 7.0,
+                left_box.y + pad_top,
                 1.0,
                 UiColor::rgba(155, 168, 185, 255),
                 TextAlign::Left,
-                "(Нет активных источников света в кадре)",
+                left_box.w - 14.0,
+                "(Нет активных источников света)",
             );
         } else {
-            for (i, l) in snap.dev_light_inspector.iter().take(8).enumerate() {
+            for (i, l) in snap.dev_light_inspector.iter().take(vis_rows).enumerate() {
                 let row = format!(
-                    "L#{} [{}] RGB({:.2},{:.2},{:.2}) R:{:.0} ({:.0},{:.0},{:.0})",
-                    l.slot,
-                    l.kind,
-                    l.diffuse_rgb[0],
-                    l.diffuse_rgb[1],
-                    l.diffuse_rgb[2],
-                    l.range,
-                    l.pos_or_dir[0],
-                    l.pos_or_dir[1],
-                    l.pos_or_dir[2]
+                    "L#{} [{}] RGB({:.1},{:.1},{:.1}) R:{:.0}",
+                    l.slot, l.kind, l.diffuse_rgb[0], l.diffuse_rgb[1], l.diffuse_rgb[2], l.range,
                 );
                 dl.text_clipped(
                     UiFontId::Mono8x16,
-                    cx + 8.0,
-                    cy + 224.0 + i as f32 * 22.0,
+                    left_box.x + 7.0,
+                    left_box.y + pad_top + i as f32 * row_h,
                     1.0,
                     UiColor::rgba(225, 232, 244, 255),
                     TextAlign::Left,
-                    cw_in - 16.0,
+                    left_box.w - 14.0,
+                    row,
+                );
+            }
+        }
+
+        if snap.pass_timings.is_empty() {
+            dl.text_clipped(
+                UiFontId::Mono8x16,
+                right_box.x + 7.0,
+                right_box.y + pad_top,
+                1.0,
+                UiColor::rgba(155, 168, 185, 255),
+                TextAlign::Left,
+                right_box.w - 14.0,
+                "(Нет замеров проходов)",
+            );
+        } else {
+            for (i, p) in snap.pass_timings.iter().take(vis_rows).enumerate() {
+                let row = match p.gpu_ms {
+                    Some(g) => format!("{}: {:.2} / {:.2}", p.label, p.cpu_ms, g),
+                    None => format!("{}: {:.2} / --", p.label, p.cpu_ms),
+                };
+                dl.text_clipped(
+                    UiFontId::Mono8x16,
+                    right_box.x + 7.0,
+                    right_box.y + pad_top + i as f32 * row_h,
+                    1.0,
+                    UiColor::rgba(210, 238, 220, 255),
+                    TextAlign::Left,
+                    right_box.w - 14.0,
                     row,
                 );
             }
@@ -3160,5 +3220,160 @@ mod tests {
             ctrl2.options.touch_hud.safe_inset_px,
             crate::TOUCH_MAX_SAFE_INSET_PX
         );
+    }
+
+    #[test]
+    fn debug_tab_pass_timings_and_light_inspector_layout_fits_min_and_default_sizes() {
+        use crate::draw_list::{LogicalCanvas, UiDrawCmd};
+        use crate::hud::{DevLightInspectRow, PassTimingEntry};
+
+        let mut snap = HudSnapshot {
+            draw_calls_3d: 42,
+            lit_draw_calls_3d: 19,
+            active_lights_count: 5,
+            ..HudSnapshot::default()
+        };
+        for slot in 0..10 {
+            snap.dev_light_inspector.push(DevLightInspectRow {
+                slot,
+                kind: "DIR",
+                diffuse_rgb: [1.0, 0.9, 0.8],
+                range: 500.0,
+                pos_or_dir: [0.0, 0.0, -1.0],
+            });
+        }
+        snap.pass_timings = vec![
+            PassTimingEntry {
+                label: "SceneHDR".to_string(),
+                cpu_ms: 1.45,
+                gpu_ms: Some(0.82),
+            },
+            PassTimingEntry {
+                label: "GlassRefract".to_string(),
+                cpu_ms: 0.12,
+                gpu_ms: None,
+            },
+            PassTimingEntry {
+                label: "Resolve+UI".to_string(),
+                cpu_ms: 0.31,
+                gpu_ms: Some(0.19),
+            },
+            PassTimingEntry {
+                label: "ExtraA".to_string(),
+                cpu_ms: 0.05,
+                gpu_ms: None,
+            },
+            PassTimingEntry {
+                label: "ExtraB".to_string(),
+                cpu_ms: 0.07,
+                gpu_ms: Some(0.04),
+            },
+            PassTimingEntry {
+                label: "ExtraC".to_string(),
+                cpu_ms: 0.08,
+                gpu_ms: None,
+            },
+        ];
+
+        for &(vw, vh, exp_w, exp_h) in &[
+            (640.0_f32, 460.0_f32, 620.0_f32, 440.0_f32),
+            (1280.0, 720.0, 760.0, 540.0),
+            (640.0, 720.0, 620.0, 540.0),
+            (1280.0, 460.0, 760.0, 440.0),
+        ] {
+            let mut dm = DevMenuState {
+                open: true,
+                tab: DevMenuTab::Debug,
+                win_w: exp_w,
+                win_h: exp_h,
+                ..DevMenuState::default()
+            };
+            let win = dm.clamped_window(vw, vh);
+            assert!(
+                (win.w - exp_w).abs() <= 1.0 && (win.h - exp_h).abs() <= 1.0,
+                "unexpected clamped window for {vw}x{vh}: {win:?}"
+            );
+
+            let mut dl = UiDrawList::new(
+                LogicalCanvas::FullViewport {
+                    width: vw,
+                    height: vh,
+                },
+                false,
+            );
+            dm.draw(&mut dl, &snap, &UiOptions::default());
+
+            let cy = win.y + 40.0 + 38.0;
+            let footer_y = win.y + win.h - 25.0;
+            let box_y = cy + 216.0;
+
+            // Find the two side-by-side bottom panels (`Light Inspector` left, `Pass Timings` right).
+            let bottom_panels: Vec<UiRect> = dl
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    UiDrawCmd::SolidRect { rect, color }
+                        if (rect.y - box_y).abs() < 0.5
+                            && *color == UiColor::rgba(18, 21, 28, 240) =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                bottom_panels.len(),
+                2,
+                "expected 2 side-by-side bottom panels at {exp_w}x{exp_h}"
+            );
+            let (left_box, right_box) = (bottom_panels[0], bottom_panels[1]);
+            assert!(left_box.x >= win.x + 13.0);
+            assert!(left_box.x + left_box.w + 8.0 <= right_box.x);
+            assert!(right_box.x + right_box.w <= win.x + win.w - 13.0);
+            assert!(
+                left_box.y + left_box.h <= footer_y + 0.5,
+                "bottom panels must stay above footer bar at {exp_w}x{exp_h}"
+            );
+            assert_eq!(left_box.h, right_box.h);
+
+            // Verify GPU & CPU-only formatted rows appear strictly inside right_box and clipped.
+            let mut saw_gpu = false;
+            let mut saw_cpu_only = false;
+            for cmd in &dl.commands {
+                if let UiDrawCmd::Text {
+                    x,
+                    y,
+                    text,
+                    max_width,
+                    ..
+                } = cmd
+                    && *y >= box_y
+                    && *y < footer_y
+                {
+                    assert!(
+                        max_width.is_some(),
+                        "bottom table row must be clipped via text_clipped: '{text}'"
+                    );
+                    assert!(
+                        *y + 16.0 <= left_box.y + left_box.h + 0.5,
+                        "row '{text}' overflows bottom panel at {exp_w}x{exp_h}"
+                    );
+                    if *x >= right_box.x {
+                        if text.contains("SceneHDR: 1.45 / 0.82") {
+                            saw_gpu = true;
+                        }
+                        if text.contains("GlassRefract: 0.12 / --") {
+                            saw_cpu_only = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_gpu, "missing GPU pass timing row at {exp_w}x{exp_h}");
+            assert!(
+                saw_cpu_only,
+                "missing CPU-only (`--`) pass timing row at {exp_w}x{exp_h}"
+            );
+            dm.open = false;
+        }
     }
 }

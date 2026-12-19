@@ -1,5 +1,5 @@
 use crate::block_on::block_on;
-use crate::shaders::{GPU_VERTEX_STRIDE, OVERLAY_VERTEX_STRIDE};
+use crate::shaders::{OVERLAY_VERTEX_STRIDE, VERTEX_2D_STRIDE, VERTEX_3D_STRIDE};
 use crate::types::{AdapterInfo, MSAA_MASK_1X, MSAA_MASK_2X, MSAA_MASK_4X, RenderError};
 
 use super::{SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
@@ -46,6 +46,7 @@ pub(super) fn request_adapter_and_device(
         let supports_wireframe = adapter_features.contains(wgpu::Features::POLYGON_MODE_LINE);
         let supports_adapter_format_features =
             adapter_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let supports_timestamp_query = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
         let mut required_features = wgpu::Features::empty();
         if supports_wireframe {
             required_features |= wgpu::Features::POLYGON_MODE_LINE;
@@ -53,10 +54,29 @@ pub(super) fn request_adapter_and_device(
         if supports_adapter_format_features {
             required_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         }
-        // Request Vulkan-1.1-safe modern limits clamped to adapter capabilities. Zero all three
+        if supports_timestamp_query {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        // Request Vulkan-1.1-safe modern limits clamped to adapter capabilities (strictly <= 2
+        // storage buffers per shader stage: 1 in VERTEX, 2 in FRAGMENT). Zero all three
         // `max_storage_textures_*` fields since `wgpu-core` takes the max across them.
         let adapter_limits = adapter.limits();
+        if adapter_limits.max_storage_buffers_per_shader_stage < 2
+            || adapter_limits.max_storage_buffers_in_vertex_stage < 1
+            || adapter_limits.max_storage_buffers_in_fragment_stage < 2
+        {
+            return Err(RenderError::DeviceRequest(format!(
+                "adapter '{}' lacks required storage-buffer limits (per_stage={}, vertex={}, fragment={}; need >= 2/1/2)",
+                info.name,
+                adapter_limits.max_storage_buffers_per_shader_stage,
+                adapter_limits.max_storage_buffers_in_vertex_stage,
+                adapter_limits.max_storage_buffers_in_fragment_stage,
+            )));
+        }
         let mut base_limits = wgpu::Limits::downlevel_defaults();
+        base_limits.max_storage_buffers_per_shader_stage = 2;
+        base_limits.max_storage_buffers_in_vertex_stage = 1;
+        base_limits.max_storage_buffers_in_fragment_stage = 2;
         base_limits.max_storage_textures_per_shader_stage = 0;
         base_limits.max_storage_textures_in_vertex_stage = 0;
         base_limits.max_storage_textures_in_fragment_stage = 0;
@@ -107,6 +127,7 @@ pub(super) fn request_adapter_and_device(
             max_texture_dimension_2d: max_tex_2d,
             max_buffer_size,
             supports_wireframe,
+            supports_timestamp_query,
             supported_msaa_mask,
         };
         Ok((adapter, device, queue, adapter_info))
@@ -341,51 +362,78 @@ pub(super) fn create_clear_pipeline(
     })
 }
 
-const GPU_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
+const VERTEX_3D_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
     wgpu::VertexAttribute {
         offset: 0,
         shader_location: 0,
-        format: wgpu::VertexFormat::Float32x4,
-    },
-    wgpu::VertexAttribute {
-        offset: 16,
-        shader_location: 1,
         format: wgpu::VertexFormat::Float32x3,
     },
     wgpu::VertexAttribute {
-        offset: 28,
+        offset: 12,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Snorm8x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 16,
         shader_location: 2,
-        format: wgpu::VertexFormat::Float32x4,
+        format: wgpu::VertexFormat::Unorm8x4,
     },
     wgpu::VertexAttribute {
-        offset: 44,
+        offset: 20,
         shader_location: 3,
-        format: wgpu::VertexFormat::Float32x4,
-    },
-    wgpu::VertexAttribute {
-        offset: 60,
-        shader_location: 4,
         format: wgpu::VertexFormat::Float32x2,
     },
     wgpu::VertexAttribute {
-        offset: 68,
-        shader_location: 5,
+        offset: 28,
+        shader_location: 4,
         format: wgpu::VertexFormat::Float32x2,
     },
 ];
 
-pub(super) const GPU_VERTEX_BUFFER_LAYOUT: wgpu::VertexBufferLayout<'static> =
+pub(super) const VERTEX_3D_BUFFER_LAYOUT: wgpu::VertexBufferLayout<'static> =
     wgpu::VertexBufferLayout {
-        array_stride: GPU_VERTEX_STRIDE,
+        array_stride: VERTEX_3D_STRIDE,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &GPU_VERTEX_ATTRIBUTES,
+        attributes: &VERTEX_3D_ATTRIBUTES,
     };
 
-pub(super) fn create_ldr_2d_pipeline(
+const VERTEX_2D_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+    wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 0,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 8,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 16,
+        shader_location: 2,
+        format: wgpu::VertexFormat::Unorm8x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 20,
+        shader_location: 3,
+        format: wgpu::VertexFormat::Unorm16x4,
+    },
+];
+
+pub(super) const VERTEX_2D_BUFFER_LAYOUT: wgpu::VertexBufferLayout<'static> =
+    wgpu::VertexBufferLayout {
+        array_stride: VERTEX_2D_STRIDE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_2D_ATTRIBUTES,
+    };
+
+pub(super) fn create_ui_2d_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
+    target_is_hdr: bool,
     color_key_blend: bool,
+    sample_count: u32,
 ) -> wgpu::RenderPipeline {
     let blend = if color_key_blend {
         let comp = wgpu::BlendComponent {
@@ -400,28 +448,46 @@ pub(super) fn create_ldr_2d_pipeline(
     } else {
         None
     };
+    let frag_constants = [("TARGET_IS_HDR", if target_is_hdr { 1.0 } else { 0.0 })];
+    let target_format = if target_is_hdr {
+        SCENE_HDR_FORMAT
+    } else {
+        SCENE_LDR_FORMAT
+    };
+    let depth_stencil = target_is_hdr.then_some(wgpu::DepthStencilState {
+        format: SCENE_DEPTH_FORMAT,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::Always),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    });
+    let label = match (target_is_hdr, color_key_blend) {
+        (true, true) => "openkor-ui-2d-hdr-blend-pipeline",
+        (true, false) => "openkor-ui-2d-hdr-opaque-pipeline",
+        (false, true) => "openkor-ui-2d-ldr-blend-pipeline",
+        (false, false) => "openkor-ui-2d-ldr-opaque-pipeline",
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(if color_key_blend {
-            "openkor-ldr-2d-blend-pipeline"
-        } else {
-            "openkor-ldr-2d-opaque-pipeline"
-        }),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            buffers: &[Some(GPU_VERTEX_BUFFER_LAYOUT)],
+            buffers: &[Some(VERTEX_2D_BUFFER_LAYOUT)],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
-                format: SCENE_LDR_FORMAT,
+                format: target_format,
                 blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &frag_constants,
+                ..Default::default()
+            },
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -432,9 +498,9 @@ pub(super) fn create_ldr_2d_pipeline(
             unclipped_depth: false,
             conservative: false,
         },
-        depth_stencil: None,
+        depth_stencil,
         multisample: wgpu::MultisampleState {
-            count: 1,
+            count: if target_is_hdr { sample_count } else { 1 },
             mask: !0,
             alpha_to_coverage_enabled: false,
         },

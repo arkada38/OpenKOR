@@ -18,9 +18,11 @@ use openkor_scene::{
 use openkor_vfs::Vfs;
 
 use crate::engine::RenderEngine;
-use crate::pixels::unpack_d3d_argb;
-use crate::shaders::GPU_VERTEX_FLOATS;
-use crate::types::{GpuVertex, RenderError, Rgba8MipLevel, StaticBufferId, TextureId};
+use crate::semantic_material::{MaterialOverrides, SemanticMaterial, classify_retail_material};
+use crate::shaders::VERTEX_3D_STRIDE;
+use crate::types::{
+    RenderError, Rgba8MipLevel, StaticBufferId, TextureColorSpace, TextureId, Vertex3D,
+};
 
 /// Uploaded `.msk` sprite texture and native pixel dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +43,8 @@ pub struct BackdropTexture {
     pub bottom_left_rgb: [u8; 3],
 }
 
-/// Uploads a decoded [`TxrImage`] into [`RenderEngine`] preserving exact `openkor-formats`
-/// pixel conversion (including `RGB565 -> RGB555` colorkey mapping), 2-pass cutout edge
+/// Uploads a decoded [`TxrImage`] into [`RenderEngine`] as linear `Rgba8Unorm` (used by 2D UI
+/// packs and fonts), preserving exact `openkor-formats` pixel conversion, 2-pass cutout edge
 /// dilation, `has_color_key` alpha-test metadata, and mipmap suppression on alpha/cutout textures.
 pub fn upload_txr(
     engine: &mut RenderEngine,
@@ -50,6 +52,26 @@ pub fn upload_txr(
     txr: &TxrImage,
     color_key_rgb565: Option<u16>,
     generate_mipmaps: bool,
+) -> Result<TextureId, RenderError> {
+    upload_txr_with_space(
+        engine,
+        existing,
+        txr,
+        color_key_rgb565,
+        generate_mipmaps,
+        TextureColorSpace::Linear,
+    )
+}
+
+/// Uploads a decoded [`TxrImage`] into [`RenderEngine`] in the requested [`TextureColorSpace`]
+/// (forcing `Linear` automatically for `TxrPixelFormat::V8U8` bump/data maps).
+pub fn upload_txr_with_space(
+    engine: &mut RenderEngine,
+    existing: TextureId,
+    txr: &TxrImage,
+    color_key_rgb565: Option<u16>,
+    generate_mipmaps: bool,
+    color_space: TextureColorSpace,
 ) -> Result<TextureId, RenderError> {
     if txr.mips.is_empty() {
         return Err(RenderError::InvalidInput(
@@ -60,6 +82,11 @@ pub fn upload_txr(
         None
     } else {
         color_key_rgb565
+    };
+    let effective_space = if txr.format == TxrPixelFormat::V8U8 {
+        TextureColorSpace::Linear
+    } else {
+        color_space
     };
     let dilate = effective_ckey.is_some() || txr.format.has_alpha_channel();
 
@@ -82,17 +109,43 @@ pub fn upload_txr(
 
     let allow_auto_mips =
         generate_mipmaps && effective_ckey.is_none() && !txr.format.has_alpha_channel();
-    engine.upload_rgba8_mips(existing, &refs, effective_ckey.is_some(), allow_auto_mips)
+    engine.upload_rgba8_mips_with_space(
+        existing,
+        &refs,
+        effective_ckey.is_some(),
+        allow_auto_mips,
+        effective_space,
+    )
 }
 
-/// Uploads a decoded [`MskImage`] RLE sprite mask into [`RenderEngine`] with 2-pass opaque-RGB
-/// edge dilation and `has_color_key = true`.
+/// Uploads a decoded [`MskImage`] RLE sprite mask into [`RenderEngine`] as linear `Rgba8Unorm`
+/// (for 2D UI sprites) with 2-pass opaque-RGB edge dilation and `has_color_key = true`.
 pub fn upload_msk(
     engine: &mut RenderEngine,
     existing: TextureId,
     msk: &MskImage,
     palette: Option<&Palette256>,
     key_zero_rgb565: bool,
+) -> Result<TextureId, RenderError> {
+    upload_msk_with_space(
+        engine,
+        existing,
+        msk,
+        palette,
+        key_zero_rgb565,
+        TextureColorSpace::Linear,
+    )
+}
+
+/// Uploads a decoded [`MskImage`] RLE sprite mask into [`RenderEngine`] in the requested
+/// [`TextureColorSpace`] (`Srgb` for in-world `MASKFILES`, `Linear` for 2D UI packs).
+pub fn upload_msk_with_space(
+    engine: &mut RenderEngine,
+    existing: TextureId,
+    msk: &MskImage,
+    palette: Option<&Palette256>,
+    key_zero_rgb565: bool,
+    color_space: TextureColorSpace,
 ) -> Result<TextureId, RenderError> {
     let mut rgba = msk
         .to_rgba8(palette, key_zero_rgb565)
@@ -103,7 +156,7 @@ pub fn upload_msk(
         height: msk.height,
         data: &rgba,
     };
-    engine.upload_rgba8_mips(existing, &[level], true, false)
+    engine.upload_rgba8_mips_with_space(existing, &[level], true, false, color_space)
 }
 
 /// Uploads a decoded [`FonFont`] atlas (`16x16` cell sheet) into [`RenderEngine`].
@@ -245,6 +298,7 @@ struct ClusterResPack {
     own_palette: Option<Palette256>,
     tex_meta: Vec<TextureSlotMeta>,
     tex_alpha_kind: Vec<TextureAlphaKind>,
+    semantic_materials: Vec<SemanticMaterial>,
     mask_dims: Vec<Option<(i32, i32)>>,
 }
 
@@ -256,7 +310,7 @@ struct BakedStaticEntry {
     first_index: u32,
     index_count: u32,
     baked_vertex_group: NodeId,
-    baked_unlit_rgba: Option<u32>,
+    baked_palette_decoupled_unlit: bool,
     baked_stage0_coord: Option<u8>,
     baked_stage1_coord: Option<u8>,
 }
@@ -271,6 +325,7 @@ struct ClusterStaticSlab {
 /// per-cluster GPU-resident static `.b3d` geometry slabs.
 pub struct SceneAssetBank {
     base_palette: Palette256,
+    material_overrides: MaterialOverrides,
     clusters: BTreeMap<ClusterId, ClusterResPack>,
     textures: BTreeMap<(ClusterId, usize, Option<u16>), TextureId>,
     masks: BTreeMap<(ClusterId, usize), MaskTexture>,
@@ -290,12 +345,36 @@ impl SceneAssetBank {
     pub fn new() -> Self {
         Self {
             base_palette: Palette256::default_retail(),
+            material_overrides: MaterialOverrides::new(),
             clusters: BTreeMap::new(),
             textures: BTreeMap::new(),
             masks: BTreeMap::new(),
             backdrops: BTreeMap::new(),
             static_slabs: BTreeMap::new(),
         }
+    }
+
+    /// Loads `materials.ini` overrides from `vfs` (`--mod-dir` aware) and reclassifies all
+    /// currently registered cluster materials deterministically.
+    pub fn load_material_overrides_from_vfs(&mut self, vfs: &dyn Vfs, path: &str) {
+        let overrides = MaterialOverrides::load_from_vfs(vfs, path);
+        self.set_material_overrides(overrides);
+    }
+
+    /// Replaces the active `materials.ini` override table and reclassifies registered clusters.
+    pub fn set_material_overrides(&mut self, overrides: MaterialOverrides) {
+        self.material_overrides = overrides;
+        for pack in self.clusters.values_mut() {
+            pack.semantic_materials =
+                classify_pack_materials(&pack.res, &pack.tex_alpha_kind, &self.material_overrides);
+        }
+    }
+
+    /// Returns the active [`MaterialOverrides`] table.
+    #[inline]
+    #[must_use]
+    pub fn material_overrides(&self) -> &MaterialOverrides {
+        &self.material_overrides
     }
 
     /// Returns the shared base palette (populated from `COMMON.RES` when registered).
@@ -451,6 +530,9 @@ impl SceneAssetBank {
             mask_dims.push(dims);
         }
 
+        let semantic_materials =
+            classify_pack_materials(&res, &tex_alpha_kind, &self.material_overrides);
+
         self.clusters.insert(
             cluster,
             ClusterResPack {
@@ -460,9 +542,42 @@ impl SceneAssetBank {
                 own_palette,
                 tex_meta,
                 tex_alpha_kind,
+                semantic_materials,
                 mask_dims,
             },
         );
+    }
+
+    /// Returns the resolved [`SemanticMaterial`] for `(cluster, mat_idx)`.
+    #[must_use]
+    pub fn semantic_material(&self, cluster: ClusterId, mat_idx: usize) -> SemanticMaterial {
+        self.clusters
+            .get(&cluster)
+            .and_then(|p| p.semantic_materials.get(mat_idx).copied())
+            .unwrap_or_default()
+    }
+
+    /// Resolves a [`SemanticMaterial`] by material name within `cluster` (falling back to
+    /// classifying `name` against active `materials.ini` overrides when absent from `.res`).
+    #[must_use]
+    pub fn semantic_material_by_name(&self, cluster: ClusterId, name: &str) -> SemanticMaterial {
+        if let Some(pack) = self.clusters.get(&cluster)
+            && let Some(idx) = pack
+                .res
+                .materials
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(name))
+            && let Some(&sem) = pack.semantic_materials.get(idx)
+        {
+            return sem;
+        }
+        classify_retail_material(
+            name,
+            None,
+            &openkor_formats::scene_res::MaterialSpec::default(),
+            None,
+            &self.material_overrides,
+        )
     }
 
     /// Returns [`TextureSlotMeta`] for `(cluster, tex_idx)` (`compile_scene_draws` callback).
@@ -535,7 +650,14 @@ impl SceneAssetBank {
                 )));
             }
         };
-        let id = upload_txr(engine, TextureId::INVALID, &txr, color_key, true)?;
+        let id = upload_txr_with_space(
+            engine,
+            TextureId::INVALID,
+            &txr,
+            color_key,
+            true,
+            TextureColorSpace::Srgb,
+        )?;
         self.textures.insert(key, id);
         Ok(id)
     }
@@ -583,7 +705,14 @@ impl SceneAssetBank {
                 )));
             }
         };
-        let id = upload_msk(engine, TextureId::INVALID, &msk, Some(&pal), true)?;
+        let id = upload_msk_with_space(
+            engine,
+            TextureId::INVALID,
+            &msk,
+            Some(&pal),
+            true,
+            TextureColorSpace::Srgb,
+        )?;
         let out = MaskTexture {
             texture: id,
             width: msk.width,
@@ -664,7 +793,7 @@ impl SceneAssetBank {
         } else {
             top_left_rgb
         };
-        let id = engine.upload_rgba8_mips(
+        let id = engine.upload_rgba8_mips_with_space(
             TextureId::INVALID,
             &[Rgba8MipLevel {
                 width: w,
@@ -673,6 +802,7 @@ impl SceneAssetBank {
             }],
             false,
             false,
+            TextureColorSpace::Srgb,
         )?;
         let out = BackdropTexture {
             texture: id,
@@ -714,7 +844,7 @@ impl SceneAssetBank {
             .get(&key)
             .copied()
             .unwrap_or(TextureId::INVALID);
-        let id = engine.upload_rgba8_mips(
+        let id = engine.upload_rgba8_mips_with_space(
             existing,
             &[Rgba8MipLevel {
                 width,
@@ -723,6 +853,7 @@ impl SceneAssetBank {
             }],
             false,
             false,
+            TextureColorSpace::Srgb,
         )?;
         self.textures.insert(key, id);
         Ok(id)
@@ -807,7 +938,7 @@ impl SceneAssetBank {
         let slab = self.static_slabs.get(&slab_key)?;
         let entry = slab.entries.get(&(key.node, key.sub_face))?;
         if entry.baked_vertex_group != key.vertex_group
-            || entry.baked_unlit_rgba != key.unlit_color_rgba
+            || entry.baked_palette_decoupled_unlit != key.palette_decoupled_unlit
             || entry.baked_stage0_coord != key.stage0_coord_idx
             || entry.baked_stage1_coord != key.stage1_coord_idx
         {
@@ -834,22 +965,22 @@ impl SceneAssetBank {
             |tidx| self.tex_meta(cluster, tidx),
         );
         let max_bytes = STATIC_SLAB_MAX_BYTES.min(engine.adapter_info().max_buffer_size);
-        let vert_stride_bytes = (GPU_VERTEX_FLOATS * core::mem::size_of::<f32>()) as u64;
+        let vert_stride_bytes = VERTEX_3D_STRIDE;
         let idx_stride_bytes = core::mem::size_of::<u32>() as u64;
 
         let mut buffers = Vec::new();
         let mut entries = BTreeMap::new();
-        let mut cur_verts: Vec<GpuVertex> = Vec::new();
+        let mut cur_verts: Vec<Vertex3D> = Vec::new();
         let mut cur_indices: Vec<u32> = Vec::new();
         let mut raw_verts: Vec<SceneVertex3D> = Vec::new();
         let mut raw_indices: Vec<u32> = Vec::new();
-        let mut compact_verts: Vec<GpuVertex> = Vec::new();
+        let mut compact_verts: Vec<Vertex3D> = Vec::new();
         let mut compact_indices: Vec<u32> = Vec::new();
         let mut remap: Vec<u32> = Vec::new();
 
         let flush_slab = |engine: &mut RenderEngine,
                           buffers: &mut Vec<StaticBufferId>,
-                          cur_verts: &mut Vec<GpuVertex>,
+                          cur_verts: &mut Vec<Vertex3D>,
                           cur_indices: &mut Vec<u32>|
          -> Option<usize> {
             if cur_verts.is_empty() || cur_indices.is_empty() {
@@ -894,14 +1025,9 @@ impl SceneAssetBank {
                         let next = compact_verts.len() as u32;
                         remap[old] = next;
                         let v = &raw_verts[old];
-                        compact_verts.push(GpuVertex {
-                            pos: [v.pos[0], v.pos[1], v.pos[2], 1.0],
-                            normal: v.normal,
-                            color: unpack_d3d_argb(v.color),
-                            spec: unpack_d3d_argb(v.specular),
-                            uv0: v.uv0,
-                            uv1: v.uv1,
-                        });
+                        compact_verts.push(Vertex3D::from_d3d_argb(
+                            v.pos, v.normal, v.color, v.uv0, v.uv1,
+                        ));
                         compact_indices.push(next);
                     } else {
                         compact_indices.push(mapped);
@@ -910,14 +1036,9 @@ impl SceneAssetBank {
             } else {
                 compact_verts.reserve(raw_verts.len());
                 for v in &raw_verts {
-                    compact_verts.push(GpuVertex {
-                        pos: [v.pos[0], v.pos[1], v.pos[2], 1.0],
-                        normal: v.normal,
-                        color: unpack_d3d_argb(v.color),
-                        spec: unpack_d3d_argb(v.specular),
-                        uv0: v.uv0,
-                        uv1: v.uv1,
-                    });
+                    compact_verts.push(Vertex3D::from_d3d_argb(
+                        v.pos, v.normal, v.color, v.uv0, v.uv1,
+                    ));
                 }
                 compact_indices.extend_from_slice(&raw_indices);
             }
@@ -969,7 +1090,7 @@ impl SceneAssetBank {
                     first_index,
                     index_count,
                     baked_vertex_group: k.vertex_group,
-                    baked_unlit_rgba: k.unlit_color_rgba,
+                    baked_palette_decoupled_unlit: k.palette_decoupled_unlit,
                     baked_stage0_coord: k.stage0_coord_idx,
                     baked_stage1_coord: k.stage1_coord_idx,
                 },
@@ -1049,6 +1170,24 @@ impl SceneAssetBank {
         }
         self.clusters.clear();
     }
+}
+
+fn classify_pack_materials(
+    res: &SceneResFile,
+    tex_alpha_kind: &[TextureAlphaKind],
+    overrides: &MaterialOverrides,
+) -> Vec<SemanticMaterial> {
+    res.materials
+        .iter()
+        .map(|entry| {
+            let tex_idx = usize::try_from(entry.spec.tex_idx).ok();
+            let tex_name = tex_idx
+                .and_then(|i| res.texture_files.get(i))
+                .map(|t| t.name.as_str());
+            let alpha_kind = tex_idx.and_then(|i| tex_alpha_kind.get(i).copied());
+            classify_retail_material(&entry.name, tex_name, &entry.spec, alpha_kind, overrides)
+        })
+        .collect()
 }
 
 fn classify_alpha_bytes(alphas: impl Iterator<Item = u8>) -> TextureAlphaKind {

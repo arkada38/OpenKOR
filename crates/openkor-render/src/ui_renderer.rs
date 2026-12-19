@@ -23,8 +23,8 @@ use crate::engine::RenderEngine;
 use crate::formats_upload::{upload_fon_atlas, upload_msk, upload_sft_atlas, upload_txr};
 use crate::math::letterbox_rect;
 use crate::types::{
-    Draw2DBatchDesc, FilterMode, GpuVertex, Quad2DSource, RenderError, Rgba8MipLevel, ScissorRect,
-    TextureId,
+    Draw2DBatchDesc, FilterMode, Quad2DSource, RenderError, Rgba8MipLevel, ScissorRect, TextureId,
+    Vertex2D,
 };
 
 const ALL_RETAIL_FONTS: [UiFontId; 9] = [
@@ -268,7 +268,7 @@ impl FontAtlas {
     /// - `max_width` clips the rest of the current line when `adv * scale >= rem_w` (Deviation DEV-020:
     ///   retail broke out of the whole string, dropping subsequent `\n`-separated lines)
     ///   and updates `rem_w += (pre - adv) * scale`.
-    fn push_text_quads(&self, out: &mut Vec<GpuVertex>, cp1251: &[u8], layout: TextLayout) {
+    fn push_text_quads(&self, out: &mut Vec<Vertex2D>, cp1251: &[u8], layout: TextLayout) {
         let TextLayout {
             x,
             y,
@@ -447,7 +447,7 @@ pub struct UiRenderer {
     uploaded_images: BTreeMap<UiPackId, BTreeMap<String, Option<UploadedImage>>>,
     /// Single reusable GPU texture slot for `UiDrawCmd::IndexedImage` (`(key, w, h, tex)`).
     dynamic_indexed_tex: Option<(u64, u32, u32, TextureId)>,
-    vert_scratch: Vec<GpuVertex>,
+    vert_scratch: Vec<Vertex2D>,
 }
 
 impl UiRenderer {
@@ -763,7 +763,7 @@ impl UiRenderer {
         self.vert_scratch.clear();
 
         let flush_batch = |engine: &mut RenderEngine,
-                           verts: &mut Vec<GpuVertex>,
+                           verts: &mut Vec<Vertex2D>,
                            cur_state: &mut Option<BatchKey>,
                            scissor: Option<ScissorRect>| {
             if let Some((source, color_key, filter, sharp_2d)) = *cur_state
@@ -1296,7 +1296,7 @@ impl UiRenderer {
         cp1251: &[u8],
         layout: TextLayout,
     ) where
-        F: Fn(&mut RenderEngine, &mut Vec<GpuVertex>, &mut Option<BatchKey>, Option<ScissorRect>),
+        F: Fn(&mut RenderEngine, &mut Vec<Vertex2D>, &mut Option<BatchKey>, Option<ScissorRect>),
     {
         let atlas = self
             .fonts
@@ -1365,25 +1365,20 @@ fn uv_clamp_spec(u0: f32, v0: f32, u1: f32, v1: f32, tex_w: f32, tex_h: f32) -> 
     ]
 }
 
-fn push_quad(out: &mut Vec<GpuVertex>, pos: [f32; 4], color: UiColor) {
-    push_quad_clamped(out, pos, [0.0, 0.0, 1.0, 1.0], [0.0; 4], color);
+fn push_quad(out: &mut Vec<Vertex2D>, pos: [f32; 4], color: UiColor) {
+    push_quad_clamped(out, pos, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], color);
 }
 
 fn push_quad_clamped(
-    out: &mut Vec<GpuVertex>,
+    out: &mut Vec<Vertex2D>,
     [x0, y0, x1, y1]: [f32; 4],
     [u0, v0, u1, v1]: [f32; 4],
-    spec: [f32; 4],
+    uv_clamp: [f32; 4],
     color: UiColor,
 ) {
     let rgba = color.to_f32_rgba();
-    let v = |x: f32, y: f32, u: f32, v_coord: f32| GpuVertex {
-        pos: [x, y, 0.0, 1.0],
-        normal: [0.0, 0.0, 1.0],
-        color: rgba,
-        spec,
-        uv0: [u, v_coord],
-        uv1: [0.0, 0.0],
+    let v = |x: f32, y: f32, u: f32, v_coord: f32| {
+        Vertex2D::from_f32_color([x, y], [u, v_coord], rgba, uv_clamp)
     };
     let tl = v(x0, y0, u0, v0);
     let tr = v(x1, y0, u1, v0);
@@ -1393,7 +1388,7 @@ fn push_quad_clamped(
 }
 
 fn push_line_quad(
-    out: &mut Vec<GpuVertex>,
+    out: &mut Vec<Vertex2D>,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -1411,14 +1406,8 @@ fn push_line_quad(
     let nx = -dy / len * half;
     let ny = dx / len * half;
     let rgba = color.to_f32_rgba();
-    let v = |x: f32, y: f32| GpuVertex {
-        pos: [x, y, 0.0, 1.0],
-        normal: [0.0, 0.0, 1.0],
-        color: rgba,
-        spec: [0.0; 4],
-        uv0: [0.0, 0.0],
-        uv1: [0.0, 0.0],
-    };
+    let v =
+        |x: f32, y: f32| Vertex2D::from_f32_color([x, y], [0.0, 0.0], rgba, [0.0, 0.0, 1.0, 1.0]);
     let p0 = v(x0 + nx, y0 + ny);
     let p1 = v(x1 + nx, y1 + ny);
     let p2 = v(x0 - nx, y0 - ny);
@@ -1527,7 +1516,7 @@ mod tests {
         assert!((verts[0].pos[1] - 40.0).abs() < 0.01);
         assert!((verts[2].pos[1] - 50.0).abs() < 0.01);
         // Native .fon color must stay white (un-tinted despite RETAIL_RED arg)
-        assert_eq!(verts[0].color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(verts[0].color, [255, 255, 255, 255]);
         // Glyph 1 ('B'): pen_x = 98 + 8 = 106, draw_w = 8 (never 9)
         assert!((verts[6].pos[0] - 106.0).abs() < 0.01);
         assert!((verts[7].pos[0] - 114.0).abs() < 0.01);
@@ -1582,7 +1571,12 @@ mod tests {
         assert_eq!(verts.len(), 6);
         assert_eq!(
             verts[0].color,
-            UiColor::MENU_TEXT_SELECTED.to_f32_rgba(),
+            [
+                UiColor::MENU_TEXT_SELECTED.r,
+                UiColor::MENU_TEXT_SELECTED.g,
+                UiColor::MENU_TEXT_SELECTED.b,
+                UiColor::MENU_TEXT_SELECTED.a,
+            ],
             "Index8 .fon must preserve vertex tint for front-end menu selection colors"
         );
 

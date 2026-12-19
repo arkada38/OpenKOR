@@ -7,26 +7,32 @@ use std::num::NonZeroU64;
 use crate::math::{SamplerKey, ScenePipelineKey};
 use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
-    BLIT_UNIFORMS_SIZE, BLIT_WGSL, CLEAR_UNIFORMS_SIZE, CLEAR_WGSL, DRAW_UNIFORMS_SIZE,
-    OVERLAY_UNIFORMS_SIZE, OVERLAY_WGSL, SCENE_WGSL, pack_blit_uniforms,
-    pack_blit_uniforms_hdr_passthrough,
+    BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GlassRefractMode,
+    MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms, pack_blit_uniforms_hdr_passthrough,
+    pack_blit_uniforms_mode,
 };
 use crate::types::{
     AdapterInfo, ClearFlags, PassStoreStats, PixelFormat, RenderConfig, RenderError, ScissorRect,
-    StaticBufferId, TextureId, sanitize_render_scale,
+    StageState, StaticBufferId, TextureId, sanitize_render_scale,
 };
 
 mod init;
+mod pipeline;
+mod profiler;
 mod resources;
 mod submit;
+mod targets;
+
+pub use profiler::{MAX_PROFILED_PASSES, PassTimingSample};
 
 use init::{
-    acquire_surface_frame, align_up_u64, create_blit_pipeline, create_clear_pipeline,
-    create_hdr_targets, create_instance, create_ldr_2d_pipeline, create_ldr_target,
-    create_overlay_pipeline, create_r8_atlas, create_scene_depth, create_scene_hdr_msaa,
+    acquire_surface_frame, align_up_u64, create_instance, create_r8_atlas,
     instance_desc_for_display, request_adapter_and_device, select_surface_config,
 };
+use pipeline::FramePipeline;
+use profiler::PassProfiler;
 use resources::create_tex_sampler_bg;
+use targets::FrameTargets;
 
 const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SCENE_LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -142,8 +148,19 @@ enum PendingOp {
         scissor: ScissorRect,
         min_depth: f32,
         max_depth: f32,
-        uniform_offset: u32,
+        frame_uniform_offset: u32,
+        mat_uniform_offset: u32,
+        object_index: u32,
         geometry: DrawGeometrySource,
+    },
+    DrawHdr2D {
+        color_key: bool,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+        first_vertex: u32,
+        vertex_count: u32,
     },
     ResolveHdrToLdr {
         discard_hdr: bool,
@@ -179,9 +196,14 @@ enum PendingOp {
 
 #[derive(Default)]
 struct StagingArenas {
-    scene_verts: Vec<f32>,
+    scene_verts: Vec<u32>,
     scene_indices: Vec<u32>,
-    draw_uniforms: Vec<u32>,
+    ui_2d_verts: Vec<u32>,
+    frame_uniforms: Vec<u32>,
+    mat_uniforms: Vec<u32>,
+    objects: Vec<u32>,
+    lights: Vec<u32>,
+    ui_2d_uniforms: Vec<u32>,
     clear_uniforms: Vec<u32>,
     blit_uniforms: Vec<u32>,
     overlay_uniforms: Vec<u32>,
@@ -192,7 +214,12 @@ impl StagingArenas {
     fn clear(&mut self) {
         self.scene_verts.clear();
         self.scene_indices.clear();
-        self.draw_uniforms.clear();
+        self.ui_2d_verts.clear();
+        self.frame_uniforms.clear();
+        self.mat_uniforms.clear();
+        self.objects.clear();
+        self.lights.clear();
+        self.ui_2d_uniforms.clear();
         self.clear_uniforms.clear();
         self.blit_uniforms.clear();
         self.overlay_uniforms.clear();
@@ -202,7 +229,12 @@ impl StagingArenas {
     fn approx_bytes(&self) -> usize {
         (self.scene_verts.len()
             + self.scene_indices.len()
-            + self.draw_uniforms.len()
+            + self.ui_2d_verts.len()
+            + self.frame_uniforms.len()
+            + self.mat_uniforms.len()
+            + self.objects.len()
+            + self.lights.len()
+            + self.ui_2d_uniforms.len()
             + self.clear_uniforms.len()
             + self.blit_uniforms.len()
             + self.overlay_uniforms.len()
@@ -214,7 +246,15 @@ impl StagingArenas {
 struct GpuBuffers {
     scene_vb: Option<(wgpu::Buffer, usize)>,
     scene_ib: Option<(wgpu::Buffer, usize)>,
-    draw_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
+    ui_2d_vb: Option<(wgpu::Buffer, usize)>,
+    frame_ub: Option<(wgpu::Buffer, usize)>,
+    lights_sb: Option<(wgpu::Buffer, usize)>,
+    cluster_data_sb: wgpu::Buffer,
+    frame_bg: Option<wgpu::BindGroup>,
+    objects_sb: Option<(wgpu::Buffer, usize)>,
+    mat_ub: Option<(wgpu::Buffer, usize)>,
+    obj_mat_bg: Option<wgpu::BindGroup>,
+    ui_2d_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
     clear_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
     blit_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
     overlay_ub: Option<(wgpu::Buffer, usize, wgpu::BindGroup)>,
@@ -223,11 +263,19 @@ struct GpuBuffers {
 }
 
 impl GpuBuffers {
-    fn new() -> Self {
+    fn new(cluster_data_sb: wgpu::Buffer) -> Self {
         Self {
             scene_vb: None,
             scene_ib: None,
-            draw_ub: None,
+            ui_2d_vb: None,
+            frame_ub: None,
+            lights_sb: None,
+            cluster_data_sb,
+            frame_bg: None,
+            objects_sb: None,
+            mat_ub: None,
+            obj_mat_bg: None,
+            ui_2d_ub: None,
             clear_ub: None,
             blit_ub: None,
             overlay_ub: None,
@@ -245,27 +293,17 @@ pub struct RenderEngine {
     queue: wgpu::Queue,
     adapter_info: AdapterInfo,
     vsync: bool,
-    uniform_stride_words: usize,
+    frame_uniform_stride_words: usize,
+    mat_uniform_stride_words: usize,
     small_uniform_stride_words: usize,
 
     surface: Option<ActiveSurface>,
     splash: Option<SplashSurface>,
 
-    scene_width: u32,
-    scene_height: u32,
-    hdr_width: u32,
-    hdr_height: u32,
-    render_scale: f32,
-    msaa_samples: u32,
-    scene_hdr: wgpu::Texture,
-    scene_hdr_view: wgpu::TextureView,
-    scene_hdr_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
-    scene_ldr: wgpu::Texture,
-    scene_ldr_view: wgpu::TextureView,
-    scene_depth: wgpu::Texture,
-    scene_depth_view: wgpu::TextureView,
-    scene_hdr_blit_bg: wgpu::BindGroup,
-    scene_ldr_blit_bg: wgpu::BindGroup,
+    targets: FrameTargets,
+    pipeline: FramePipeline,
+    profiler: PassProfiler,
+
     hdr_dirty: bool,
     _identity_blit_ub: wgpu::Buffer,
     identity_blit_bg: wgpu::BindGroup,
@@ -273,14 +311,9 @@ pub struct RenderEngine {
     msaa_color_valid: bool,
     depth_valid: bool,
     last_flush_stats: PassStoreStats,
-
-    grabbed_scene: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
-    grabbed_valid: bool,
-    grabbed_blit_bg: Option<wgpu::BindGroup>,
     next_view_gen: u64,
 
     readback_target: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
-    glass_env_target: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
 
     white_view: wgpu::TextureView,
 
@@ -290,41 +323,21 @@ pub struct RenderEngine {
     overlay_atlas: (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup),
     overlay_atlas_used_epoch: u64,
 
-    // Layouts & shader modules
-    scene_shader: wgpu::ShaderModule,
-    scene_uniform_bgl: wgpu::BindGroupLayout,
-    scene_tex_bgl: wgpu::BindGroupLayout,
-    scene_pipeline_layout: wgpu::PipelineLayout,
-    ldr_2d_opaque_pipeline: wgpu::RenderPipeline,
-    ldr_2d_blend_pipeline: wgpu::RenderPipeline,
-
-    clear_shader: wgpu::ShaderModule,
-    clear_uniform_bgl: wgpu::BindGroupLayout,
-    clear_pipeline_layout: wgpu::PipelineLayout,
-    clear_color_pipeline: wgpu::RenderPipeline,
-    clear_depth_pipeline: wgpu::RenderPipeline,
-    clear_both_pipeline: wgpu::RenderPipeline,
-
-    blit_shader: wgpu::ShaderModule,
-    blit_uniform_bgl: wgpu::BindGroupLayout,
-    blit_tex_bgl: wgpu::BindGroupLayout,
-    blit_pipeline_layout: wgpu::PipelineLayout,
-    blit_hdr_msaa_pipeline: Option<wgpu::RenderPipeline>,
-    blit_readback_pipeline: wgpu::RenderPipeline,
     blit_linear_sampler: wgpu::Sampler,
-    present_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-
-    overlay_uniform_bgl: wgpu::BindGroupLayout,
-    overlay_tex_bgl: wgpu::BindGroupLayout,
-    overlay_pipeline: wgpu::RenderPipeline,
     overlay_sampler: wgpu::Sampler,
 
     // Caches & pools
     textures: Vec<TextureSlot>,
     static_buffers: Vec<StaticBufferSlot>,
     samplers: BTreeMap<SamplerKey, wgpu::Sampler>,
-    scene_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
     tex_bind_groups: BTreeMap<TexBindGroupKey, wgpu::BindGroup>,
+
+    // Temporal & FrameUniforms deduplication state
+    frame_index: u32,
+    prev_view_proj: [f32; 16],
+    curr_view_proj: [f32; 16],
+    primary_view_proj_latched: bool,
+    last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
 
     // Deferred per-flush command batching
     submit_epoch: u64,
@@ -447,17 +460,15 @@ impl RenderEngine {
         let scene_width = config.width.clamp(1, max_dim);
         let scene_height = config.height.clamp(1, max_dim);
         let render_scale = sanitize_render_scale(config.render_scale);
-        let (hdr_width, hdr_height) =
-            scaled_hdr_dims(scene_width, scene_height, render_scale, max_dim);
         let msaa_samples = adapter_info.resolve_msaa_samples(config.msaa_samples);
 
         let min_align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(256);
-        let uniform_stride_words = (align_up_u64(DRAW_UNIFORMS_SIZE, min_align) / 4) as usize;
+        let frame_uniform_stride_words =
+            (align_up_u64(FRAME_UNIFORMS_SIZE, min_align) / 4) as usize;
+        let mat_uniform_stride_words =
+            (align_up_u64(MATERIAL_UNIFORMS_SIZE, min_align) / 4) as usize;
         let small_uniform_stride_words =
             (align_up_u64(CLEAR_UNIFORMS_SIZE, min_align) / 4) as usize;
-
-        let hdr_targets = create_hdr_targets(&device, hdr_width, hdr_height, msaa_samples);
-        let (scene_ldr, scene_ldr_view) = create_ldr_target(&device, scene_width, scene_height);
 
         // 1x1 white fallback texture for unbound texture stages
         let white_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -496,183 +507,7 @@ impl RenderEngine {
         );
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Scene shader & layouts
-        let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("openkor-scene-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
-        });
-        let scene_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("openkor-scene-uniform-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(DRAW_UNIFORMS_SIZE),
-                },
-                count: None,
-            }],
-        });
-        let scene_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("openkor-scene-tex-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let scene_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("openkor-scene-pl"),
-                bind_group_layouts: &[Some(&scene_uniform_bgl), Some(&scene_tex_bgl)],
-                immediate_size: 0,
-            });
-        let ldr_2d_opaque_pipeline =
-            create_ldr_2d_pipeline(&device, &scene_pipeline_layout, &scene_shader, false);
-        let ldr_2d_blend_pipeline =
-            create_ldr_2d_pipeline(&device, &scene_pipeline_layout, &scene_shader, true);
-
-        // Clear shader & 3 write-mask pipelines
-        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("openkor-clear-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()),
-        });
-        let clear_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("openkor-clear-uniform-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(CLEAR_UNIFORMS_SIZE),
-                },
-                count: None,
-            }],
-        });
-        let clear_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("openkor-clear-pl"),
-                bind_group_layouts: &[Some(&clear_uniform_bgl)],
-                immediate_size: 0,
-            });
-        let clear_color_pipeline = create_clear_pipeline(
-            &device,
-            &clear_pipeline_layout,
-            &clear_shader,
-            true,
-            false,
-            msaa_samples,
-        );
-        let clear_depth_pipeline = create_clear_pipeline(
-            &device,
-            &clear_pipeline_layout,
-            &clear_shader,
-            false,
-            true,
-            msaa_samples,
-        );
-        let clear_both_pipeline = create_clear_pipeline(
-            &device,
-            &clear_pipeline_layout,
-            &clear_shader,
-            true,
-            true,
-            msaa_samples,
-        );
-
-        // Blit shader, layouts & pipelines (present_2d, downsampled readback, swapchain present)
-        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("openkor-blit-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
-        });
-        let blit_uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("openkor-blit-uniform-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(BLIT_UNIFORMS_SIZE),
-                },
-                count: None,
-            }],
-        });
-        let blit_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("openkor-blit-tex-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("openkor-blit-pl"),
-            bind_group_layouts: &[Some(&blit_uniform_bgl), Some(&blit_tex_bgl)],
-            immediate_size: 0,
-        });
-        let blit_hdr_msaa_pipeline = (msaa_samples > 1).then(|| {
-            create_blit_pipeline(
-                &device,
-                &blit_pipeline_layout,
-                &blit_shader,
-                SCENE_HDR_FORMAT,
-                true,
-                msaa_samples,
-            )
-        });
-        let blit_readback_pipeline = create_blit_pipeline(
-            &device,
-            &blit_pipeline_layout,
-            &blit_shader,
-            SCENE_LDR_FORMAT,
-            false,
-            1,
-        );
+        let pipeline = FramePipeline::new(&device, msaa_samples);
         let blit_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("openkor-blit-linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -682,20 +517,27 @@ impl RenderEngine {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let scene_hdr_blit_bg = create_tex_sampler_bg(
+        let targets = FrameTargets::new(
             &device,
-            "openkor-scene-hdr-blit-bg",
-            &blit_tex_bgl,
-            &hdr_targets.hdr_view,
+            &pipeline.blit_tex_bgl,
             &blit_linear_sampler,
+            scene_width,
+            scene_height,
+            render_scale,
+            msaa_samples,
+            max_dim,
         );
-        let scene_ldr_blit_bg = create_tex_sampler_bg(
-            &device,
-            "openkor-scene-ldr-blit-bg",
-            &blit_tex_bgl,
-            &scene_ldr_view,
-            &blit_linear_sampler,
-        );
+        let profiler = PassProfiler::new(&device, &queue, adapter_info.supports_timestamp_query);
+
+        // Placeholder 1-word cluster_data SSBO for Phase 3 clustered light culling
+        let cluster_data_sb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-cluster-data-sb"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&cluster_data_sb, 0, &[0u8; 16]);
+
         let identity_hdr_blit_offset = (small_uniform_stride_words * 4) as u32;
         let identity_blit_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-identity-blit-ub"),
@@ -703,8 +545,17 @@ impl RenderEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let id_ldr_words = pack_blit_uniforms([0.0, 0.0, 1.0, 1.0], false, false);
-        queue.write_buffer(&identity_blit_ub, 0, bytemuck::cast_slice(&id_ldr_words));
+        let id_resolve_words = pack_blit_uniforms_mode(
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+            BlitColorMode::ResolveLinearToSrgb,
+            GlassRefractMode::Off,
+        );
+        queue.write_buffer(
+            &identity_blit_ub,
+            0,
+            bytemuck::cast_slice(&id_resolve_words),
+        );
         let id_hdr_words = pack_blit_uniforms_hdr_passthrough();
         queue.write_buffer(
             &identity_blit_ub,
@@ -713,7 +564,7 @@ impl RenderEngine {
         );
         let identity_blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-identity-blit-bg"),
-            layout: &blit_uniform_bgl,
+            layout: &pipeline.blit_uniform_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -724,54 +575,6 @@ impl RenderEngine {
             }],
         });
 
-        // Overlay shader, layout, pipeline & 1x1 fallback R8 atlas
-        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("openkor-overlay-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL.into()),
-        });
-        let overlay_uniform_bgl =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("openkor-overlay-uniform-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(OVERLAY_UNIFORMS_SIZE),
-                    },
-                    count: None,
-                }],
-            });
-        let overlay_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("openkor-overlay-tex-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let overlay_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("openkor-overlay-pl"),
-                bind_group_layouts: &[Some(&overlay_uniform_bgl), Some(&overlay_tex_bgl)],
-                immediate_size: 0,
-            });
-        let overlay_pipeline =
-            create_overlay_pipeline(&device, &overlay_pipeline_layout, &overlay_shader);
         let overlay_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("openkor-overlay-nearest"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -784,13 +587,14 @@ impl RenderEngine {
         let overlay_atlas = create_r8_atlas(
             &device,
             &queue,
-            &overlay_tex_bgl,
+            &pipeline.overlay_tex_bgl,
             &overlay_sampler,
             1,
             1,
             &[255u8],
         );
 
+        let identity_mat = StageState::identity_matrix();
         let mut engine = Self {
             instance,
             adapter,
@@ -798,25 +602,14 @@ impl RenderEngine {
             queue,
             adapter_info,
             vsync: config.vsync,
-            uniform_stride_words,
+            frame_uniform_stride_words,
+            mat_uniform_stride_words,
             small_uniform_stride_words,
             surface,
             splash: None,
-            scene_width,
-            scene_height,
-            hdr_width,
-            hdr_height,
-            render_scale,
-            msaa_samples,
-            scene_hdr: hdr_targets.hdr,
-            scene_hdr_view: hdr_targets.hdr_view,
-            scene_hdr_msaa: hdr_targets.hdr_msaa,
-            scene_ldr,
-            scene_ldr_view,
-            scene_depth: hdr_targets.depth,
-            scene_depth_view: hdr_targets.depth_view,
-            scene_hdr_blit_bg,
-            scene_ldr_blit_bg,
+            targets,
+            pipeline,
+            profiler,
             hdr_dirty: false,
             _identity_blit_ub: identity_blit_ub,
             identity_blit_bg,
@@ -824,51 +617,29 @@ impl RenderEngine {
             msaa_color_valid: true,
             depth_valid: true,
             last_flush_stats: PassStoreStats::default(),
-            grabbed_scene: None,
-            grabbed_valid: false,
-            grabbed_blit_bg: None,
             next_view_gen: 1,
             readback_target: None,
-            glass_env_target: None,
             white_view,
             fb_2d_tex: None,
             fb_2d_used_epoch: 0,
             overlay_atlas,
             overlay_atlas_used_epoch: 0,
-            scene_shader,
-            scene_uniform_bgl,
-            scene_tex_bgl,
-            scene_pipeline_layout,
-            ldr_2d_opaque_pipeline,
-            ldr_2d_blend_pipeline,
-            clear_shader,
-            clear_uniform_bgl,
-            clear_pipeline_layout,
-            clear_color_pipeline,
-            clear_depth_pipeline,
-            clear_both_pipeline,
-            blit_shader,
-            blit_uniform_bgl,
-            blit_tex_bgl,
-            blit_pipeline_layout,
-            blit_hdr_msaa_pipeline,
-            blit_readback_pipeline,
             blit_linear_sampler,
-            present_pipelines: Vec::new(),
-            overlay_uniform_bgl,
-            overlay_tex_bgl,
-            overlay_pipeline,
             overlay_sampler,
             textures: Vec::new(),
             static_buffers: Vec::new(),
             samplers: BTreeMap::new(),
-            scene_pipelines: BTreeMap::new(),
             tex_bind_groups: BTreeMap::new(),
+            frame_index: 0,
+            prev_view_proj: identity_mat,
+            curr_view_proj: identity_mat,
+            primary_view_proj_latched: false,
+            last_frame_uniform: None,
             submit_epoch: 1,
             total_staged_vertex_bytes: 0,
             pending_ops: Vec::new(),
             staging: StagingArenas::default(),
-            buffers: GpuBuffers::new(),
+            buffers: GpuBuffers::new(cluster_data_sb),
         };
 
         // Ensure initial HDR, depth (Reversed-Z far `0.0`), and LDR targets start cleanly cleared
@@ -886,17 +657,17 @@ impl RenderEngine {
 
     /// Returns current native scene render-target dimensions `(width, height)`.
     pub fn scene_size(&self) -> (u32, u32) {
-        (self.scene_width, self.scene_height)
+        (self.targets.scene_width, self.targets.scene_height)
     }
 
     /// Returns current internal 3D HDR/depth target dimensions `(hdr_width, hdr_height)`.
     pub fn hdr_size(&self) -> (u32, u32) {
-        (self.hdr_width, self.hdr_height)
+        (self.targets.hdr_width, self.targets.hdr_height)
     }
 
     /// Returns the active 3D internal render scale factor (`0.50..=1.50`).
     pub fn render_scale(&self) -> f32 {
-        self.render_scale
+        self.targets.render_scale
     }
 
     /// Returns the dimensions of the target currently receiving `draw_2d_quads*` calls:
@@ -916,36 +687,69 @@ impl RenderEngine {
     /// intact. Returns the sanitized effective scale.
     pub fn set_render_scale(&mut self, scale: f32) -> f32 {
         let clamped = sanitize_render_scale(scale);
-        self.render_scale = clamped;
         let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
-        let (new_w, new_h) = scaled_hdr_dims(self.scene_width, self.scene_height, clamped, max_dim);
-        if new_w != self.hdr_width || new_h != self.hdr_height {
+        let (new_w, new_h) = scaled_hdr_dims(
+            self.targets.scene_width,
+            self.targets.scene_height,
+            clamped,
+            max_dim,
+        );
+        if new_w != self.targets.hdr_width || new_h != self.targets.hdr_height {
             self.flush();
-            let hdr_targets = create_hdr_targets(&self.device, new_w, new_h, self.msaa_samples);
-            self.hdr_width = new_w;
-            self.hdr_height = new_h;
-            self.scene_hdr = hdr_targets.hdr;
-            self.scene_hdr_view = hdr_targets.hdr_view;
-            self.scene_hdr_msaa = hdr_targets.hdr_msaa;
-            self.scene_depth = hdr_targets.depth;
-            self.scene_depth_view = hdr_targets.depth_view;
-            self.scene_hdr_blit_bg = create_tex_sampler_bg(
+            self.targets.update_render_scale(
                 &self.device,
-                "openkor-scene-hdr-blit-bg",
-                &self.blit_tex_bgl,
-                &self.scene_hdr_view,
+                &self.pipeline.blit_tex_bgl,
                 &self.blit_linear_sampler,
+                clamped,
+                max_dim,
             );
             self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
             self.flush();
             self.hdr_dirty = false;
+        } else {
+            self.targets.render_scale = clamped;
         }
-        self.render_scale
+        self.targets.render_scale
     }
 
     /// Returns the active effective scene MSAA sample count (`1`, `2`, or `4`).
     pub fn msaa_samples(&self) -> u32 {
-        self.msaa_samples
+        self.targets.msaa_samples
+    }
+
+    /// Pre-compiles core 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
+    /// `IS_DECAL`, `Translucent`, additive FX, sky) during loading to prevent first-frame hitches.
+    /// Returns the total cached 3D scene pipeline count after warmup.
+    pub fn warmup_core_pipelines(&mut self) -> usize {
+        self.pipeline
+            .warmup_core_pipelines(&self.device, self.targets.msaa_samples)
+    }
+
+    /// Returns the number of cached 3D scene `RenderPipeline` variants.
+    #[must_use]
+    pub fn cached_scene_pipeline_count(&self) -> usize {
+        self.pipeline.scene_pipelines.len()
+    }
+
+    /// Explicitly latches the primary main-camera `(view, proj)` matrices for this frame's
+    /// temporal `prev_view_proj` history so later subviews (mirrors, cab interior, chase panel)
+    /// do not overwrite the main camera's previous-frame projection.
+    pub fn set_primary_camera_matrices(&mut self, view: &[f32; 16], proj: &[f32; 16]) {
+        let proj_rev = crate::shaders::reverse_z_proj_matrix(proj);
+        self.curr_view_proj = crate::shaders::mul_mat4_col_major(&proj_rev, view);
+        self.primary_view_proj_latched = true;
+    }
+
+    /// Returns bounded per-pass CPU + optional GPU timing telemetry from the latest frame/flush.
+    #[must_use]
+    pub fn last_pass_timings(&self) -> &[PassTimingSample] {
+        self.profiler.last_timings()
+    }
+
+    /// Returns `true` when opportunistic `wgpu::Features::TIMESTAMP_QUERY` GPU timing is active.
+    #[must_use]
+    pub const fn gpu_timestamps_enabled(&self) -> bool {
+        self.profiler.gpu_timestamps_enabled()
     }
 
     /// Returns the number of currently live GPU-resident static slab buffers.
@@ -975,53 +779,12 @@ impl RenderEngine {
     /// Reversed-Z far (`0.0`).
     pub fn set_msaa_samples(&mut self, requested: u32) -> u32 {
         let target = self.adapter_info.resolve_msaa_samples(requested);
-        if target == self.msaa_samples {
-            return self.msaa_samples;
+        if target == self.targets.msaa_samples {
+            return self.targets.msaa_samples;
         }
         self.flush();
-        self.msaa_samples = target;
-        self.scene_hdr_msaa =
-            create_scene_hdr_msaa(&self.device, self.hdr_width, self.hdr_height, target);
-        let (depth, depth_view) =
-            create_scene_depth(&self.device, self.hdr_width, self.hdr_height, target);
-        self.scene_depth = depth;
-        self.scene_depth_view = depth_view;
-
-        self.clear_color_pipeline = create_clear_pipeline(
-            &self.device,
-            &self.clear_pipeline_layout,
-            &self.clear_shader,
-            true,
-            false,
-            target,
-        );
-        self.clear_depth_pipeline = create_clear_pipeline(
-            &self.device,
-            &self.clear_pipeline_layout,
-            &self.clear_shader,
-            false,
-            true,
-            target,
-        );
-        self.clear_both_pipeline = create_clear_pipeline(
-            &self.device,
-            &self.clear_pipeline_layout,
-            &self.clear_shader,
-            true,
-            true,
-            target,
-        );
-        self.blit_hdr_msaa_pipeline = (target > 1).then(|| {
-            create_blit_pipeline(
-                &self.device,
-                &self.blit_pipeline_layout,
-                &self.blit_shader,
-                SCENE_HDR_FORMAT,
-                true,
-                target,
-            )
-        });
-        self.scene_pipelines.clear();
+        self.targets.recreate_msaa(&self.device, target);
+        self.pipeline.rebuild_for_msaa(&self.device, target);
 
         // Initialize fresh `scene_depth` to Reversed-Z far (`0.0`). When transitioning to MSAA > 1x,
         // seed `scene_hdr_msaa` from existing single-sample `scene_hdr` (without resolving back
@@ -1032,19 +795,20 @@ impl RenderEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("openkor-msaa-init-enc"),
             });
-        if self.scene_hdr_msaa.is_some() {
+        if self.targets.scene_hdr_msaa.is_some() {
             self.encode_msaa_seed_pass(
                 &mut encoder,
                 wgpu::Operations {
                     load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
                     store: wgpu::StoreOp::Store,
                 },
+                None,
             );
         } else {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("openkor-msaa-init-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene_hdr_view,
+                    view: &self.targets.scene_hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1053,7 +817,7 @@ impl RenderEngine {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.scene_depth_view,
+                    view: &self.targets.scene_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
                         store: wgpu::StoreOp::Store,
@@ -1066,7 +830,7 @@ impl RenderEngine {
         self.queue.submit(core::iter::once(encoder.finish()));
         self.msaa_color_valid = true;
         self.depth_valid = true;
-        self.msaa_samples
+        self.targets.msaa_samples
     }
 
     /// Returns `true` if a windowed swapchain surface is currently attached.
@@ -1169,7 +933,7 @@ impl RenderEngine {
         let blit_bg = create_tex_sampler_bg(
             &self.device,
             "openkor-splash-blit-bg",
-            &self.blit_tex_bgl,
+            &self.pipeline.blit_tex_bgl,
             &view,
             &self.blit_linear_sampler,
         );
@@ -1265,7 +1029,7 @@ impl RenderEngine {
 
     /// Returns `true` if a native `GrabbedScene` snapshot has been captured.
     pub fn has_grabbed_scene(&self) -> bool {
-        self.grabbed_valid && self.grabbed_scene.is_some()
+        self.targets.grabbed_valid && self.targets.grabbed_scene.is_some()
     }
 
     /// Resizes the native scene targets and reconfigures any attached swapchain surface.
@@ -1293,38 +1057,18 @@ impl RenderEngine {
             }
         }
 
-        if w == self.scene_width && h == self.scene_height {
+        if w == self.targets.scene_width && h == self.targets.scene_height {
             return;
         }
 
         self.flush();
-        let (new_hdr_w, new_hdr_h) = scaled_hdr_dims(w, h, self.render_scale, max_dim);
-        let hdr_targets = create_hdr_targets(&self.device, new_hdr_w, new_hdr_h, self.msaa_samples);
-        let (scene_ldr, scene_ldr_view) = create_ldr_target(&self.device, w, h);
-        self.scene_width = w;
-        self.scene_height = h;
-        self.hdr_width = new_hdr_w;
-        self.hdr_height = new_hdr_h;
-        self.scene_hdr = hdr_targets.hdr;
-        self.scene_hdr_view = hdr_targets.hdr_view;
-        self.scene_hdr_msaa = hdr_targets.hdr_msaa;
-        self.scene_ldr = scene_ldr;
-        self.scene_ldr_view = scene_ldr_view;
-        self.scene_depth = hdr_targets.depth;
-        self.scene_depth_view = hdr_targets.depth_view;
-        self.scene_hdr_blit_bg = create_tex_sampler_bg(
+        self.targets.resize(
             &self.device,
-            "openkor-scene-hdr-blit-bg",
-            &self.blit_tex_bgl,
-            &self.scene_hdr_view,
+            &self.pipeline.blit_tex_bgl,
             &self.blit_linear_sampler,
-        );
-        self.scene_ldr_blit_bg = create_tex_sampler_bg(
-            &self.device,
-            "openkor-scene-ldr-blit-bg",
-            &self.blit_tex_bgl,
-            &self.scene_ldr_view,
-            &self.blit_linear_sampler,
+            w,
+            h,
+            max_dim,
         );
         self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
         self.clear_ldr([0.0, 0.0, 0.0, 1.0]);

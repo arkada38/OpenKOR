@@ -157,6 +157,8 @@ pub struct AdapterInfo {
     pub max_texture_dimension_2d: u32,
     pub max_buffer_size: u64,
     pub supports_wireframe: bool,
+    /// `true` when the adapter supports `wgpu::Features::TIMESTAMP_QUERY` for GPU pass timings.
+    pub supports_timestamp_query: bool,
     /// Bitmask of supported scene MSAA sample counts (`MSAA_MASK_1X | MSAA_MASK_2X | MSAA_MASK_4X`).
     pub supported_msaa_mask: u8,
 }
@@ -613,28 +615,153 @@ impl Default for HudTransform {
     }
 }
 
-/// Unified 3D/2D vertex matching `HalGpuVertex` (`19` floats = `76` bytes).
+/// Compact 3D scene vertex (`36` bytes on GPU: `Float32x3` pos, `Snorm8x4` normal,
+/// `Unorm8x4` sRGB diffuse RGBA, `Float32x2` uv0, `Float32x2` uv1).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuVertex {
-    pub pos: [f32; 4],
+pub struct Vertex3D {
+    pub pos: [f32; 3],
     pub normal: [f32; 3],
-    pub color: [f32; 4],
-    pub spec: [f32; 4],
+    /// sRGB `[r, g, b, a]` bytes (`0..=255`), decoded to linear RGB in `scene_3d.wgsl`.
+    pub color: [u8; 4],
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
 }
 
-impl Default for GpuVertex {
+impl Default for Vertex3D {
     fn default() -> Self {
         Self {
-            pos: [0.0, 0.0, 0.0, 1.0],
-            normal: [0.0, 1.0, 0.0],
-            color: [1.0, 1.0, 1.0, 1.0],
-            spec: [0.0, 0.0, 0.0, 1.0],
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [255, 255, 255, 255],
             uv0: [0.0, 0.0],
             uv1: [0.0, 0.0],
         }
     }
+}
+
+impl Vertex3D {
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        pos: [f32; 3],
+        normal: [f32; 3],
+        color: [u8; 4],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+    ) -> Self {
+        Self {
+            pos,
+            normal,
+            color,
+            uv0,
+            uv1,
+        }
+    }
+
+    /// Constructs a [`Vertex3D`] from a D3D7 `0xAARRGGBB` diffuse color.
+    #[inline]
+    #[must_use]
+    pub const fn from_d3d_argb(
+        pos: [f32; 3],
+        normal: [f32; 3],
+        argb: u32,
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+    ) -> Self {
+        Self {
+            pos,
+            normal,
+            color: [
+                ((argb >> 16) & 0xFF) as u8,
+                ((argb >> 8) & 0xFF) as u8,
+                (argb & 0xFF) as u8,
+                ((argb >> 24) & 0xFF) as u8,
+            ],
+            uv0,
+            uv1,
+        }
+    }
+
+    /// Constructs a [`Vertex3D`] from normalized sRGB `[r, g, b, a]` floats (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub fn from_f32_color(
+        pos: [f32; 3],
+        normal: [f32; 3],
+        color: [f32; 4],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+    ) -> Self {
+        Self {
+            pos,
+            normal,
+            color: quantize_rgba_u8(color),
+            uv0,
+            uv1,
+        }
+    }
+}
+
+/// Compact 2D UI / HUD / sprite quad vertex (`28` bytes on GPU: `Float32x2` pos,
+/// `Float32x2` uv, `Unorm8x4` sRGB RGBA, `Unorm16x4` sub-texel `uv_clamp`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vertex2D {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    /// sRGB `[r, g, b, a]` bytes (`0..=255`).
+    pub color: [u8; 4],
+    /// Normalized `[u_min, v_min, u_max, v_max]` clamp box for `sharp_2d` anti-bleed.
+    pub uv_clamp: [f32; 4],
+}
+
+impl Default for Vertex2D {
+    fn default() -> Self {
+        Self {
+            pos: [0.0, 0.0],
+            uv: [0.0, 0.0],
+            color: [255, 255, 255, 255],
+            uv_clamp: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+impl Vertex2D {
+    #[inline]
+    #[must_use]
+    pub const fn new(pos: [f32; 2], uv: [f32; 2], color: [u8; 4], uv_clamp: [f32; 4]) -> Self {
+        Self {
+            pos,
+            uv,
+            color,
+            uv_clamp,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_f32_color(
+        pos: [f32; 2],
+        uv: [f32; 2],
+        color: [f32; 4],
+        uv_clamp: [f32; 4],
+    ) -> Self {
+        Self {
+            pos,
+            uv,
+            color: quantize_rgba_u8(color),
+            uv_clamp,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn quantize_rgba_u8(c: [f32; 4]) -> [u8; 4] {
+    [
+        (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+    ]
 }
 
 /// 2D `dev_menu` overlay vertex matching `DmVertex` (`20` bytes: `x, y, u, v, rgba8`).
@@ -804,6 +931,14 @@ pub struct Draw3DState {
 
     pub specular_enable: bool,
     pub tex_factor: [f32; 4],
+    /// Per-draw sRGB RGBA tint multiplied into vertex color on the GPU (used for
+    /// palette-decoupled unlit static slabs; `[1, 1, 1, 1]` by default).
+    pub unlit_tint_rgba: [f32; 4],
+    /// Semantic surface metadata (`SurfaceClass`, `SurfaceFlags`, PBR parameters).
+    pub semantic_material: crate::semantic_material::SemanticMaterial,
+    /// Opt-in MSAA alpha-to-coverage for `OpaqueCutout` foliage/fences (active strictly when
+    /// `msaa_samples > 1`; automatically degrades to fragment `discard` at `1x`).
+    pub alpha_to_coverage: bool,
     pub stages: [StageState; MAX_TEXTURE_STAGES],
 }
 
@@ -851,6 +986,9 @@ impl Default for Draw3DState {
             fog_color: [0.0, 0.0, 0.0, 1.0],
             specular_enable: false,
             tex_factor: [1.0, 1.0, 1.0, 1.0],
+            unlit_tint_rgba: [1.0, 1.0, 1.0, 1.0],
+            semantic_material: crate::semantic_material::SemanticMaterial::default(),
+            alpha_to_coverage: false,
             stages: [StageState::default_stage(0), StageState::default_stage(1)],
         }
     }
@@ -896,6 +1034,17 @@ pub struct Rgba8MipLevel<'a> {
     pub data: &'a [u8],
 }
 
+/// Color space of uploaded RGBA8 texture texels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TextureColorSpace {
+    /// Hardware sRGB texture (`Rgba8UnormSrgb`) — decoded to linear on sample; CPU mipmaps
+    /// average RGB in linear light while averaging alpha linearly.
+    Srgb,
+    /// Linear/unorm texture (`Rgba8Unorm`) — sampled verbatim (2D UI, fonts, `V8U8`, data).
+    #[default]
+    Linear,
+}
+
 /// Options for uploading a retail-format texture into `RenderEngine`.
 #[derive(Debug, Clone, Copy)]
 pub struct TextureUploadDesc<'a> {
@@ -903,4 +1052,5 @@ pub struct TextureUploadDesc<'a> {
     pub color_key: Option<u32>,
     pub palette: Option<&'a [[u8; 4]; 256]>,
     pub generate_mipmaps: bool,
+    pub color_space: TextureColorSpace,
 }

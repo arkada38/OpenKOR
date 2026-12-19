@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use openkor_formats::b3d::{B3dFaceVertex, B3dMeshFaces, B3dVertexAttr, B3dVertexKey};
 use openkor_formats::plm::Palette256;
 use openkor_formats::scene_res::MaterialSpec;
-use openkor_math::{Mat3x4, Plane, Vec3};
+use openkor_math::{Mat3x4, Plane, Vec3, safe_sqrt};
 
 use crate::graph::{SceneGraph, SceneMaterial, SceneNodeKind};
 use crate::ids::{BoundingSphere, ClusterId, NodeId};
@@ -10,8 +12,9 @@ use crate::lighting::{
 };
 use crate::material::{
     MaterialCaps, SceneCullMode, StageTextureSource, TextureSlotMeta, compile_material_state,
-    eval_layer_uv, project_room_env_uv,
+    compile_material_state_with_overrides, eval_layer_uv, project_room_env_uv,
 };
+use crate::overrides::LayeredOverrides;
 use crate::visibility::{DrawPacket, RoomEnvMap};
 
 use super::{
@@ -88,8 +91,25 @@ pub(super) fn gather_packet_lights(
 /// per pixel and ignores `in.uv1`), `false` for stage 0. When `bake_assume_planar_refl` is `true`
 /// (cluster slab pre-baking before `WeatherVisuals::apply_live` toggles `0x2000`), stage-1 planar
 /// reflection candidates (`(flags & 0x800) != 0 && env_kind == 0`) are classified as `Some(None)`.
+fn effective_material_spec<'a>(
+    materials: &'a [SceneMaterial],
+    cluster_id: Option<ClusterId>,
+    midx: usize,
+    overrides: LayeredOverrides<'_>,
+) -> Option<Cow<'a, MaterialSpec>> {
+    let base = &materials.get(midx)?.spec;
+    if let Some(cid) = cluster_id
+        && let Some(ov) = overrides.material(cid, midx)
+    {
+        return Some(Cow::Owned(ov.apply_to(base)));
+    }
+    Some(Cow::Borrowed(base))
+}
+
 fn resolve_static_stage_coord(
     materials: &[SceneMaterial],
+    cluster_id: Option<ClusterId>,
+    overrides: LayeredOverrides<'_>,
     stage: &crate::material::CompiledStageState,
     allow_planar_refl: bool,
     bake_assume_planar_refl: bool,
@@ -99,9 +119,8 @@ fn resolve_static_stage_coord(
         StageTextureSource::RoomEnvLightmap { .. } => None,
         StageTextureSource::ClusterTexture { .. } => {
             if let Some(midx) = stage.material_idx
-                && let Some(sm) = materials.get(midx)
+                && let Some(spec) = effective_material_spec(materials, cluster_id, midx, overrides)
             {
-                let spec = &sm.spec;
                 let has_non_env_dyn =
                     (spec.flags & (4 | 8 | 0x10_0000)) != 0 || stage.force_wave_uv;
                 if has_non_env_dyn {
@@ -120,19 +139,14 @@ fn resolve_static_stage_coord(
 }
 
 #[inline]
-pub(super) fn pack_base_col_alpha(spec: &MaterialSpec, palette: &Palette256) -> u32 {
-    let rgb = if (spec.flags & 1) != 0 {
-        [255u8, 255, 255]
-    } else {
-        palette.rgb[(spec.color & 255) as usize]
-    };
+fn build_unlit_tint_rgba(spec: &MaterialSpec, palette: &Palette256) -> [f32; 4] {
+    let base_col = mesh_build_base_color(spec, palette);
     let base_alpha = if (spec.flags & 32) != 0 {
-        1.0 - f64::from(spec.alpha)
+        (1.0 - f64::from(spec.alpha)) as f32
     } else {
         1.0
     };
-    let a = (base_alpha * 255.0).clamp(0.0, 255.0) as u32;
-    (a << 24) | (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
+    [base_col[0], base_col[1], base_col[2], base_alpha]
 }
 
 /// Compiles a [`StaticMeshKey`] on demand into reusable scratch `out_verts` and `out_indices`,
@@ -175,11 +189,15 @@ pub fn compile_static_mesh_into(
                 return false;
             };
             let lit = (face.flags & 1) != 0 && key.intensity_enabled;
-            let base_col = mesh_build_base_color(&scene_mat.spec, palette);
-            let base_alpha = if (scene_mat.spec.flags & 32) != 0 {
-                1.0 - f64::from(scene_mat.spec.alpha)
+            let (base_col, base_alpha) = if !lit && key.palette_decoupled_unlit {
+                ([1.0, 1.0, 1.0], 1.0)
             } else {
-                1.0
+                let base_alpha = if (scene_mat.spec.flags & 32) != 0 {
+                    1.0 - f64::from(scene_mat.spec.alpha)
+                } else {
+                    1.0
+                };
+                (mesh_build_base_color(&scene_mat.spec, palette), base_alpha)
             };
             let flat_normal = derive_poly_normal(&face.vertices, vg_verts);
             out_verts.reserve(face.vertices.len());
@@ -231,6 +249,9 @@ pub fn compile_static_mesh_into(
                 out_verts.clear();
                 return false;
             }
+            if lit {
+                repair_antiparallel_mesh_normals(out_verts, out_indices, (face.flags & 4) != 0);
+            }
             true
         }
         (B3dMeshFaces::Triangles(tri_faces), None) => {
@@ -244,11 +265,17 @@ pub fn compile_static_mesh_into(
             let Some(scene_mat) = cluster.materials.get(*mat_idx as usize) else {
                 return false;
             };
-            let base_col = mesh_build_base_color(&scene_mat.spec, palette);
-            let base_alpha = if (scene_mat.spec.flags & 32) != 0 {
-                1.0 - f64::from(scene_mat.spec.alpha)
+            let lit = vertex_kind == 2 && key.intensity_enabled;
+            let (base_col, base_alpha) = if !lit && vertex_kind != 1 && key.palette_decoupled_unlit
+            {
+                ([1.0, 1.0, 1.0], 1.0)
             } else {
-                1.0
+                let base_alpha = if (scene_mat.spec.flags & 32) != 0 {
+                    1.0 - f64::from(scene_mat.spec.alpha)
+                } else {
+                    1.0
+                };
+                (mesh_build_base_color(&scene_mat.spec, palette), base_alpha)
             };
             out_verts.reserve(vg_verts.len());
             for vk in vg_verts {
@@ -296,6 +323,10 @@ pub fn compile_static_mesh_into(
             if out_indices.is_empty() {
                 out_verts.clear();
                 return false;
+            }
+            if lit {
+                let flip = tri_faces.first().is_some_and(|t| (t.flags & 4) != 0);
+                repair_antiparallel_mesh_normals(out_verts, out_indices, flip);
             }
             true
         }
@@ -373,9 +404,9 @@ where
                         continue;
                     }
                     let fmat_idx = face.aux_idx as usize;
-                    let Some(scene_mat) = materials.get(fmat_idx) else {
+                    if materials.get(fmat_idx).is_none() {
                         continue;
-                    };
+                    }
                     let lit = (face.flags & 1) != 0 && intensity_enabled;
                     let Some(mat_state) = compile_material_state(
                         materials,
@@ -393,20 +424,33 @@ where
                         continue;
                     };
                     let (Some(stage0_coord_idx), Some(stage1_coord_idx)) = (
-                        resolve_static_stage_coord(materials, &mat_state.stages[0], false, false),
-                        resolve_static_stage_coord(materials, &mat_state.stages[1], true, true),
+                        resolve_static_stage_coord(
+                            materials,
+                            None,
+                            LayeredOverrides::empty(),
+                            &mat_state.stages[0],
+                            false,
+                            false,
+                        ),
+                        resolve_static_stage_coord(
+                            materials,
+                            None,
+                            LayeredOverrides::empty(),
+                            &mat_state.stages[1],
+                            true,
+                            true,
+                        ),
                     ) else {
                         continue;
                     };
-                    let unlit_color_rgba =
-                        (!lit).then(|| pack_base_col_alpha(&scene_mat.spec, palette));
+                    let palette_decoupled_unlit = !lit;
                     keys.push(StaticMeshKey {
                         cluster: cluster_id,
                         node: nid,
                         vertex_group: vg_id,
                         sub_face: Some(face_i as u32),
                         intensity_enabled,
-                        unlit_color_rgba,
+                        palette_decoupled_unlit,
                         stage0_coord_idx,
                         stage1_coord_idx,
                     });
@@ -434,9 +478,9 @@ where
                     continue;
                 }
                 let mesh_mat_idx = *mat_idx as usize;
-                let Some(scene_mat) = materials.get(mesh_mat_idx) else {
+                if materials.get(mesh_mat_idx).is_none() {
                     continue;
-                };
+                }
                 let lit = vertex_kind == 2 && intensity_enabled;
                 let Some(mat_state) = compile_material_state(
                     materials,
@@ -454,24 +498,33 @@ where
                     continue;
                 };
                 let (Some(stage0_coord_idx), Some(stage1_coord_idx)) = (
-                    resolve_static_stage_coord(materials, &mat_state.stages[0], false, false),
-                    resolve_static_stage_coord(materials, &mat_state.stages[1], true, true),
+                    resolve_static_stage_coord(
+                        materials,
+                        None,
+                        LayeredOverrides::empty(),
+                        &mat_state.stages[0],
+                        false,
+                        false,
+                    ),
+                    resolve_static_stage_coord(
+                        materials,
+                        None,
+                        LayeredOverrides::empty(),
+                        &mat_state.stages[1],
+                        true,
+                        true,
+                    ),
                 ) else {
                     continue;
                 };
-                let ignores_base_col = (vertex_kind == 1 || lit)
-                    && vg_verts
-                        .iter()
-                        .all(|vk| matches!(vk.attr, B3dVertexAttr::Normal(_)));
-                let unlit_color_rgba =
-                    (!ignores_base_col).then(|| pack_base_col_alpha(&scene_mat.spec, palette));
+                let palette_decoupled_unlit = !lit && vertex_kind != 1;
                 keys.push(StaticMeshKey {
                     cluster: cluster_id,
                     node: nid,
                     vertex_group: vg_id,
                     sub_face: None,
                     intensity_enabled,
-                    unlit_color_rgba,
+                    palette_decoupled_unlit,
                     stage0_coord_idx,
                     stage1_coord_idx,
                 });
@@ -486,6 +539,7 @@ pub(super) fn compile_mesh_packet<T>(
     pkt: &DrawPacket,
     vg_id: NodeId,
     materials: &[SceneMaterial],
+    overrides: LayeredOverrides<'_>,
     mesh_mat_idx: i32,
     faces: &B3dMeshFaces,
     vertex_kind: u8,
@@ -520,13 +574,18 @@ pub(super) fn compile_mesh_packet<T>(
                     continue;
                 }
                 let fmat_idx = face.aux_idx as usize;
-                let Some(scene_mat) = materials.get(fmat_idx) else {
+                let Some(effective_spec) =
+                    effective_material_spec(materials, Some(pkt.cluster), fmat_idx, overrides)
+                else {
                     continue;
                 };
                 let lit = (face.flags & 1) != 0 && opts.intensity_enabled;
-                let Some(mat_state) = compile_material_state(
+                let Some(mat_state) = compile_material_state_with_overrides(
                     materials,
+                    Some(pkt.cluster),
                     fmat_idx,
+                    None,
+                    overrides,
                     lit,
                     0,
                     pkt.alpha,
@@ -549,8 +608,22 @@ pub(super) fn compile_mesh_packet<T>(
                 };
 
                 if let (Some(stage0_coord_idx), Some(stage1_coord_idx), Ok(sub_face)) = (
-                    resolve_static_stage_coord(materials, &mat_state.stages[0], false, false),
-                    resolve_static_stage_coord(materials, &mat_state.stages[1], true, false),
+                    resolve_static_stage_coord(
+                        materials,
+                        Some(pkt.cluster),
+                        overrides,
+                        &mat_state.stages[0],
+                        false,
+                        false,
+                    ),
+                    resolve_static_stage_coord(
+                        materials,
+                        Some(pkt.cluster),
+                        overrides,
+                        &mat_state.stages[1],
+                        true,
+                        false,
+                    ),
                     u32::try_from(face_i),
                 ) && u32::try_from(face.vertices.len()).is_ok()
                 {
@@ -561,8 +634,9 @@ pub(super) fn compile_mesh_packet<T>(
                     {
                         continue;
                     }
-                    let unlit_color_rgba =
-                        (!lit).then(|| pack_base_col_alpha(&scene_mat.spec, palette));
+                    let palette_decoupled_unlit = !lit;
+                    let unlit_tint_rgba = palette_decoupled_unlit
+                        .then(|| build_unlit_tint_rgba(&effective_spec, palette));
                     out_batches.push(SceneDrawBatch {
                         cluster: pkt.cluster,
                         node: Some(pkt.node),
@@ -577,13 +651,14 @@ pub(super) fn compile_mesh_packet<T>(
                         } else {
                             Vec::new()
                         },
+                        unlit_tint_rgba,
                         geometry: SceneBatchGeometry::Static(StaticMeshKey {
                             cluster: pkt.cluster,
                             node: pkt.node,
                             vertex_group: vg_id,
                             sub_face: Some(sub_face),
                             intensity_enabled: opts.intensity_enabled,
-                            unlit_color_rgba,
+                            palette_decoupled_unlit,
                             stage0_coord_idx,
                             stage1_coord_idx,
                         }),
@@ -591,9 +666,9 @@ pub(super) fn compile_mesh_packet<T>(
                     continue;
                 }
 
-                let base_col = mesh_build_base_color(&scene_mat.spec, palette);
-                let base_alpha = if (scene_mat.spec.flags & 32) != 0 {
-                    1.0 - f64::from(scene_mat.spec.alpha)
+                let base_col = mesh_build_base_color(&effective_spec, palette);
+                let base_alpha = if (effective_spec.flags & 32) != 0 {
+                    1.0 - f64::from(effective_spec.alpha)
                 } else {
                     1.0
                 };
@@ -609,6 +684,8 @@ pub(super) fn compile_mesh_packet<T>(
                     let pos = Vec3::new(vk.pos[0], vk.pos[1], vk.pos[2]);
                     let uv0 = resolve_stage_uv(
                         materials,
+                        Some(pkt.cluster),
+                        overrides,
                         &mat_state.stages[0],
                         Some(fv),
                         vk,
@@ -622,6 +699,8 @@ pub(super) fn compile_mesh_packet<T>(
                     );
                     let uv1 = resolve_stage_uv(
                         materials,
+                        Some(pkt.cluster),
+                        overrides,
                         &mat_state.stages[1],
                         Some(fv),
                         vk,
@@ -677,6 +756,9 @@ pub(super) fn compile_mesh_packet<T>(
                 if indices.is_empty() {
                     continue;
                 }
+                if lit {
+                    repair_antiparallel_mesh_normals(&mut verts, &indices, (face.flags & 4) != 0);
+                }
 
                 out_batches.push(SceneDrawBatch {
                     cluster: pkt.cluster,
@@ -692,6 +774,7 @@ pub(super) fn compile_mesh_packet<T>(
                     } else {
                         Vec::new()
                     },
+                    unlit_tint_rgba: None,
                     geometry: SceneBatchGeometry::Dynamic {
                         vertices: verts,
                         indices,
@@ -708,7 +791,9 @@ pub(super) fn compile_mesh_packet<T>(
                 return;
             }
             let mesh_mat_idx = mesh_mat_idx as usize;
-            let Some(scene_mat) = materials.get(mesh_mat_idx) else {
+            let Some(effective_spec) =
+                effective_material_spec(materials, Some(pkt.cluster), mesh_mat_idx, overrides)
+            else {
                 return;
             };
             // `VertexDesc_Build` (`scene.cpp:2366-2407`) + `Mesh_Draw` (`scene.cpp:668`):
@@ -716,9 +801,12 @@ pub(super) fn compile_mesh_packet<T>(
             // whether the material is textured (`flags & 1`), so untextured `col` materials
             // (e.g. `_black col 1`, `_darkgrey col 2`) use `mat.diffuse` instead of white!
             let lit = vertex_kind == 2 && opts.intensity_enabled;
-            let Some(mat_state) = compile_material_state(
+            let Some(mat_state) = compile_material_state_with_overrides(
                 materials,
+                Some(pkt.cluster),
                 mesh_mat_idx,
+                None,
+                overrides,
                 lit,
                 0,
                 pkt.alpha,
@@ -740,8 +828,22 @@ pub(super) fn compile_mesh_packet<T>(
             };
 
             if let (Some(stage0_coord_idx), Some(stage1_coord_idx)) = (
-                resolve_static_stage_coord(materials, &mat_state.stages[0], false, false),
-                resolve_static_stage_coord(materials, &mat_state.stages[1], true, false),
+                resolve_static_stage_coord(
+                    materials,
+                    Some(pkt.cluster),
+                    overrides,
+                    &mat_state.stages[0],
+                    false,
+                    false,
+                ),
+                resolve_static_stage_coord(
+                    materials,
+                    Some(pkt.cluster),
+                    overrides,
+                    &mat_state.stages[1],
+                    true,
+                    false,
+                ),
             ) {
                 let vlen = vg_verts.len();
                 let has_valid_tri = tri_faces.iter().any(|tri| {
@@ -756,12 +858,9 @@ pub(super) fn compile_mesh_packet<T>(
                 if !has_valid_tri {
                     return;
                 }
-                let ignores_base_col = (vertex_kind == 1 || lit)
-                    && vg_verts
-                        .iter()
-                        .all(|vk| matches!(vk.attr, B3dVertexAttr::Normal(_)));
-                let unlit_color_rgba =
-                    (!ignores_base_col).then(|| pack_base_col_alpha(&scene_mat.spec, palette));
+                let palette_decoupled_unlit = !lit && vertex_kind != 1;
+                let unlit_tint_rgba = palette_decoupled_unlit
+                    .then(|| build_unlit_tint_rgba(&effective_spec, palette));
                 out_batches.push(SceneDrawBatch {
                     cluster: pkt.cluster,
                     node: Some(pkt.node),
@@ -776,13 +875,14 @@ pub(super) fn compile_mesh_packet<T>(
                     } else {
                         Vec::new()
                     },
+                    unlit_tint_rgba,
                     geometry: SceneBatchGeometry::Static(StaticMeshKey {
                         cluster: pkt.cluster,
                         node: pkt.node,
                         vertex_group: vg_id,
                         sub_face: None,
                         intensity_enabled: opts.intensity_enabled,
-                        unlit_color_rgba,
+                        palette_decoupled_unlit,
                         stage0_coord_idx,
                         stage1_coord_idx,
                     }),
@@ -790,9 +890,9 @@ pub(super) fn compile_mesh_packet<T>(
                 return;
             }
 
-            let base_col = mesh_build_base_color(&scene_mat.spec, palette);
-            let base_alpha = if (scene_mat.spec.flags & 32) != 0 {
-                1.0 - f64::from(scene_mat.spec.alpha)
+            let base_col = mesh_build_base_color(&effective_spec, palette);
+            let base_alpha = if (effective_spec.flags & 32) != 0 {
+                1.0 - f64::from(effective_spec.alpha)
             } else {
                 1.0
             };
@@ -801,6 +901,8 @@ pub(super) fn compile_mesh_packet<T>(
                 let pos = Vec3::new(vk.pos[0], vk.pos[1], vk.pos[2]);
                 let uv0 = resolve_stage_uv(
                     materials,
+                    Some(pkt.cluster),
+                    overrides,
                     &mat_state.stages[0],
                     None,
                     vk,
@@ -814,6 +916,8 @@ pub(super) fn compile_mesh_packet<T>(
                 );
                 let uv1 = resolve_stage_uv(
                     materials,
+                    Some(pkt.cluster),
+                    overrides,
                     &mat_state.stages[1],
                     None,
                     vk,
@@ -865,6 +969,9 @@ pub(super) fn compile_mesh_packet<T>(
             if indices.is_empty() {
                 return;
             }
+            if lit {
+                repair_antiparallel_mesh_normals(&mut verts, &indices, any_flipped);
+            }
 
             out_batches.push(SceneDrawBatch {
                 cluster: pkt.cluster,
@@ -880,6 +987,7 @@ pub(super) fn compile_mesh_packet<T>(
                 } else {
                     Vec::new()
                 },
+                unlit_tint_rgba: None,
                 geometry: SceneBatchGeometry::Dynamic {
                     vertices: verts,
                     indices,
@@ -892,6 +1000,8 @@ pub(super) fn compile_mesh_packet<T>(
 #[allow(clippy::too_many_arguments)]
 fn resolve_stage_uv(
     materials: &[SceneMaterial],
+    cluster_id: Option<ClusterId>,
+    overrides: LayeredOverrides<'_>,
     stage: &crate::material::CompiledStageState,
     fv: Option<&B3dFaceVertex>,
     vk: &B3dVertexKey,
@@ -915,10 +1025,10 @@ fn resolve_stage_uv(
         StageTextureSource::ClusterTexture { .. } => {
             let base_uv = sample_vertex_uv(fv, vk, face_flags, stage.coord_index);
             if let Some(midx) = stage.material_idx
-                && let Some(sm) = materials.get(midx)
+                && let Some(spec) = effective_material_spec(materials, cluster_id, midx, overrides)
             {
                 eval_layer_uv(
-                    &sm.spec,
+                    &spec,
                     stage.force_wave_uv,
                     frame_time,
                     pos,
@@ -962,6 +1072,101 @@ pub(super) fn mesh_build_base_color(spec: &MaterialSpec, palette: &Palette256) -
             (f64::from(cb[1]) * INV_255) as f32,
             (f64::from(cb[2]) * INV_255) as f32,
         ]
+    }
+}
+
+/// Repairs broken antiparallel stored vertex normals on lit `Triangles` (`kind 35`) and
+/// `Polygons` (`kind 8` strips/fans) meshes — e.g. retail `TRUCKS.B3D` left (`LNKTRK27_*`) and
+/// right (`LNKTRK31_*`/`LNKTRK39_*`) wheel tread strips `part0_1..part3_1`, whose opposing rims
+/// carry `(-1, 0, 0)` and `(+1, 0, 0)` sidewall normals. Under per-pixel lighting,
+/// `normalize(mix(-X, +X, t))` collapses into a sharp 50/50 step function splitting every tire
+/// into a bright half and a black half.
+///
+/// Triggers only when at least half of valid triangles have opposing vertex normals (`cos < -0.9`),
+/// replacing referenced vertices with area-weighted smooth geometric normals oriented by winding
+/// (`flip_winding` from `flags & 4`), and leaving all valid artist-authored normals untouched.
+fn repair_antiparallel_mesh_normals(
+    verts: &mut [SceneVertex3D],
+    indices: &[u32],
+    flip_winding: bool,
+) {
+    let vlen = verts.len();
+    let dot_cos = |a: [f32; 3], b: [f32; 3]| -> f64 {
+        let la2 = f64::from(a[0]) * f64::from(a[0])
+            + f64::from(a[1]) * f64::from(a[1])
+            + f64::from(a[2]) * f64::from(a[2]);
+        let lb2 = f64::from(b[0]) * f64::from(b[0])
+            + f64::from(b[1]) * f64::from(b[1])
+            + f64::from(b[2]) * f64::from(b[2]);
+        let denom = safe_sqrt(la2 * lb2);
+        if denom <= 1e-8 {
+            return 1.0;
+        }
+        (f64::from(a[0]) * f64::from(b[0])
+            + f64::from(a[1]) * f64::from(b[1])
+            + f64::from(a[2]) * f64::from(b[2]))
+            / denom
+    };
+
+    let mut valid_tris = 0usize;
+    let mut anti_tris = 0usize;
+    for tri in indices.as_chunks::<3>().0 {
+        let (u0, u1, u2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if u0 >= vlen || u1 >= vlen || u2 >= vlen {
+            continue;
+        }
+        let (n0, n1, n2) = (verts[u0].normal, verts[u1].normal, verts[u2].normal);
+        valid_tris += 1;
+        let min_cos = dot_cos(n0, n1).min(dot_cos(n1, n2)).min(dot_cos(n2, n0));
+        if min_cos < -0.9 {
+            anti_tris += 1;
+        }
+    }
+    if valid_tris == 0 || anti_tris * 2 < valid_tris {
+        return;
+    }
+
+    let sign = if flip_winding { -1.0 } else { 1.0 };
+    let mut accum = vec![[0.0_f64; 3]; vlen];
+    for tri in indices.as_chunks::<3>().0 {
+        let (u0, u1, u2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if u0 >= vlen || u1 >= vlen || u2 >= vlen {
+            continue;
+        }
+        let p0 = verts[u0].pos;
+        let p1 = verts[u1].pos;
+        let p2 = verts[u2].pos;
+        let e1 = [
+            f64::from(p1[0]) - f64::from(p0[0]),
+            f64::from(p1[1]) - f64::from(p0[1]),
+            f64::from(p1[2]) - f64::from(p0[2]),
+        ];
+        let e2 = [
+            f64::from(p2[0]) - f64::from(p0[0]),
+            f64::from(p2[1]) - f64::from(p0[1]),
+            f64::from(p2[2]) - f64::from(p0[2]),
+        ];
+        // Area-weighted `(p1 - p0) × (p2 - p0)` matches retail `Plane::FromPoints` / `CullMode::Cw`
+        // outward orientation; flip when `flags & 4` (`CullMode::Ccw`).
+        let fx = sign * (e1[1] * e2[2] - e1[2] * e2[1]);
+        let fy = sign * (e1[2] * e2[0] - e1[0] * e2[2]);
+        let fz = sign * (e1[0] * e2[1] - e1[1] * e2[0]);
+        for idx in [u0, u1, u2] {
+            accum[idx][0] += fx;
+            accum[idx][1] += fy;
+            accum[idx][2] += fz;
+        }
+    }
+
+    for (v, acc) in verts.iter_mut().zip(accum.iter()) {
+        let len = safe_sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+        if len > 1e-6 {
+            v.normal = [
+                (acc[0] / len) as f32,
+                (acc[1] / len) as f32,
+                (acc[2] / len) as f32,
+            ];
+        }
     }
 }
 
