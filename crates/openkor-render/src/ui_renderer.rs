@@ -23,8 +23,8 @@ use crate::engine::RenderEngine;
 use crate::formats_upload::{upload_fon_atlas, upload_msk, upload_sft_atlas, upload_txr};
 use crate::math::letterbox_rect;
 use crate::types::{
-    ClearFlags, Draw2DBatchDesc, FilterMode, GpuVertex, Quad2DSource, RenderError, Rgba8MipLevel,
-    ScissorRect, TextureId,
+    Draw2DBatchDesc, FilterMode, GpuVertex, Quad2DSource, RenderError, Rgba8MipLevel, ScissorRect,
+    TextureId,
 };
 
 const ALL_RETAIL_FONTS: [UiFontId; 9] = [
@@ -742,7 +742,7 @@ impl UiRenderer {
             return;
         }
         if dl.clear_black {
-            engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            engine.clear_ldr([0.0, 0.0, 0.0, 1.0]);
         }
 
         let (logical_w, logical_h) = dl.canvas.size();
@@ -1469,7 +1469,7 @@ fn upload_dev_menu_font_8x16(engine: &mut RenderEngine) -> Result<TextureId, Ren
 mod tests {
     use super::*;
     use crate::LIB_GPU_TEST_LOCK;
-    use crate::types::{ReadbackFormat, ReadbackSource, RenderConfig};
+    use crate::types::{ClearFlags, ReadbackFormat, ReadbackSource, RenderConfig};
     use openkor_ui::{HudSnapshot, MapMode, MapRoadSegment, UiController, UiRect};
     use openkor_vfs::HostFs;
     use std::path::PathBuf;

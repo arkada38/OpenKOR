@@ -364,3 +364,10 @@ Host match launch SHALL seed `peer_slots` from `NetSession::peer_lobby_slots()`,
 #### Scenario: Restart after one client disconnects excludes the departed slot without shifting surviving slots
 - **WHEN** a 3-player session loses Client B mid-match and the host triggers `MpRestartRace` (`954`)
 - **THEN** both host and surviving Client C reload with Client B's `lobby_nicknames` slot cleared (omitted from `MpConnect`) while `players_count` remains `3` so prop partitioning and surviving `local_player_index` stay aligned.
+
+### Requirement: Explicit HDR-to-LDR Boundary in Live Frame Rendering
+`LiveGameSession::render` and `GpuLoadStep::WarmupGpuScene` SHALL invoke `RenderEngine::resolve_hdr_to_ldr()` immediately after 3D scene rendering (`LiveWorldRenderer::render` / `render_warmup`) and before `snapshot_scene`, `72x54` `.pl1` thumbnail readback, `UiRenderer::submit`, and `F6` PNG readback, while keeping loading screens, frozen-backdrop modals, and front-end frames on `scene_ldr` without mutating Oracle state.
+
+#### Scenario: Live frame and GPU warmup resolve HDR before snapshot, loading UI, HUD, and PNG readback without affecting Oracle state
+- **WHEN** `GpuLoadStep::WarmupGpuScene` runs `render_warmup` followed by `UiScreen::Loading`, and later `LiveGameSession::render` renders a live driving frame (with side-mirror bezels, 3D cab, HUD, and an `F6` screenshot request) followed by entering a frozen ESC modal that captures `GrabbedScene` and a `72x54` `.pl1` thumbnail
+- **THEN** `render_warmup` and `LiveWorldRenderer::render` draw into `scene_hdr` and call `resolve_hdr_to_ldr()` immediately afterward (warming up the resolve pipeline and clearing `hdr_dirty`), `UiScreen::Loading` and frozen modal frames draw directly onto `scene_ldr` without re-rendering 3D, `GrabbedScene` / `.pl1` thumbnail / PNG readback contain valid LDR colors, and simulation `OracleFrameSnapshot` remains bit-identical

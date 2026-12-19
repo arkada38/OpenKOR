@@ -17,7 +17,7 @@ It replaces the original 32-bit Windows Direct3D 7 / DirectSound / DirectInput /
 ## Key Features
 
 - **100% Pure Rust**: 18 modular crates under `crates/openkor-*`; 17 strictly `#![forbid(unsafe_code)]` plus a thin `openkor-android` `cdylib` entry shell under `#![deny(unsafe_code)]` (zero `unsafe` blocks/functions, zero `extern "C"`).
-- **Modern Graphics (`wgpu` + WGSL)**: Metal, Vulkan, DirectX 12, and OpenGL ES 3 backends; native desktop resolution, widescreen Hor+ camera/HUD, optional MSAA (`--msaa 1|2|4`), and fixed-timestep 60 Hz simulation with unlocked render FPS & interpolation.
+- **Modern Graphics (`wgpu` + WGSL)**: Metal, Vulkan, and DirectX 12 backends; native desktop resolution, widescreen Hor+ camera/HUD, optional MSAA (`--msaa 1|2|4`), and fixed-timestep 60 Hz simulation with unlocked render FPS & interpolation.
 - **Audio & Video**: Pure-Rust audio playback (`cpal` + `symphonia`) and pure-Rust `.avi`/`.bne` movie decoders (Cinepak / Indeo 5).
 - **Retail Compatibility**: Case-insensitive virtual filesystem (`openkor-vfs`) supporting Linux `ext4` and Android scoped storage, CP1251 ↔ UTF-8 boundary codecs, and binary-compatible `.b3d`, `.res`, `.txr`, `.msk`, `.pl1`, `.tr`, and `TRUCK.INI` handling.
 - **Multiplayer**: Pure-Rust ENet 1.3.18 wire-compatible UDP transport and LAN discovery (`openkor-net`), replacing legacy DirectPlay 4A.
@@ -32,7 +32,7 @@ It replaces the original 32-bit Windows Direct3D 7 / DirectSound / DirectInput /
 | **macOS** | `ARM64` / `x64` | `wgpu` (Metal) / `cpal` / `winit` + `gilrs` | Working (primary dev platform on Apple Silicon) |
 | **Windows** | `x64` / `ARM64` | `wgpu` (DX12 / Vulkan) / `cpal` / `winit` + `gilrs` | Supported (builds from source) |
 | **Linux** | `x64` / `ARM64` | `wgpu` (Vulkan) / `cpal` / `winit` + `gilrs` | Supported (case-insensitive VFS for `ext4`) |
-| **Android** | `ARM64` (`arm64-v8a`) | `GameActivity` + `wgpu` (Vulkan / GLES3) / `cpal` (AAudio) | Working (SAF `.zip`/folder importer in `android/`) |
+| **Android** | `ARM64` (`arm64-v8a`) | `GameActivity` + `wgpu` (Vulkan) / `cpal` (AAudio) | Working (SAF `.zip`/folder importer in `android/`) |
 
 ---
 

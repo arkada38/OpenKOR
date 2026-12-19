@@ -54,6 +54,20 @@ pub fn push_overlay_vertices(verts: &[OverlayVertex], out: &mut Vec<u32>) {
     }
 }
 
+/// Reverses the Z row of a column-major Direct3D 7 `[0, 1]` projection matrix in `f64`
+/// (`z_row_rev = w_row - z_row`), mapping `near = 0 -> 1` and `far = 1 -> 0` analytically
+/// without `f32` catastrophic cancellation near the far plane.
+#[must_use]
+pub fn reverse_z_proj_matrix(proj: &[f32; 16]) -> [f32; 16] {
+    let mut out = *proj;
+    for col in 0..4 {
+        let z = f64::from(proj[col * 4 + 2]);
+        let w = f64::from(proj[col * 4 + 3]);
+        out[col * 4 + 2] = (w - z) as f32;
+    }
+    out
+}
+
 /// Packed uniform arguments for `SCENE_WGSL` matching exact WGSL struct layout (`1424` bytes).
 pub struct PackedDrawUniforms {
     pub words: [u32; DRAW_UNIFORMS_WORDS],
@@ -98,10 +112,11 @@ impl PackedDrawUniforms {
             cursor: 0,
         };
 
-        // 0..80: world, view, proj, tex_mat0, tex_mat1
+        // 0..80: world, view, proj (Reversed-Z), tex_mat0, tex_mat1
         p.push_mat4(&state.world_matrix);
         p.push_mat4(&state.view_matrix);
-        p.push_mat4(&state.proj_matrix);
+        let proj_rev = reverse_z_proj_matrix(&state.proj_matrix);
+        p.push_mat4(&proj_rev);
         p.push_mat4(&state.stages[0].tex_matrix);
         p.push_mat4(&state.stages[1].tex_matrix);
 
@@ -394,6 +409,20 @@ pub fn pack_blit_uniforms_ext(
     ]
 }
 
+/// Packs `BlitUniforms` for unclamped HDR-to-HDR pass-through (`flags.w = 1`, MSAA seed).
+pub fn pack_blit_uniforms_hdr_passthrough() -> [u32; BLIT_UNIFORMS_WORDS] {
+    [
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        0,
+        0,
+        0,
+        1,
+    ]
+}
+
 /// Packs `OverlayUniforms` (`screen_size: vec4<f32>`).
 pub fn pack_overlay_uniforms(screen_w: u32, screen_h: u32) -> [u32; OVERLAY_UNIFORMS_WORDS] {
     [
@@ -541,7 +570,7 @@ fn vs_main(in: VsIn) -> VsOut {
         let ry = u.hud_xform_y.z + (in.pos.y - u.hud_xform_y.x) * u.hud_xform_y.y;
         let ndc_x = ((rx - u.viewport.x) / vw) * 2.0 - 1.0;
         let ndc_y = 1.0 - ((ry - u.viewport.y) / vh) * 2.0;
-        let ndc_z = clamp(in.pos.z, 0.0, 1.0);
+        let ndc_z = 1.0 - clamp(in.pos.z, 0.0, 1.0);
         clip = vec4<f32>(ndc_x * w, ndc_y * w, ndc_z * w, w);
 
         out.diffuse = in.color;
@@ -865,7 +894,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 pub const BLIT_WGSL: &str = r#"
 struct BlitUniforms {
     uv_rect: vec4<f32>,
-    flags: vec4<u32>, // x = force_opaque_alpha, y = linearize_srgb, z = glass_refract
+    flags: vec4<u32>, // x = force_opaque_alpha, y = linearize_srgb, z = glass_refract, w = preserve_hdr
 };
 
 @group(0) @binding(0) var<uniform> u: BlitUniforms;
@@ -924,7 +953,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(wet_rgb, 1.0);
     }
     let texel = textureSample(t_src, s_src, in.uv);
-    var rgb = texel.rgb;
+    var rgb = select(clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), texel.rgb, u.flags.w != 0u);
     if (u.flags.y != 0u) {
         rgb = vec3<f32>(
             srgb_to_linear_ch(rgb.r),
@@ -932,7 +961,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             srgb_to_linear_ch(rgb.b),
         );
     }
-    let a = select(texel.a, 1.0, u.flags.x != 0u);
+    let raw_a = select(clamp(texel.a, 0.0, 1.0), texel.a, u.flags.w != 0u);
+    let a = select(raw_a, 1.0, u.flags.x != 0u);
     return vec4<f32>(rgb, a);
 }
 "#;
@@ -1080,5 +1110,41 @@ mod tests {
                 184 + offset
             );
         }
+    }
+
+    #[test]
+    fn reverse_z_proj_matrix_maps_near_to_one_far_to_zero_with_distant_separation() {
+        // Perspective D3D7 projection: near = 1.0, far = 2200.0
+        let near = 1.0_f32;
+        let far = 2200.0_f32;
+        let q = far / (far - near);
+        let mut proj = [0.0_f32; 16];
+        proj[0] = 1.0;
+        proj[5] = 1.0;
+        proj[10] = q;
+        proj[11] = 1.0;
+        proj[14] = -q * near;
+
+        let rev = reverse_z_proj_matrix(&proj);
+        let ndc_z = |z: f32| -> f32 { (rev[10] * z + rev[14]) / (rev[11] * z + rev[15]) };
+        assert!((ndc_z(near) - 1.0).abs() < 1e-6);
+        assert!(ndc_z(far).abs() < 1e-6);
+        // Distant depths 990m vs 992m stay strictly ordered and well-separated in Reversed-Z.
+        let z990 = ndc_z(990.0);
+        let z992 = ndc_z(992.0);
+        assert!(z990 > z992);
+        assert!((z990 - z992) > 1e-6);
+
+        // Identity matrix maps z -> 1 - z (near 0 -> 1, mid 0.5 -> 0.5, far 1 -> 0).
+        let id = [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let id_rev = reverse_z_proj_matrix(&id);
+        assert_eq!(id_rev[10] * 0.0 + id_rev[14], 1.0);
+        assert_eq!(id_rev[10] * 0.5 + id_rev[14], 0.5);
+        assert_eq!(id_rev[10] * 1.0 + id_rev[14], 0.0);
     }
 }

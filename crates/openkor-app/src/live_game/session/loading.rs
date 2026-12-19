@@ -598,6 +598,7 @@ impl LiveGameSession {
                     Some(&mut self.windscreen),
                     self.ui_renderer.as_mut(),
                 )?;
+                engine.resolve_hdr_to_ldr();
                 self.renderer.last_draw_calls = batches as u32;
             }
         }

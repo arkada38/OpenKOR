@@ -17,7 +17,7 @@
 ## Основные возможности
 
 - **100% чистый Rust**: 18 модульных крейтов `crates/openkor-*`; 17 строго под `#![forbid(unsafe_code)]` и тонкая точка входа `openkor-android` (`cdylib`) под `#![deny(unsafe_code)]` (ноль `unsafe`-блоков/функций, ноль `extern "C"`).
-- **Современная графика (`wgpu` + WGSL)**: бэкенды Metal, Vulkan, DirectX 12 и OpenGL ES 3; нативное разрешение экрана, широкоформатный обзор Hor+ и HUD, опциональное сглаживание MSAA (`--msaa 1|2|4`), фиксированный шаг симуляции 60 Гц с разблокированным FPS и интерполяцией кадров.
+- **Современная графика (`wgpu` + WGSL)**: бэкенды Metal, Vulkan и DirectX 12; нативное разрешение экрана, широкоформатный обзор Hor+ и HUD, опциональное сглаживание MSAA (`--msaa 1|2|4`), фиксированный шаг симуляции 60 Гц с разблокированным FPS и интерполяцией кадров.
 - **Звук и видео**: воспроизведение аудио на чистом Rust (`cpal` + `symphonia`) и встроенные Rust-декодеры видеороликов `.avi`/`.bne` (Cinepak / Indeo 5).
 - **Совместимость с оригиналом**: регистронезависимая виртуальная ФС (`openkor-vfs`) для Linux `ext4` и Android scoped storage, граница CP1251 ↔ UTF-8, бинарно-совместимая работа с `.b3d`, `.res`, `.txr`, `.msk`, `.pl1`, `.tr` и `TRUCK.INI`.
 - **Сетевая игра**: чистая Rust-реализация транспорта ENet 1.3.18 поверх UDP и LAN-обнаружения (`openkor-net`) вместо устаревшего DirectPlay 4A.
@@ -32,7 +32,7 @@
 | **macOS** | `ARM64` / `x64` | `wgpu` (Metal) / `cpal` / `winit` + `gilrs` | Работает (основная платформа разработки на Apple Silicon) |
 | **Windows** | `x64` / `ARM64` | `wgpu` (DX12 / Vulkan) / `cpal` / `winit` + `gilrs` | Поддерживается (сборка из исходников) |
 | **Linux** | `x64` / `ARM64` | `wgpu` (Vulkan) / `cpal` / `winit` + `gilrs` | Поддерживается (регистронезависимый VFS для `ext4`) |
-| **Android** | `ARM64` (`arm64-v8a`) | `GameActivity` + `wgpu` (Vulkan / GLES3) / `cpal` (AAudio) | Работает (импорт `.zip`/папки через SAF в `android/`) |
+| **Android** | `ARM64` (`arm64-v8a`) | `GameActivity` + `wgpu` (Vulkan) / `cpal` (AAudio) | Работает (импорт `.zip`/папки через SAF в `android/`) |
 
 ---
 

@@ -9,8 +9,8 @@ use openkor_audio::{AudioEngine, AviAudioFormat, WorldAudioPresenter};
 use openkor_formats::video::avi::AviDemuxer;
 use openkor_formats::video::{VideoDecoder, VideoError, create_decoder};
 use openkor_render::{
-    ClearFlags, Draw2DBatchDesc, FilterMode, GpuVertex, Quad2DSource, RenderEngine, RenderError,
-    Rgba8MipLevel, ScissorRect, TextureId,
+    Draw2DBatchDesc, FilterMode, GpuVertex, Quad2DSource, RenderEngine, RenderError, Rgba8MipLevel,
+    ScissorRect, TextureId,
 };
 use openkor_vfs::{Vfs, VfsReadSeek};
 
@@ -385,7 +385,7 @@ impl MoviePlayer {
             self.texture_dirty = false;
         }
 
-        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.clear_ldr([0.0, 0.0, 0.0, 1.0]);
         let (sw, sh) = engine.scene_size();
         let lb = letterbox_rect(sw as i32, sh as i32, self.width as i32, self.height as i32);
         let desc = Draw2DBatchDesc {

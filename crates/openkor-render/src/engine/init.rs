@@ -1,20 +1,17 @@
 use crate::block_on::block_on;
-use crate::shaders::OVERLAY_VERTEX_STRIDE;
+use crate::shaders::{GPU_VERTEX_STRIDE, OVERLAY_VERTEX_STRIDE};
 use crate::types::{AdapterInfo, MSAA_MASK_1X, MSAA_MASK_2X, MSAA_MASK_4X, RenderError};
 
-use super::{SCENE_COLOR_FORMAT, SCENE_DEPTH_FORMAT};
+use super::{SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
 
-pub(super) fn create_instance_with_backends(
-    mut desc: wgpu::InstanceDescriptor,
-    backends: wgpu::Backends,
-) -> wgpu::Instance {
-    desc.backends = backends;
+pub(super) fn create_instance(mut desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    let default_backends = if cfg!(target_os = "android") {
+        wgpu::Backends::VULKAN
+    } else {
+        wgpu::Backends::all()
+    };
+    desc.backends = wgpu::Backends::from_env().unwrap_or(default_backends);
     wgpu::Instance::new(desc)
-}
-
-pub(super) fn create_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
-    let backends = wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all);
-    create_instance_with_backends(desc, backends)
 }
 
 pub(super) fn instance_desc_for_display<D>(display: Option<D>) -> wgpu::InstanceDescriptor
@@ -56,33 +53,37 @@ pub(super) fn request_adapter_and_device(
         if supports_adapter_format_features {
             required_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         }
-        // `openkor-render` uses zero compute shaders; `downlevel_webgl2_defaults` avoids requesting
-        // compute limits (`max_compute_workgroups_per_dimension = 65535`) that fail on Android GLES3.
+        // Request Vulkan-1.1-safe modern limits clamped to adapter capabilities. Zero all three
+        // `max_storage_textures_*` fields since `wgpu-core` takes the max across them.
         let adapter_limits = adapter.limits();
-        let required_limits = wgpu::Limits::downlevel_webgl2_defaults()
+        let mut base_limits = wgpu::Limits::downlevel_defaults();
+        base_limits.max_storage_textures_per_shader_stage = 0;
+        base_limits.max_storage_textures_in_vertex_stage = 0;
+        base_limits.max_storage_textures_in_fragment_stage = 0;
+        let required_limits = base_limits
             .using_resolution(adapter_limits.clone())
-            .using_alignment(adapter_limits);
+            .using_alignment(adapter_limits.clone())
+            .or_worse_values_from(&adapter_limits);
         let max_tex_2d = required_limits.max_texture_dimension_2d;
         let max_buffer_size = required_limits.max_buffer_size;
 
-        let color_flags = adapter
-            .get_texture_format_features(SCENE_COLOR_FORMAT)
-            .flags;
+        // Probe `MULTISAMPLE_RESOLVE` strictly on `SCENE_HDR_FORMAT` (`Rgba16Float`), never on
+        // `Depth32Float` (WebGPU/wgpu forbids hardware depth resolve).
+        let hdr_flags = adapter.get_texture_format_features(SCENE_HDR_FORMAT).flags;
         let depth_flags = adapter
             .get_texture_format_features(SCENE_DEPTH_FORMAT)
             .flags;
-        let can_resolve =
-            color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
+        let can_resolve = hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
         let mut supported_msaa_mask = MSAA_MASK_1X;
         if can_resolve
             && supports_adapter_format_features
-            && color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2)
+            && hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2)
             && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2)
         {
             supported_msaa_mask |= MSAA_MASK_2X;
         }
         if can_resolve
-            && color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            && hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
             && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
         {
             supported_msaa_mask |= MSAA_MASK_4X;
@@ -166,7 +167,17 @@ pub(super) fn select_surface_config(
     })
 }
 
-pub(super) fn create_scene_color_msaa(
+pub(super) struct SceneTargets {
+    pub hdr: wgpu::Texture,
+    pub hdr_view: wgpu::TextureView,
+    pub hdr_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
+    pub ldr: wgpu::Texture,
+    pub ldr_view: wgpu::TextureView,
+    pub depth: wgpu::Texture,
+    pub depth_view: wgpu::TextureView,
+}
+
+pub(super) fn create_scene_hdr_msaa(
     device: &wgpu::Device,
     width: u32,
     height: u32,
@@ -176,7 +187,7 @@ pub(super) fn create_scene_color_msaa(
         return None;
     }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("openkor-scene-color-msaa"),
+        label: Some("openkor-scene-hdr-msaa"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -185,7 +196,7 @@ pub(super) fn create_scene_color_msaa(
         mip_level_count: 1,
         sample_count,
         dimension: wgpu::TextureDimension::D2,
-        format: SCENE_COLOR_FORMAT,
+        format: SCENE_HDR_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -211,7 +222,7 @@ pub(super) fn create_scene_depth(
         sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: SCENE_DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
@@ -224,15 +235,9 @@ pub(super) fn create_scene_targets(
     width: u32,
     height: u32,
     sample_count: u32,
-) -> (
-    wgpu::Texture,
-    wgpu::TextureView,
-    Option<(wgpu::Texture, wgpu::TextureView)>,
-    wgpu::Texture,
-    wgpu::TextureView,
-) {
-    let color = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("openkor-scene-color"),
+) -> SceneTargets {
+    let hdr = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-scene-hdr"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -241,17 +246,43 @@ pub(super) fn create_scene_targets(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: SCENE_COLOR_FORMAT,
+        format: SCENE_HDR_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
-    let color_msaa = create_scene_color_msaa(device, width, height, sample_count);
+    let hdr_view = hdr.create_view(&wgpu::TextureViewDescriptor::default());
+    let hdr_msaa = create_scene_hdr_msaa(device, width, height, sample_count);
+    let ldr = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-scene-ldr"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_LDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let ldr_view = ldr.create_view(&wgpu::TextureViewDescriptor::default());
     let (depth, depth_view) = create_scene_depth(device, width, height, sample_count);
-    (color, color_view, color_msaa, depth, depth_view)
+    SceneTargets {
+        hdr,
+        hdr_view,
+        hdr_msaa,
+        ldr,
+        ldr_view,
+        depth,
+        depth_view,
+    }
 }
 
 pub(super) fn create_clear_pipeline(
@@ -275,7 +306,7 @@ pub(super) fn create_clear_pipeline(
             module: shader,
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
-                format: SCENE_COLOR_FORMAT,
+                format: SCENE_HDR_FORMAT,
                 blend: None,
                 write_mask: if write_color {
                     wgpu::ColorWrites::ALL
@@ -298,6 +329,108 @@ pub(super) fn create_clear_pipeline(
         }),
         multisample: wgpu::MultisampleState {
             count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+const GPU_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
+    wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 0,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 16,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Float32x3,
+    },
+    wgpu::VertexAttribute {
+        offset: 28,
+        shader_location: 2,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 44,
+        shader_location: 3,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 60,
+        shader_location: 4,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 68,
+        shader_location: 5,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+];
+
+pub(super) const GPU_VERTEX_BUFFER_LAYOUT: wgpu::VertexBufferLayout<'static> =
+    wgpu::VertexBufferLayout {
+        array_stride: GPU_VERTEX_STRIDE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &GPU_VERTEX_ATTRIBUTES,
+    };
+
+pub(super) fn create_ldr_2d_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_key_blend: bool,
+) -> wgpu::RenderPipeline {
+    let blend = if color_key_blend {
+        let comp = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        Some(wgpu::BlendState {
+            color: comp,
+            alpha: comp,
+        })
+    } else {
+        None
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if color_key_blend {
+            "openkor-ldr-2d-blend-pipeline"
+        } else {
+            "openkor-ldr-2d-opaque-pipeline"
+        }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(GPU_VERTEX_BUFFER_LAYOUT)],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: SCENE_LDR_FORMAT,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: 1,
             mask: !0,
             alpha_to_coverage_enabled: false,
         },
@@ -362,7 +495,6 @@ pub(super) fn create_overlay_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    sample_count: u32,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("openkor-overlay-pipeline"),
@@ -397,7 +529,7 @@ pub(super) fn create_overlay_pipeline(
             module: shader,
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
-                format: SCENE_COLOR_FORMAT,
+                format: SCENE_LDR_FORMAT,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -407,15 +539,9 @@ pub(super) fn create_overlay_pipeline(
             topology: wgpu::PrimitiveTopology::TriangleList,
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: SCENE_DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: None,
         multisample: wgpu::MultisampleState {
-            count: sample_count,
+            count: 1,
             mask: !0,
             alpha_to_coverage_enabled: false,
         },

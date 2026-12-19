@@ -2272,7 +2272,8 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
             .unwrap();
         engine.present().unwrap();
         let st_reseed_p2d = engine.last_flush_stats();
-        assert_eq!(st_reseed_p2d.scene_passes, 2);
+        // `present_2d` executes on `LdrPass`, so only the post-present `draw_3d` runs a `ScenePass`.
+        assert_eq!(st_reseed_p2d.scene_passes, 1);
         assert_eq!(st_reseed_p2d.msaa_seed_blits, has_msaa);
         let px_p2d = read_rgba(&mut engine, ReadbackSource::Scene);
         assert_eq!(px_rgba(&px_p2d, 128, 64, 64), [18, 52, 86, 255]);
@@ -2411,5 +2412,316 @@ fn tbdr_msaa_discard_depth_promotion_and_post_present_reseed() {
         );
 
         engine.destroy_texture(glass_tex);
+    }
+}
+
+#[test]
+fn phase0_reversed_z_distant_separation_and_coplanar_decal_bias() {
+    let run_once = |msaa: u32| -> Vec<u8> {
+        let mut engine = new_test_engine_msaa(128, 128, msaa);
+        // D3D7 perspective projection: near = 1.0, far = 2200.0, 90-deg FOV.
+        let near = 1.0_f32;
+        let far = 2200.0_f32;
+        let q = far / (far - near);
+        let mut proj = [0.0_f32; 16];
+        proj[0] = 1.0;
+        proj[5] = 1.0;
+        proj[10] = q;
+        proj[11] = 1.0;
+        proj[14] = -q * near;
+
+        let mut st = Draw3DState {
+            is_rhw: false,
+            has_diffuse: true,
+            lighting_enable: false,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::LessEqual,
+            cull_mode: CullMode::None,
+            primitive: PrimitiveType::TriangleList,
+            proj_matrix: proj,
+            pixel_viewport: PixelViewport::full(128, 128),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            ..Default::default()
+        };
+        st.stages[0].color_op = 2; // SELECTARG1
+        st.stages[0].color_arg1 = 0; // DIFFUSE
+
+        let quad = |z: f32, half: f32, color: [f32; 4]| -> [GpuVertex; 6] {
+            let v = |x: f32, y: f32| GpuVertex {
+                pos: [x, y, z, 1.0],
+                color,
+                ..Default::default()
+            };
+            [
+                v(-half, -half),
+                v(half, -half),
+                v(half, half),
+                v(-half, -half),
+                v(half, half),
+                v(-half, half),
+            ]
+        };
+
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        // Draw nearer distant quad (990 m, green) BEFORE farther distant quad (992 m, red):
+        // Reversed-Z Depth32Float must preserve separation and keep green on top.
+        engine
+            .draw_3d(&st, &quad(990.0, 800.0, [0.0, 1.0, 0.0, 1.0]), None)
+            .unwrap();
+        engine
+            .draw_3d(&st, &quad(992.0, 800.0, [1.0, 0.0, 0.0, 1.0]), None)
+            .unwrap();
+
+        // Draw coplanar road decal (z = 990 m, blue, Z-test on, Z-write off -> positive Reversed-Z bias).
+        let mut decal_st = st.clone();
+        decal_st.z_write_enable = false;
+        engine
+            .draw_3d(&decal_st, &quad(990.0, 300.0, [0.0, 0.0, 1.0, 1.0]), None)
+            .unwrap();
+
+        engine.resolve_hdr_to_ldr();
+        read_rgba(&mut engine, ReadbackSource::Scene)
+    };
+
+    for msaa in [1u32, 4] {
+        let run_a = run_once(msaa);
+        let run_b = run_once(msaa);
+        assert_eq!(run_a, run_b, "msaa={msaa} readbacks must be byte-identical");
+        // Center covered by coplanar blue decal at z=990 m
+        assert_eq!(px_rgba(&run_a, 128, 64, 64), [0, 0, 255, 255]);
+        // Outer ring covered by green z=990 m occluding red z=992 m
+        assert_eq!(px_rgba(&run_a, 128, 24, 24), [0, 255, 0, 255]);
+    }
+}
+
+#[test]
+fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
+    let run_scene = |msaa: u32| -> (Vec<u8>, Vec<u8>) {
+        let mut engine = new_test_engine_msaa(128, 128, msaa);
+        let glass_init = vec![0u8; 64 * 64 * 4];
+        let glass_tex = engine
+            .upload_texture(
+                TextureId::INVALID,
+                &[TextureMipLevel {
+                    width: 64,
+                    height: 64,
+                    pitch: 64 * 4,
+                    data: &glass_init,
+                }],
+                TextureUploadDesc {
+                    format: PixelFormat::Rgba8,
+                    color_key: None,
+                    palette: None,
+                    generate_mipmaps: false,
+                },
+            )
+            .unwrap();
+
+        let quad_2d = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| -> [GpuVertex; 6] {
+            let v = |x: f32, y: f32| GpuVertex {
+                pos: [x, y, 0.0, 1.0],
+                color,
+                ..Default::default()
+            };
+            [
+                v(x0, y0),
+                v(x1, y0),
+                v(x1, y1),
+                v(x0, y0),
+                v(x1, y1),
+                v(x0, y1),
+            ]
+        };
+        let desc_2d = Draw2DBatchDesc {
+            source: Quad2DSource::Solid,
+            logical_width: 128,
+            logical_height: 128,
+            output_box: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+            },
+            filter: FilterMode::Nearest,
+            color_key: false,
+            sharp_2d: false,
+        };
+        let mut rhw_st = Draw3DState {
+            is_rhw: true,
+            has_diffuse: true,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::LessEqual,
+            cull_mode: CullMode::None,
+            primitive: PrimitiveType::TriangleStrip,
+            pixel_viewport: PixelViewport::full(128, 128),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            ..Default::default()
+        };
+        rhw_st.stages[0].color_op = 2;
+        rhw_st.stages[0].color_arg1 = 0;
+
+        // 1. World pass on scene_hdr (dark green background + cyan world quad).
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.5, 0.0, 1.0], 1.0, None);
+        engine
+            .draw_3d(
+                &rhw_st,
+                &rhw_quad_strip(0.0, 0.0, 128.0, 128.0, 0.8, [0.0, 0.6, 0.8, 1.0]),
+                None,
+            )
+            .unwrap();
+        // 2. HDR-safe glass refraction capture into Rgba8Unorm texture mid-frame.
+        assert!(engine.capture_glass_refraction(glass_tex));
+        // 3. In-world 2D mirror bezel while hdr_dirty == true -> lands on scene_hdr.
+        engine.draw_2d_quads(
+            &desc_2d,
+            &quad_2d(16.0, 16.0, 80.0, 80.0, [1.0, 1.0, 0.0, 1.0]),
+        );
+        // 4. 3D cab pillar drawn after mirror bezel -> occludes right half of bezel on scene_hdr.
+        engine
+            .draw_3d(
+                &rhw_st,
+                &rhw_quad_strip(48.0, 0.0, 96.0, 128.0, 0.2, [0.8, 0.0, 0.0, 1.0]),
+                None,
+            )
+            .unwrap();
+        // 5. Explicit resolve_hdr_to_ldr() -> snapshot_scene() -> post-resolve 2D UI on scene_ldr.
+        engine.resolve_hdr_to_ldr();
+        engine.snapshot_scene();
+        engine.draw_2d_quads(
+            &desc_2d,
+            &quad_2d(64.0, 64.0, 112.0, 112.0, [0.0, 0.0, 1.0, 1.0]),
+        );
+        engine.present().unwrap();
+
+        let scene_px = read_rgba(&mut engine, ReadbackSource::Scene);
+        let grab_px = read_rgba(&mut engine, ReadbackSource::GrabbedScene);
+
+        // Verify `resolve_hdr_to_ldr()` + non-`present()` `flush()` (F6 screenshot path) still
+        // triggers TBDR discard on transient HDR MSAA color & depth, `clear_ldr` starts a fresh
+        // `LdrPass` in the same flush, and a duplicate `resolve_hdr_to_ldr()` when `!hdr_dirty`
+        // is a no-op that preserves `scene_ldr`.
+        let has_msaa = u32::from(engine.msaa_samples() > 1);
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [1.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.resolve_hdr_to_ldr();
+        engine.flush();
+        let st_f6 = engine.last_flush_stats();
+        assert_eq!(st_f6.scene_passes, 1);
+        assert_eq!(st_f6.depth_discards, 1);
+        assert_eq!(st_f6.msaa_color_discards, has_msaa);
+
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [1.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.resolve_hdr_to_ldr();
+        engine.clear_ldr([0.0, 1.0, 0.0, 1.0]);
+        engine.resolve_hdr_to_ldr(); // idempotent no-op: must NOT overwrite green with red HDR!
+        engine.draw_2d_quads(
+            &desc_2d,
+            &quad_2d(0.0, 0.0, 32.0, 32.0, [1.0, 1.0, 1.0, 1.0]),
+        );
+        let loading_px = read_rgba(&mut engine, ReadbackSource::Scene);
+        assert_eq!(px_rgba(&loading_px, 128, 16, 16), [255, 255, 255, 255]);
+        assert_eq!(
+            px_rgba(&loading_px, 128, 96, 96),
+            [0, 255, 0, 255],
+            "clear_ldr after resolve_hdr_to_ldr in same flush must clear HDR and resist duplicate resolve"
+        );
+
+        // Verify unclamped HDR values (> 1.0) survive MSAA re-seed identically across 1x and 4x:
+        // Clear HDR to 2.0 red, discard transient MSAA via resolve + flush, then alpha-blend 50%
+        // black over it -> 2.0 * 0.5 = 1.0 (255), NOT 1.0 * 0.5 = 0.5 (128).
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [2.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.resolve_hdr_to_ldr();
+        engine.flush();
+        let mut blend_st = rhw_st.clone();
+        blend_st.z_enable = false;
+        blend_st.z_write_enable = false;
+        blend_st.alpha_blend_enable = true;
+        blend_st.src_blend = BlendFactor::SrcAlpha;
+        blend_st.dst_blend = BlendFactor::InvSrcAlpha;
+        engine
+            .draw_3d(
+                &blend_st,
+                &rhw_quad_strip(0.0, 0.0, 128.0, 128.0, 0.5, [0.0, 0.0, 0.0, 0.5]),
+                None,
+            )
+            .unwrap();
+        engine.resolve_hdr_to_ldr();
+        let hdr_reseed_px = read_rgba(&mut engine, ReadbackSource::Scene);
+        // R = 2.0 * 0.5 = 1.0 (255), A = 0.5 * 0.5 + 1.0 * 0.5 = 0.75 (191).
+        assert_eq!(
+            px_rgba(&hdr_reseed_px, 128, 64, 64),
+            [255, 0, 0, 191],
+            "MSAA seed pass must preserve HDR values > 1.0 without clamping before blending"
+        );
+
+        // Verify mid-frame readback_downsampled(Scene) auto-resolves with discard_hdr = false,
+        // preserving scene_depth for a subsequent depth-tested 3D draw!
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine
+            .draw_3d(
+                &rhw_st,
+                &rhw_quad_strip(0.0, 0.0, 128.0, 128.0, 0.3, [0.0, 1.0, 0.0, 1.0]),
+                None,
+            )
+            .unwrap();
+        let mut thumb = vec![0u8; 32 * 32 * 4];
+        engine
+            .readback_downsampled(
+                ReadbackSource::Scene,
+                None,
+                &mut thumb,
+                32,
+                32,
+                32 * 4,
+                ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+        assert_eq!(px_rgba(&thumb, 32, 16, 16), [0, 255, 0, 255]);
+        // Now draw farther quad (z = 0.7 > 0.3): must be occluded by preserved depth = 0.3!
+        engine
+            .draw_3d(
+                &rhw_st,
+                &rhw_quad_strip(0.0, 0.0, 128.0, 128.0, 0.7, [1.0, 0.0, 0.0, 1.0]),
+                None,
+            )
+            .unwrap();
+        let after_ds = read_rgba(&mut engine, ReadbackSource::Scene);
+        assert_eq!(
+            px_rgba(&after_ds, 128, 64, 64),
+            [0, 255, 0, 255],
+            "mid-frame readback_downsampled(Scene) must preserve scene_depth for subsequent 3D draws"
+        );
+
+        // Verify glass_tex received non-black refracted world capture without format errors.
+        let mut draw_glass = desc_2d;
+        draw_glass.source = Quad2DSource::Texture(glass_tex);
+        engine.clear_ldr([0.0, 0.0, 0.0, 1.0]);
+        engine.draw_2d_quads(&draw_glass, &quad_2d(0.0, 0.0, 128.0, 128.0, [1.0; 4]));
+        let glass_px = read_rgba(&mut engine, ReadbackSource::Scene);
+        let gcenter = px_rgba(&glass_px, 128, 64, 64);
+        assert!(
+            gcenter[1] > 100 && gcenter[2] > 120,
+            "glass refraction must capture cyan world from Rgba16Float scene_hdr, got {gcenter:?}"
+        );
+
+        engine.destroy_texture(glass_tex);
+        (scene_px, grab_px)
+    };
+
+    for msaa in [1u32, 4] {
+        let (scene_a, grab_a) = run_scene(msaa);
+        let (scene_b, grab_b) = run_scene(msaa);
+        assert_eq!(scene_a, scene_b, "msaa={msaa} scene must be deterministic");
+        assert_eq!(grab_a, grab_b, "msaa={msaa} grab must be deterministic");
+
+        // Left part of mirror bezel (x=24, y=32): visible yellow (not occluded by cab).
+        assert_eq!(px_rgba(&scene_a, 128, 24, 32), [255, 255, 0, 255]);
+        // Right part of mirror bezel (x=64, y=32): occluded by 3D red cab!
+        assert_eq!(px_rgba(&scene_a, 128, 64, 32), [204, 0, 0, 255]);
+        // Post-resolve blue UI quad (x=80, y=80): rendered ON TOP of red cab on scene_ldr!
+        assert_eq!(px_rgba(&scene_a, 128, 80, 80), [0, 0, 255, 255]);
+        // GrabbedScene captured BEFORE post-resolve blue UI -> still shows red cab at (80, 80)!
+        assert_eq!(px_rgba(&grab_a, 128, 80, 80), [204, 0, 0, 255]);
     }
 }

@@ -17,8 +17,8 @@ use crate::types::{
 use super::init::{acquire_surface_frame, align_up_u64, create_blit_pipeline};
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
-    DrawGeometrySource, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, RenderEngine,
-    SCENE_COLOR_FORMAT, TexBindGroupKey, TexBindTarget,
+    DrawGeometrySource, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR,
+    RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
 };
 
 impl RenderEngine {
@@ -34,7 +34,9 @@ impl RenderEngine {
         if flags.is_empty() {
             return;
         }
-        let z = sanitize_clear_depth(depth);
+        // Invert logical D3D7 `[0, 1]` depth once on the CPU to hardware Reversed-Z (`1.0` near,
+        // `0.0` far); `CLEAR_WGSL` writes `u.depth_pad.x` verbatim.
+        let z = 1.0 - sanitize_clear_depth(depth);
 
         let clamped = match rect {
             None => ScissorRect {
@@ -73,6 +75,40 @@ impl RenderEngine {
                 uniform_offset,
             });
         }
+        if flags.color {
+            self.hdr_dirty = true;
+        }
+    }
+
+    /// Resolves pending `scene_hdr` (`Rgba16Float`) rendering into `scene_ldr` (`Rgba8Unorm`,
+    /// `1x`) via clamped `[0, 1]` identity and allows TBDR `StoreOp::Discard` on transient HDR
+    /// MSAA and depth attachments.
+    ///
+    /// Idempotent: returns immediately when no HDR writes have occurred since the last resolve or
+    /// LDR clear.
+    pub fn resolve_hdr_to_ldr(&mut self) {
+        if !self.hdr_dirty {
+            return;
+        }
+        self.pending_ops
+            .push(PendingOp::ResolveHdrToLdr { discard_hdr: true });
+        self.hdr_dirty = false;
+    }
+
+    /// Internal helper to auto-resolve `scene_hdr` → `scene_ldr` before LDR consumers.
+    pub(super) fn auto_resolve_hdr_if_dirty(&mut self, discard_hdr: bool) {
+        if self.hdr_dirty {
+            self.pending_ops
+                .push(PendingOp::ResolveHdrToLdr { discard_hdr });
+            self.hdr_dirty = false;
+        }
+    }
+
+    /// Clears single-sample `scene_ldr` (`Rgba8Unorm`) directly to `color` without touching
+    /// `scene_hdr` or `scene_depth`, routing subsequent 2D draws onto `scene_ldr`.
+    pub fn clear_ldr(&mut self, color: [f32; 4]) {
+        self.pending_ops.push(PendingOp::ClearLdr { color });
+        self.hdr_dirty = false;
     }
 
     /// Shared pipeline, texture bind group, epoch-marking, and uniform packing for [`Self::draw_3d`]
@@ -235,6 +271,7 @@ impl RenderEngine {
             None
         };
 
+        self.hdr_dirty = true;
         self.pending_ops.push(PendingOp::DrawScene {
             pipeline_key,
             tex_bg_key,
@@ -309,6 +346,7 @@ impl RenderEngine {
             entry.used_in_epoch = self.submit_epoch;
         }
 
+        self.hdr_dirty = true;
         self.pending_ops.push(PendingOp::DrawScene {
             pipeline_key,
             tex_bg_key,
@@ -424,9 +462,6 @@ impl RenderEngine {
             self.mark_texture_used_in_epoch(id);
         }
 
-        let pipeline_key = ScenePipelineKey::for_2d_quads(desc.color_key);
-        self.ensure_scene_pipeline(pipeline_key);
-
         let use_sharp = has_tex0
             && desc.sharp_2d
             && is_linear
@@ -442,21 +477,36 @@ impl RenderEngine {
 
         let first_vertex = (self.staging.scene_verts.len() / GPU_VERTEX_FLOATS) as u32;
         push_gpu_vertices(vertices, &mut self.staging.scene_verts);
+        let vertex_count = (vertices.len() / 3 * 3) as u32;
 
-        self.pending_ops.push(PendingOp::DrawScene {
-            pipeline_key,
-            tex_bg_key,
-            viewport: clamped_box,
-            scissor: eff_scissor,
-            min_depth: 0.0,
-            max_depth: 1.0,
-            uniform_offset,
-            geometry: DrawGeometrySource::Staging {
+        if self.hdr_dirty {
+            let pipeline_key = ScenePipelineKey::for_2d_quads(desc.color_key);
+            self.ensure_scene_pipeline(pipeline_key);
+            self.pending_ops.push(PendingOp::DrawScene {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_box,
+                scissor: eff_scissor,
+                min_depth: 0.0,
+                max_depth: 1.0,
+                uniform_offset,
+                geometry: DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range: None,
+                },
+            });
+        } else {
+            self.pending_ops.push(PendingOp::DrawLdr2D {
+                color_key: desc.color_key,
+                tex_bg_key,
+                viewport: clamped_box,
+                scissor: eff_scissor,
+                uniform_offset,
                 first_vertex,
-                vertex_count: (vertices.len() / 3 * 3) as u32,
-                index_range: None,
-            },
-        });
+                vertex_count,
+            });
+        }
     }
 
     /// Composes a 2D logical framebuffer (`8bpp`, `16bpp`, or `32bpp`) into `scene_color` with
@@ -505,7 +555,7 @@ impl RenderEngine {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_COLOR_FORMAT,
+                format: SCENE_LDR_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -550,9 +600,9 @@ impl RenderEngine {
         };
 
         self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
-        self.clear(ClearFlags::COLOR, [0.0, 0.0, 0.0, 1.0], 1.0, None);
         let uniform_offset = self.push_blit_uniform([0.0, 0.0, 1.0, 1.0], true, false);
         self.fb_2d_used_epoch = self.submit_epoch;
+        self.hdr_dirty = false;
         self.pending_ops.push(PendingOp::Present2D {
             letterbox: clamped,
             uniform_offset,
@@ -584,6 +634,7 @@ impl RenderEngine {
             return;
         };
 
+        self.auto_resolve_hdr_if_dirty(false);
         let needed_bytes = (count * OVERLAY_VERTEX_WORDS + self.small_uniform_stride_words) * 4;
         self.maybe_flush_for_staging(needed_bytes);
 
@@ -687,6 +738,12 @@ impl RenderEngine {
                 start: usize,
                 end: usize,
             },
+            LdrPass {
+                color_load: wgpu::LoadOp<wgpu::Color>,
+                has_discard_hdr_resolve: bool,
+                start: usize,
+                end: usize,
+            },
         }
 
         let ops = core::mem::take(&mut self.pending_ops);
@@ -714,6 +771,53 @@ impl RenderEngine {
                         uniform_offset: *uniform_offset,
                     });
                     idx += 1;
+                }
+                PendingOp::ResolveHdrToLdr { .. }
+                | PendingOp::ClearLdr { .. }
+                | PendingOp::Present2D { .. }
+                | PendingOp::DrawLdr2D { .. }
+                | PendingOp::DrawOverlay { .. } => {
+                    let (color_load, has_discard_hdr_resolve, start) = match &ops[idx] {
+                        PendingOp::ResolveHdrToLdr { discard_hdr } => {
+                            let s = idx;
+                            idx += 1;
+                            (wgpu::LoadOp::Clear(wgpu::Color::BLACK), *discard_hdr, s)
+                        }
+                        PendingOp::ClearLdr { color } => {
+                            let load = wgpu::LoadOp::Clear(wgpu::Color {
+                                r: f64::from(color[0]),
+                                g: f64::from(color[1]),
+                                b: f64::from(color[2]),
+                                a: f64::from(color[3]),
+                            });
+                            idx += 1;
+                            (load, false, idx)
+                        }
+                        PendingOp::Present2D { .. } => {
+                            let s = idx;
+                            idx += 1;
+                            (wgpu::LoadOp::Clear(wgpu::Color::BLACK), false, s)
+                        }
+                        _ => {
+                            let s = idx;
+                            idx += 1;
+                            (wgpu::LoadOp::Load, false, s)
+                        }
+                    };
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::DrawLdr2D { .. } | PendingOp::DrawOverlay { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::LdrPass {
+                        color_load,
+                        has_discard_hdr_resolve,
+                        start,
+                        end: idx,
+                    });
                 }
                 _ => {
                     let (color_load, mut depth_load) = if let PendingOp::ClearFull {
@@ -744,11 +848,9 @@ impl RenderEngine {
                     };
                     let mut start = idx;
                     while idx < ops.len()
-                        && !matches!(
+                        && matches!(
                             ops[idx],
-                            PendingOp::ClearFull { .. }
-                                | PendingOp::SnapshotScene
-                                | PendingOp::CaptureGlassRefraction { .. }
+                            PendingOp::ClearSubRect { .. } | PendingOp::DrawScene { .. }
                         )
                     {
                         idx += 1;
@@ -784,7 +886,7 @@ impl RenderEngine {
                 label: Some("openkor-flush-enc"),
             });
 
-        let has_msaa = self.scene_color_msaa.is_some();
+        let has_msaa = self.scene_hdr_msaa.is_some();
         for seg_idx in 0..segments.len() {
             match segments[seg_idx] {
                 PlannedSegment::SnapshotScene => {
@@ -794,7 +896,7 @@ impl RenderEngine {
                     {
                         encoder.copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: &self.scene_color,
+                                texture: &self.scene_ldr,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
@@ -821,6 +923,7 @@ impl RenderEngine {
                         && let Some(dst) = self.get_texture(target)
                         && dst.width == *ew
                         && dst.height == *eh
+                        && dst.format == SCENE_LDR_FORMAT
                         && let Some((_, _, ub_bg)) = &self.buffers.blit_ub
                     {
                         {
@@ -844,7 +947,7 @@ impl RenderEngine {
                             pass.set_scissor_rect(0, 0, *ew, *eh);
                             pass.set_pipeline(&self.blit_readback_pipeline);
                             pass.set_bind_group(0, ub_bg, &[uniform_offset]);
-                            pass.set_bind_group(1, &self.scene_blit_bg, &[]);
+                            pass.set_bind_group(1, &self.scene_hdr_blit_bg, &[]);
                             pass.draw(0..3, 0..1);
                         }
                         encoder.copy_texture_to_texture(
@@ -874,32 +977,69 @@ impl RenderEngine {
                     start,
                     end,
                 } => {
-                    let next_scene = segments[(seg_idx + 1)..].iter().find_map(|s| match s {
-                        PlannedSegment::ScenePass {
-                            color_load: nc,
-                            depth_load: nd,
-                            ..
-                        } => Some((
-                            matches!(nc, wgpu::LoadOp::Clear(_)),
-                            matches!(nd, wgpu::LoadOp::Clear(_)),
-                        )),
-                        _ => None,
-                    });
+                    enum NextHdrOutcome {
+                        DiscardBoth,
+                        NextScene {
+                            clears_color: bool,
+                            clears_depth: bool,
+                        },
+                        EndOfFlush,
+                    }
+                    let mut outcome = NextHdrOutcome::EndOfFlush;
+                    for s in &segments[(seg_idx + 1)..] {
+                        match s {
+                            PlannedSegment::LdrPass {
+                                has_discard_hdr_resolve: true,
+                                ..
+                            } => {
+                                outcome = NextHdrOutcome::DiscardBoth;
+                                break;
+                            }
+                            PlannedSegment::ScenePass {
+                                color_load: nc,
+                                depth_load: nd,
+                                ..
+                            } => {
+                                outcome = NextHdrOutcome::NextScene {
+                                    clears_color: matches!(nc, wgpu::LoadOp::Clear(_)),
+                                    clears_depth: matches!(nd, wgpu::LoadOp::Clear(_)),
+                                };
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                     let color_store = if !has_msaa {
                         wgpu::StoreOp::Store
                     } else {
-                        match next_scene {
-                            Some((true, _)) => wgpu::StoreOp::Discard,
-                            Some((false, _)) => wgpu::StoreOp::Store,
-                            None if discard_transient_end => wgpu::StoreOp::Discard,
-                            None => wgpu::StoreOp::Store,
+                        match outcome {
+                            NextHdrOutcome::DiscardBoth
+                            | NextHdrOutcome::NextScene {
+                                clears_color: true, ..
+                            } => wgpu::StoreOp::Discard,
+                            NextHdrOutcome::NextScene {
+                                clears_color: false,
+                                ..
+                            } => wgpu::StoreOp::Store,
+                            NextHdrOutcome::EndOfFlush if discard_transient_end => {
+                                wgpu::StoreOp::Discard
+                            }
+                            NextHdrOutcome::EndOfFlush => wgpu::StoreOp::Store,
                         }
                     };
-                    let depth_store = match next_scene {
-                        Some((_, true)) => wgpu::StoreOp::Discard,
-                        Some((_, false)) => wgpu::StoreOp::Store,
-                        None if discard_transient_end => wgpu::StoreOp::Discard,
-                        None => wgpu::StoreOp::Store,
+                    let depth_store = match outcome {
+                        NextHdrOutcome::DiscardBoth
+                        | NextHdrOutcome::NextScene {
+                            clears_depth: true, ..
+                        } => wgpu::StoreOp::Discard,
+                        NextHdrOutcome::NextScene {
+                            clears_depth: false,
+                            ..
+                        } => wgpu::StoreOp::Store,
+                        NextHdrOutcome::EndOfFlush if discard_transient_end => {
+                            wgpu::StoreOp::Discard
+                        }
+                        NextHdrOutcome::EndOfFlush => wgpu::StoreOp::Store,
                     };
 
                     if has_msaa
@@ -909,7 +1049,7 @@ impl RenderEngine {
                         let seed_depth_ops =
                             if !self.depth_valid || matches!(depth_load, wgpu::LoadOp::Clear(_)) {
                                 wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(1.0),
+                                    load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
                                     store: wgpu::StoreOp::Discard,
                                 }
                             } else {
@@ -923,7 +1063,7 @@ impl RenderEngine {
                         self.msaa_color_valid = true;
                     }
                     if matches!(depth_load, wgpu::LoadOp::Load) && !self.depth_valid {
-                        depth_load = wgpu::LoadOp::Clear(1.0);
+                        depth_load = wgpu::LoadOp::Clear(REVERSED_Z_FAR);
                     }
 
                     self.encode_scene_pass(
@@ -945,6 +1085,14 @@ impl RenderEngine {
                     self.msaa_color_valid = !has_msaa || color_store == wgpu::StoreOp::Store;
                     self.depth_valid = depth_store == wgpu::StoreOp::Store;
                 }
+                PlannedSegment::LdrPass {
+                    color_load,
+                    start,
+                    end,
+                    ..
+                } => {
+                    self.encode_ldr_pass(&mut encoder, color_load, &ops[start..end]);
+                }
             }
         }
 
@@ -954,13 +1102,14 @@ impl RenderEngine {
         self.last_flush_stats = stats;
     }
 
-    /// Flushes pending rendering (discarding transient MSAA color and depth tiles on the final
-    /// scene pass while keeping resolved `scene_color`) and presents `scene_color` to the attached
-    /// swapchain surface.
+    /// Flushes pending rendering (auto-resolving `scene_hdr` → `scene_ldr` if dirty and
+    /// discarding transient MSAA color and depth tiles on the final scene pass) and presents
+    /// `scene_ldr` to the attached swapchain surface.
     ///
     /// In offscreen mode (or while surface is suspended/paused), flushes pending GPU work and
     /// returns `Ok(())`.
     pub fn present(&mut self) -> Result<(), RenderError> {
+        self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
 
         let (surf_format, frame, suboptimal) = {
@@ -1029,7 +1178,7 @@ impl RenderEngine {
         let src_bg = if is_splash {
             &self.splash.as_ref().expect("splash active").blit_bg
         } else {
-            &self.scene_blit_bg
+            &self.scene_ldr_blit_bg
         };
 
         let mut encoder = self
@@ -1083,7 +1232,9 @@ impl RenderEngine {
         encoder: &mut wgpu::CommandEncoder,
         depth_ops: wgpu::Operations<f32>,
     ) {
-        let Some((_, msaa_view)) = &self.scene_color_msaa else {
+        let (Some((_, msaa_view)), Some(pipeline)) =
+            (&self.scene_hdr_msaa, &self.blit_hdr_msaa_pipeline)
+        else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1113,9 +1264,9 @@ impl RenderEngine {
             1.0,
         );
         pass.set_scissor_rect(0, 0, self.scene_width, self.scene_height);
-        pass.set_pipeline(&self.blit_scene_pipeline);
-        pass.set_bind_group(0, &self.identity_blit_bg, &[0]);
-        pass.set_bind_group(1, &self.scene_blit_bg, &[]);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.identity_blit_bg, &[self.identity_hdr_blit_offset]);
+        pass.set_bind_group(1, &self.scene_hdr_blit_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -1134,10 +1285,10 @@ impl RenderEngine {
             Static(StaticBufferId),
         }
 
-        let (color_view, resolve_target) = if let Some((_, msaa_view)) = &self.scene_color_msaa {
-            (msaa_view, Some(&self.scene_color_view))
+        let (color_view, resolve_target) = if let Some((_, msaa_view)) = &self.scene_hdr_msaa {
+            (msaa_view, Some(&self.scene_hdr_view))
         } else {
-            (&self.scene_color_view, None)
+            (&self.scene_hdr_view, None)
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("openkor-scene-pass"),
@@ -1262,13 +1413,15 @@ impl RenderEngine {
                     };
                     let vp_key = (*viewport, min_depth.to_bits(), max_depth.to_bits());
                     if last_viewport != Some(vp_key) {
+                        let rev_min_depth = (1.0 - *max_depth).clamp(0.0, 1.0);
+                        let rev_max_depth = (1.0 - *min_depth).clamp(rev_min_depth, 1.0);
                         pass.set_viewport(
                             viewport.x as f32,
                             viewport.y as f32,
                             viewport.width as f32,
                             viewport.height as f32,
-                            *min_depth,
-                            *max_depth,
+                            rev_min_depth,
+                            rev_max_depth,
                         );
                         last_viewport = Some(vp_key);
                     }
@@ -1294,12 +1447,72 @@ impl RenderEngine {
                             pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
                             last_ib = Some(ib_tag);
                         }
-                        // Pre-offset 32-bit indices keep `base_vertex == 0` for GLES3/WebGL2.
+                        // Pre-offset 32-bit indices keep `base_vertex == 0` across all backends.
                         pass.draw_indexed(first_idx..(first_idx + idx_count), 0, 0..1);
                     } else {
                         let (first_vertex, vertex_count) = draw_range;
                         pass.draw(first_vertex..(first_vertex + vertex_count), 0..1);
                     }
+                }
+                PendingOp::ClearFull { .. }
+                | PendingOp::ResolveHdrToLdr { .. }
+                | PendingOp::ClearLdr { .. }
+                | PendingOp::DrawLdr2D { .. }
+                | PendingOp::Present2D { .. }
+                | PendingOp::DrawOverlay { .. }
+                | PendingOp::SnapshotScene
+                | PendingOp::CaptureGlassRefraction { .. } => {}
+            }
+        }
+    }
+
+    fn encode_ldr_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_load: wgpu::LoadOp<wgpu::Color>,
+        ops: &[PendingOp],
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-ldr-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.scene_ldr_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+
+        let mut last_2d_blend: Option<bool> = None;
+        let mut last_tex_bg: Option<TexBindGroupKey> = None;
+        let mut last_vb_staging = false;
+        let mut last_viewport: Option<ScissorRect> = None;
+        let mut last_scissor: Option<ScissorRect> = None;
+
+        for op in ops {
+            match op {
+                PendingOp::ResolveHdrToLdr { .. } => {
+                    pass.set_viewport(
+                        0.0,
+                        0.0,
+                        self.scene_width as f32,
+                        self.scene_height as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(0, 0, self.scene_width, self.scene_height);
+                    pass.set_pipeline(&self.blit_readback_pipeline);
+                    pass.set_bind_group(0, &self.identity_blit_bg, &[0]);
+                    pass.set_bind_group(1, &self.scene_hdr_blit_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                    last_2d_blend = None;
+                    last_tex_bg = None;
+                    last_viewport = None;
+                    last_scissor = None;
                 }
                 PendingOp::Present2D {
                     letterbox,
@@ -1324,14 +1537,65 @@ impl RenderEngine {
                         letterbox.width,
                         letterbox.height,
                     );
-                    pass.set_pipeline(&self.blit_scene_pipeline);
+                    pass.set_pipeline(&self.blit_readback_pipeline);
                     pass.set_bind_group(0, ubg, &[*uniform_offset]);
                     pass.set_bind_group(1, fb_bg, &[]);
                     pass.draw(0..3, 0..1);
-                    last_pipeline = None;
+                    last_2d_blend = None;
                     last_tex_bg = None;
                     last_viewport = None;
                     last_scissor = None;
+                }
+                PendingOp::DrawLdr2D {
+                    color_key,
+                    tex_bg_key,
+                    viewport,
+                    scissor,
+                    uniform_offset,
+                    first_vertex,
+                    vertex_count,
+                } => {
+                    let (Some(tbg), Some((_, _, ubg)), Some((vb, _))) = (
+                        self.tex_bind_groups.get(tex_bg_key),
+                        &self.buffers.draw_ub,
+                        &self.buffers.scene_vb,
+                    ) else {
+                        continue;
+                    };
+                    if last_viewport != Some(*viewport) {
+                        pass.set_viewport(
+                            viewport.x as f32,
+                            viewport.y as f32,
+                            viewport.width as f32,
+                            viewport.height as f32,
+                            0.0,
+                            1.0,
+                        );
+                        last_viewport = Some(*viewport);
+                    }
+                    if last_scissor != Some(*scissor) {
+                        pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                        last_scissor = Some(*scissor);
+                    }
+                    if last_2d_blend != Some(*color_key) {
+                        let pl = if *color_key {
+                            &self.ldr_2d_blend_pipeline
+                        } else {
+                            &self.ldr_2d_opaque_pipeline
+                        };
+                        pass.set_pipeline(pl);
+                        last_2d_blend = Some(*color_key);
+                    }
+                    pass.set_bind_group(0, ubg, &[*uniform_offset]);
+                    if last_tex_bg != Some(*tex_bg_key) {
+                        pass.set_bind_group(1, tbg, &[]);
+                        last_tex_bg = Some(*tex_bg_key);
+                    }
+                    if !last_vb_staging {
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        last_vb_staging = true;
+                    }
+                    pass.draw(*first_vertex..(*first_vertex + *vertex_count), 0..1);
                 }
                 PendingOp::DrawOverlay {
                     uniform_offset,
@@ -1358,20 +1622,23 @@ impl RenderEngine {
                     pass.set_bind_group(1, &self.overlay_atlas.2, &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.draw(*first_vertex..(*first_vertex + *vertex_count), 0..1);
-                    last_pipeline = None;
+                    last_2d_blend = None;
                     last_tex_bg = None;
-                    last_vb = None;
+                    last_vb_staging = false;
                     last_viewport = None;
                     last_scissor = None;
                 }
                 PendingOp::ClearFull { .. }
+                | PendingOp::ClearSubRect { .. }
+                | PendingOp::DrawScene { .. }
+                | PendingOp::ClearLdr { .. }
                 | PendingOp::SnapshotScene
                 | PendingOp::CaptureGlassRefraction { .. } => {}
             }
         }
     }
 
-    fn maybe_flush_for_staging(&mut self, incoming_bytes: usize) {
+    pub(super) fn maybe_flush_for_staging(&mut self, incoming_bytes: usize) {
         if !self.pending_ops.is_empty()
             && self.staging.approx_bytes().saturating_add(incoming_bytes)
                 > MAX_STAGING_BYTES_PER_FLUSH

@@ -2010,6 +2010,7 @@ impl LiveGameSession {
                     self.ui_renderer.as_mut(),
                 )?;
                 self.renderer.last_draw_calls = batches as u32;
+                engine.resolve_hdr_to_ldr();
                 if frozen {
                     engine.snapshot_scene();
                     self.needs_scene_grab = false;

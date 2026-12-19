@@ -3,7 +3,7 @@
 //!
 //! Replaces the transitional OpenGL 3.3 Core backend with a portable, zero-UB GPU
 //! renderer supporting Windows (DX12/Vulkan/WARP), Linux (Vulkan/Lavapipe),
-//! macOS (Metal), and Android (Vulkan/GLES3 + surface suspend/resume).
+//! macOS (Metal), and Android (Vulkan + surface suspend/resume).
 
 mod block_on;
 mod dev_menu_font8x16;

@@ -9,6 +9,7 @@ use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BLIT_WGSL, CLEAR_UNIFORMS_SIZE, CLEAR_WGSL, DRAW_UNIFORMS_SIZE,
     OVERLAY_UNIFORMS_SIZE, OVERLAY_WGSL, SCENE_WGSL, pack_blit_uniforms,
+    pack_blit_uniforms_hdr_passthrough,
 };
 use crate::types::{
     AdapterInfo, ClearFlags, PassStoreStats, PixelFormat, RenderConfig, RenderError, ScissorRect,
@@ -21,14 +22,17 @@ mod submit;
 
 use init::{
     acquire_surface_frame, align_up_u64, create_blit_pipeline, create_clear_pipeline,
-    create_instance, create_instance_with_backends, create_overlay_pipeline, create_r8_atlas,
-    create_scene_color_msaa, create_scene_depth, create_scene_targets, instance_desc_for_display,
+    create_instance, create_ldr_2d_pipeline, create_overlay_pipeline, create_r8_atlas,
+    create_scene_depth, create_scene_hdr_msaa, create_scene_targets, instance_desc_for_display,
     request_adapter_and_device, select_surface_config,
 };
 use resources::create_tex_sampler_bg;
 
-const SCENE_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const SCENE_LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Hardware Reversed-Z far depth (`1.0` near, `0.0` far).
+const REVERSED_Z_FAR: f32 = 0.0;
 const MAX_STAGING_BYTES_PER_FLUSH: usize = 16 * 1024 * 1024;
 const MAX_TEX_BIND_GROUPS: usize = 8192;
 
@@ -54,6 +58,7 @@ struct TextureSlot {
 struct GpuTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
     mip_count: u32,
@@ -126,6 +131,21 @@ enum PendingOp {
         max_depth: f32,
         uniform_offset: u32,
         geometry: DrawGeometrySource,
+    },
+    ResolveHdrToLdr {
+        discard_hdr: bool,
+    },
+    ClearLdr {
+        color: [f32; 4],
+    },
+    DrawLdr2D {
+        color_key: bool,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+        first_vertex: u32,
+        vertex_count: u32,
     },
     Present2D {
         letterbox: ScissorRect,
@@ -221,14 +241,19 @@ pub struct RenderEngine {
     scene_width: u32,
     scene_height: u32,
     msaa_samples: u32,
-    scene_color: wgpu::Texture,
-    scene_color_view: wgpu::TextureView,
-    scene_color_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
+    scene_hdr: wgpu::Texture,
+    scene_hdr_view: wgpu::TextureView,
+    scene_hdr_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
+    scene_ldr: wgpu::Texture,
+    scene_ldr_view: wgpu::TextureView,
     scene_depth: wgpu::Texture,
     scene_depth_view: wgpu::TextureView,
-    scene_blit_bg: wgpu::BindGroup,
+    scene_hdr_blit_bg: wgpu::BindGroup,
+    scene_ldr_blit_bg: wgpu::BindGroup,
+    hdr_dirty: bool,
     _identity_blit_ub: wgpu::Buffer,
     identity_blit_bg: wgpu::BindGroup,
+    identity_hdr_blit_offset: u32,
     msaa_color_valid: bool,
     depth_valid: bool,
     last_flush_stats: PassStoreStats,
@@ -254,6 +279,8 @@ pub struct RenderEngine {
     scene_uniform_bgl: wgpu::BindGroupLayout,
     scene_tex_bgl: wgpu::BindGroupLayout,
     scene_pipeline_layout: wgpu::PipelineLayout,
+    ldr_2d_opaque_pipeline: wgpu::RenderPipeline,
+    ldr_2d_blend_pipeline: wgpu::RenderPipeline,
 
     clear_shader: wgpu::ShaderModule,
     clear_uniform_bgl: wgpu::BindGroupLayout,
@@ -266,15 +293,13 @@ pub struct RenderEngine {
     blit_uniform_bgl: wgpu::BindGroupLayout,
     blit_tex_bgl: wgpu::BindGroupLayout,
     blit_pipeline_layout: wgpu::PipelineLayout,
-    blit_scene_pipeline: wgpu::RenderPipeline,
+    blit_hdr_msaa_pipeline: Option<wgpu::RenderPipeline>,
     blit_readback_pipeline: wgpu::RenderPipeline,
     blit_linear_sampler: wgpu::Sampler,
     present_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
 
-    overlay_shader: wgpu::ShaderModule,
     overlay_uniform_bgl: wgpu::BindGroupLayout,
     overlay_tex_bgl: wgpu::BindGroupLayout,
-    overlay_pipeline_layout: wgpu::PipelineLayout,
     overlay_pipeline: wgpu::RenderPipeline,
     overlay_sampler: wgpu::Sampler,
 
@@ -305,7 +330,7 @@ impl RenderEngine {
     /// Creates a windowed renderer bound to a safe `wgpu::SurfaceTarget<'static>`.
     ///
     /// Pass `display` (e.g. `winit`'s `OwnedDisplayHandle`, never a cloned `Arc<Window>`) when
-    /// available so Linux Wayland and Android GLES backends receive the platform display handle.
+    /// available so Linux Wayland and Android Vulkan backends receive the platform display handle.
     pub fn new_with_surface<D>(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         display: Option<D>,
@@ -314,66 +339,7 @@ impl RenderEngine {
     where
         D: wgpu::rwh::HasDisplayHandle + core::fmt::Debug + Send + Sync + 'static,
     {
-        #[cfg(target_os = "android")]
-        {
-            // On Android, `Backends::all()` creates both a `VkSurfaceKHR` and a GLES surface on
-            // the same `ANativeWindow`, causing `eglCreateWindowSurface` to fail with
-            // `EGL_BAD_ALLOC` (`already connected`) when GLES is chosen. Probe Vulkan-only first,
-            // drop it completely on failure, then fall back to GLES-only.
-            let target = target.into();
-            let env_backends = wgpu::Backends::from_env();
-            if let Some(backends) = env_backends {
-                return Self::new_with_surface_backends(target, display, config, backends);
-            }
-            let target_arc = match target {
-                wgpu::SurfaceTarget::Window(w) => std::sync::Arc::new(w),
-                other => {
-                    return Self::new_with_surface_backends(
-                        other,
-                        display,
-                        config,
-                        wgpu::Backends::VULKAN,
-                    );
-                }
-            };
-            let display_arc = display.map(std::sync::Arc::new);
-            match Self::new_with_surface_backends(
-                wgpu::SurfaceTarget::Window(Box::new(std::sync::Arc::clone(&target_arc))),
-                display_arc.clone(),
-                config,
-                wgpu::Backends::VULKAN,
-            ) {
-                Ok(engine) => Ok(engine),
-                Err(vk_err) => {
-                    log::warn!(
-                        "openkor-render: Android Vulkan init failed ({vk_err}); retrying GLES-only backend"
-                    );
-                    Self::new_with_surface_backends(
-                        wgpu::SurfaceTarget::Window(Box::new(target_arc)),
-                        display_arc,
-                        config,
-                        wgpu::Backends::GL,
-                    )
-                }
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let backends = wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all);
-            Self::new_with_surface_backends(target.into(), display, config, backends)
-        }
-    }
-
-    fn new_with_surface_backends<D>(
-        target: wgpu::SurfaceTarget<'static>,
-        display: Option<D>,
-        config: RenderConfig,
-        backends: wgpu::Backends,
-    ) -> Result<Self, RenderError>
-    where
-        D: wgpu::rwh::HasDisplayHandle + core::fmt::Debug + Send + Sync + 'static,
-    {
-        let instance = create_instance_with_backends(instance_desc_for_display(display), backends);
+        let instance = create_instance(instance_desc_for_display(display));
         let surface = instance
             .create_surface(target)
             .map_err(|e| RenderError::SurfaceCreation(e.to_string()))?;
@@ -470,8 +436,7 @@ impl RenderEngine {
         let small_uniform_stride_words =
             (align_up_u64(CLEAR_UNIFORMS_SIZE, min_align) / 4) as usize;
 
-        let (scene_color, scene_color_view, scene_color_msaa, scene_depth, scene_depth_view) =
-            create_scene_targets(&device, scene_width, scene_height, msaa_samples);
+        let targets = create_scene_targets(&device, scene_width, scene_height, msaa_samples);
 
         // 1x1 white fallback texture for unbound texture stages
         let white_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -484,7 +449,7 @@ impl RenderEngine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SCENE_COLOR_FORMAT,
+            format: SCENE_LDR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -571,6 +536,10 @@ impl RenderEngine {
                 bind_group_layouts: &[Some(&scene_uniform_bgl), Some(&scene_tex_bgl)],
                 immediate_size: 0,
             });
+        let ldr_2d_opaque_pipeline =
+            create_ldr_2d_pipeline(&device, &scene_pipeline_layout, &scene_shader, false);
+        let ldr_2d_blend_pipeline =
+            create_ldr_2d_pipeline(&device, &scene_pipeline_layout, &scene_shader, true);
 
         // Clear shader & 3 write-mask pipelines
         let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -665,19 +634,21 @@ impl RenderEngine {
             bind_group_layouts: &[Some(&blit_uniform_bgl), Some(&blit_tex_bgl)],
             immediate_size: 0,
         });
-        let blit_scene_pipeline = create_blit_pipeline(
-            &device,
-            &blit_pipeline_layout,
-            &blit_shader,
-            SCENE_COLOR_FORMAT,
-            true,
-            msaa_samples,
-        );
+        let blit_hdr_msaa_pipeline = (msaa_samples > 1).then(|| {
+            create_blit_pipeline(
+                &device,
+                &blit_pipeline_layout,
+                &blit_shader,
+                SCENE_HDR_FORMAT,
+                true,
+                msaa_samples,
+            )
+        });
         let blit_readback_pipeline = create_blit_pipeline(
             &device,
             &blit_pipeline_layout,
             &blit_shader,
-            SCENE_COLOR_FORMAT,
+            SCENE_LDR_FORMAT,
             false,
             1,
         );
@@ -690,21 +661,35 @@ impl RenderEngine {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let scene_blit_bg = create_tex_sampler_bg(
+        let scene_hdr_blit_bg = create_tex_sampler_bg(
             &device,
-            "openkor-scene-blit-bg",
+            "openkor-scene-hdr-blit-bg",
             &blit_tex_bgl,
-            &scene_color_view,
+            &targets.hdr_view,
             &blit_linear_sampler,
         );
+        let scene_ldr_blit_bg = create_tex_sampler_bg(
+            &device,
+            "openkor-scene-ldr-blit-bg",
+            &blit_tex_bgl,
+            &targets.ldr_view,
+            &blit_linear_sampler,
+        );
+        let identity_hdr_blit_offset = (small_uniform_stride_words * 4) as u32;
         let identity_blit_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-identity-blit-ub"),
-            size: 256,
+            size: u64::from(identity_hdr_blit_offset) * 2,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let id_blit_words = pack_blit_uniforms([0.0, 0.0, 1.0, 1.0], false, false);
-        queue.write_buffer(&identity_blit_ub, 0, bytemuck::cast_slice(&id_blit_words));
+        let id_ldr_words = pack_blit_uniforms([0.0, 0.0, 1.0, 1.0], false, false);
+        queue.write_buffer(&identity_blit_ub, 0, bytemuck::cast_slice(&id_ldr_words));
+        let id_hdr_words = pack_blit_uniforms_hdr_passthrough();
+        queue.write_buffer(
+            &identity_blit_ub,
+            u64::from(identity_hdr_blit_offset),
+            bytemuck::cast_slice(&id_hdr_words),
+        );
         let identity_blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-identity-blit-bg"),
             layout: &blit_uniform_bgl,
@@ -764,12 +749,8 @@ impl RenderEngine {
                 bind_group_layouts: &[Some(&overlay_uniform_bgl), Some(&overlay_tex_bgl)],
                 immediate_size: 0,
             });
-        let overlay_pipeline = create_overlay_pipeline(
-            &device,
-            &overlay_pipeline_layout,
-            &overlay_shader,
-            msaa_samples,
-        );
+        let overlay_pipeline =
+            create_overlay_pipeline(&device, &overlay_pipeline_layout, &overlay_shader);
         let overlay_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("openkor-overlay-nearest"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -803,14 +784,19 @@ impl RenderEngine {
             scene_width,
             scene_height,
             msaa_samples,
-            scene_color,
-            scene_color_view,
-            scene_color_msaa,
-            scene_depth,
-            scene_depth_view,
-            scene_blit_bg,
+            scene_hdr: targets.hdr,
+            scene_hdr_view: targets.hdr_view,
+            scene_hdr_msaa: targets.hdr_msaa,
+            scene_ldr: targets.ldr,
+            scene_ldr_view: targets.ldr_view,
+            scene_depth: targets.depth,
+            scene_depth_view: targets.depth_view,
+            scene_hdr_blit_bg,
+            scene_ldr_blit_bg,
+            hdr_dirty: false,
             _identity_blit_ub: identity_blit_ub,
             identity_blit_bg,
+            identity_hdr_blit_offset,
             msaa_color_valid: true,
             depth_valid: true,
             last_flush_stats: PassStoreStats::default(),
@@ -829,6 +815,8 @@ impl RenderEngine {
             scene_uniform_bgl,
             scene_tex_bgl,
             scene_pipeline_layout,
+            ldr_2d_opaque_pipeline,
+            ldr_2d_blend_pipeline,
             clear_shader,
             clear_uniform_bgl,
             clear_pipeline_layout,
@@ -839,14 +827,12 @@ impl RenderEngine {
             blit_uniform_bgl,
             blit_tex_bgl,
             blit_pipeline_layout,
-            blit_scene_pipeline,
+            blit_hdr_msaa_pipeline,
             blit_readback_pipeline,
             blit_linear_sampler,
             present_pipelines: Vec::new(),
-            overlay_shader,
             overlay_uniform_bgl,
             overlay_tex_bgl,
-            overlay_pipeline_layout,
             overlay_pipeline,
             overlay_sampler,
             textures: Vec::new(),
@@ -861,8 +847,10 @@ impl RenderEngine {
             buffers: GpuBuffers::new(),
         };
 
-        // Ensure initial scene color/depth start cleanly cleared to opaque black & depth 1.0.
+        // Ensure initial HDR, depth (Reversed-Z far `0.0`), and LDR targets start cleanly cleared
+        // to opaque black with `hdr_dirty = false`.
         engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.clear_ldr([0.0, 0.0, 0.0, 1.0]);
         engine.flush();
         Ok(engine)
     }
@@ -904,8 +892,9 @@ impl RenderEngine {
     /// Updates the scene multisample anti-aliasing count (`1`, `2`, or `4`), clamping to the
     /// highest adapter-supported sample count `<= requested`, and returns the effective count.
     ///
-    /// Preserves single-sample `scene_color`, `GrabbedScene`, uploaded textures, static buffers,
-    /// samplers, and bind groups while initializing freshly allocated depth to `1.0`.
+    /// Preserves single-sample `scene_hdr`, `scene_ldr`, `GrabbedScene`, uploaded textures,
+    /// static buffers, samplers, and bind groups while initializing freshly allocated depth to
+    /// Reversed-Z far (`0.0`).
     pub fn set_msaa_samples(&mut self, requested: u32) -> u32 {
         let target = self.adapter_info.resolve_msaa_samples(requested);
         if target == self.msaa_samples {
@@ -913,8 +902,8 @@ impl RenderEngine {
         }
         self.flush();
         self.msaa_samples = target;
-        self.scene_color_msaa =
-            create_scene_color_msaa(&self.device, self.scene_width, self.scene_height, target);
+        self.scene_hdr_msaa =
+            create_scene_hdr_msaa(&self.device, self.scene_width, self.scene_height, target);
         let (depth, depth_view) =
             create_scene_depth(&self.device, self.scene_width, self.scene_height, target);
         self.scene_depth = depth;
@@ -944,36 +933,32 @@ impl RenderEngine {
             true,
             target,
         );
-        self.blit_scene_pipeline = create_blit_pipeline(
-            &self.device,
-            &self.blit_pipeline_layout,
-            &self.blit_shader,
-            SCENE_COLOR_FORMAT,
-            true,
-            target,
-        );
-        self.overlay_pipeline = create_overlay_pipeline(
-            &self.device,
-            &self.overlay_pipeline_layout,
-            &self.overlay_shader,
-            target,
-        );
+        self.blit_hdr_msaa_pipeline = (target > 1).then(|| {
+            create_blit_pipeline(
+                &self.device,
+                &self.blit_pipeline_layout,
+                &self.blit_shader,
+                SCENE_HDR_FORMAT,
+                true,
+                target,
+            )
+        });
         self.scene_pipelines.clear();
 
-        // Initialize fresh `scene_depth` to `1.0`. When transitioning to MSAA > 1x, seed
-        // `scene_color_msaa` from existing single-sample `scene_color` (without resolving back
-        // over `scene_color`) so subsequent partial `LoadOp::Load` draws preserve prior pixels
+        // Initialize fresh `scene_depth` to Reversed-Z far (`0.0`). When transitioning to MSAA > 1x,
+        // seed `scene_hdr_msaa` from existing single-sample `scene_hdr` (without resolving back
+        // over `scene_hdr`) so subsequent partial `LoadOp::Load` draws preserve prior pixels
         // symmetrically with `MSAA -> 1x`.
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("openkor-msaa-init-enc"),
             });
-        if self.scene_color_msaa.is_some() {
+        if self.scene_hdr_msaa.is_some() {
             self.encode_msaa_seed_pass(
                 &mut encoder,
                 wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
                     store: wgpu::StoreOp::Store,
                 },
             );
@@ -981,7 +966,7 @@ impl RenderEngine {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("openkor-msaa-init-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene_color_view,
+                    view: &self.scene_hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -992,7 +977,7 @@ impl RenderEngine {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.scene_depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -1078,7 +1063,7 @@ impl RenderEngine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SCENE_COLOR_FORMAT,
+            format: SCENE_LDR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -1235,23 +1220,32 @@ impl RenderEngine {
         }
 
         self.flush();
-        let (color, color_view, color_msaa, depth, depth_view) =
-            create_scene_targets(&self.device, w, h, self.msaa_samples);
+        let targets = create_scene_targets(&self.device, w, h, self.msaa_samples);
         self.scene_width = w;
         self.scene_height = h;
-        self.scene_color = color;
-        self.scene_color_view = color_view;
-        self.scene_color_msaa = color_msaa;
-        self.scene_depth = depth;
-        self.scene_depth_view = depth_view;
-        self.scene_blit_bg = create_tex_sampler_bg(
+        self.scene_hdr = targets.hdr;
+        self.scene_hdr_view = targets.hdr_view;
+        self.scene_hdr_msaa = targets.hdr_msaa;
+        self.scene_ldr = targets.ldr;
+        self.scene_ldr_view = targets.ldr_view;
+        self.scene_depth = targets.depth;
+        self.scene_depth_view = targets.depth_view;
+        self.scene_hdr_blit_bg = create_tex_sampler_bg(
             &self.device,
-            "openkor-scene-blit-bg",
+            "openkor-scene-hdr-blit-bg",
             &self.blit_tex_bgl,
-            &self.scene_color_view,
+            &self.scene_hdr_view,
+            &self.blit_linear_sampler,
+        );
+        self.scene_ldr_blit_bg = create_tex_sampler_bg(
+            &self.device,
+            "openkor-scene-ldr-blit-bg",
+            &self.blit_tex_bgl,
+            &self.scene_ldr_view,
             &self.blit_linear_sampler,
         );
         self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        self.clear_ldr([0.0, 0.0, 0.0, 1.0]);
         self.flush();
     }
 

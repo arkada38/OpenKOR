@@ -8,18 +8,18 @@ use crate::pixels::{
 };
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, DRAW_UNIFORMS_SIZE, GPU_VERTEX_FLOATS,
-    GPU_VERTEX_STRIDE, OVERLAY_UNIFORMS_SIZE, pack_blit_uniforms, pack_blit_uniforms_ext,
-    push_gpu_vertices,
+    OVERLAY_UNIFORMS_SIZE, pack_blit_uniforms, pack_blit_uniforms_ext, push_gpu_vertices,
 };
 use crate::types::{
     GpuVertex, ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect,
     StaticBufferId, TextureId, TextureMipLevel, TextureUploadDesc,
 };
 
-use super::init::{align_up_u64, create_r8_atlas};
+use super::init::{GPU_VERTEX_BUFFER_LAYOUT, align_up_u64, create_r8_atlas};
 use super::{
-    GpuStaticBuffer, GpuTexture, MAX_TEX_BIND_GROUPS, PendingOp, RenderEngine, SCENE_COLOR_FORMAT,
-    SCENE_DEPTH_FORMAT, StaticBufferSlot, TexBindGroupKey, TexBindTarget, TextureSlot,
+    GpuStaticBuffer, GpuTexture, MAX_TEX_BIND_GROUPS, PendingOp, RenderEngine, SCENE_DEPTH_FORMAT,
+    SCENE_HDR_FORMAT, SCENE_LDR_FORMAT, StaticBufferSlot, TexBindGroupKey, TexBindTarget,
+    TextureSlot,
 };
 
 impl RenderEngine {
@@ -202,9 +202,13 @@ impl RenderEngine {
             self.alloc_texture_slot()
         };
 
+        let target_format = SCENE_LDR_FORMAT;
         let needs_recreate = match &self.textures[slot_idx].entry {
             Some(cur) => {
-                cur.width != base_width || cur.height != base_height || cur.mip_count != mip_count
+                cur.width != base_width
+                    || cur.height != base_height
+                    || cur.mip_count != mip_count
+                    || cur.format != target_format
             }
             None => true,
         };
@@ -220,7 +224,7 @@ impl RenderEngine {
                 mip_level_count: mip_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_COLOR_FORMAT,
+                format: target_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -233,6 +237,7 @@ impl RenderEngine {
             self.textures[slot_idx].entry = Some(GpuTexture {
                 texture: gpu_tex,
                 view,
+                format: target_format,
                 width: base_width,
                 height: base_height,
                 mip_count,
@@ -456,7 +461,9 @@ impl RenderEngine {
         Ok(())
     }
 
-    /// Captures a GPU-to-GPU native-resolution snapshot of `scene_color` into `GrabbedScene`.
+    /// Captures a GPU-to-GPU native-resolution snapshot of `scene_ldr` into `GrabbedScene`.
+    ///
+    /// Auto-resolves `scene_hdr` → `scene_ldr` (preserving depth/MSAA) if `hdr_dirty` is set.
     pub fn snapshot_scene(&mut self) {
         let needs_recreate = match &self.grabbed_scene {
             Some((_, _, gw, gh, _)) => *gw != self.scene_width || *gh != self.scene_height,
@@ -474,16 +481,13 @@ impl RenderEngine {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_COLOR_FORMAT,
+                format: SCENE_LDR_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
-            if !self.pending_ops.is_empty() {
-                self.flush();
-            }
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             let vgen = self.next_view_gen;
             self.next_view_gen = self.next_view_gen.wrapping_add(1);
@@ -502,6 +506,7 @@ impl RenderEngine {
             self.grabbed_blit_bg = Some(bg);
         }
 
+        self.auto_resolve_hdr_if_dirty(false);
         self.grabbed_valid = true;
         self.pending_ops.push(PendingOp::SnapshotScene);
     }
@@ -513,13 +518,16 @@ impl RenderEngine {
             .is_some_and(|t| t.width == width && t.height == height && t.mip_count == 1)
     }
 
-    /// Captures the live `scene_color` backbuffer through retail `Dial_Update` wavy refraction
-    /// into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU (zero CPU readback stall).
+    /// Captures the live resolved `scene_hdr` backbuffer through retail `Dial_Update` wavy
+    /// refraction into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU.
     pub fn capture_glass_refraction(&mut self, target: TextureId) -> bool {
-        let Some((tw, th)) = self.get_texture(target).map(|t| (t.width, t.height)) else {
+        let Some((tw, th, fmt)) = self
+            .get_texture(target)
+            .map(|t| (t.width, t.height, t.format))
+        else {
             return false;
         };
-        if tw == 0 || th == 0 {
+        if tw == 0 || th == 0 || fmt != SCENE_LDR_FORMAT {
             return false;
         }
         let needs_recreate = match &self.glass_env_target {
@@ -527,6 +535,9 @@ impl RenderEngine {
             None => true,
         };
         if needs_recreate {
+            if self.glass_env_target.is_some() {
+                self.flush();
+            }
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("openkor-glass-env-refract"),
                 size: wgpu::Extent3d {
@@ -537,7 +548,7 @@ impl RenderEngine {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_COLOR_FORMAT,
+                format: SCENE_LDR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -545,6 +556,7 @@ impl RenderEngine {
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.glass_env_target = Some((tex, view, tw, th));
         }
+        self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
         // Retail `Dial_Update` (`weather.cpp:1871-1880`) crops ~2.5% X / ~8.3% Y margins.
         let packed = pack_blit_uniforms_ext([0.025, 0.083, 0.975, 0.917], true, false, true);
         let uniform_offset = push_aligned_uniform(
@@ -552,6 +564,7 @@ impl RenderEngine {
             self.small_uniform_stride_words,
             &packed,
         );
+        self.mark_texture_used_in_epoch(target);
         self.pending_ops.push(PendingOp::CaptureGlassRefraction {
             target,
             uniform_offset,
@@ -559,8 +572,8 @@ impl RenderEngine {
         true
     }
 
-    /// Reads back `Scene` or `GrabbedScene` at full native resolution (or crops `src_rect` and
-    /// packs into `dst` of `dst_w x dst_h` with `dst_pitch`).
+    /// Reads back `Scene` (`scene_ldr`) or `GrabbedScene` at full native resolution (or crops
+    /// `src_rect` and packs into `dst` of `dst_w x dst_h` with `dst_pitch`).
     #[allow(clippy::too_many_arguments)]
     pub fn readback(
         &mut self,
@@ -573,6 +586,9 @@ impl RenderEngine {
         format: ReadbackFormat,
     ) -> Result<(), RenderError> {
         validate_readback_dst(dst, dst_w, dst_h, dst_pitch, format)?;
+        if matches!(source, ReadbackSource::Scene) {
+            self.auto_resolve_hdr_if_dirty(false);
+        }
         self.flush();
         let (src_w, src_h, raw, padded_row) = match source {
             ReadbackSource::Scene => {
@@ -614,6 +630,9 @@ impl RenderEngine {
         format: ReadbackFormat,
     ) -> Result<(), RenderError> {
         validate_readback_dst(dst, dst_w, dst_h, dst_pitch, format)?;
+        if matches!(source, ReadbackSource::Scene) {
+            self.auto_resolve_hdr_if_dirty(false);
+        }
         self.flush();
 
         let (src_w, src_h) = match source {
@@ -669,7 +688,7 @@ impl RenderEngine {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_COLOR_FORMAT,
+                format: SCENE_LDR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -700,7 +719,7 @@ impl RenderEngine {
         self.queue.write_buffer(ub, 0, u_bytes);
 
         let src_bg = match source {
-            ReadbackSource::Scene => &self.scene_blit_bg,
+            ReadbackSource::Scene => &self.scene_ldr_blit_bg,
             ReadbackSource::GrabbedScene => self.grabbed_blit_bg.as_ref().ok_or_else(|| {
                 RenderError::ResourceUnavailable("GrabbedScene bind group missing".into())
             })?,
@@ -801,7 +820,7 @@ impl RenderEngine {
                 .ok_or_else(|| RenderError::ResourceUnavailable("GrabbedScene missing".into()))?
                 .0
         } else {
-            &self.scene_color
+            &self.scene_ldr
         };
 
         let mut encoder = self
@@ -1032,9 +1051,10 @@ impl RenderEngine {
             None
         };
         let bias = if key.decal_depth_bias {
+            // Positive Reversed-Z depth bias tuned for `Depth32Float` (near = 1.0, far = 0.0).
             wgpu::DepthBiasState {
-                constant: -2,
-                slope_scale: -1.0,
+                constant: 4,
+                slope_scale: 1.5,
                 clamp: 0.0,
             }
         } else {
@@ -1055,49 +1075,14 @@ impl RenderEngine {
                 vertex: wgpu::VertexState {
                     module: &self.scene_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: GPU_VERTEX_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                offset: 0,
-                                shader_location: 0,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 16,
-                                shader_location: 1,
-                                format: wgpu::VertexFormat::Float32x3,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 28,
-                                shader_location: 2,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 44,
-                                shader_location: 3,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 60,
-                                shader_location: 4,
-                                format: wgpu::VertexFormat::Float32x2,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 68,
-                                shader_location: 5,
-                                format: wgpu::VertexFormat::Float32x2,
-                            },
-                        ],
-                    })],
+                    buffers: &[Some(GPU_VERTEX_BUFFER_LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.scene_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_COLOR_FORMAT,
+                        format: SCENE_HDR_FORMAT,
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1271,14 +1256,15 @@ pub(super) fn create_tex_sampler_bg(
 }
 
 fn map_compare(raw: u8) -> wgpu::CompareFunction {
+    // Invert order comparisons for hardware Reversed-Z (`1.0` near, `0.0` far).
     match raw {
         1 => wgpu::CompareFunction::Never,
-        2 => wgpu::CompareFunction::Less,
+        2 => wgpu::CompareFunction::Greater,
         3 => wgpu::CompareFunction::Equal,
-        4 => wgpu::CompareFunction::LessEqual,
-        5 => wgpu::CompareFunction::Greater,
+        4 => wgpu::CompareFunction::GreaterEqual,
+        5 => wgpu::CompareFunction::Less,
         6 => wgpu::CompareFunction::NotEqual,
-        7 => wgpu::CompareFunction::GreaterEqual,
+        7 => wgpu::CompareFunction::LessEqual,
         _ => wgpu::CompareFunction::Always,
     }
 }
