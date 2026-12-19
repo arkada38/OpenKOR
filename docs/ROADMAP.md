@@ -180,9 +180,9 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 4 — Dynamic Shadows
+### Phase 4 — Dynamic Shadows *(Done)*
 
-*Add full sun/moon and vehicle/spotlight shadows with clean, shimmer-free edges and zero simulation side effects. Delivered in two sequential shippable OpenSpec milestones (4.1 CSM & Shadow Infrastructure, then 4.2 Headlight & Spotlight Shadow Atlas).*
+*Add full sun/moon and vehicle/spotlight shadows with clean, shimmer-free edges and zero simulation side effects. Delivered in two sequential shippable OpenSpec milestones (4.1 CSM & Shadow Infrastructure, then 4.2 Headlight & Spotlight Shadow Atlas), followed by TBDR/Apple Silicon GPU pipeline specialization.*
 
 - **Vulkan 1.1 Binding & Bias Constraints**
   - Because fragment `@group(0)` already consumes both allowed storage buffers (`lights` + `cluster_data`), all CSM cascade matrices, split depths, and shadow-atlas slot metadata MUST be passed via dedicated uniform buffers (`@binding(3)` `ShadowUniforms` for CSM; `@binding(7)` `SpotShadowUniforms` `<= 2 KiB` for atlas matrices & UV rects, well within the mobile `16 KiB` UBO floor) plus `t_csm_shadow: texture_depth_2d_array` (`@binding(4)`), shared `s_shadow_cmp: sampler_comparison` (`@binding(5)`), and `t_spot_shadow_atlas: texture_depth_2d` (`@binding(6)`), storing per-light `shadow_slot` + `shadow_strength` inside aligned `GpuLight` fields — **never** a third fragment SSBO.
@@ -201,37 +201,49 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
     - **`blobShadows=auto`**: smoothly fade out retail tree ground blobs (fixing the inverted `shadtree0`/`shadtree1` tree-type mapping in `retail_tree_shadow_spec` at the same time) and soften vehicle ground decals into subtle contact darkening whenever directional CSM shadows are active.
     - Add shadow quality controls (`openkor.ini` `[GRAPHICS]` + unified Graphics UI) and **CSM Cascade Overlay** debug view to `F11`.
 
-- **Milestone 4.2 — Headlight & Spotlight Shadow Atlas + Transparent Reception**
+- **Milestone 4.2 — Headlight & Spotlight Shadow Atlas + Transparent Reception** *(Done)*
   - **Headlight & Spotlight Shadow Atlas**:
-    - Shared `Depth32Float` `texture_depth_2d` shadow atlas (`@binding(6)` + `@binding(7)` `SpotShadowUniforms` + aligned `GpuLight` slot/strength fields, reusing `@binding(5)` `s_shadow_cmp` and cached `room_caster_spheres` for fast perspective frustum culling) with **1 merged virtual shadow projector per vehicle headlight pair** (avoiding doubled shadow passes and split near-field edges from closely spaced left/right lamps while still respecting broken-lamp origin shifts), scaling slot budgets by `ShadowQuality`: `Off` → 0, `Low` → 1 (player headlights, `512²`), `Medium` → up to 4 (`1024²`), `High` → up to 8 (`2048×1024`), `Ultra` → up to 16 (`2048²`).
+    - Shared `Depth32Float` `texture_depth_2d` shadow atlas (`@binding(6)` + `@binding(7)` `SpotShadowUniforms` + aligned `GpuLight` slot/strength fields, reusing `@binding(5)` `s_shadow_cmp` and cached `room_caster_spheres` for fast perspective frustum culling) with **1 merged virtual shadow projector per vehicle headlight pair** (avoiding doubled shadow passes and split near-field edges from closely spaced left/right lamps while still respecting broken-lamp origin shifts), scaling slot budgets by `ShadowQuality`: `Off` → 0, `Low` → 1 (player headlights, `512²`), `Medium` → up to 4 (`1024²`), `High` → up to 8 (`2048×1024`), `Ultra` → up to 16 (`2048²`), plus alternating-frame staggering for distant non-player headlights (`> 45 m`).
     - Priority selection with **hysteresis and smooth shadow-strength fade** to prevent popping; **static spotlight caching** that only re-renders when a dynamic mover enters the light cone (or on world load/reset).
-  - **Transparent Reception & Debug View**:
+  - **Transparent Reception, TBDR Pipeline Specialization & Debug View**:
     - **Shadow reception on water & glass**: because retail water (`mat_water`, `mat_river_*`, `MarineRenderer`, `IS_WATER`) is largely unlit or driven by static sky reflections, attenuate `IS_WATER` sky reflection / surface brightness directly via CSM shadow coverage under bridges and trees, and shadow lit translucent glass surfaces using the same CSM + spot-atlas maps.
+    - **WGSL Pipeline Specialization & Single-Pass TBDR**: compile-time `override` specialization (`ALPHA_TO_COVERAGE`, `MAY_DISCARD`, `SHADING_MODE`, `SHADOW_MODE`, `HAS_STAGE1`, `DEBUG_VIEW_ON`) preserves hardware HSR/Early-Z on opaque and unlit draws and eliminates unused lighting/shadow register pressure; steady-state 30 Hz `GlassRefract` runs post-scene over the clean windshield region (avoiding mid-frame MSAA splits); `SurfaceFlags::SRGB_ALPHA_BLEND` preserves retail soft-edge opacity for legacy sRGB-authored FX sprites (`mvapor`/`msmoke`/`dust`/`mat_l_noise*`) in linear HDR; heavy nighttime storm overcast (`stillness >= 0.68`) skips CSM cleanly.
     - Add **Shadow Atlas Preview** debug view to `F11`.
 
 ---
 
 ### Phase 5 — Reflections & Wet-Weather Atmosphere
 
-*Introduce the optional prepass, depth resolve, cubemap, puddles, and SSR cleanly alongside MSAA and TBDR.*
+*Introduce dynamic environment cubemap reflections, weather-driven puddles and wet roads, analytic GGX night specular highlights, and optional Desktop Prepass + SSR cleanly alongside MSAA and TBDR. Delivered in two sequential shippable OpenSpec milestones (5.1 Dynamic Cubemap, Wet Roads/Puddles & Analytic Night Specular, then 5.2 Optional Desktop Prepass, Depth Resolve & SSR).*
 
-- **Optional Depth + Compact Normal/Roughness Prepass & Single Depth Resolve**
-  - Enabled only on Desktop presets where SSR (Phase 5) or GTAO (Phase 6) needs resolved normals; skipped completely on Mobile Vulkan / Low / Classic presets.
-  - Pack the Prepass color target as **`(oct_normal.xy, roughness, coverage_alpha)`** so `.a` carries cutout alpha for identical `alpha_to_coverage` MSAA masks between Pass 3 and Pass 5 (never placing roughness in `.a`).
-  - Run the render-pass **Depth Resolve** (`texture_depth_multisampled_2d` → `1× Depth32Float` via `@builtin(frag_depth)`, min/nearest under Reversed-Z) **once per frame**: after Pass 3 when Prepass covers all Pass-5 depth writers (allowing Pass 5 to `StoreOp::Discard` MSAA depth), or after Pass 5 when Prepass/GTAO is off.
-- **Single Lightweight Dynamic Environment Cubemap Probe**
-  - One compact cubemap (`64²`/`128²`) centered on the player vehicle (excluding the player truck itself while keeping a hitched trailer, and skipping small nearby clutter `< 15 m` so a single probe avoids duplicate-object ghosts without needing a second far-layer cubemap or depth-raymarch parallax).
-  - Updated amortized (1 face/frame) and **synchronously on teleports/camera cuts** so roads and water never flash blank for a frame.
-- **Procedural Weather-Driven Puddles & Wet Roads**
-  - World-space procedural puddle mask driven by live weather wetness and drying time (presentation-only, never persisted in `.pl1`).
-  - Darkens soaked asphalt albedo, adds raindrop ripple perturbation during active rain, and transitions smoothly from near-mirror puddle centers to vertically stretched wet-asphalt reflections.
-- **Screen-Space Reflections (SSR) — Explicit MSAA, Pass 7 & Pass 8 Contract**
-  - When SSR is active: Pass 5 (Opaque + Cutout + Z-writing `SolidHighAlpha` and `$$People`, with MSAA) **skips specular IBL on SSR-eligible wet-road/puddle surfaces** and resolves into `scene_hdr_resolved` (`StoreOp::Discard` on MSAA color); Pass 6 traces **half-res or full-res SSR** over `scene_hdr_resolved` (using resolved depth/normals and optional `prev_view_proj` + `frame_index` temporal denoising on rough wet asphalt) into a dedicated `ssr_tex` (`F * mix(env_cubemap, ssr, confidence)`) and **additively** composites `ssr_tex` onto `scene_hdr_resolved` (zero cubemap double-counting or read-write hazards); Pass 7 renders soft transparents/water single-sampled over `scene_hdr_resolved` against resolved depth; Pass 8 renders mirrors into a small dedicated MSAA target → resolve → blit into `mirror_rect` (or `1×` scissored) and renders the 3D cabin either `1×` over `scene_hdr_resolved` (`LoadOp::Load`) or via a transparent-cleared `cab_msaa` → `cab_1x` premultiplied-alpha composite (never hardware-resolving directly into `scene_hdr_resolved`).
-  - When SSR is disabled (e.g., Mobile Vulkan): Pass 5 + Pass 7 stay in one unbroken MSAA pass with full `StoreOp::Discard`.
-- **Analytic Night Light Reflections & Debug Views**
-  - Reflect streetlamps, traffic lights, headlights, and taillights directly as bright spots in puddles and vertical light streaks across wet highways.
-  - Apply reflections cleanly to rivers, lakes, sea, wet roads, glass, and headlights; keep truck cabs authentically matte/satin by default (glossy clearcoat strictly opt-in).
-  - Add **Normals / Roughness / Puddle Mask / SSR Confidence** debug views to `F11`.
+- **Vulkan 1.1 Binding & Shader Specialization Constraints**
+  - Bind the dynamic environment cubemap in `@group(0)` at `@binding(8)` (`t_env_cubemap: texture_cube<f32>`) and `@binding(9)` (`s_env_linear: sampler`) alongside existing `FrameUniforms` (`frame_meta.y` already carries live `wetness`, extended cleanly with reflection/puddle params as needed — zero new SSBOs, staying strictly within `<= 2` SSBOs per shader stage).
+  - Gate reflection/puddle/specular shading in `scene_3d.wgsl` via compile-time specialization (keeping `Classic` and unlit/sky/particle pipelines lean with zero reflection register overhead and full TBDR HSR/Early-Z).
+
+- **Milestone 5.1 — Dynamic Env Cubemap, Wet Roads / Procedural Puddles & Analytic Night Specular**
+  - **Single Lightweight Dynamic Environment Cubemap Probe (`EnvProbe`)**:
+    - One compact `Rgba16Float` cubemap (`64²` on `Low`/`Medium`, `128²` on `High`/`Ultra`) centered on the player vehicle (excluding the player tractor itself while keeping a hitched trailer, and skipping small nearby clutter `< 15 m` so a single probe avoids duplicate-object ghosts without needing a second far-layer cubemap or depth-raymarch parallax).
+    - Renders sky + terrain + large rooms via read-only `PreparedRenderFrame` traversal; updated amortized (**1 face/frame**) during normal driving and **synchronously (all 6 faces)** on teleports, world loads, camera cuts, or lighting/reflection toggles so roads and water never flash blank.
+    - Pre-filters or generates mipmaps (hardware/compute downsample chain) so rough satin/matte surfaces sample blurry soft sky bounce while puddles, wet asphalt, water, and glass sample sharp reflections.
+  - **Procedural Weather-Driven Puddles & Wet Roads**:
+    - Presentation-only continuous wetness + drying inertia driven by live weather rain/stillness (zero `.pl1` save or Oracle perturbation).
+    - World-space procedural puddle mask on `SurfaceClass::Road` / `SurfaceFlags::WET_SURFACE` surfaces (gated by upward normal `N.z > 0.75`): darkens soaked asphalt albedo, adds animated raindrop ripple normal perturbation via `common_cotangent.wgsl` during active rain, and transitions smoothly from low-roughness mirror puddle centers to rougher damp/wet asphalt.
+  - **Analytic GGX Night Specular & Reflections Integration (Single Unbroken MSAA Pass)**:
+    - Evaluate energy-conserving GGX specular highlights directly inside `ClusteredForward` (`eval_single_light`) for streetlamps, traffic lights, headlights, taillights, and police sirens — creating crisp bright specular spots in puddles and stretched vertical light reflections across wet highways at full MSAA speed with **zero prepass and zero MSAA split** (works identically on Apple Silicon, Desktop DX12/Vulkan, and Android Mobile Vulkan).
+    - Apply dynamic cubemap reflections cleanly to **wet roads/puddles, rivers/lakes/sea (`IS_WATER`), vehicle/building glass (`Glass`), and subtle satin sky bounce on vehicles** while keeping truck cabs authentically matte/satin by default (`roughness ~0.45–0.65`, zero mirror clearcoat unless explicitly enabled via `materials.ini`).
+  - **Settings & Debug Views**:
+    - Add `reflections` quality control (`Off` / `Low` / `Medium` / `High` / `Ultra`) to `openkor.ini` `[GRAPHICS]` and the unified Graphics Settings UI (with `Classic` setting `reflections = Off`).
+    - Add **`PuddleMask`** and **`Roughness`** debug views to `F11`.
+
+- **Milestone 5.2 — Optional Desktop Prepass, Depth Resolve & Screen-Space Reflections (SSR)**
+  - **Optional Depth + Compact Normal/Roughness Prepass & Single Depth Resolve**:
+    - Enabled only on Desktop presets where SSR (`High`/`Ultra`) or Phase 6 GTAO needs resolved normals; skipped completely on Mobile Vulkan / `Off` / `Low` / `Medium` / `Classic` presets (keeping Pass 5 + Pass 7 in one unbroken MSAA pass with full `StoreOp::Discard`).
+    - Pack the Prepass color target as **`(oct_normal.xy, roughness, coverage_alpha)`** so `.a` carries cutout alpha for identical `alpha_to_coverage` MSAA masks between Pass 3 and Pass 5 (never placing roughness in `.a`).
+    - Run the render-pass **Depth Resolve** (`texture_depth_multisampled_2d` → `1× Depth32Float` via `@builtin(frag_depth)`, min/nearest under Reversed-Z) **once per frame**: after Pass 3 when Prepass covers all Pass-5 depth writers (allowing Pass 5 to `StoreOp::Discard` MSAA depth), or after Pass 5 when Prepass/GTAO is off.
+  - **Screen-Space Reflections (SSR) — Explicit MSAA, Pass 7 & Pass 8 Contract**:
+    - When SSR is active (`High` = Half-Res, `Ultra` = Full-Res): Pass 5 (Opaque + Cutout + Z-writing `SolidHighAlpha` and `$$People`, with MSAA) **skips cubemap specular IBL on SSR-eligible wet-road/puddle surfaces** and resolves into `scene_hdr_resolved` (`StoreOp::Discard` on MSAA color); Pass 6 traces SSR over `scene_hdr_resolved` (using resolved depth/normals and optional `prev_view_proj` + `frame_index` temporal denoising on rough wet asphalt) into a dedicated `ssr_tex` (`F * mix(env_cubemap, ssr, confidence)`) and **additively** composites `ssr_tex` onto `scene_hdr_resolved` (zero cubemap double-counting or read-write hazards); Pass 7 renders soft transparents/water single-sampled over `scene_hdr_resolved` against resolved depth; Pass 8 renders mirrors into a small dedicated MSAA target → resolve → blit into `mirror_rect` (or `1×` scissored) and renders the 3D cabin either `1×` over `scene_hdr_resolved` (`LoadOp::Load`) or via a transparent-cleared `cab_msaa` → `cab_1x` premultiplied-alpha composite (never hardware-resolving directly into `scene_hdr_resolved`).
+  - **Debug Views**:
+    - Add **`Normals`** and **`SSRConfidence`** debug views to `F11`.
 
 ---
 
