@@ -37,7 +37,7 @@ fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
 const RESOLVE_LINEAR_K: f32 = 0.95;
 
 fn resolve_linear_ch(x_in: f32) -> f32 {
-    let x = max(x_in, 0.0);
+    let x = clamp(x_in, 0.0, 65504.0);
     if (x <= RESOLVE_LINEAR_K) {
         return x;
     }

@@ -8,7 +8,7 @@ use openkor_render::{
     VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
     WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
     WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
-    build_mirror_camera, build_perspective_proj, compute_csm_strength, map_scene_light,
+    build_mirror_camera, build_perspective_proj, compute_csm_strength_for_light, map_scene_light,
     room_geometry_bounds,
 };
 use openkor_scene::{
@@ -1214,10 +1214,11 @@ impl LiveWorldRenderer {
         // Deviation DEV-035: compute effective Sun/Moon CSM strength right after live weather params
         // so live/parked `effect_Shadow` decals and Pass 5.1c tree blobs attenuate smoothly (`blobShadows=auto`).
         let csm_strength = if self.shadow_quality != ShadowQuality::Off {
-            compute_csm_strength(
+            compute_csm_strength_for_light(
                 live_weather.sun_dir,
                 live_weather.is_night,
                 live_weather.stillness,
+                live_weather.sun_light_rgb,
             )
         } else {
             0.0
@@ -2093,6 +2094,24 @@ impl LiveWorldRenderer {
             if let Some(ref mirror_ctx) = mirror_ctx {
                 total_batches +=
                     self.render_top_mirror_pass(engine, host, &frame_ctx, mirror_ctx)?;
+            }
+
+            // Post-scene 30 Hz windscreen raindrop refraction refresh (runs AFTER all 3D draws so
+            // the 4x MSAA `SceneHDR` pass never splits mid-frame in steady-state rain). Keep `uv_rect`
+            // strictly inside the windshield (below any active top mirror, above the dashboard).
+            if let Some(ref cab) = cab_render_info
+                && let Some(ws) = windscreen.as_deref_mut()
+                && let Some(cab_node) = host.env.scene.graph.node(cab.cab_root)
+            {
+                let v0 = self.last_top_mirror_rect.map_or(0.06_f32, |mr| {
+                    ((mr.y + mr.h) / (frame_ctx.native_h.max(1) as f32) + 0.01).clamp(0.06, 0.32)
+                });
+                let _ = ws.capture_env_post_scene(
+                    engine,
+                    &mut self.assets,
+                    cab_node.cluster,
+                    [0.08, v0, 0.92, 0.56],
+                );
             }
 
             Ok(total_batches)

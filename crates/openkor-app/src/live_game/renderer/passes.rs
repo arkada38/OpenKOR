@@ -49,7 +49,7 @@ pub(super) struct VehicleSnapshotResult {
 }
 
 pub(super) struct CabRenderInfo {
-    cab_root: NodeId,
+    pub(super) cab_root: NodeId,
     rule_node: Option<NodeId>,
     tacho_node: Option<NodeId>,
     speed_node: Option<NodeId>,
@@ -2405,8 +2405,8 @@ impl LiveWorldRenderer {
             ..ctx.params
         };
         let stats = if let Some((cl, main_scene_lamps)) = clustered {
-            // Deviation DEV-034: transform sun/moon/lightning + up to 16 nearest non-player-headlight
-            // world lights into `CABINES.B3D` local space (`p_world * truck_inv_rot - cam_origin`).
+            // Deviation DEV-034: transform sun/moon/lightning + up to 4 highest-contribution
+            // non-player-headlight world lights into `CABINES.B3D` local space.
             let hemi_up_raw = Vec3::new(0.0, 0.0, 1.0).transform_dir(&cab.truck_inv_rot);
             let hemi_up_v = if hemi_up_raw.length_sq() > 1e-6 {
                 hemi_up_raw.normalized()
@@ -2423,26 +2423,11 @@ impl LiveWorldRenderer {
                 }
                 cab_dirs.push(dl);
             }
-            let mut scored_locals: Vec<(f64, usize, LightDesc)> = Vec::new();
-            for (idx, &l) in cl
-                .cab_dynamic_lights
-                .iter()
-                .chain(main_scene_lamps.iter())
-                .enumerate()
-            {
-                if l.kind == LightType::Directional || !l.range.is_finite() || l.range <= 0.0 {
-                    continue;
-                }
-                let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
-                let d2 = (pw - cab.player_world_pos).length_sq();
-                let reach = f64::from(l.range) + 12.0;
-                if d2.is_finite() && d2 <= reach * reach {
-                    scored_locals.push((d2, idx, l));
-                }
-            }
-            scored_locals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let mut cab_locals: Vec<LightDesc> = Vec::with_capacity(scored_locals.len().min(16));
-            for (_, _, mut l) in scored_locals.into_iter().take(16) {
+            let mut cab_locals = select_top_cab_local_lights(
+                cl.cab_dynamic_lights.iter().chain(main_scene_lamps.iter()),
+                cab.player_world_pos,
+            );
+            for l in &mut cab_locals {
                 let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
                 let pc = pw.transform_point(&cab.truck_inv_rot) - cab.cam_origin;
                 l.position = [pc.x, pc.y, pc.z];
@@ -2456,7 +2441,6 @@ impl LiveWorldRenderer {
                 }
                 l.shadow_slot = -1;
                 l.shadow_strength = 0.0;
-                cab_locals.push(l);
             }
             let kf = k as f32;
             let sky_cab = [
@@ -3134,6 +3118,68 @@ impl LiveWorldRenderer {
     }
 }
 
+/// Ranks nearby non-directional lights by attenuated contribution on a `2.5 m` cab bounding sphere
+/// (culling spotlights whose cone misses that sphere) and keeps the top 4 for `ForwardHemi`.
+fn select_top_cab_local_lights<'a, I>(lights: I, player_world_pos: Vec3) -> Vec<LightDesc>
+where
+    I: IntoIterator<Item = &'a LightDesc>,
+{
+    const MAX_CAB_LOCAL_LIGHTS: usize = 4;
+    const CAB_BOUND_RADIUS_M: f32 = 2.5;
+    let mut scored_locals: Vec<(f32, usize, LightDesc)> = Vec::new();
+    for (idx, &l) in lights.into_iter().enumerate() {
+        if l.kind == LightType::Directional || !l.range.is_finite() || l.range <= 0.0 {
+            continue;
+        }
+        let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
+        let to_cab = player_world_pos - pw;
+        let d2 = to_cab.length_sq();
+        let reach = f64::from(l.range) + f64::from(CAB_BOUND_RADIUS_M);
+        if !d2.is_finite() || d2 > reach * reach {
+            continue;
+        }
+        let dist = d2.sqrt() as f32;
+        if l.kind == LightType::Spot && dist > CAB_BOUND_RADIUS_M {
+            let sdir = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
+            let slen = sdir.length();
+            if slen > 1e-4 {
+                let cos_ang = to_cab.dot(sdir) / (f64::from(dist) * slen);
+                let angular_pad = (f64::from(CAB_BOUND_RADIUS_M) / f64::from(dist))
+                    .min(1.0)
+                    .asin();
+                let half_phi =
+                    (f64::from(l.phi.max(0.2)) * 0.5 + angular_pad).min(core::f64::consts::PI);
+                if cos_ang < half_phi.cos() {
+                    continue;
+                }
+            }
+        }
+        let lum = 0.2126 * l.diffuse[0].max(0.0)
+            + 0.7152 * l.diffuse[1].max(0.0)
+            + 0.0722 * l.diffuse[2].max(0.0);
+        if lum <= 1e-4 {
+            continue;
+        }
+        let eff_dist = (dist - CAB_BOUND_RADIUS_M).max(0.0);
+        let denom = (l.attenuation[0]
+            + l.attenuation[1] * eff_dist
+            + l.attenuation[2] * eff_dist * eff_dist)
+            .max(1e-3);
+        let r_norm = (eff_dist / l.range.max(1e-3)).clamp(0.0, 1.0);
+        let win = (1.0 - r_norm * r_norm).max(0.0);
+        let contrib = (lum / denom) * win * win;
+        if contrib > 1e-4 {
+            scored_locals.push((contrib, idx, l));
+        }
+    }
+    scored_locals.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored_locals
+        .into_iter()
+        .take(MAX_CAB_LOCAL_LIGHTS)
+        .map(|(_, _, l)| l)
+        .collect()
+}
+
 #[inline]
 fn scale_ui_rect(r: UiRect, sx: f32, sy: f32) -> UiRect {
     UiRect::new(r.x * sx, r.y * sy, r.w * sx, r.h * sy)
@@ -3154,5 +3200,88 @@ fn scale_scissor_rect(r: ScissorRect, sx: f32, sy: f32, max_w: u32, max_h: u32) 
         y: y0,
         width: x1.saturating_sub(x0),
         height: y1.saturating_sub(y0),
+    }
+}
+
+#[cfg(test)]
+mod cab_light_cull_tests {
+    use super::*;
+
+    fn mk_spot(pos: [f32; 3], dir: [f32; 3], range: f32, phi: f32, lum: f32) -> LightDesc {
+        LightDesc {
+            kind: LightType::Spot,
+            position: pos,
+            direction: dir,
+            diffuse: [lum, lum, lum, 1.0],
+            range,
+            phi,
+            theta: phi * 0.5,
+            attenuation: [1.0, 0.05, 0.0],
+            ..LightDesc::default()
+        }
+    }
+
+    #[test]
+    fn cab_local_culling_honors_bounding_radius_cone_pad_and_top_4_ranking() {
+        let cab_pos = Vec3::ZERO;
+        // 1. Brake light at 10.5 m with range 10.0 m still reaches the 2.5 m cab exterior.
+        let near_edge = LightDesc {
+            kind: LightType::Point,
+            position: [0.0, 10.5, 0.0],
+            diffuse: [0.8, 0.2, 0.2, 1.0],
+            range: 10.0,
+            attenuation: [1.0, 0.0, 0.0],
+            ..LightDesc::default()
+        };
+        // 2. Close off-axis oncoming headlight at 4.0 m aiming ~50 deg off cab center still
+        //    grazes the 2.5 m cab sphere (half_phi 0.47 + asin(2.5/4) 0.67 = 1.14 rad > 0.87 rad).
+        let grazing_spot = mk_spot([0.0, 4.0, 0.0], [0.766, -0.643, 0.0], 75.0, 0.94, 1.4);
+        // 3. Spotlight aimed strictly away from cab must be culled.
+        let away_spot = mk_spot([0.0, 6.0, 0.0], [0.0, 1.0, 0.0], 75.0, 0.94, 2.0);
+        // 4. Three strong point lights + one weaker distant light to test top-4 cap & ordering.
+        let p_bright = LightDesc {
+            kind: LightType::Point,
+            position: [2.0, 0.0, 0.0],
+            diffuse: [2.0, 2.0, 2.0, 1.0],
+            range: 30.0,
+            attenuation: [1.0, 0.0, 0.0],
+            ..LightDesc::default()
+        };
+        let p_mid = LightDesc {
+            kind: LightType::Point,
+            position: [5.0, 0.0, 0.0],
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            range: 30.0,
+            attenuation: [1.0, 0.0, 0.0],
+            ..LightDesc::default()
+        };
+        let p_weak = LightDesc {
+            kind: LightType::Point,
+            position: [25.0, 0.0, 0.0],
+            diffuse: [0.2, 0.2, 0.2, 1.0],
+            range: 30.0,
+            attenuation: [1.0, 0.1, 0.0],
+            ..LightDesc::default()
+        };
+
+        let all = [near_edge, grazing_spot, away_spot, p_bright, p_mid, p_weak];
+        let picked = select_top_cab_local_lights(all.iter(), cab_pos);
+        assert_eq!(picked.len(), 4);
+        assert!(
+            !picked.iter().any(|l| l.position == away_spot.position),
+            "away-facing spotlight must be culled"
+        );
+        assert!(
+            picked.iter().any(|l| l.position == grazing_spot.position),
+            "close off-axis spotlight intersecting 2.5 m cab sphere must be kept"
+        );
+        assert!(
+            picked.iter().any(|l| l.position == near_edge.position),
+            "light within range + 2.5 m cab radius must be kept"
+        );
+        assert_eq!(
+            picked[0].position, p_bright.position,
+            "highest-contribution light must rank first"
+        );
     }
 }

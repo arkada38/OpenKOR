@@ -920,7 +920,15 @@ impl FramePipeline {
             None
         };
         let eff_a2c = key.alpha_to_coverage && msaa_samples > 1;
-        let frag_constants = [("ALPHA_TO_COVERAGE", if eff_a2c { 1.0 } else { 0.0 })];
+        let eff_may_discard = key.may_discard && !eff_a2c;
+        let frag_constants = [
+            ("ALPHA_TO_COVERAGE", if eff_a2c { 1.0 } else { 0.0 }),
+            ("MAY_DISCARD", if eff_may_discard { 1.0 } else { 0.0 }),
+            ("SHADING_MODE", f64::from(key.shading_mode)),
+            ("SHADOW_MODE", f64::from(key.shadow_mode)),
+            ("HAS_STAGE1", if key.has_stage1 { 1.0 } else { 0.0 }),
+            ("DEBUG_VIEW_ON", if key.debug_view_on { 1.0 } else { 0.0 }),
+        ];
 
         let pl = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("openkor-scene-pso"),
@@ -1012,10 +1020,12 @@ impl FramePipeline {
         &mut self,
         device: &wgpu::Device,
         msaa_samples: u32,
+        shadows_enabled: bool,
     ) -> usize {
         let le = CompareFunc::LessEqual as u8;
         let always = CompareFunc::Always as u8;
-        let mut keys = Vec::with_capacity(20);
+        let world_shadow_mode = u8::from(shadows_enabled);
+        let mut keys = Vec::with_capacity(24);
 
         // 1. Opaque world / vehicle / terrain / mirror triangles (None / Back / Front culling).
         for cull in [0u8, 1u8, 2u8] {
@@ -1032,13 +1042,36 @@ impl FramePipeline {
                     blend_enable: false,
                     src_blend: NormBlendFactor::One,
                     dst_blend: NormBlendFactor::Zero,
+                    may_discard: false,
+                    shading_mode: 2,
+                    shadow_mode: world_shadow_mode,
+                    has_stage1: false,
+                    debug_view_on: false,
                 });
             }
         }
 
-        // 2. Cutout foliage / fences (MSAA alpha_to_coverage when MSAA > 1x).
-        if msaa_samples > 1 {
-            for cull in [0u8, 1u8, 2u8] {
+        // 2. Cutout foliage / fences / color-key billboards (discard for all MSAA + A2C when MSAA > 1x).
+        for cull in [0u8, 1u8, 2u8] {
+            keys.push(ScenePipelineKey {
+                topology: GpuTopology::TriangleList,
+                strip_indexed: false,
+                cull_mode: cull,
+                wireframe: false,
+                z_write_enable: true,
+                z_func: le,
+                decal_depth_bias: false,
+                alpha_to_coverage: false,
+                blend_enable: false,
+                src_blend: NormBlendFactor::One,
+                dst_blend: NormBlendFactor::Zero,
+                may_discard: true,
+                shading_mode: 2,
+                shadow_mode: world_shadow_mode,
+                has_stage1: false,
+                debug_view_on: false,
+            });
+            if msaa_samples > 1 {
                 keys.push(ScenePipelineKey {
                     topology: GpuTopology::TriangleList,
                     strip_indexed: false,
@@ -1051,6 +1084,11 @@ impl FramePipeline {
                     blend_enable: false,
                     src_blend: NormBlendFactor::One,
                     dst_blend: NormBlendFactor::Zero,
+                    may_discard: false,
+                    shading_mode: 2,
+                    shadow_mode: world_shadow_mode,
+                    has_stage1: false,
+                    debug_view_on: false,
                 });
             }
         }
@@ -1069,6 +1107,11 @@ impl FramePipeline {
                 blend_enable: true,
                 src_blend: NormBlendFactor::SrcAlpha,
                 dst_blend: NormBlendFactor::OneMinusSrcAlpha,
+                may_discard: false,
+                shading_mode: 0,
+                shadow_mode: 0,
+                has_stage1: false,
+                debug_view_on: false,
             });
             keys.push(ScenePipelineKey {
                 topology: GpuTopology::TriangleList,
@@ -1082,6 +1125,11 @@ impl FramePipeline {
                 blend_enable: true,
                 src_blend: NormBlendFactor::SrcAlpha,
                 dst_blend: NormBlendFactor::One,
+                may_discard: false,
+                shading_mode: 0,
+                shadow_mode: 0,
+                has_stage1: false,
+                debug_view_on: false,
             });
         }
 
@@ -1104,6 +1152,11 @@ impl FramePipeline {
                     blend_enable: true,
                     src_blend: src,
                     dst_blend: dst,
+                    may_discard: false,
+                    shading_mode: 0,
+                    shadow_mode: 0,
+                    has_stage1: false,
+                    debug_view_on: false,
                 });
             }
         }
@@ -1121,6 +1174,11 @@ impl FramePipeline {
             blend_enable: false,
             src_blend: NormBlendFactor::One,
             dst_blend: NormBlendFactor::Zero,
+            may_discard: false,
+            shading_mode: 0,
+            shadow_mode: 0,
+            has_stage1: false,
+            debug_view_on: false,
         });
 
         for key in keys {

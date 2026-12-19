@@ -8,6 +8,7 @@ const SURFACE_RECEIVES_SHADOW: u32 = 16u; // 1 << 4
 const SURFACE_IS_FOLIAGE: u32 = 512u;     // 1 << 9
 const SURFACE_IS_SKY: u32 = 1024u;        // 1 << 10
 const SURFACE_IS_WATER: u32 = 2048u;      // 1 << 11
+const SURFACE_SRGB_ALPHA_BLEND: u32 = 4096u; // 1 << 12
 
 const CLUSTER_DIM_X: u32 = 16u;
 const CLUSTER_DIM_Y: u32 = 8u;

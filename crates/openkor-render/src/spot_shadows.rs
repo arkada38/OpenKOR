@@ -501,6 +501,7 @@ pub struct SpotShadowAtlasCache {
     last_quality: ShadowQuality,
     last_max_tex_dim: u32,
     seed_full_strength: bool,
+    frame_index: u64,
 }
 
 impl Default for SpotShadowAtlasCache {
@@ -517,6 +518,7 @@ impl SpotShadowAtlasCache {
             last_quality: ShadowQuality::Off,
             last_max_tex_dim: 0,
             seed_full_strength: true,
+            frame_index: 0,
         }
     }
 
@@ -536,6 +538,7 @@ impl SpotShadowAtlasCache {
     pub fn invalidate(&mut self) {
         self.invalidate_tiles();
         self.seed_full_strength = true;
+        self.frame_index = 0;
     }
 
     /// Schedules spotlight shadow tiles for the current frame.
@@ -732,6 +735,8 @@ impl SpotShadowAtlasCache {
         let mut assignments = BTreeMap::new();
         let mut uniforms = SpotShadowUniforms::default();
         let mut active_slot_mask: u32 = 0;
+        let frame_idx = self.frame_index;
+        self.frame_index = self.frame_index.wrapping_add(1);
 
         for slot_idx in 0..max_slots {
             let Some(rec) = self.slots[slot_idx].as_mut() else {
@@ -750,7 +755,17 @@ impl SpotShadowAtlasCache {
                 || (cand.far_plane - rec.last_far).abs() > 1e-3
                 || (cand.fov_radians - rec.last_fov).abs() > 1e-4;
 
-            if pose_changed {
+            // Player headlights and nearby AI headlights (<= 45 m) update every frame; distant AI
+            // headlights (> 45 m) stagger every 2nd frame while holding their last rasterized
+            // `light_view_proj` locked to the cached atlas tile so shadows never swim.
+            let dist_sq_cam = (cand.origin - cam_world_pos).length_sq();
+            let allow_dynamic_update = rec.is_static
+                || rec.key == SpotShadowKey::PlayerHeadlights
+                || !rec.tile_valid
+                || dist_sq_cam <= (45.0 * 45.0)
+                || ((slot_idx as u64 + frame_idx) & 1) == 0;
+
+            if allow_dynamic_update && pose_changed {
                 let (vp, planes) = build_spot_shadow_matrix(
                     cand.origin,
                     cand.direction,
@@ -793,7 +808,7 @@ impl SpotShadowAtlasCache {
                 rec.had_dynamic_occluder = has_dynamic_occluder;
                 dirty
             } else {
-                true
+                allow_dynamic_update
             };
             rec.tile_valid = true;
 
@@ -1360,5 +1375,60 @@ mod tests {
             ai_b_after > ai_b_before && ai_b_after < 1.0,
             "invalidate_tiles must preserve smooth fade progress ({ai_b_before} -> {ai_b_after})"
         );
+    }
+
+    #[test]
+    fn distant_ai_headlight_staggers_every_other_frame_with_locked_vp() {
+        let mut cache = SpotShadowAtlasCache::new();
+        let cam = Vec3::ZERO;
+        let far_key = SpotShadowKey::VehicleHeadlights(77);
+        let mk_far = |y: f32| {
+            mk_headlight_cand(
+                far_key,
+                Vec3::new(0.0, y, 1.0),
+                Vec3::new(0.0, -1.0, -0.1).normalized(),
+                75.0,
+                1.1,
+            )
+        };
+
+        // Frame 1: initial render always populates the tile (`!tile_valid`).
+        let p0 = cache.plan_frame(ShadowQuality::High, 2048, cam, 0.016, &[mk_far(60.0)], &[]);
+        let t0 = p0.tasks.iter().find(|t| t.key == far_key).unwrap();
+        assert!(t0.render_this_frame, "initial tile must always render");
+        let vp0 = t0.light_view_proj;
+
+        // Next 4 moving frames beyond 45 m must alternate `render_this_frame` and hold
+        // `light_view_proj` strictly locked to the cached tile on skipped frames.
+        let mut prev_vp = vp0;
+        let mut rendered_count = 0usize;
+        let mut skipped_count = 0usize;
+        for step in 1..=4 {
+            let p = cache.plan_frame(
+                ShadowQuality::High,
+                2048,
+                cam,
+                0.016,
+                &[mk_far(60.0 + step as f32 * 0.5)],
+                &[],
+            );
+            let t = p.tasks.iter().find(|t| t.key == far_key).unwrap();
+            if t.render_this_frame {
+                rendered_count += 1;
+                assert_ne!(
+                    t.light_view_proj, prev_vp,
+                    "updated frame {step} must refresh light_view_proj"
+                );
+                prev_vp = t.light_view_proj;
+            } else {
+                skipped_count += 1;
+                assert_eq!(
+                    t.light_view_proj, prev_vp,
+                    "skipped frame {step} must keep light_view_proj locked to cached atlas tile"
+                );
+            }
+        }
+        assert_eq!(rendered_count, 2);
+        assert_eq!(skipped_count, 2);
     }
 }

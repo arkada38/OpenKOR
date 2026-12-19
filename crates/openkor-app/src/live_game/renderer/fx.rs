@@ -2264,6 +2264,7 @@ impl LiveWorldRenderer {
                 st.dst_blend = BlendFactor::InvSrcAlpha;
                 st.z_enable = true;
                 st.z_write_enable = false;
+                st.semantic_material.flags |= openkor_render::SurfaceFlags::SRGB_ALPHA_BLEND;
                 engine.draw_3d(&st, &self.scratch_particle_buckets[mat_idx], None)?;
                 batches += 1;
             }

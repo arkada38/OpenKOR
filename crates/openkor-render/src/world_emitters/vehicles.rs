@@ -1776,6 +1776,7 @@ impl VehicleVisuals {
         st.stages[0].alpha_arg2 = 0; // DIFFUSE
         st.stages[1].color_op = 1; // DISABLE
         st.stages[1].alpha_op = 1; // DISABLE
+        st.semantic_material.flags |= crate::SurfaceFlags::SRGB_ALPHA_BLEND;
         engine.draw_3d(&st, beam_verts, None)?;
         Ok(1)
     }

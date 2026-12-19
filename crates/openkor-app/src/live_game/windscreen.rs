@@ -366,9 +366,9 @@ impl WindscreenRainState {
             .is_none_or(|(tid, fc)| tid != env_tex || self.frame_counter.wrapping_sub(fc) >= 2)
     }
 
-    /// Uploads dirty `txr\glass.txr` (`256×256` alpha mask) and captures the live rendered 3D
-    /// world through retail `Dial_Update` wavy refraction into `txr\glass_env.txr` (`128×128`)
-    /// entirely on the GPU at 30 Hz simulation cadence.
+    /// Uploads dirty `txr\glass.txr` (`256×256` alpha mask) and seeds `txr\glass_env.txr`
+    /// (`128×128`) mid-frame ONLY on the first rainy frame (or target recreation). Steady-state
+    /// 30 Hz refraction refreshes run post-scene via [`Self::capture_env_post_scene`].
     pub fn upload_textures(
         &mut self,
         engine: &mut RenderEngine,
@@ -411,7 +411,45 @@ impl WindscreenRainState {
                 Self::ENV_SIZE as u32,
                 Self::ENV_SIZE as u32,
             )?;
-            if self.should_capture_glass_env(env_tex) && engine.capture_glass_refraction(env_tex) {
+            // Seed `glass_env.txr` mid-frame ONLY on the first rainy frame (or target recreation);
+            // steady-state 30 Hz refreshes run post-scene via `capture_env_post_scene` so the
+            // 4x MSAA `SceneHDR` pass stays unbroken and discards MSAA tile memory cleanly.
+            let needs_initial_seed = match self.last_env_capture {
+                Some((prev_tex, _)) => prev_tex != env_tex,
+                None => true,
+            };
+            if needs_initial_seed && engine.capture_glass_refraction(env_tex) {
+                self.last_env_capture = Some((env_tex, self.frame_counter));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refreshes `txr\glass_env.txr` (`128×128`) at 30 Hz cadence AFTER the main `SceneHDR` pass
+    /// finishes, sampling the caller-supplied clean windshield `uv_rect` (above the dashboard and
+    /// below any active top rear-view mirror) so raindrop refraction stays live without splitting
+    /// the MSAA TBDR render pass.
+    pub fn capture_env_post_scene(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        cab_cluster: ClusterId,
+        uv_rect: [f32; 4],
+    ) -> Result<(), RenderError> {
+        if !self.show_glass() {
+            return Ok(());
+        }
+        if let Some(env_idx) = assets.find_texture_index(cab_cluster, "glass_env.txr") {
+            let env_tex = assets.ensure_dynamic_rgba8_target(
+                engine,
+                cab_cluster,
+                env_idx,
+                Self::ENV_SIZE as u32,
+                Self::ENV_SIZE as u32,
+            )?;
+            if self.should_capture_glass_env(env_tex)
+                && engine.capture_glass_refraction_rect(env_tex, uv_rect)
+            {
                 self.last_env_capture = Some((env_tex, self.frame_counter));
             }
         }

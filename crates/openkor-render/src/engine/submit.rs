@@ -233,6 +233,7 @@ impl RenderEngine {
             self.flush_internal(false);
         }
         let packed = pack_shadow_uniforms(uniforms);
+        self.csm_shadow_enabled = uniforms.shadow_meta[2] != 0;
         self.queue
             .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&packed));
     }
@@ -252,6 +253,7 @@ impl RenderEngine {
             self.flush_internal(false);
         }
         let packed = pack_spot_shadow_uniforms(uniforms);
+        self.spot_shadow_enabled = uniforms.meta[2] != 0;
         self.queue
             .write_buffer(&self.spot_shadow_ub, 0, bytemuck::cast_slice(&packed));
     }
@@ -797,13 +799,12 @@ impl RenderEngine {
             self.mark_texture_used_in_epoch(state.stages[1].texture);
         }
 
-        let pipeline_key = ScenePipelineKey::from_draw_state(
+        let base_pipeline_key = ScenePipelineKey::from_draw_state(
             state,
             is_indexed,
             self.adapter_info.supports_wireframe,
             self.targets.msaa_samples,
         );
-        self.ensure_scene_pipeline(pipeline_key);
 
         // 1. FrameUniforms (@group(0) @binding(0)), deduplicated across consecutive draws.
         let (lighting_pack, copy_per_draw_lights) = if state.is_rhw || is_sky {
@@ -937,8 +938,40 @@ impl RenderEngine {
             has_tex0,
             has_tex1,
             tex0_keyed,
-            pipeline_key.alpha_to_coverage,
+            base_pipeline_key.alpha_to_coverage,
         );
+        let debug_view_on = !matches!(self.render_debug_view, RenderDebugView::Off);
+        let shading_mode: u8 = if !lighting_on {
+            0
+        } else {
+            match lighting_pack.lighting_mode {
+                0 => 1,
+                1 => 2,
+                _ => 3,
+            }
+        };
+        let is_water = (state.semantic_material.flags & SurfaceFlags::IS_WATER) != 0;
+        let base_receives_shadow = lighting_pack.lighting_mode != 2
+            && !is_sky
+            && !state.is_rhw
+            && (state.semantic_material.flags & SurfaceFlags::RECEIVES_SHADOW) != 0;
+        let csm_on = base_receives_shadow
+            && self.csm_shadow_enabled
+            && (lighting_on || is_water || debug_view_on);
+        let spot_on = lighting_on
+            && lighting_pack.lighting_mode == 1
+            && base_receives_shadow
+            && self.spot_shadow_enabled;
+        let shadow_mode = u8::from(csm_on) | (u8::from(spot_on) << 1);
+        let has_stage1 = state.stages[0].color_op > 1 && state.stages[1].color_op > 1;
+        let pipeline_key = base_pipeline_key.with_shader_spec(
+            packed_mat.may_discard(),
+            shading_mode,
+            shadow_mode,
+            has_stage1,
+            debug_view_on,
+        );
+        self.ensure_scene_pipeline(pipeline_key);
         let mat_uniform_offset = push_aligned_uniform(
             &mut self.staging.mat_uniforms,
             self.mat_uniform_stride_words,

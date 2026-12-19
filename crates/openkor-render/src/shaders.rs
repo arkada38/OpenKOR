@@ -893,7 +893,41 @@ impl PackedMaterialUniforms {
         );
 
         // 40..44: flags2 (has_tex0, has_tex1, alpha_test_func_packed, surface_flags)
-        let alpha_packed = (alpha_test & 0xFF) | ((alpha_func & 0xFF) << 8);
+        // Bits 16..18 encode `early_alpha_mode` so `scene_3d.wgsl` can discard completely
+        // transparent cutout/alpha-blend pixels (e.g., 95% of fullscreen windscreen `glass.txr`
+        // and cutout foliage borders) BEFORE `eval_per_pixel_lights` and shadow PCF whenever
+        // `cur.a <= t0.a` is guaranteed by the stage combiners:
+        //   1 = alpha-test GREATER (`t0.a <= alpha_ref` discards)
+        //   2 = non-depth-writing `SrcAlpha / InvSrcAlpha` (`t0.a <= 0.002` discards)
+        let s0_alpha_bounded_by_tex0 = s0_active
+            && has_tex0
+            && ((s0.alpha_op == 2 && s0.alpha_arg1 == 2)
+                || (s0.alpha_op == 4 && (s0.alpha_arg1 == 2 || s0.alpha_arg2 == 2)));
+        let s1_preserves_or_scales_cur_alpha = s1.color_op <= 1
+            || s1.alpha_op <= 1
+            || (s1.alpha_op == 3 && s1.alpha_arg2 == 1)
+            || (s1.alpha_op == 2 && s1.alpha_arg1 == 1)
+            || (s1.alpha_op == 4 && (s1.alpha_arg1 == 1 || s1.alpha_arg2 == 1));
+        let early_alpha_mode: u32 =
+            if !eff_a2c && s0_alpha_bounded_by_tex0 && s1_preserves_or_scales_cur_alpha {
+                if alpha_test != 0 && alpha_func == 5 {
+                    1
+                } else if lighting_on
+                    && alpha_test == 0
+                    && !state.z_write_enable
+                    && state.alpha_blend_enable
+                    && state.src_blend == BlendFactor::SrcAlpha
+                    && state.dst_blend == BlendFactor::InvSrcAlpha
+                {
+                    2
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+        let alpha_packed =
+            (alpha_test & 0xFF) | ((alpha_func & 0xFF) << 8) | ((early_alpha_mode & 0x3) << 16);
         push_u4(
             &mut words,
             &mut cur,
@@ -907,6 +941,15 @@ impl PackedMaterialUniforms {
 
         debug_assert_eq!(cur, MATERIAL_UNIFORMS_WORDS);
         Self { words }
+    }
+
+    /// Returns `true` when this material can execute a fragment `discard` (alpha-test or early
+    /// transparent discard under non-A2C), requiring a `MAY_DISCARD = true` specialized pipeline.
+    #[inline]
+    #[must_use]
+    pub const fn may_discard(&self) -> bool {
+        let alpha_packed = self.words[42];
+        (alpha_packed & 0xFF) != 0 || ((alpha_packed >> 16) & 0x3) != 0
     }
 }
 
@@ -1228,6 +1271,12 @@ mod tests {
         let s3d = scene_3d_wgsl();
         assert!(s3d.contains("fn cotangent_frame("));
         assert!(s3d.contains("override ALPHA_TO_COVERAGE"));
+        assert!(s3d.contains("override MAY_DISCARD"));
+        assert!(s3d.contains("override SHADING_MODE"));
+        assert!(s3d.contains("override SHADOW_MODE"));
+        assert!(s3d.contains("override HAS_STAGE1"));
+        assert!(s3d.contains("override DEBUG_VIEW_ON"));
+        assert!(s3d.contains("SURFACE_SRGB_ALPHA_BLEND"));
         assert!(s3d.contains("@group(0) @binding(1) var<storage, read> lights"));
         assert!(s3d.contains("@group(0) @binding(2) var<storage, read> cluster_data"));
         assert!(s3d.contains("@group(0) @binding(3) var<uniform> shadow: ShadowUniforms"));
@@ -1327,5 +1376,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_material_early_alpha_mode_and_may_discard_respect_combiners() {
+        let base_state = || {
+            let mut st = Draw3DState {
+                has_normal: true,
+                lighting_enable: true,
+                ..Draw3DState::default()
+            };
+            st.stages[0].color_op = 4; // MODULATE
+            st.stages[0].alpha_op = 4; // MODULATE (tex0 * diffuse)
+            st.stages[0].alpha_arg1 = 2; // TEXTURE
+            st.stages[0].alpha_arg2 = 0; // DIFFUSE
+            st.stages[1].color_op = 1; // DISABLE
+            st
+        };
+
+        // 1. Opaque draw: early_alpha_mode = 0, may_discard = false (TBDR HSR/Early-Z enabled).
+        let st_opaque = base_state();
+        let pm_opaque = PackedMaterialUniforms::from_draw_3d(&st_opaque, true, false, false, false);
+        assert_eq!((pm_opaque.words[42] >> 16) & 0x3, 0);
+        assert!(!pm_opaque.may_discard());
+
+        // 2. Alpha-test GREATER cutout (non-A2C): early_alpha_mode = 1, may_discard = true.
+        let mut st_cutout = base_state();
+        st_cutout.alpha_test_enable = true;
+        st_cutout.alpha_func = crate::CompareFunc::Greater;
+        st_cutout.alpha_ref = 16;
+        let pm_cut = PackedMaterialUniforms::from_draw_3d(&st_cutout, true, false, false, false);
+        assert_eq!((pm_cut.words[42] >> 16) & 0x3, 1);
+        assert!(pm_cut.may_discard());
+
+        // 3. Same cutout under MSAA A2C: early_alpha_mode = 0 (never discards under A2C).
+        let pm_a2c = PackedMaterialUniforms::from_draw_3d(&st_cutout, true, false, false, true);
+        assert_eq!((pm_a2c.words[42] >> 16) & 0x3, 0);
+
+        // 4. Lit non-Z-write SrcAlpha/InvSrcAlpha (e.g. windscreen glass.txr): mode 2, may_discard = true.
+        let mut st_glass = base_state();
+        st_glass.alpha_blend_enable = true;
+        st_glass.src_blend = BlendFactor::SrcAlpha;
+        st_glass.dst_blend = BlendFactor::InvSrcAlpha;
+        st_glass.z_write_enable = false;
+        let pm_glass = PackedMaterialUniforms::from_draw_3d(&st_glass, true, false, false, false);
+        assert_eq!((pm_glass.words[42] >> 16) & 0x3, 2);
+        assert!(pm_glass.may_discard());
+
+        // 5. Unlit SrcAlpha/InvSrcAlpha (rain/spray): mode 0, may_discard = false (keeps Early-Z).
+        let mut st_unlit_fx = st_glass.clone();
+        st_unlit_fx.lighting_enable = false;
+        let pm_fx = PackedMaterialUniforms::from_draw_3d(&st_unlit_fx, true, false, false, false);
+        assert_eq!((pm_fx.words[42] >> 16) & 0x3, 0);
+        assert!(!pm_fx.may_discard());
+
+        // 6. COMPLEMENT texture alpha (0x12) must NOT trigger early_alpha_mode.
+        let mut st_comp = st_glass.clone();
+        st_comp.stages[0].alpha_arg1 = 0x12; // TEXTURE | COMPLEMENT
+        let pm_comp = PackedMaterialUniforms::from_draw_3d(&st_comp, true, false, false, false);
+        assert_eq!((pm_comp.words[42] >> 16) & 0x3, 0);
+        assert!(!pm_comp.may_discard());
+
+        // 7. Non-bounding Stage 1 alpha op (ADD = 7) must reject early_alpha_mode.
+        let mut st_s1_add = st_glass;
+        st_s1_add.stages[1].color_op = 4;
+        st_s1_add.stages[1].alpha_op = 7; // ADD
+        let pm_s1 = PackedMaterialUniforms::from_draw_3d(&st_s1_add, true, true, false, false);
+        assert_eq!((pm_s1.words[42] >> 16) & 0x3, 0);
+        assert!(!pm_s1.may_discard());
     }
 }

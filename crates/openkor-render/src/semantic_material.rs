@@ -96,6 +96,10 @@ impl SurfaceFlags {
     pub const IS_SKY: u32 = 1 << 10;
     /// Water surface (rivers, lakes, sea) receiving directional CSM shadow attenuation.
     pub const IS_WATER: u32 = 1 << 11;
+    /// Legacy sRGB-authored soft translucent FX sprite (`mvapor`, `msmoke`, `dust`, `mat_l_noise*`):
+    /// squares perceptual sRGB alpha (`a * a`) before linear HDR blending so faint edges stay
+    /// soft instead of brightening 2x-6x after linear-to-sRGB resolve.
+    pub const SRGB_ALPHA_BLEND: u32 = 1 << 12;
 }
 
 /// Resolved presentation/material semantics attached to a cluster material slot.

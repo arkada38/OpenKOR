@@ -37,8 +37,8 @@ pub use semantic_material::{
 pub use shadows::{
     BuiltCascade, CsmCameraBasis, CsmCascadeCache, CsmCascadeTask, CsmFramePlan, CsmPlanInput,
     CsmShadowUniforms, MAX_CSM_CASCADES, build_texel_snapped_cascade, compute_csm_strength,
-    compute_practical_splits, extract_ortho_frustum_planes, light_horizontal_right,
-    light_view_basis,
+    compute_csm_strength_for_light, compute_practical_splits, extract_ortho_frustum_planes,
+    light_horizontal_right, light_view_basis,
 };
 pub use spot_shadows::{
     MAX_SPOT_SHADOWS, SPOT_BASE_TILE_RES, SPOT_HYSTERESIS_MULTIPLIER, SPOT_MOVER_SPHERE_PADDING,

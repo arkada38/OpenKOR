@@ -570,6 +570,14 @@ impl RenderEngine {
     /// refraction into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU,
     /// matching `target`'s `TextureFormat` (`Rgba8UnormSrgb` or `Rgba8Unorm`) without double-gamma.
     pub fn capture_glass_refraction(&mut self, target: TextureId) -> bool {
+        // Retail `Dial_Update` (`weather.cpp:1871-1880`) crops ~2.5% X / ~8.3% Y margins.
+        self.capture_glass_refraction_rect(target, [0.025, 0.083, 0.975, 0.917])
+    }
+
+    /// Captures a cropped `uv_rect` (`[u0, v0, u1, v1]`) of the resolved `scene_hdr` backbuffer
+    /// through retail `Dial_Update` wavy refraction into `target` (`128×128`). Calling this
+    /// post-scene (before `resolve_hdr_to_ldr`) avoids splitting the `SceneHDR` MSAA TBDR pass.
+    pub fn capture_glass_refraction_rect(&mut self, target: TextureId, uv_rect: [f32; 4]) -> bool {
         let Some((tw, th, fmt)) = self
             .get_texture(target)
             .map(|t| (t.width, t.height, t.format))
@@ -612,18 +620,13 @@ impl RenderEngine {
             self.targets.glass_env_target = Some((tex, view, tw, th, fmt));
         }
         self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
-        // Retail `Dial_Update` (`weather.cpp:1871-1880`) crops ~2.5% X / ~8.3% Y margins.
         let refract_mode = if fmt.has_srgb_suffix() {
             GlassRefractMode::ToSrgbHardwareEncoded
         } else {
             GlassRefractMode::ToUnormSrgbEncoded
         };
-        let packed = pack_blit_uniforms_mode(
-            [0.025, 0.083, 0.975, 0.917],
-            true,
-            BlitColorMode::LdrIdentity,
-            refract_mode,
-        );
+        let packed =
+            pack_blit_uniforms_mode(uv_rect, true, BlitColorMode::LdrIdentity, refract_mode);
         let uniform_offset = push_aligned_uniform(
             &mut self.staging.blit_uniforms,
             self.small_uniform_stride_words,

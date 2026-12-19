@@ -3,6 +3,11 @@
 // grazing-angle headlights, MSAA-only alpha_to_coverage, and heatmap/depth debug views).
 
 override ALPHA_TO_COVERAGE: bool = false;
+override MAY_DISCARD: bool = true;
+override SHADING_MODE: u32 = 1u;
+override SHADOW_MODE: u32 = 0u;
+override HAS_STAGE1: bool = false;
+override DEBUG_VIEW_ON: bool = false;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -415,11 +420,15 @@ fn sample_csm_shadow(
     let clip_c = shadow.light_view_proj[c] * vec4<f32>(world_pos + world_norm * n_bias_c, 1.0);
     let ndc_c = clip_c.xyz / max(clip_c.w, 1e-6);
     let uv_c = vec2<f32>(ndc_c.x * 0.5 + 0.5, 0.5 - ndc_c.y * 0.5);
+    // Near cascades (0..1) use full configured filter (4/9/12-tap); far cascades (2..3)
+    // and secondary border-blend taps use fast 4-tap hardware PCF (visually identical at
+    // distance while cutting shadow texture bandwidth by up to 3x).
+    let near_filter = select(0u, shadow.shadow_meta.y, c < 2u);
     var vis = sample_cascade_pcf(
         c,
         clamp(uv_c, vec2<f32>(0.001), vec2<f32>(0.999)),
         clamp(ndc_c.z, 0.0, 1.0),
-        shadow.shadow_meta.y,
+        near_filter,
         clip_xy,
     );
 
@@ -440,7 +449,7 @@ fn sample_csm_shadow(
             && ndc_n.z >= 0.0
             && ndc_n.z <= 1.0
         ) {
-            let vis_n = sample_cascade_pcf(c_next, uv_n, ndc_n.z, shadow.shadow_meta.y, clip_xy);
+            let vis_n = sample_cascade_pcf(c_next, uv_n, ndc_n.z, 0u, clip_xy);
             let blend = smoothstep(0.42, 0.48, edge);
             vis = mix(vis, vis_n, blend);
         }
@@ -490,7 +499,9 @@ fn sample_spot_shadow_raw(
     let texel_atlas = slot.bias_params.w * slot.uv_rect.zw;
 
     var vis = 1.0;
-    if (spot_shadow.spot_meta.y == 0u) {
+    // Use fast 4-tap PCF on Low/Medium or beyond 35 m from the spotlight origin where cone
+    // attenuation has already softened edges, reserving 9-tap Poisson for close headlights.
+    if (spot_shadow.spot_meta.y == 0u || clip0.w > 35.0) {
         let o = texel_atlas * 0.5;
         let s0 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(-o.x, -o.y), cmp_depth);
         let s1 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(o.x, -o.y), cmp_depth);
@@ -579,6 +590,8 @@ fn eval_single_light(
             );
             if (falloff <= 0.0) {
                 spot = 1.0;
+            } else if (abs(falloff - 1.0) < 1e-4) {
+                spot = t;
             } else {
                 spot = pow(t, falloff);
             }
@@ -600,8 +613,12 @@ fn eval_single_light(
             ndotl = clamp((ndotl_raw + w) / (1.0 + w), 0.0, 1.0);
         }
     }
+    let has_amb = max(l.ambient.r, max(l.ambient.g, l.ambient.b)) > 0.001;
+    if (ndotl <= 0.0 && !has_amb) {
+        return vec3<f32>(0.0);
+    }
     var light_shadow = 1.0;
-    if (can_receive_spot && ndotl > 0.0 && l.pos_dir.w >= 0.0 && l.ambient.w > 0.001) {
+    if ((SHADOW_MODE & 2u) != 0u && can_receive_spot && ndotl > 0.0 && l.pos_dir.w >= 0.0 && l.ambient.w > 0.001) {
         let slot_i = i32(l.pos_dir.w + 0.5);
         var raw_vis = *last_spot_raw_vis;
         if (slot_i != *last_spot_slot) {
@@ -682,8 +699,8 @@ fn eval_per_pixel_lights(
     view_z: f32,
     light_offset: u32,
     light_count: u32,
-    eff_mode: u32,
     is_foliage: bool,
+    is_water: bool,
     can_receive_csm: bool,
     can_receive_spot: bool,
     is_foliage_or_ds: bool,
@@ -701,7 +718,7 @@ fn eval_per_pixel_lights(
     var last_spot_slot: i32 = -1;
     var last_spot_raw_vis: f32 = 1.0;
 
-    if (eff_mode == 0u) {
+    if (SHADING_MODE == 1u) {
         var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb.rgb;
         let count = min(light_count, 8u);
         var applied_dir_shadow = false;
@@ -709,16 +726,22 @@ fn eval_per_pixel_lights(
         for (var i = 0u; i < count; i = i + 1u) {
             let l = lights[light_offset + i];
             var dir_shadow = 1.0;
-            if (can_receive_csm && !applied_dir_shadow && u32(l.spot_dir_type.w + 0.5) == 3u) {
-                dir_shadow = sample_csm_shadow(
-                    world_pos,
-                    world_norm,
-                    l.pos_dir.xyz,
-                    clip_xy,
-                    is_foliage_or_ds,
-                );
-                primary_dir_shadow = dir_shadow;
+            if ((SHADOW_MODE & 1u) != 0u && can_receive_csm && !applied_dir_shadow && u32(l.spot_dir_type.w + 0.5) == 3u) {
                 applied_dir_shadow = true;
+                let dir_max = max(l.diffuse.r, max(l.diffuse.g, l.diffuse.b));
+                let l_len = length(l.pos_dir.xyz);
+                let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), -l.pos_dir.xyz / l_len, l_len > 1e-6);
+                let faces_dir = dot(world_norm, l_vec) > 0.0;
+                if (is_water || (dir_max > 0.002 && faces_dir)) {
+                    dir_shadow = sample_csm_shadow(
+                        world_pos,
+                        world_norm,
+                        l.pos_dir.xyz,
+                        clip_xy,
+                        is_foliage_or_ds,
+                    );
+                    primary_dir_shadow = dir_shadow;
+                }
             }
             accum = accum + eval_single_light(
                 l,
@@ -753,15 +776,22 @@ fn eval_per_pixel_lights(
     for (var d = 0u; d < dir_cnt; d = d + 1u) {
         let l = lights[dir_off + d];
         var dir_shadow = 1.0;
-        if (d == 0u && can_receive_csm && eff_mode == 1u) {
-            dir_shadow = sample_csm_shadow(
-                world_pos,
-                world_norm,
-                l.pos_dir.xyz,
-                clip_xy,
-                is_foliage_or_ds,
-            );
-            primary_dir_shadow = dir_shadow;
+        if ((SHADOW_MODE & 1u) != 0u && d == 0u && can_receive_csm && SHADING_MODE == 2u) {
+            let dir_max = max(l.diffuse.r, max(l.diffuse.g, l.diffuse.b));
+            let l_len = length(l.pos_dir.xyz);
+            let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), -l.pos_dir.xyz / l_len, l_len > 1e-6);
+            let ndotl_raw = dot(world_norm, l_vec);
+            let receives_dir = is_foliage || ndotl_raw > 0.0;
+            if (is_water || (dir_max > 0.002 && receives_dir)) {
+                dir_shadow = sample_csm_shadow(
+                    world_pos,
+                    world_norm,
+                    l.pos_dir.xyz,
+                    clip_xy,
+                    is_foliage_or_ds,
+                );
+                primary_dir_shadow = dir_shadow;
+            }
         }
         accum = accum + eval_single_light(
             l,
@@ -781,7 +811,7 @@ fn eval_per_pixel_lights(
     }
 
     let local_off = frame.cluster_meta.w;
-    if (eff_mode == 1u) {
+    if (SHADING_MODE == 2u) {
         let cc = frag_cluster_coords(clip_xy, view_z);
         let cidx = (cc.z * CLUSTER_DIM_Y + cc.y) * CLUSTER_DIM_X + cc.x;
         let base = frame.cluster_meta.x + cidx * CLUSTER_STRIDE_WORDS;
@@ -833,25 +863,39 @@ fn eval_per_pixel_lights(
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Sample both textures and compute derivatives in strictly uniform control flow before any discard.
-    var uv1 = in.uv1;
-    if (mat.stage1_planar_refl.z > 0.5) {
-        let d = frame.cam_world_pos.xyz - in.world_pos;
-        let h_floor = 2.2;
-        let diff = d.z - h_floor;
-        let dz_eff = h_floor + 0.5 * (diff + sqrt(diff * diff + 1.0));
-        uv1 = vec2<f32>(
-            0.5 - 0.5 * mat.stage1_planar_refl.x * d.x / dz_eff,
-            0.5 - 0.5 * mat.stage1_planar_refl.y * d.y / dz_eff,
-        );
-    }
-
+    // Sample active textures in strictly uniform control flow before any discard.
     let t0_raw = textureSample(t_tex0, s_tex0, in.uv0);
-    let t1_raw = textureSample(t_tex1, s_tex1, uv1);
+    var t1_raw = vec4<f32>(1.0);
+    if (HAS_STAGE1) {
+        var uv1 = in.uv1;
+        if (mat.stage1_planar_refl.z > 0.5) {
+            let d = frame.cam_world_pos.xyz - in.world_pos;
+            let h_floor = 2.2;
+            let diff = d.z - h_floor;
+            let dz_eff = h_floor + 0.5 * (diff + sqrt(diff * diff + 1.0));
+            uv1 = vec2<f32>(
+                0.5 - 0.5 * mat.stage1_planar_refl.x * d.x / dz_eff,
+                0.5 - 0.5 * mat.stage1_planar_refl.y * d.y / dz_eff,
+            );
+        }
+        t1_raw = textureSample(t_tex1, s_tex1, uv1);
+    }
 
     let has_tex0 = mat.flags2.x;
     let has_tex1 = mat.flags2.y;
     let t0 = select(vec4<f32>(1.0), t0_raw, has_tex0 != 0u);
+
+    // Early discard of fully transparent cutout / lit alpha-blend pixels BEFORE per-pixel lighting
+    // and shadow PCF. Compile-time gated by `MAY_DISCARD` so opaque draws retain full TBDR HSR/Early-Z.
+    if (MAY_DISCARD && !ALPHA_TO_COVERAGE) {
+        let early_alpha_mode = (mat.flags2.z >> 16u) & 0x3u;
+        if (early_alpha_mode != 0u) {
+            let early_thresh = select(0.002, mat.stage1_planar_refl.w + (0.25 / 255.0), early_alpha_mode == 1u);
+            if (t0.a <= early_thresh) {
+                discard;
+            }
+        }
+    }
 
     let is_sky = (mat.flags2.w & SURFACE_IS_SKY) != 0u;
     let is_water = (mat.flags2.w & SURFACE_IS_WATER) != 0u;
@@ -863,13 +907,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         && !is_sky
         && mat.flags0.x == 0u
         && (mat.flags2.w & SURFACE_RECEIVES_SHADOW) != 0u;
-    let can_receive_csm = base_receives_shadow && shadow.shadow_meta.z != 0u;
-    let can_receive_spot = base_receives_shadow && spot_shadow.spot_meta.z != 0u;
-    let view_z = frag_view_z(in.world_pos);
+    let can_receive_csm = (SHADOW_MODE & 1u) != 0u && base_receives_shadow && shadow.shadow_meta.z != 0u;
+    let can_receive_spot = (SHADOW_MODE & 2u) != 0u && base_receives_shadow && spot_shadow.spot_meta.z != 0u;
+    let view_z = select(0.0, frag_view_z(in.world_pos), SHADING_MODE == 2u || DEBUG_VIEW_ON);
 
     var lit_diffuse = in.v_color_lin;
     var primary_dir_shadow = 1.0;
-    if (mat.flags0.z != 0u) {
+    if (SHADING_MODE != 0u && mat.flags0.z != 0u) {
         let lit = eval_per_pixel_lights(
             in.v_color_lin,
             in.world_pos,
@@ -878,8 +922,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             view_z,
             in.light_offset,
             in.light_count,
-            eff_mode,
             is_foliage,
+            is_water,
             can_receive_csm,
             can_receive_spot,
             is_foliage_or_ds,
@@ -889,14 +933,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     var cur = run_stage(mat.stage0_op, lit_diffuse, t0, has_tex0, lit_diffuse);
-    if (mat.stage0_op.x > 1u && mat.stage1_op.x > 1u) {
+    if (HAS_STAGE1 && mat.stage0_op.x > 1u && mat.stage1_op.x > 1u) {
         var t1 = select(vec4<f32>(1.0), t1_raw, has_tex1 != 0u);
-        if (is_water && mat.flags0.z != 0u && can_receive_csm && has_tex1 != 0u) {
+        if ((SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z != 0u && can_receive_csm && has_tex1 != 0u) {
             t1 = vec4<f32>(t1.rgb * mix(0.68, 1.0, primary_dir_shadow), t1.a);
         }
         cur = run_stage(mat.stage1_op, cur, t1, has_tex1, lit_diffuse);
     }
-    if (is_water && mat.flags0.z == 0u && can_receive_csm) {
+    if (SHADING_MODE == 0u && (SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z == 0u && can_receive_csm) {
         let n_len_w = length(in.world_norm);
         let world_norm_w = select(
             vec3<f32>(0.0, 0.0, 1.0),
@@ -913,17 +957,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         cur = vec4<f32>(cur.rgb * mix(0.45, 1.0, water_csm), cur.a);
     }
 
-    // Keep derivatives in uniform control flow for MSAA alpha_to_coverage.
-    let alpha_fw = fwidth(cur.a);
     let alpha_ref = mat.stage1_planar_refl.w;
     if (ALPHA_TO_COVERAGE) {
+        // Keep derivatives in strictly uniform control flow (ALPHA_TO_COVERAGE is an override).
+        let alpha_fw = fwidth(cur.a);
         let cov = select(
             clamp((cur.a - alpha_ref) / max(alpha_fw, 1e-4) + 0.5, 0.0, 1.0),
             0.0,
             cur.a <= 0.0,
         );
         cur = vec4<f32>(cur.rgb, cov);
-    } else {
+    } else if (MAY_DISCARD) {
         let alpha_test = mat.flags2.z & 0xFFu;
         let alpha_func = (mat.flags2.z >> 8u) & 0xFFu;
         if (alpha_test != 0u && !pass_alpha_func(alpha_func, cur.a, alpha_ref)) {
@@ -936,72 +980,78 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Transient F11 render debug overlays (0 = Off, 1 = LightClusterHeatmap, 2 = LinearDepth, 3 = ShadowCascades).
-    let debug_view = (frame.frame_flags.w >> 8u) & 0xFFu;
-    if (debug_view == 1u) {
-        if (eff_mode == 1u) {
-            let cc = frag_cluster_coords(in.clip_pos.xy, view_z);
-            let cidx = (cc.z * CLUSTER_DIM_Y + cc.y) * CLUSTER_DIM_X + cc.x;
-            let base = frame.cluster_meta.x + cidx * CLUSTER_STRIDE_WORDS;
-            let cnt = min(cluster_data[base], CLUSTER_MAX_LIGHTS);
-            var col = mix(cur.rgb * 0.22, heatmap_color(cnt), 0.78);
-            let gx = fract(
-                clamp(
-                    (in.clip_pos.x - frame.cluster_view_rect.x) / max(frame.cluster_view_rect.z, 1.0),
-                    0.0,
-                    1.0,
-                ) * f32(CLUSTER_DIM_X),
-            );
-            let gy = fract(
-                clamp(
-                    (in.clip_pos.y - frame.cluster_view_rect.y) / max(frame.cluster_view_rect.w, 1.0),
-                    0.0,
-                    1.0,
-                ) * f32(CLUSTER_DIM_Y),
-            );
-            if (gx < 0.02 || gy < 0.02) {
-                col = col * 0.55;
+    if (DEBUG_VIEW_ON) {
+        let debug_view = (frame.frame_flags.w >> 8u) & 0xFFu;
+        if (debug_view == 1u) {
+            if (eff_mode == 1u) {
+                let cc = frag_cluster_coords(in.clip_pos.xy, view_z);
+                let cidx = (cc.z * CLUSTER_DIM_Y + cc.y) * CLUSTER_DIM_X + cc.x;
+                let base = frame.cluster_meta.x + cidx * CLUSTER_STRIDE_WORDS;
+                let cnt = min(cluster_data[base], CLUSTER_MAX_LIGHTS);
+                var col = mix(cur.rgb * 0.22, heatmap_color(cnt), 0.78);
+                let gx = fract(
+                    clamp(
+                        (in.clip_pos.x - frame.cluster_view_rect.x) / max(frame.cluster_view_rect.z, 1.0),
+                        0.0,
+                        1.0,
+                    ) * f32(CLUSTER_DIM_X),
+                );
+                let gy = fract(
+                    clamp(
+                        (in.clip_pos.y - frame.cluster_view_rect.y) / max(frame.cluster_view_rect.w, 1.0),
+                        0.0,
+                        1.0,
+                    ) * f32(CLUSTER_DIM_Y),
+                );
+                if (gx < 0.02 || gy < 0.02) {
+                    col = col * 0.55;
+                }
+                cur = vec4<f32>(col, cur.a);
+            } else {
+                cur = vec4<f32>(cur.rgb * 0.25, cur.a);
             }
-            cur = vec4<f32>(col, cur.a);
-        } else {
-            cur = vec4<f32>(cur.rgb * 0.25, cur.a);
-        }
-    } else if (debug_view == 2u && mat.flags0.x == 0u) {
-        let z_slice = clamp(
-            log(max(view_z, frame.cluster_z_params.x)) * frame.cluster_z_params.z
-                + frame.cluster_z_params.w,
-            0.0,
-            f32(CLUSTER_DIM_Z),
-        );
-        var z_norm = z_slice / f32(CLUSTER_DIM_Z);
-        if (fract(z_slice) < 0.04) {
-            z_norm = z_norm * 0.72;
-        }
-        cur = vec4<f32>(vec3<f32>(z_norm), cur.a);
-    } else if (
-        debug_view == 3u
-            && mat.flags0.x == 0u
-            && !is_sky
-            && eff_mode != 2u
-            && (mat.flags2.w & SURFACE_RECEIVES_SHADOW) != 0u
-    ) {
-        var tint = vec3<f32>(0.12, 0.20, 0.45);
-        if (shadow.shadow_meta.z != 0u) {
-            let sel = select_csm_cascade(in.world_pos);
-            if (sel.w >= 0.0) {
-                let c = u32(sel.w);
-                if (c == 0u) {
-                    tint = vec3<f32>(0.15, 0.85, 0.25);
-                } else if (c == 1u) {
-                    tint = vec3<f32>(0.95, 0.85, 0.15);
-                } else if (c == 2u) {
-                    tint = vec3<f32>(0.98, 0.45, 0.10);
-                } else {
-                    tint = vec3<f32>(0.85, 0.18, 0.85);
+        } else if (debug_view == 2u && mat.flags0.x == 0u) {
+            let z_slice = clamp(
+                log(max(view_z, frame.cluster_z_params.x)) * frame.cluster_z_params.z
+                    + frame.cluster_z_params.w,
+                0.0,
+                f32(CLUSTER_DIM_Z),
+            );
+            var z_norm = z_slice / f32(CLUSTER_DIM_Z);
+            if (fract(z_slice) < 0.04) {
+                z_norm = z_norm * 0.72;
+            }
+            cur = vec4<f32>(vec3<f32>(z_norm), cur.a);
+        } else if (
+            debug_view == 3u
+                && mat.flags0.x == 0u
+                && !is_sky
+                && eff_mode != 2u
+                && (mat.flags2.w & SURFACE_RECEIVES_SHADOW) != 0u
+        ) {
+            var tint = vec3<f32>(0.12, 0.20, 0.45);
+            if ((SHADOW_MODE & 1u) != 0u && shadow.shadow_meta.z != 0u) {
+                let sel = select_csm_cascade(in.world_pos);
+                if (sel.w >= 0.0) {
+                    let c = u32(sel.w);
+                    if (c == 0u) {
+                        tint = vec3<f32>(0.15, 0.85, 0.25);
+                    } else if (c == 1u) {
+                        tint = vec3<f32>(0.95, 0.85, 0.15);
+                    } else if (c == 2u) {
+                        tint = vec3<f32>(0.98, 0.45, 0.10);
+                    } else {
+                        tint = vec3<f32>(0.85, 0.18, 0.85);
+                    }
                 }
             }
+            let lum = dot(cur.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            cur = vec4<f32>(mix(vec3<f32>(lum * 0.45), tint, 0.72), cur.a);
         }
-        let lum = dot(cur.rgb, vec3<f32>(0.299, 0.587, 0.114));
-        cur = vec4<f32>(mix(vec3<f32>(lum * 0.45), tint, 0.72), cur.a);
+    }
+
+    if ((mat.flags2.w & SURFACE_SRGB_ALPHA_BLEND) != 0u) {
+        cur = vec4<f32>(cur.rgb, cur.a * cur.a);
     }
 
     return cur;

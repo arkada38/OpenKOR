@@ -381,7 +381,8 @@ impl CsmCascadeCache {
 ///
 /// - Daytime sun caps at `1.0`; nighttime moon caps at `0.55`.
 /// - Smoothly fades to `0.0` near the horizon (`-caster_dir.z ∈ [0.04, 0.18]`).
-/// - Attenuates smoothly in overcast/storm conditions (`1.0 - 0.55 * stillness`).
+/// - Attenuates smoothly in overcast/storm conditions: daytime `1.0 - 0.55 * stillness`,
+///   nighttime moon fades to `0.0` across heavy overcast/storm (`stillness ∈ [0.35, 0.68]`).
 #[must_use]
 pub fn compute_csm_strength(caster_dir: Vec3, is_night: bool, stillness: f32) -> f32 {
     if !caster_dir.z.is_finite() {
@@ -394,8 +395,36 @@ pub fn compute_csm_strength(caster_dir: Vec3, is_night: bool, stillness: f32) ->
     } else {
         0.0
     };
-    let weather_fade = 1.0 - 0.55 * s;
+    let weather_fade = if is_night {
+        // Thick nighttime rain/storm clouds block direct moonlight completely (`stillness >= 0.68`).
+        1.0 - smoothstep(0.35, 0.68, s)
+    } else {
+        1.0 - 0.55 * s
+    };
     (max_strength * elev_fade * weather_fade).clamp(0.0, 1.0)
+}
+
+/// Computes live CSM shadow strength modulated by the actual directional light's luminance.
+///
+/// When thick storm clouds or deep overcast suppress the sun/moon sRGB diffuse to near zero
+/// (`srgb_lum <= 0.06`, linear `< 0.002`), strength smoothly fades to `0.0` so CSM depth passes
+/// and per-pixel PCF are skipped completely with zero visual change.
+#[must_use]
+pub fn compute_csm_strength_for_light(
+    caster_dir: Vec3,
+    is_night: bool,
+    stillness: f32,
+    dir_diffuse_rgb: [f32; 3],
+) -> f32 {
+    let base = compute_csm_strength(caster_dir, is_night, stillness);
+    if base <= 0.0 {
+        return 0.0;
+    }
+    let lum = 0.2126 * dir_diffuse_rgb[0].max(0.0)
+        + 0.7152 * dir_diffuse_rgb[1].max(0.0)
+        + 0.0722 * dir_diffuse_rgb[2].max(0.0);
+    let lum_fade = smoothstep(0.06, 0.14, lum);
+    (base * lum_fade).clamp(0.0, 1.0)
 }
 
 /// Computes `cascade_count + 1` monotonically increasing practical split distances (`near..=far`).
@@ -798,6 +827,30 @@ mod tests {
         let mid_dusk = normalize_vec3(Vec3::new(1.0, 0.0, -0.11), Vec3::new(1.0, 0.0, 0.0));
         let dusk_s = compute_csm_strength(mid_dusk, false, 0.0);
         assert!(dusk_s > 0.1 && dusk_s < 0.9, "mid-dusk fade={dusk_s}");
+
+        // Zero / storm-occluded directional light luminance drops CSM strength cleanly to 0,
+        // while clear moonlight/daylight preserves full strength.
+        assert_eq!(
+            compute_csm_strength_for_light(high_sun, true, 1.0, [0.0, 0.0, 0.0]),
+            0.0
+        );
+        assert_eq!(
+            compute_csm_strength_for_light(high_sun, false, 1.0, [0.01, 0.01, 0.01]),
+            0.0
+        );
+        assert!(
+            (compute_csm_strength_for_light(high_sun, true, 0.0, [0.18, 0.22, 0.28]) - 0.55).abs()
+                < 1e-4
+        );
+        // Heavy nighttime storm overcast (`stillness >= 0.68`) drops moon CSM cleanly to 0.
+        assert_eq!(
+            compute_csm_strength_for_light(high_sun, true, 0.72, [0.18, 0.22, 0.28]),
+            0.0
+        );
+        assert!(
+            (compute_csm_strength_for_light(high_sun, false, 0.0, [0.95, 0.92, 0.88]) - 1.0).abs()
+                < 1e-4
+        );
     }
 
     #[test]

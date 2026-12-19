@@ -382,7 +382,7 @@ impl OpenKorSettings {
             }
             GraphicsPreset::Ultra => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
-                self.render_scale_pct = 125;
+                self.render_scale_pct = 100;
                 self.no_lod = true;
                 self.draw_distance_pct = 200;
                 self.clustered_lighting = true;
@@ -788,7 +788,7 @@ mod tests {
 
         s.apply_preset(GraphicsPreset::Ultra, 0b011); // adapter only supports 1x/2x
         assert_eq!(s.msaa_samples, 2);
-        assert_eq!(s.render_scale_pct, 125);
+        assert_eq!(s.render_scale_pct, 100);
         assert_eq!(s.draw_distance_pct, 200);
         assert!(s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::Ultra);

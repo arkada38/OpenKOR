@@ -510,6 +510,8 @@ pub struct RenderEngine {
     primary_view_proj_latched: bool,
     last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
     render_debug_view: RenderDebugView,
+    csm_shadow_enabled: bool,
+    spot_shadow_enabled: bool,
     active_lighting_view: Option<ActiveLightingView>,
     clustered_view_slots: usize,
 
@@ -864,6 +866,8 @@ impl RenderEngine {
             primary_view_proj_latched: false,
             last_frame_uniform: None,
             render_debug_view: RenderDebugView::Off,
+            csm_shadow_enabled: false,
+            spot_shadow_enabled: false,
             active_lighting_view: None,
             clustered_view_slots: 0,
             submit_epoch: 1,
@@ -1002,6 +1006,7 @@ impl RenderEngine {
         self.shadow_quality = quality;
         if req_layers == 0 || req_res == 0 {
             self.shadow_targets.active = None;
+            self.csm_shadow_enabled = false;
             let default_words = pack_shadow_uniforms(&CsmShadowUniforms::default());
             self.queue
                 .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&default_words));
@@ -1023,6 +1028,7 @@ impl RenderEngine {
             ));
         }
         self.spot_shadow_targets.atlas_needs_full_clear = false;
+        self.spot_shadow_enabled = false;
         let default_spot = pack_spot_shadow_uniforms(&SpotShadowUniforms::default());
         self.queue
             .write_buffer(&self.spot_shadow_ub, 0, bytemuck::cast_slice(&default_spot));
@@ -1039,8 +1045,11 @@ impl RenderEngine {
     /// `IS_DECAL`, `Translucent`, additive FX, sky) during loading to prevent first-frame hitches.
     /// Returns the total cached 3D scene pipeline count after warmup.
     pub fn warmup_core_pipelines(&mut self) -> usize {
-        self.pipeline
-            .warmup_core_pipelines(&self.device, self.targets.msaa_samples)
+        self.pipeline.warmup_core_pipelines(
+            &self.device,
+            self.targets.msaa_samples,
+            self.shadow_quality != ShadowQuality::Off,
+        )
     }
 
     /// Returns the number of cached 3D scene `RenderPipeline` variants.

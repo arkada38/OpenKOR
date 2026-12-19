@@ -353,6 +353,18 @@ pub struct ScenePipelineKey {
     pub blend_enable: bool,
     pub src_blend: NormBlendFactor,
     pub dst_blend: NormBlendFactor,
+    /// `true` only when the fragment shader may execute `discard` (alpha-test / early discard).
+    /// Keeping this `false` for opaque draws re-enables TBDR hardware HSR and Early-Z.
+    pub may_discard: bool,
+    /// Compile-time fragment shading specialization: `0 = Unlit`, `1 = Classic`,
+    /// `2 = ClusteredForward`, `3 = ForwardHemi`.
+    pub shading_mode: u8,
+    /// Compile-time shadow specialization bitmask: bit 0 = CSM, bit 1 = SpotAtlas.
+    pub shadow_mode: u8,
+    /// `true` only when Stage 1 combiner (`stage0.color_op > 1 && stage1.color_op > 1`) is active.
+    pub has_stage1: bool,
+    /// `true` only while an F11 render debug overlay is active (`RenderDebugView != Off`).
+    pub debug_view_on: bool,
 }
 
 impl ScenePipelineKey {
@@ -416,7 +428,31 @@ impl ScenePipelineKey {
             blend_enable,
             src_blend,
             dst_blend,
+            may_discard: false,
+            shading_mode: 1,
+            shadow_mode: 0,
+            has_stage1: false,
+            debug_view_on: false,
         }
+    }
+
+    /// Attaches compile-time WGSL fragment specialization flags for pipeline dead-code elimination.
+    #[inline]
+    #[must_use]
+    pub const fn with_shader_spec(
+        mut self,
+        may_discard: bool,
+        shading_mode: u8,
+        shadow_mode: u8,
+        has_stage1: bool,
+        debug_view_on: bool,
+    ) -> Self {
+        self.may_discard = may_discard && !self.alpha_to_coverage;
+        self.shading_mode = shading_mode;
+        self.shadow_mode = shadow_mode;
+        self.has_stage1 = has_stage1;
+        self.debug_view_on = debug_view_on;
+        self
     }
 }
 
