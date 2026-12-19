@@ -100,6 +100,7 @@ python3 tools/run_scenarios.py --game-dir /path/to/king_of_the_road
 
 ## Документация
 
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — дорожная карта развития графики и рендера (Clustered Forward+, динамические тени, освещение, отражения и моддинг)
 - [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) — задокументированные улучшения и исправления относительно оригинала `v8.0`
 - [`docs/SMOKE_TEST.md`](docs/SMOKE_TEST.md) — чек-лист ручной и кроссплатформенной проверки
 - [`docs/mechanics/`](docs/mechanics/) — справочники игровых механик (физика, AI и экономика, погода и небо, эффекты, звук, динамические объекты, рендер/UI, мультиплеер)

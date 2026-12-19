@@ -6,7 +6,8 @@ context: |
   Authoritative rules live in `AGENTS.md`:
   - Edition 2024, Rust `stable` (`rust-toolchain.toml`, MSRV `1.89`), strict `#![forbid(unsafe_code)]` across workspace crates, zero `unsafe` blocks/fns, zero `extern "C"`, no `print_stdout`/`print_stderr` in library crates, headless domain crates free of GPU/audio/UI/Android dependencies.
   - Determinism (never depend on `HashMap`/`HashSet` iteration order in simulation, AI, script, or serialization), IEEE-754 + `openkor_math::safe_sqrt`/`safe_acos`, UTF-8 inside Rust (CP1251 conversion exclusively at `openkor-formats` IO boundaries), case-insensitive `Vfs`.
-  - Retail file formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`) remain binary-compatible; intentional gameplay/visual departures are tracked in `docs/DEVIATIONS.md`.
+  - Retail file formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`) remain binary-compatible; never write OpenKOR-only keys to `TRUCK.INI` and do not add `serde`/`toml` (use `openkor-formats::ini` + `Vfs`; Phase 1 of `docs/ROADMAP.md` migrates OpenKOR user settings from `dev_menu.ini` into `openkor.ini`); intentional gameplay/visual departures are tracked in `docs/DEVIATIONS.md`.
+  - Graphics roadmap lives in `docs/ROADMAP.md` (Phase 0 drops `gles` to target Vulkan/Metal/DX12 only; Phases 1–7 build a single unified Clustered Forward+ `FramePipeline` with `Classic` as a preset, preserving grounded matte/satin retail vehicle aesthetics).
   - Verification: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `uv run python tools/rust_audit.py`, and release builds of `openkor` and `openkor-headless`.
 
 rules:

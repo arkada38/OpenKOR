@@ -100,6 +100,7 @@ python3 tools/run_scenarios.py --game-dir /path/to/king_of_the_road
 
 ## Documentation
 
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — graphics and rendering modernization roadmap (Clustered Forward+, dynamic shadows, lighting, reflections, and modding)
 - [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) — intentional improvements and bugfixes relative to retail `v8.0`
 - [`docs/SMOKE_TEST.md`](docs/SMOKE_TEST.md) — manual and cross-platform verification checklist
 - [`docs/mechanics/`](docs/mechanics/) — detailed subsystem reference notes (physics, AI/economy, sky/weather, VFX, audio, dynamic objects, UI/render, multiplayer)

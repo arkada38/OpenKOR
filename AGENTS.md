@@ -33,9 +33,10 @@ Architectural invariants, coding rules, and verification gates for AI agents wor
 7. **Android-Safe Logging & Error Handling**:
    - Library crates forbid `println!`/`eprintln!` (`clippy::print_stdout = "deny"`, `clippy::print_stderr = "deny"`); use `log`.
    - Trust boundaries (corrupt files, malformed `.pl1`/`.b3d`/`.ini`, user input) MUST validate and return typed `Result<T, E>` errors. Never silently mask internal engine invariant bugs with `.unwrap_or_default()`.
-8. **Domain Quirks & Intentional Deviations**:
+8. **Domain Quirks, Config Separation & Graphics Direction**:
    - Helicopters (`CopterManager` in `openkor-world`) are strictly police vehicles; the `911` service is road recovery/tow and does not involve a helicopter.
-   - Preserve binary compatibility of retail formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`).
+   - Preserve binary compatibility of retail formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`). Never write OpenKOR-only keys to `TRUCK.INI`, and do not add `serde`/`toml` for config parsing (use `openkor-formats::ini` over `Vfs`). Planned in `docs/ROADMAP.md` Phase 1: migrate OpenKOR user preferences from `dev_menu.ini` into `openkor.ini`, reserving `dev_menu.ini` strictly for `F11` debug tools and teleport bookmarks.
+   - Rendering modernization follows [`docs/ROADMAP.md`](docs/ROADMAP.md) (Phase 0 drops `gles` to target **Vulkan / Metal / DX12** only; Phases 1–7 build a single unified Clustered Forward+ `FramePipeline` with `Classic` as a feature-flag preset, preserving the grounded, non-glossy 2001 atmosphere with satin/matte default truck paint and no mirror clearcoat by default).
    - Check [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) before changing an intentional departure from retail `v8.0`, and record any new deliberate departure there with an ID (`DEV-XXX`) and matching `// Deviation DEV-XXX:` comment.
    - Never commit retail game files, `.pl1` fixtures, `TRUCK.INI`, or copyrighted assets.
 
