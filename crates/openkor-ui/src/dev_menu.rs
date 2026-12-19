@@ -29,10 +29,11 @@ pub enum RenderDebugView {
     LightClusterHeatmap = 1,
     LinearDepth = 2,
     ShadowCascades = 3,
+    ShadowAtlas = 4,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -40,7 +41,8 @@ impl RenderDebugView {
             Self::Off => Self::LightClusterHeatmap,
             Self::LightClusterHeatmap => Self::LinearDepth,
             Self::LinearDepth => Self::ShadowCascades,
-            Self::ShadowCascades => Self::Off,
+            Self::ShadowCascades => Self::ShadowAtlas,
+            Self::ShadowAtlas => Self::Off,
         }
     }
 
@@ -53,6 +55,7 @@ impl RenderDebugView {
             Self::LightClusterHeatmap => "Кластеры",
             Self::LinearDepth => "Глубина",
             Self::ShadowCascades => "Каскады",
+            Self::ShadowAtlas => "Атлас",
         }
     }
 }
@@ -3452,7 +3455,8 @@ mod tests {
             dm.open = false;
         }
 
-        // Verify clicking Render Debug View cycles Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> Off
+        // Verify clicking Render Debug View cycles
+        // Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> Off
         // and NEVER persists to dev_menu.ini or openkor.ini.
         let vfs = MemoryVfs::new();
         let mut dm = DevMenuState {
@@ -3469,6 +3473,7 @@ mod tests {
             RenderDebugView::LightClusterHeatmap,
             RenderDebugView::LinearDepth,
             RenderDebugView::ShadowCascades,
+            RenderDebugView::ShadowAtlas,
             RenderDebugView::Off,
         ] {
             let acts = dm.handle_click(
@@ -3484,6 +3489,7 @@ mod tests {
             assert_eq!(acts, vec![UiAction::SetRenderDebugView(exp)]);
         }
         assert_eq!(RenderDebugView::ShadowCascades.label(), "Каскады");
+        assert_eq!(RenderDebugView::ShadowAtlas.label(), "Атлас");
         assert!(vfs.stat("dev_menu.ini").is_err());
         assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
     }

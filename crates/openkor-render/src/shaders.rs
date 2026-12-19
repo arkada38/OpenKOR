@@ -4,6 +4,7 @@
 use crate::math::camera_world_pos_from_view;
 use crate::pixels::srgb_rgba_to_linear;
 use crate::shadows::CsmShadowUniforms;
+use crate::spot_shadows::SpotShadowUniforms;
 use crate::types::{
     BlendFactor, Draw3DState, LightDesc, LightType, OverlayVertex, RenderDebugView, Vertex2D,
     Vertex3D,
@@ -72,9 +73,13 @@ pub const BLIT_UNIFORMS_SIZE: u64 = (BLIT_UNIFORMS_WORDS * 4) as u64;
 pub const OVERLAY_UNIFORMS_WORDS: usize = 4;
 pub const OVERLAY_UNIFORMS_SIZE: u64 = (OVERLAY_UNIFORMS_WORDS * 4) as u64;
 
-/// Word count (`u32`) of WGSL `ShadowUniforms` (`80 * 4 = 320` bytes, 16-byte aligned).
-pub const SHADOW_UNIFORMS_WORDS: usize = 80;
+/// Word count (`u32`) of WGSL `ShadowUniforms` (`84 * 4 = 336` bytes, 16-byte aligned).
+pub const SHADOW_UNIFORMS_WORDS: usize = 84;
 pub const SHADOW_UNIFORMS_SIZE: u64 = (SHADOW_UNIFORMS_WORDS * 4) as u64;
+
+/// Word count (`u32`) of WGSL `SpotShadowUniforms` (`388 * 4 = 1552` bytes, 16-byte aligned).
+pub const SPOT_SHADOW_UNIFORMS_WORDS: usize = 388;
+pub const SPOT_SHADOW_UNIFORMS_SIZE: u64 = (SPOT_SHADOW_UNIFORMS_WORDS * 4) as u64;
 
 /// Word count (`u32`) of WGSL `ShadowPassUniforms` (`20 * 4 = 80` bytes, 16-byte aligned).
 pub const SHADOW_PASS_UNIFORMS_WORDS: usize = 20;
@@ -87,6 +92,7 @@ const COMMON_FRAME_WGSL: &str = include_str!("../shaders/common_frame.wgsl");
 const LIGHT_CULL_SRC_WGSL: &str = include_str!("../shaders/light_cull.wgsl");
 const SCENE_3D_SRC_WGSL: &str = include_str!("../shaders/scene_3d.wgsl");
 const SHADOW_DEPTH_SRC_WGSL: &str = include_str!("../shaders/shadow_depth.wgsl");
+const SPOT_ATLAS_PREVIEW_SRC_WGSL: &str = include_str!("../shaders/spot_atlas_preview.wgsl");
 const UI_2D_SRC_WGSL: &str = include_str!("../shaders/ui_2d.wgsl");
 const CLEAR_SRC_WGSL: &str = include_str!("../shaders/clear.wgsl");
 const RESOLVE_BLIT_SRC_WGSL: &str = include_str!("../shaders/resolve_blit.wgsl");
@@ -148,13 +154,19 @@ pub const fn overlay_wgsl() -> &'static str {
     OVERLAY_SRC_WGSL
 }
 
-/// Depth-only Cascaded Shadow Map pass shader (`shadow_depth.wgsl`).
+/// Depth-only Cascaded & Spotlight Shadow Map pass shader (`shadow_depth.wgsl`).
 #[must_use]
 pub const fn shadow_depth_wgsl() -> &'static str {
     SHADOW_DEPTH_SRC_WGSL
 }
 
-/// Packs [`CsmShadowUniforms`] into `80` `u32` words (`320` bytes) matching `common_frame.wgsl`.
+/// Spotlight shadow atlas corner depth preview shader (`spot_atlas_preview.wgsl`).
+#[must_use]
+pub const fn spot_atlas_preview_wgsl() -> &'static str {
+    SPOT_ATLAS_PREVIEW_SRC_WGSL
+}
+
+/// Packs [`CsmShadowUniforms`] into `84` `u32` words (`336` bytes) matching `common_frame.wgsl`.
 #[must_use]
 pub fn pack_shadow_uniforms(u: &CsmShadowUniforms) -> [u32; SHADOW_UNIFORMS_WORDS] {
     let mut out = [0u32; SHADOW_UNIFORMS_WORDS];
@@ -181,7 +193,38 @@ pub fn pack_shadow_uniforms(u: &CsmShadowUniforms) -> [u32; SHADOW_UNIFORMS_WORD
         out[w] = v;
         w += 1;
     }
+    for &f in &u.sun_dir {
+        out[w] = f.to_bits();
+        w += 1;
+    }
     debug_assert_eq!(w, SHADOW_UNIFORMS_WORDS);
+    out
+}
+
+/// Packs [`SpotShadowUniforms`] into `388` `u32` words (`1552` bytes) matching `common_frame.wgsl`.
+#[must_use]
+pub fn pack_spot_shadow_uniforms(u: &SpotShadowUniforms) -> [u32; SPOT_SHADOW_UNIFORMS_WORDS] {
+    let mut out = [0u32; SPOT_SHADOW_UNIFORMS_WORDS];
+    let mut w = 0usize;
+    for slot in &u.slots {
+        for &f in &slot.light_view_proj {
+            out[w] = f.to_bits();
+            w += 1;
+        }
+        for &f in &slot.uv_rect {
+            out[w] = f.to_bits();
+            w += 1;
+        }
+        for &f in &slot.bias_params {
+            out[w] = f.to_bits();
+            w += 1;
+        }
+    }
+    for &v in &u.meta {
+        out[w] = v;
+        w += 1;
+    }
+    debug_assert_eq!(w, SPOT_SHADOW_UNIFORMS_WORDS);
     out
 }
 
@@ -598,16 +641,28 @@ pub fn push_gpu_light(l: &LightDesc, out: &mut Vec<u32>) {
 
     out.reserve(GPU_LIGHT_WORDS);
     let lt = l.kind as u32 as f32;
+    let (slot_w, strength_w) = if matches!(l.kind, LightType::Spot) && l.shadow_slot >= 0 {
+        let s = if l.shadow_strength.is_finite() {
+            l.shadow_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (l.shadow_slot as f32, s)
+    } else {
+        (-1.0_f32, 0.0_f32)
+    };
     match l.kind {
         LightType::Directional => {
-            push_f4(out, [l.direction[0], l.direction[1], l.direction[2], 0.0]);
+            push_f4(out, [l.direction[0], l.direction[1], l.direction[2], -1.0]);
         }
         LightType::Point | LightType::Spot => {
-            push_f4(out, [l.position[0], l.position[1], l.position[2], 1.0]);
+            push_f4(out, [l.position[0], l.position[1], l.position[2], slot_w]);
         }
     }
     push_f4(out, linearize_hdr_rgb(l.diffuse));
-    push_f4(out, linearize_hdr_rgb(l.ambient));
+    let mut amb_lin = linearize_hdr_rgb(l.ambient);
+    amb_lin[3] = strength_w;
+    push_f4(out, amb_lin);
     push_f4(
         out,
         [
@@ -1144,13 +1199,28 @@ mod tests {
             theta: f32::NAN,
             phi: f32::NAN,
             grazing_lift: f32::NAN,
+            shadow_slot: 3,
+            shadow_strength: f32::NAN,
         };
         let mut out = Vec::new();
         push_gpu_light(&light, &mut out);
         assert_eq!(out.len(), GPU_LIGHT_WORDS);
+        assert_eq!(f32::from_bits(out[3]), 3.0);
+        assert_eq!(f32::from_bits(out[11]), 0.0);
         for &bits in &out[20..24] {
             assert!(f32::from_bits(bits).is_finite());
         }
+        // Point lights must force pos_dir.w = -1.0 and ambient.w = 0.0 even if fields are set.
+        let pt = LightDesc {
+            kind: LightType::Point,
+            shadow_slot: 2,
+            shadow_strength: 1.0,
+            ..LightDesc::default()
+        };
+        let mut out_pt = Vec::new();
+        push_gpu_light(&pt, &mut out_pt);
+        assert_eq!(f32::from_bits(out_pt[3]), -1.0);
+        assert_eq!(f32::from_bits(out_pt[11]), 0.0);
     }
 
     #[test]
@@ -1163,16 +1233,24 @@ mod tests {
         assert!(s3d.contains("@group(0) @binding(3) var<uniform> shadow: ShadowUniforms"));
         assert!(s3d.contains("@group(0) @binding(4) var t_csm_shadow: texture_depth_2d_array"));
         assert!(s3d.contains("@group(0) @binding(5) var s_shadow_cmp: sampler_comparison"));
+        assert!(s3d.contains("@group(0) @binding(6) var t_spot_shadow_atlas: texture_depth_2d"));
+        assert!(s3d.contains("@group(0) @binding(7) var<uniform> spot_shadow: SpotShadowUniforms"));
         assert!(s3d.contains("textureSampleCompareLevel("));
         assert!(s3d.contains("@group(2) @binding(0) var<storage, read> objects"));
 
         let sd = shadow_depth_wgsl();
         assert!(sd.contains("fn vs_opaque("));
         assert!(sd.contains("fn vs_cutout("));
+        assert!(sd.contains("fn vs_clear("));
         assert!(sd.contains("fn fs_cutout("));
         assert!(sd.contains("@group(1) @binding(0) var<storage, read> objects"));
-        assert_eq!(SHADOW_UNIFORMS_SIZE, 320);
+        assert_eq!(SHADOW_UNIFORMS_SIZE, 336);
+        assert_eq!(SPOT_SHADOW_UNIFORMS_SIZE, 1552);
         assert_eq!(SHADOW_PASS_UNIFORMS_SIZE, 80);
+
+        let sap = spot_atlas_preview_wgsl();
+        assert!(sap.contains("textureDimensions(t_spot_shadow_atlas)"));
+        assert!(sap.contains("textureLoad(t_spot_shadow_atlas"));
 
         let lc = light_cull_wgsl();
         assert!(lc.contains("@compute @workgroup_size(4, 4, 4)"));
@@ -1224,9 +1302,10 @@ mod tests {
         else {
             return;
         };
-        let modules: [(&str, String); 7] = [
+        let modules: [(&str, String); 8] = [
             ("scene_3d", scene_3d_wgsl()),
             ("shadow_depth", shadow_depth_wgsl().to_string()),
+            ("spot_atlas_preview", spot_atlas_preview_wgsl().to_string()),
             ("light_cull", light_cull_wgsl()),
             ("ui_2d", ui_2d_wgsl()),
             ("clear", clear_wgsl().to_string()),

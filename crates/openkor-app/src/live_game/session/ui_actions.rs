@@ -1481,7 +1481,7 @@ impl LiveGameSession {
                 self.renderer.clustered_lighting = clustered_lighting;
                 let render_sq = super::map_ui_shadow_quality(shadows);
                 if self.renderer.shadow_quality != render_sq {
-                    self.renderer.csm_cache.invalidate();
+                    self.renderer.invalidate_shadow_caches();
                 }
                 self.renderer.shadow_quality = render_sq;
                 self.pending_msaa_update = Some(norm_msaa);
@@ -1503,6 +1503,9 @@ impl LiveGameSession {
                     }
                     openkor_ui::RenderDebugView::ShadowCascades => {
                         openkor_render::RenderDebugView::ShadowCascades
+                    }
+                    openkor_ui::RenderDebugView::ShadowAtlas => {
+                        openkor_render::RenderDebugView::ShadowAtlas
                     }
                 });
                 if self.was_frozen_backdrop {

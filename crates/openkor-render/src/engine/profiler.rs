@@ -11,6 +11,12 @@ pub const MAX_PROFILED_PASSES: usize = 32;
 
 /// Pass label whose per-cascade CPU and GPU durations are aggregated into a single row.
 pub(crate) const SHADOW_CSM_PASS_LABEL: &str = "ShadowCSM";
+pub(crate) const SHADOW_SPOT_PASS_LABEL: &str = "ShadowSpot";
+
+#[inline]
+fn is_aggregated_shadow_label(label: &str) -> bool {
+    label == SHADOW_CSM_PASS_LABEL || label == SHADOW_SPOT_PASS_LABEL
+}
 
 /// Number of `MAP_READ | COPY_DST` timestamp readback ring slots to survive multi-flush frames.
 const TIMESTAMP_RING_SLOTS: usize = 3;
@@ -278,14 +284,12 @@ impl PassProfiler {
         }
 
         // Pair each CPU pass with the most recently completed GPU sample sharing its label (in order).
-        // Aggregate repeated `"ShadowCSM"` cascades (and mid-frame shadow flushes) into one row.
+        // Aggregate repeated `"ShadowCSM"` and `"ShadowSpot"` passes (including mid-frame flushes)
+        // into one row per label.
         let mut gpu_used = [false; MAX_PROFILED_PASSES];
         for &(label, cpu_ms) in &self.flush_cpu {
-            if label == SHADOW_CSM_PASS_LABEL
-                && let Some(existing) = self
-                    .last_timings
-                    .iter_mut()
-                    .find(|s| s.label == SHADOW_CSM_PASS_LABEL)
+            if is_aggregated_shadow_label(label)
+                && let Some(existing) = self.last_timings.iter_mut().find(|s| s.label == label)
             {
                 existing.cpu_ms += cpu_ms;
                 if existing.gpu_ms.is_none()
@@ -294,9 +298,7 @@ impl PassProfiler {
                             .iter()
                             .enumerate()
                             .find(|(idx, (g_label, _))| {
-                                *idx < MAX_PROFILED_PASSES
-                                    && !gpu_used[*idx]
-                                    && *g_label == SHADOW_CSM_PASS_LABEL
+                                *idx < MAX_PROFILED_PASSES && !gpu_used[*idx] && *g_label == label
                             })
                 {
                     gpu_used[idx] = true;
@@ -379,9 +381,9 @@ impl PassProfiler {
                                 ((end - start) as f64) * self.timestamp_period_ns / 1_000_000.0;
                             if ms.is_finite() && (0.0..=10_000.0).contains(&ms) {
                                 let ms_f32 = ms as f32;
-                                if *label == SHADOW_CSM_PASS_LABEL
+                                if is_aggregated_shadow_label(label)
                                     && let Some((_, acc)) =
-                                        parsed.iter_mut().find(|(l, _)| *l == SHADOW_CSM_PASS_LABEL)
+                                        parsed.iter_mut().find(|(l, _)| *l == *label)
                                 {
                                     *acc += ms_f32;
                                 } else {

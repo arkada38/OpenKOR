@@ -24,6 +24,28 @@ use super::{build_named_material_draw_state, find_material_idx};
 // VehicleVisuals
 // ============================================================================
 
+/// Semantic role of a vehicle-emitted Clustered Forward+ local light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleLightRole {
+    /// Left forward headlight spotlight (`BeamShape`).
+    HeadlightLeft,
+    /// Right forward headlight spotlight (`BeamShape`).
+    HeadlightRight,
+    /// Rear brake light or night taillight spotlight.
+    TailBrake,
+    /// Rear reverse spotlight.
+    Reverse,
+    /// Police rotating roof beacon spotlight.
+    Siren,
+}
+
+/// Clustered Forward+ vehicle local light paired with its semantic [`VehicleLightRole`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusteredVehicleLight {
+    pub role: VehicleLightRole,
+    pub light: LightDesc,
+}
+
 /// Discovered `COMMON/TRUCKS.B3D` vehicle template (root + wheel/cab/light sub-nodes + local AABB).
 #[derive(Debug, Clone)]
 pub struct DiscoveredVehicleModel {
@@ -671,7 +693,7 @@ impl VehicleVisuals {
         out
     }
 
-    /// Synthesizes Phase 3 Clustered Forward+ vehicle local lights (`LightDesc`):
+    /// Synthesizes Phase 3 Clustered Forward+ vehicle local lights (`ClusteredVehicleLight`):
     /// - Dual socket-origin forward `BeamShape` headlights (`+0.15 m` forward offset,
     ///   `grazing_lift = 0.55`, low/high pitch & range, single-broken-lamp asymmetry).
     /// - Rear crimson brake lights (`10 m`), subtle night taillights (`4.5 m`), and cool-white
@@ -694,7 +716,7 @@ impl VehicleVisuals {
         reversing: bool,
         siren_active: bool,
         beacon_angle: f32,
-    ) -> Vec<LightDesc> {
+    ) -> Vec<ClusteredVehicleLight> {
         let mut out = Vec::with_capacity(8);
         let fwd_raw = Vec3::new(
             visual_world_mat.m[3],
@@ -720,23 +742,38 @@ impl VehicleVisuals {
         // 1. Forward dual socket-origin headlights (`BeamShape` grazing_lift = 0.55).
         let mode = lamps.map_or(i32::from(headlights_on), |l| l.headlight_mode);
         if headlights_on && mode > 0 {
-            let mut origins: [Vec3; 2] = [Vec3::ZERO; 2];
+            let mut origins: [(VehicleLightRole, Vec3); 2] = [
+                (VehicleLightRole::HeadlightLeft, Vec3::ZERO),
+                (VehicleLightRole::HeadlightRight, Vec3::ZERO),
+            ];
             let mut origin_count = 0usize;
             if let Some(l) = lamps {
                 if l.left_headlight_intact && l.headlight_left.length_sq() > 1e-4 {
-                    origins[origin_count] = l.headlight_left.transform_point(visual_world_mat);
+                    origins[origin_count] = (
+                        VehicleLightRole::HeadlightLeft,
+                        l.headlight_left.transform_point(visual_world_mat),
+                    );
                     origin_count += 1;
                 }
                 if l.right_headlight_intact && l.headlight_right.length_sq() > 1e-4 {
-                    origins[origin_count] = l.headlight_right.transform_point(visual_world_mat);
+                    origins[origin_count] = (
+                        VehicleLightRole::HeadlightRight,
+                        l.headlight_right.transform_point(visual_world_mat),
+                    );
                     origin_count += 1;
                 }
             } else {
                 let (fwd_y, half_x, lamp_z) = model_idx
                     .map(|i| self.headlight_local_offsets(i))
                     .unwrap_or((3.15, 0.9, 0.8));
-                origins[0] = Vec3::new(-half_x, fwd_y, lamp_z).transform_point(visual_world_mat);
-                origins[1] = Vec3::new(half_x, fwd_y, lamp_z).transform_point(visual_world_mat);
+                origins[0] = (
+                    VehicleLightRole::HeadlightLeft,
+                    Vec3::new(-half_x, fwd_y, lamp_z).transform_point(visual_world_mat),
+                );
+                origins[1] = (
+                    VehicleLightRole::HeadlightRight,
+                    Vec3::new(half_x, fwd_y, lamp_z).transform_point(visual_world_mat),
+                );
                 origin_count = 2;
             }
 
@@ -760,20 +797,25 @@ impl VehicleVisuals {
                     [1.35_f32, 1.28, 1.12, 1.0],
                 )
             };
-            for &origin in &origins[..origin_count] {
+            for &(role, origin) in &origins[..origin_count] {
                 let p = origin + fwd * 0.15;
-                out.push(LightDesc {
-                    kind: LightType::Spot,
-                    position: [p.x, p.y, p.z],
-                    direction: [beam_dir.x, beam_dir.y, beam_dir.z],
-                    diffuse,
-                    ambient: [0.0, 0.0, 0.0, 1.0],
-                    attenuation: atten,
-                    range,
-                    falloff: 1.0,
-                    theta,
-                    phi,
-                    grazing_lift: 0.55,
+                out.push(ClusteredVehicleLight {
+                    role,
+                    light: LightDesc {
+                        kind: LightType::Spot,
+                        position: [p.x, p.y, p.z],
+                        direction: [beam_dir.x, beam_dir.y, beam_dir.z],
+                        diffuse,
+                        ambient: [0.0, 0.0, 0.0, 1.0],
+                        attenuation: atten,
+                        range,
+                        falloff: 1.0,
+                        theta,
+                        phi,
+                        grazing_lift: 0.55,
+                        shadow_slot: -1,
+                        shadow_strength: 0.0,
+                    },
                 });
             }
         }
@@ -788,18 +830,23 @@ impl VehicleVisuals {
             };
             for &local_pos in stop_lamp_locals {
                 let p = local_pos.transform_point(visual_world_mat) - fwd * 0.10;
-                out.push(LightDesc {
-                    kind: LightType::Spot,
-                    position: [p.x, p.y, p.z],
-                    direction: [back_dir.x, back_dir.y, back_dir.z],
-                    diffuse,
-                    ambient: [0.0, 0.0, 0.0, 1.0],
-                    attenuation: atten,
-                    range,
-                    falloff: 1.0,
-                    theta: 70.0_f32.to_radians(),
-                    phi: 130.0_f32.to_radians(),
-                    grazing_lift: 0.25,
+                out.push(ClusteredVehicleLight {
+                    role: VehicleLightRole::TailBrake,
+                    light: LightDesc {
+                        kind: LightType::Spot,
+                        position: [p.x, p.y, p.z],
+                        direction: [back_dir.x, back_dir.y, back_dir.z],
+                        diffuse,
+                        ambient: [0.0, 0.0, 0.0, 1.0],
+                        attenuation: atten,
+                        range,
+                        falloff: 1.0,
+                        theta: 70.0_f32.to_radians(),
+                        phi: 130.0_f32.to_radians(),
+                        grazing_lift: 0.25,
+                        shadow_slot: -1,
+                        shadow_strength: 0.0,
+                    },
                 });
             }
         }
@@ -808,18 +855,23 @@ impl VehicleVisuals {
         if reversing && !rev_lamp_locals.is_empty() {
             for &local_pos in rev_lamp_locals {
                 let p = local_pos.transform_point(visual_world_mat) - fwd * 0.10;
-                out.push(LightDesc {
-                    kind: LightType::Spot,
-                    position: [p.x, p.y, p.z],
-                    direction: [back_dir.x, back_dir.y, back_dir.z],
-                    diffuse: [1.15, 1.15, 1.08, 1.0],
-                    ambient: [0.0, 0.0, 0.0, 1.0],
-                    attenuation: [1.0, 0.18, 0.03],
-                    range: 14.0,
-                    falloff: 1.0,
-                    theta: 55.0_f32.to_radians(),
-                    phi: 115.0_f32.to_radians(),
-                    grazing_lift: 0.25,
+                out.push(ClusteredVehicleLight {
+                    role: VehicleLightRole::Reverse,
+                    light: LightDesc {
+                        kind: LightType::Spot,
+                        position: [p.x, p.y, p.z],
+                        direction: [back_dir.x, back_dir.y, back_dir.z],
+                        diffuse: [1.15, 1.15, 1.08, 1.0],
+                        ambient: [0.0, 0.0, 0.0, 1.0],
+                        attenuation: [1.0, 0.18, 0.03],
+                        range: 14.0,
+                        falloff: 1.0,
+                        theta: 55.0_f32.to_radians(),
+                        phi: 115.0_f32.to_radians(),
+                        grazing_lift: 0.25,
+                        shadow_slot: -1,
+                        shadow_strength: 0.0,
+                    },
                 });
             }
         }
@@ -834,7 +886,10 @@ impl VehicleVisuals {
                 if l.range <= 0.0 {
                     l.range = 32.0;
                 }
-                out.push(l);
+                out.push(ClusteredVehicleLight {
+                    role: VehicleLightRole::Siren,
+                    light: l,
+                });
             }
         }
 

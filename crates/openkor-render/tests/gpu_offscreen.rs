@@ -474,6 +474,7 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
         theta: 0.52,
         phi: 1.57,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
     st.lights[1] = LightDesc {
         kind: LightType::Spot,
@@ -487,6 +488,7 @@ fn opposing_spotlights_and_two_stage_combiner_with_planar_road_reflection() {
         theta: 0.52,
         phi: 1.57,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
 
     let make_wall = |x0: f32, x1: f32| -> [Vertex3D; 4] {
@@ -1050,6 +1052,7 @@ fn eight_lights_fog_modes_cutout_edge_dilation_argb_vs_xrgb_and_grabbed_blit() {
             theta: 0.5,
             phi: 1.0,
             grazing_lift: 0.0,
+            ..LightDesc::default()
         };
     }
     let n = [0.0, 0.0, -1.0];
@@ -3582,6 +3585,7 @@ fn phase3_clustered_16_lights_mirror_overhang_mid_flush_and_single_scene_pass() 
             theta: 0.0,
             phi: 0.0,
             grazing_lift: 0.0,
+            ..LightDesc::default()
         });
     }
 
@@ -3652,6 +3656,7 @@ fn phase3_clustered_16_lights_mirror_overhang_mid_flush_and_single_scene_pass() 
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     }];
 
     engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
@@ -3792,6 +3797,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
             theta: 0.0,
             phi: 0.0,
             grazing_lift: 0.0,
+            ..LightDesc::default()
         };
         12
     ];
@@ -3865,6 +3871,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     }];
     let back_norm = [0.968_245_8, 0.0, 0.25]; // dot(N, L) = -0.25
     engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
@@ -3924,6 +3931,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         theta: 1.0,
         phi: 1.4,
         grazing_lift,
+        ..LightDesc::default()
     };
     let grazing_n = [0.995, 0.0, -0.1]; // ndotl ~ 0.1
     engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
@@ -4007,6 +4015,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     }];
     let mut sky_st = st.clone();
     sky_st.semantic_material.flags |= SurfaceFlags::IS_SKY;
@@ -4023,6 +4032,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
 
     engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
@@ -4102,6 +4112,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         phi: 0.60,
         falloff: 1.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
     let dir_red = LightDesc {
         kind: LightType::Directional,
@@ -4115,6 +4126,7 @@ fn phase3_forward_hemi_12_lights_hemisphere_foliage_sky_isolation_grazing_and_de
         phi: 0.0,
         falloff: 1.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
     engine.begin_clustered_view(&ClusteredViewDesc {
         view_matrix: st.view_matrix,
@@ -4315,6 +4327,7 @@ fn phase4_csm_opaque_cutout_mid_flush_classic_mirror_isolation_and_debug_view() 
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
     let green_local = LightDesc {
         kind: LightType::Point,
@@ -4328,6 +4341,7 @@ fn phase4_csm_opaque_cutout_mid_flush_classic_mirror_isolation_and_debug_view() 
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        ..LightDesc::default()
     };
 
     let mut base_state = Draw3DState {
@@ -4344,6 +4358,8 @@ fn phase4_csm_opaque_cutout_mid_flush_classic_mirror_isolation_and_debug_view() 
     };
     base_state.material.diffuse = [1.0, 1.0, 1.0, 1.0];
     base_state.material.ambient = [1.0, 1.0, 1.0, 1.0];
+    base_state.stages[0].color_op = 2; // SelectArg1
+    base_state.stages[0].color_arg1 = 0; // Diffuse
     base_state.semantic_material.flags = SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
 
     let mut cache = CsmCascadeCache::new();
@@ -4573,4 +4589,471 @@ fn phase4_csm_opaque_cutout_mid_flush_classic_mirror_isolation_and_debug_view() 
         off_px[0] > 180,
         "ShadowQuality::Off must match unshadowed output: {off_px:?}"
     );
+}
+
+#[test]
+fn phase4_spot_shadow_atlas_water_glass_and_debug_preview() {
+    use openkor_render::{
+        CsmCameraBasis, CsmCascadeCache, CsmPlanInput, CsmShadowUniforms, ShadowDrawDesc,
+        ShadowQuality,
+    };
+
+    let mut engine = new_test_engine(128, 128);
+    engine.set_shadow_quality(ShadowQuality::High);
+    let layout = engine.effective_spot_atlas_layout();
+    assert!(layout.is_enabled());
+    assert_eq!(layout.max_slots, 8);
+
+    // Top-down camera at (0, 0, 20) looking straight down (-Z) onto world XY in [-10, 10]^2.
+    let view_mat: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 0.0, 20.0, 1.0,
+    ];
+    let near_z = 1.0_f32;
+    let far_z = 100.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_mat: [f32; 16] = [
+        2.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        2.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0,
+    ];
+
+    let mk_xy_quad = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| -> [Vertex3D; 6] {
+        let v = |x: f32, y: f32, u: f32, vv: f32| Vertex3D {
+            pos: [x, y, z],
+            normal: [0.0, 0.0, 1.0],
+            color: [255, 255, 255, 255],
+            uv0: [u, vv],
+            uv1: [0.0, 0.0],
+        };
+        [
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y0, 1.0, 0.0),
+            v(x1, y1, 1.0, 1.0),
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y1, 1.0, 1.0),
+            v(x0, y1, 0.0, 1.0),
+        ]
+    };
+
+    let floor_verts = mk_xy_quad(-12.0, 12.0, -12.0, 12.0, 0.0);
+    let occ_left = mk_xy_quad(-6.5, -3.5, -1.5, 1.5, 4.0);
+    let occ_right = mk_xy_quad(3.5, 6.5, -1.5, 1.5, 4.0);
+
+    // Two downward spotlights: slot 0 over (-5, 0), slot 3 (sparse!) over (+5, 0).
+    let (vp0, _) = openkor_render::build_spot_shadow_matrix(
+        openkor_math::Vec3::new(-5.0, 0.0, 12.0),
+        openkor_math::Vec3::new(0.0, 0.0, -1.0),
+        0.5,
+        30.0,
+        70.0_f32.to_radians(),
+    );
+    let (vp3, _) = openkor_render::build_spot_shadow_matrix(
+        openkor_math::Vec3::new(5.0, 0.0, 12.0),
+        openkor_math::Vec3::new(0.0, 0.0, -1.0),
+        0.5,
+        30.0,
+        70.0_f32.to_radians(),
+    );
+    let inv_tile = 1.0 / (layout.tile_size.max(1) as f32);
+    let texel_per_m = 2.0 * (35.0_f32.to_radians()).tan() * inv_tile;
+
+    let mut spot_uniforms = openkor_render::SpotShadowUniforms::default();
+    spot_uniforms.slots[0] = openkor_render::SpotShadowSlotUniform {
+        light_view_proj: vp0,
+        uv_rect: layout.tile_uv_rect(0),
+        bias_params: [
+            texel_per_m,
+            openkor_render::SPOT_RECEIVER_DEPTH_BIAS_NDC,
+            1.5,
+            inv_tile,
+        ],
+    };
+    spot_uniforms.slots[3] = openkor_render::SpotShadowSlotUniform {
+        light_view_proj: vp3,
+        uv_rect: layout.tile_uv_rect(3),
+        bias_params: [
+            texel_per_m,
+            openkor_render::SPOT_RECEIVER_DEPTH_BIAS_NDC,
+            1.5,
+            inv_tile,
+        ],
+    };
+    // Sparse active_slot_mask = bits 0 and 3!
+    let grid_packed = (layout.grid_cols & 0xFF) | ((layout.grid_rows & 0xFF) << 8);
+    spot_uniforms.meta = [(1u32 << 0) | (1u32 << 3), 1, 1, grid_packed];
+
+    let spot_left = LightDesc {
+        kind: LightType::Spot,
+        position: [-5.0, 0.0, 12.0],
+        direction: [0.0, 0.0, -1.0],
+        diffuse: [1.0, 0.95, 0.9, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 30.0,
+        falloff: 1.0,
+        theta: 50.0_f32.to_radians(),
+        phi: 70.0_f32.to_radians(),
+        grazing_lift: 0.0,
+        shadow_slot: 0,
+        shadow_strength: 1.0,
+    };
+    let spot_right = LightDesc {
+        position: [5.0, 0.0, 12.0],
+        shadow_slot: 3,
+        ..spot_left
+    };
+
+    let mut base_state = Draw3DState {
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        cull_mode: CullMode::None,
+        has_normal: true,
+        lighting_enable: true,
+        color_vertex: false,
+        global_ambient: [0.08, 0.08, 0.08, 1.0],
+        ..Draw3DState::default()
+    };
+    base_state.material.diffuse = [1.0, 1.0, 1.0, 1.0];
+    base_state.material.ambient = [1.0, 1.0, 1.0, 1.0];
+    base_state.stages[0].color_op = 2; // SelectArg1
+    base_state.stages[0].color_arg1 = 0; // Diffuse
+    base_state.semantic_material.flags = SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
+
+    // 1. CSM intentionally DISABLED (`CsmShadowUniforms::default()` -> dusk/dawn/spot-only)!
+    // Frame 1: render BOTH dirty tile 0 and tile 3 in ONE coalesced ShadowSpot pass.
+    engine.set_csm_shadow_uniforms(&CsmShadowUniforms::default());
+    engine.begin_spot_shadow_tile(0, layout.tile_viewport(0), &vp0);
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left, None);
+    engine.end_spot_shadow_tile();
+    engine.begin_spot_shadow_tile(3, layout.tile_viewport(3), &vp3);
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_right, None);
+    engine.end_spot_shadow_tile();
+    engine.set_spot_shadow_uniforms(&spot_uniforms);
+
+    let draw_spot_frame = |eng: &mut RenderEngine| -> Vec<u8> {
+        eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        eng.begin_clustered_view(&ClusteredViewDesc {
+            view_matrix: view_mat,
+            proj_matrix: proj_mat,
+            pixel_viewport: PixelViewport::full(128, 128),
+            near_z,
+            far_z,
+            sky_ambient: [0.08, 0.08, 0.08, 1.0],
+            ground_ambient: [0.08, 0.08, 0.08, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[spot_left, spot_right],
+        });
+        eng.draw_3d(&base_state, &floor_verts, None).unwrap();
+        eng.end_clustered_view();
+        eng.present().unwrap();
+        read_rgba(eng, ReadbackSource::Scene)
+    };
+
+    let fb1 = draw_spot_frame(&mut engine);
+    let sample_world = |fb: &[u8], wx: f32, wy: f32| -> [u8; 4] {
+        let px = (((wx / 10.0) * 0.5 + 0.5) * 128.0).clamp(0.0, 127.0) as u32;
+        let py = ((0.5 - (wy / 10.0) * 0.5) * 128.0).clamp(0.0, 127.0) as u32;
+        px_rgba(fb, 128, px, py)
+    };
+
+    // Both occluded spots (-5, 0) and (+5, 0) MUST darken even with CSM disabled, while adjacent
+    // lit floor (-5, 4) and (+5, 4) stay bright!
+    let p_l_sh = sample_world(&fb1, -5.0, 0.0);
+    let p_l_lit = sample_world(&fb1, -5.0, 4.0);
+    let p_r_sh = sample_world(&fb1, 5.0, 0.0);
+    let p_r_lit = sample_world(&fb1, 5.0, 4.0);
+    assert!(
+        p_l_sh[0] < 100 && p_l_lit[0] > 180,
+        "slot 0 spotlight must shadow occluded pixel with CSM off (sh={p_l_sh:?}, lit={p_l_lit:?})"
+    );
+    assert!(
+        p_r_sh[0] < 100 && p_r_lit[0] > 180,
+        "sparse slot 3 spotlight must shadow occluded pixel with CSM off (sh={p_r_sh:?}, lit={p_r_lit:?})"
+    );
+
+    // 2. Frame 2: incremental update! Re-render dirty tile 0 WITH a mid-frame flush partway through
+    // AND an empty dirty tile 2 (0 casters -> shadow_obj_bg == None if flushed alone), while
+    // leaving CACHED tile 3 completely untouched!
+    let occ_left_upper = mk_xy_quad(-6.5, -3.5, 2.5, 5.5, 4.0);
+    engine.begin_spot_shadow_tile(0, layout.tile_viewport(0), &vp0);
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left, None);
+    engine.flush(); // Mid-frame flush must NOT erase `occ_left` on tile 0!
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left_upper, None);
+    engine.end_spot_shadow_tile();
+    engine.begin_spot_shadow_tile(2, layout.tile_viewport(2), &vp0);
+    engine.end_spot_shadow_tile();
+    engine.set_spot_shadow_uniforms(&spot_uniforms);
+
+    let fb2 = draw_spot_frame(&mut engine);
+    let flush_stats = engine.last_flush_stats();
+    let timings = engine.last_pass_timings().to_vec();
+    assert_eq!(
+        timings.iter().filter(|t| t.label == "ShadowSpot").count(),
+        1,
+        "PassProfiler must aggregate mid-frame spot flushes into one ShadowSpot row: {timings:?}"
+    );
+    assert_eq!(flush_stats.scene_passes, 1);
+    assert!(flush_stats.depth_discards >= 1);
+
+    // Tile 0 has BOTH occ_left (-5, 0) and occ_left_upper (-5, 4) shadowed, AND untouched cached
+    // tile 3 STILL shadows (+5, 0)!
+    assert!(
+        sample_world(&fb2, -5.0, 0.0)[0] < 100 && sample_world(&fb2, -5.0, 4.0)[0] < 100,
+        "mid-frame flush must preserve earlier casters in tile 0"
+    );
+    assert!(
+        sample_world(&fb2, 5.0, 0.0)[0] < 100 && sample_world(&fb2, 5.0, 4.0)[0] > 180,
+        "incremental tile-0 update must preserve untouched cached tile 3 intact"
+    );
+
+    // Determinism: identical frame 2 re-execution produces byte-identical RGBA8 readback.
+    engine.begin_spot_shadow_tile(0, layout.tile_viewport(0), &vp0);
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left, None);
+    engine.flush();
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left_upper, None);
+    engine.end_spot_shadow_tile();
+    let fb2_repeat = draw_spot_frame(&mut engine);
+    assert_eq!(
+        fb2, fb2_repeat,
+        "spot shadow rendering must be byte-identical"
+    );
+
+    // Clearing tile 0 as EMPTY (0 casters, shadow_obj_bg == None) MUST wipe its previous depth!
+    engine.begin_spot_shadow_tile(0, layout.tile_viewport(0), &vp0);
+    engine.end_spot_shadow_tile();
+    let fb_empty_clear = draw_spot_frame(&mut engine);
+    assert!(
+        sample_world(&fb_empty_clear, -5.0, 0.0)[0] > 180
+            && sample_world(&fb_empty_clear, 5.0, 0.0)[0] < 100,
+        "empty dirty tile 0 must clear to 1.0 without disturbing cached tile 3"
+    );
+
+    // `invalidate_spot_shadow_atlas()` MUST trigger `full_clear = true` on the next spot pass,
+    // clearing untouched cached tile 3 back to 1.0 when only tile 0 renders.
+    engine.invalidate_spot_shadow_atlas();
+    engine.begin_spot_shadow_tile(0, layout.tile_viewport(0), &vp0);
+    engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left, None);
+    engine.end_spot_shadow_tile();
+    let fb_invalidated = draw_spot_frame(&mut engine);
+    assert!(
+        sample_world(&fb_invalidated, -5.0, 0.0)[0] < 100
+            && sample_world(&fb_invalidated, 5.0, 0.0)[0] > 180,
+        "invalidate_spot_shadow_atlas must full-clear untouched tile 3 to 1.0 while rasterizing tile 0"
+    );
+
+    // 3. Unlit IS_WATER and lit translucent Glass shadow reception under CSM (with zero
+    //    self-shadowing from translucent glass)!
+    let sun_dir = openkor_math::Vec3::new(0.0, 0.0, -1.0);
+    let mut csm_cache = CsmCascadeCache::new();
+    let cam_basis = CsmCameraBasis {
+        world_pos: openkor_math::Vec3::new(0.0, 0.0, 20.0),
+        right: openkor_math::Vec3::new(1.0, 0.0, 0.0),
+        forward: openkor_math::Vec3::new(0.0, 0.0, -1.0),
+        up: openkor_math::Vec3::new(0.0, 1.0, 0.0),
+        tan_half_x: 0.5,
+        tan_half_y: 0.5,
+    };
+    let csm_plan = csm_cache.plan_frame(&CsmPlanInput {
+        quality: ShadowQuality::High,
+        map_resolution: engine.effective_shadow_resolution(),
+        camera: cam_basis,
+        light_dir: sun_dir,
+        is_night: false,
+        strength: 1.0,
+        fog_end: 500.0,
+    });
+    for &task in csm_plan.cascades.iter().take(csm_plan.active_cascades) {
+        engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+        engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left, None);
+        engine.end_shadow_cascade();
+    }
+    engine.set_csm_shadow_uniforms(&csm_plan.uniforms);
+    engine.set_spot_shadow_uniforms(&openkor_render::SpotShadowUniforms::default());
+
+    let mut water_st = base_state.clone();
+    water_st.lighting_enable = false;
+    water_st.color_vertex = true;
+    water_st.semantic_material.flags = SurfaceFlags::IS_WATER | SurfaceFlags::RECEIVES_SHADOW;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&water_st, &floor_verts, None).unwrap();
+    engine.present().unwrap();
+    let fb_water = read_rgba(&mut engine, ReadbackSource::Scene);
+    let w_sh = sample_world(&fb_water, -5.0, 0.0);
+    let w_lit = sample_world(&fb_water, 5.0, 0.0);
+    assert!(
+        w_lit[0] > 230 && w_sh[0] > 90 && w_sh[0] < 190,
+        "unlit IS_WATER must softly darken under CSM bridge (sh={w_sh:?}, lit={w_lit:?})"
+    );
+
+    // Lit 2-stage IS_WATER (`mat_sea0` path: Stage 0 lit base + Stage 1 sky reflection blended
+    // via `BlendFactorAlpha` / `texture_factor` alpha) must darken Stage-1 sky reflection under CSM
+    // without double-darkening Stage 0!
+    let sun_light = LightDesc {
+        kind: LightType::Directional,
+        direction: [0.0, 0.0, -1.0],
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ..LightDesc::default()
+    };
+    let white_refl_tex = engine
+        .upload_texture(
+            TextureId::INVALID,
+            &[TextureMipLevel {
+                width: 2,
+                height: 2,
+                pitch: 8,
+                data: &[255u8; 16],
+            }],
+            TextureUploadDesc {
+                format: PixelFormat::Rgba8,
+                color_key: None,
+                palette: None,
+                generate_mipmaps: false,
+                color_space: TextureColorSpace::Linear,
+            },
+        )
+        .unwrap();
+    let mut lit_water_st = base_state.clone();
+    lit_water_st.lighting_enable = true;
+    lit_water_st.color_vertex = false;
+    lit_water_st.tex_factor = [1.0, 1.0, 1.0, 0.5];
+    lit_water_st.stages[1].texture = white_refl_tex;
+    lit_water_st.stages[1].color_op = 14; // BlendFactorAlpha: lerp(arg2=Current, arg1=Texture, tFactor.a)
+    lit_water_st.stages[1].color_arg1 = 2; // Texture
+    lit_water_st.stages[1].color_arg2 = 1; // Current
+    lit_water_st.semantic_material.flags = SurfaceFlags::IS_WATER | SurfaceFlags::RECEIVES_SHADOW;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.1, 0.1, 0.1, 1.0],
+        ground_ambient: [0.1, 0.1, 0.1, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[sun_light],
+        local_lights: &[],
+    });
+    engine.draw_3d(&lit_water_st, &floor_verts, None).unwrap();
+    engine.end_clustered_view();
+    engine.present().unwrap();
+    let fb_lit_water = read_rgba(&mut engine, ReadbackSource::Scene);
+    let lw_sh = sample_world(&fb_lit_water, -5.0, 0.0);
+    let lw_lit = sample_world(&fb_lit_water, 5.0, 0.0);
+    // Compare against the exact same 2-stage material WITHOUT `IS_WATER` so we directly prove
+    // Stage-1 reflection darkening (`mix(0.68, 1.0, dir_shadow)` on `t1.rgb`) darkens shadowed
+    // water while leaving sunlit water identical!
+    let mut non_water_st = lit_water_st.clone();
+    non_water_st.semantic_material.flags = SurfaceFlags::RECEIVES_SHADOW;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.1, 0.1, 0.1, 1.0],
+        ground_ambient: [0.1, 0.1, 0.1, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[sun_light],
+        local_lights: &[],
+    });
+    engine.draw_3d(&non_water_st, &floor_verts, None).unwrap();
+    engine.end_clustered_view();
+    engine.present().unwrap();
+    let fb_non_water = read_rgba(&mut engine, ReadbackSource::Scene);
+    let nw_sh = sample_world(&fb_non_water, -5.0, 0.0);
+    let nw_lit = sample_world(&fb_non_water, 5.0, 0.0);
+    assert!(
+        lw_lit == nw_lit && lw_lit[0] > 220 && lw_sh[0] + 20 < nw_sh[0],
+        "lit 2-stage IS_WATER must darken Stage-1 reflection under CSM without altering sunlit pixels (water_sh={lw_sh:?}, non_water_sh={nw_sh:?}, water_lit={lw_lit:?})"
+    );
+    engine.destroy_texture(white_refl_tex);
+
+    // Lit translucent Glass receives CSM shadow without casting shadow itself.
+    let mut glass_st = base_state.clone();
+    glass_st.alpha_blend_enable = true;
+    glass_st.src_blend = BlendFactor::SrcAlpha;
+    glass_st.dst_blend = BlendFactor::InvSrcAlpha;
+    glass_st.z_write_enable = false;
+    glass_st.material.diffuse = [1.0, 1.0, 1.0, 0.6];
+    glass_st.semantic_material.flags =
+        SurfaceFlags::REFRACTIVE_GLASS | SurfaceFlags::RECEIVES_SHADOW;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.1, 0.1, 0.1, 1.0],
+        ground_ambient: [0.1, 0.1, 0.1, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[sun_light],
+        local_lights: &[],
+    });
+    engine.draw_3d(&glass_st, &floor_verts, None).unwrap();
+    engine.end_clustered_view();
+    engine.present().unwrap();
+    let fb_glass = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert!(
+        sample_world(&fb_glass, -5.0, 0.0)[0] + 40 < sample_world(&fb_glass, 5.0, 0.0)[0],
+        "lit translucent Glass must receive CSM shadows cleanly"
+    );
+
+    // 4. ShadowAtlas corner preview on final scene_ldr vs snapshot_scene() vs ShadowQuality::Off
+    //    and on a tiny 96x64 target (clamped viewport, zero wgpu validation panic).
+    engine.set_spot_shadow_uniforms(&spot_uniforms);
+    engine.set_render_debug_view(RenderDebugView::ShadowAtlas);
+    // Snapshot path (`discard_hdr = false`) must keep GrabbedScene clean (no debug PiP).
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.2, 0.2, 0.8, 1.0], 1.0, None);
+    engine.snapshot_scene();
+    engine.present().unwrap();
+    let fb_snap = read_rgba(&mut engine, ReadbackSource::GrabbedScene);
+    // Normal final resolve (`discard_hdr = true`) must draw the linearized atlas preview corner.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.2, 0.2, 0.8, 1.0], 1.0, None);
+    engine.resolve_hdr_to_ldr();
+    engine.present().unwrap();
+    let fb_preview = read_rgba(&mut engine, ReadbackSource::Scene);
+    // Top-left pixel stays blue scene color; bottom-right corner carries the atlas preview on
+    // final scene_ldr, whereas GrabbedScene (`discard_hdr = false`) stays clean blue!
+    let tl = px_rgba(&fb_preview, 128, 4, 4);
+    let br_preview = px_rgba(&fb_preview, 128, 110, 110);
+    let br_snap = px_rgba(&fb_snap, 128, 110, 110);
+    assert!(
+        tl[2] > tl[0] + 40,
+        "scene outside preview stays intact: {tl:?}"
+    );
+    assert_ne!(
+        br_preview, br_snap,
+        "ShadowAtlas corner preview must render on final scene_ldr but NOT into snapshot_scene()"
+    );
+
+    // Small 96x64 target + ShadowQuality::Off must never panic or divide by zero.
+    engine.resize(96, 64);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.1, 0.1, 1.0], 1.0, None);
+    engine.present().unwrap();
+    engine.set_shadow_quality(ShadowQuality::Off);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.1, 0.1, 1.0], 1.0, None);
+    engine.present().unwrap();
+    engine.set_render_debug_view(RenderDebugView::Off);
 }

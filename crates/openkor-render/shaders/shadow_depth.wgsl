@@ -62,6 +62,13 @@ fn vs_cutout(
     return out;
 }
 
+@vertex
+fn vs_clear(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    return vec4<f32>(x, y, 1.0, 1.0);
+}
+
 @fragment
 fn fs_cutout(in: VsOutCutout) {
     let alpha = textureSample(t_tex0, s_tex0, in.uv0).a;

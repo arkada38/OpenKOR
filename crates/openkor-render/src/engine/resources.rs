@@ -10,8 +10,8 @@ use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CLUSTER_DATA_BUFFER_BYTES,
     CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE, GPU_LIGHT_SIZE, GlassRefractMode,
     MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE, SHADOW_PASS_UNIFORMS_SIZE,
-    SHADOW_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE, VERTEX_3D_WORDS, pack_blit_uniforms,
-    pack_blit_uniforms_mode, push_vertex_3d,
+    SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE, VERTEX_3D_WORDS,
+    pack_blit_uniforms, pack_blit_uniforms_mode, push_vertex_3d,
 };
 use crate::types::{
     ReadbackFormat, ReadbackSource, RenderError, Rgba8MipLevel, ScissorRect, StaticBufferId,
@@ -1287,6 +1287,20 @@ impl RenderEngine {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::Sampler(&self.shadow_cmp_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.spot_shadow_targets.sampling_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.spot_shadow_ub,
+                            offset: 0,
+                            size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
+                        }),
                     },
                 ],
             });

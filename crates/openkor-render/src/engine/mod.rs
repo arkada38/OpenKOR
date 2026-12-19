@@ -9,10 +9,12 @@ use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
     FRAME_UNIFORMS_SIZE, GlassRefractMode, MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms,
-    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, pack_blit_uniforms_hdr_passthrough,
-    pack_blit_uniforms_mode, pack_shadow_uniforms,
+    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE,
+    pack_blit_uniforms_hdr_passthrough, pack_blit_uniforms_mode, pack_shadow_uniforms,
+    pack_spot_shadow_uniforms,
 };
 use crate::shadows::CsmShadowUniforms;
+use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
 use crate::types::{
     AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, RenderConfig, RenderDebugView,
     RenderError, ScissorRect, ShadowQuality, StageState, StaticBufferId, TextureId,
@@ -152,6 +154,11 @@ enum PendingOp {
         clear: bool,
         pass_ub_off: u32,
     },
+    BeginSpotShadowTile {
+        viewport: [u32; 4],
+        clear_tile: bool,
+        pass_ub_off: u32,
+    },
     DrawShadow {
         cutout: bool,
         cull_cw: bool,
@@ -160,6 +167,7 @@ enum PendingOp {
         geometry: DrawGeometrySource,
     },
     EndShadowCascade,
+    EndSpotShadowTile,
     DrawScene {
         pipeline_key: ScenePipelineKey,
         tex_bg_key: TexBindGroupKey,
@@ -249,6 +257,18 @@ struct ActiveShadowCascade {
     needs_clear: bool,
 }
 
+struct ActiveSpotShadowTile {
+    viewport: [u32; 4],
+    light_view_proj: [f32; 16],
+    staged: bool,
+    needs_tile_clear: bool,
+}
+
+enum ActiveShadowPass {
+    Csm(ActiveShadowCascade),
+    Spot(ActiveSpotShadowTile),
+}
+
 struct ShadowTargets {
     _dummy_tex: wgpu::Texture,
     dummy_view: wgpu::TextureView,
@@ -261,6 +281,35 @@ struct ActiveShadowArray {
     layer_views: Vec<wgpu::TextureView>,
     resolution: u32,
     layers: u32,
+}
+
+struct ActiveSpotAtlas {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    layout: SpotAtlasLayout,
+}
+
+struct SpotShadowTargets {
+    _dummy_tex: wgpu::Texture,
+    dummy_view: wgpu::TextureView,
+    active: Option<ActiveSpotAtlas>,
+    atlas_needs_full_clear: bool,
+    preview_bg: wgpu::BindGroup,
+}
+
+impl SpotShadowTargets {
+    fn sampling_view(&self) -> &wgpu::TextureView {
+        match &self.active {
+            Some(a) => &a.view,
+            None => &self.dummy_view,
+        }
+    }
+
+    fn active_layout(&self) -> SpotAtlasLayout {
+        self.active
+            .as_ref()
+            .map_or_else(SpotAtlasLayout::default, |a| a.layout)
+    }
 }
 
 impl ShadowTargets {
@@ -417,10 +466,12 @@ pub struct RenderEngine {
 
     targets: FrameTargets,
     shadow_targets: ShadowTargets,
+    spot_shadow_targets: SpotShadowTargets,
     shadow_cmp_sampler: wgpu::Sampler,
     shadow_ub: wgpu::Buffer,
+    spot_shadow_ub: wgpu::Buffer,
     shadow_quality: ShadowQuality,
-    active_shadow_cascade: Option<ActiveShadowCascade>,
+    active_shadow_pass: Option<ActiveShadowPass>,
     pipeline: FramePipeline,
     profiler: PassProfiler,
 
@@ -658,6 +709,24 @@ impl RenderEngine {
         let default_shadow_words = pack_shadow_uniforms(&CsmShadowUniforms::default());
         queue.write_buffer(&shadow_ub, 0, bytemuck::cast_slice(&default_shadow_words));
         let shadow_targets = create_dummy_shadow_targets(&device, &queue);
+        let spot_shadow_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-spot-shadow-ub"),
+            size: SPOT_SHADOW_UNIFORMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let default_spot_words = pack_spot_shadow_uniforms(&SpotShadowUniforms::default());
+        queue.write_buffer(
+            &spot_shadow_ub,
+            0,
+            bytemuck::cast_slice(&default_spot_words),
+        );
+        let spot_shadow_targets = create_dummy_spot_shadow_targets(
+            &device,
+            &queue,
+            &pipeline.spot_atlas_preview_bgl,
+            &spot_shadow_ub,
+        );
         let blit_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("openkor-blit-linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -761,10 +830,12 @@ impl RenderEngine {
             splash: None,
             targets,
             shadow_targets,
+            spot_shadow_targets,
             shadow_cmp_sampler,
             shadow_ub,
+            spot_shadow_ub,
             shadow_quality: ShadowQuality::Off,
-            active_shadow_cascade: None,
+            active_shadow_pass: None,
             pipeline,
             profiler,
             hdr_dirty: false,
@@ -889,21 +960,44 @@ impl RenderEngine {
         self.shadow_targets.active_resolution()
     }
 
-    /// Updates the Cascaded Shadow Map quality preset, reallocating the `Depth32Float`
-    /// `Texture2DArray` target (clamped to `max_texture_dimension_2d`) and invalidating `@group(0)`
-    /// `frame_bg` without touching `scene_hdr`, `scene_ldr`, or MSAA pipelines.
+    /// Returns the active clamped spotlight shadow atlas layout (`max_slots == 0` when `Off`).
+    #[must_use]
+    pub fn effective_spot_atlas_layout(&self) -> SpotAtlasLayout {
+        self.spot_shadow_targets.active_layout()
+    }
+
+    /// Marks the spotlight shadow atlas for a full `LoadOp::Clear(1.0)` on the next spot shadow
+    /// pass (flushing any pending spot-shadow ops first so earlier frames are never corrupted).
+    pub fn invalidate_spot_shadow_atlas(&mut self) {
+        self.end_active_shadow_pass();
+        if self.pending_ops.iter().any(|op| {
+            matches!(
+                op,
+                PendingOp::BeginSpotShadowTile { .. } | PendingOp::EndSpotShadowTile
+            )
+        }) {
+            self.flush_internal(false);
+        }
+        self.spot_shadow_targets.atlas_needs_full_clear = true;
+    }
+
+    /// Updates the Cascaded & Spotlight Shadow Map quality preset, reallocating both the
+    /// `Depth32Float` `Texture2DArray` CSM target and `texture_depth_2d` spotlight shadow atlas
+    /// (clamped to `max_texture_dimension_2d`) and invalidating `@group(0)` `frame_bg` without
+    /// touching `scene_hdr`, `scene_ldr`, or MSAA pipelines.
     pub fn set_shadow_quality(&mut self, quality: ShadowQuality) {
+        let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
         let req_layers = quality.cascade_count();
-        let req_res = quality
-            .resolution()
-            .min(self.adapter_info.max_texture_dimension_2d.max(1));
+        let req_res = quality.resolution().min(max_dim);
+        let req_spot = compute_spot_atlas_layout(quality, max_dim);
         if self.shadow_quality == quality
             && self.shadow_targets.active_layers() == req_layers
             && self.shadow_targets.active_resolution() == req_res
+            && self.spot_shadow_targets.active_layout() == req_spot
         {
             return;
         }
-        self.active_shadow_cascade = None;
+        self.active_shadow_pass = None;
         self.flush();
         self.shadow_quality = quality;
         if req_layers == 0 || req_res == 0 {
@@ -919,6 +1013,25 @@ impl RenderEngine {
                 req_layers,
             ));
         }
+        if !req_spot.is_enabled() {
+            self.spot_shadow_targets.active = None;
+        } else {
+            self.spot_shadow_targets.active = Some(create_active_spot_atlas(
+                &self.device,
+                &self.queue,
+                req_spot,
+            ));
+        }
+        self.spot_shadow_targets.atlas_needs_full_clear = false;
+        let default_spot = pack_spot_shadow_uniforms(&SpotShadowUniforms::default());
+        self.queue
+            .write_buffer(&self.spot_shadow_ub, 0, bytemuck::cast_slice(&default_spot));
+        self.spot_shadow_targets.preview_bg = create_spot_atlas_preview_bg(
+            &self.device,
+            &self.pipeline.spot_atlas_preview_bgl,
+            &self.spot_shadow_ub,
+            self.spot_shadow_targets.sampling_view(),
+        );
         self.buffers.frame_bg = None;
     }
 
@@ -1266,7 +1379,7 @@ impl RenderEngine {
             return;
         }
 
-        self.active_shadow_cascade = None;
+        self.active_shadow_pass = None;
         self.flush();
         self.targets.resize(
             &self.device,
@@ -1284,7 +1397,7 @@ impl RenderEngine {
     /// Drops the active window surface (e.g. Android `Suspended`) while preserving the `Device`,
     /// `Queue`, offscreen targets, textures, and cached pipelines.
     pub fn suspend_surface(&mut self) {
-        self.active_shadow_cascade = None;
+        self.active_shadow_pass = None;
         self.flush();
         self.surface = None;
     }
@@ -1447,5 +1560,145 @@ fn create_active_shadow_array(
         layer_views,
         resolution,
         layers,
+    }
+}
+
+fn create_spot_atlas_preview_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    spot_shadow_ub: &wgpu::Buffer,
+    atlas_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("openkor-spot-atlas-preview-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: spot_shadow_ub,
+                    offset: 0,
+                    size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(atlas_view),
+            },
+        ],
+    })
+}
+
+fn create_dummy_spot_shadow_targets(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    preview_bgl: &wgpu::BindGroupLayout,
+    spot_shadow_ub: &wgpu::Buffer,
+) -> SpotShadowTargets {
+    let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-spot-shadow-dummy-1x1"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
+    let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-spot-shadow-dummy-d2"),
+        format: Some(SCENE_DEPTH_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("openkor-spot-dummy-clear-enc"),
+    });
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-spot-dummy-clear-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &dummy_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit(core::iter::once(encoder.finish()));
+    let preview_bg = create_spot_atlas_preview_bg(device, preview_bgl, spot_shadow_ub, &dummy_view);
+    SpotShadowTargets {
+        _dummy_tex: dummy_tex,
+        dummy_view,
+        active: None,
+        atlas_needs_full_clear: false,
+        preview_bg,
+    }
+}
+
+fn create_active_spot_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: SpotAtlasLayout,
+) -> ActiveSpotAtlas {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-spot-shadow-atlas"),
+        size: wgpu::Extent3d {
+            width: layout.width,
+            height: layout.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-spot-shadow-atlas-view"),
+        format: Some(SCENE_DEPTH_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    // Pass-clear immediately to 1.0 so daytime frames with 0 active spotlights stay clean in
+    // ShadowAtlas preview and cached tile slots never see zero-initialized depth.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("openkor-spot-init-clear-enc"),
+    });
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-spot-init-clear-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit(core::iter::once(encoder.finish()));
+    ActiveSpotAtlas {
+        _tex: tex,
+        view,
+        layout,
     }
 }

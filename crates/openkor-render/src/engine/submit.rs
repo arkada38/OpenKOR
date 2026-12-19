@@ -9,10 +9,12 @@ use crate::shaders::{
     GPU_LIGHT_WORDS, MAX_CLUSTERED_VIEWS_PER_FLUSH, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS,
     PackedFrameUniforms, PackedMaterialUniforms, VERTEX_2D_WORDS, VERTEX_3D_WORDS,
     pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms, pack_overlay_uniforms,
-    pack_shadow_pass_uniforms, pack_shadow_uniforms, pack_ui_2d_uniforms, push_gpu_light,
-    push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
+    pack_shadow_pass_uniforms, pack_shadow_uniforms, pack_spot_shadow_uniforms,
+    pack_ui_2d_uniforms, push_gpu_light, push_object_instance, push_overlay_vertices,
+    push_vertex_2d, push_vertex_3d,
 };
 use crate::shadows::CsmShadowUniforms;
+use crate::spot_shadows::SpotShadowUniforms;
 use crate::types::{
     ClearFlags, ClusteredViewDesc, CullMode, Draw2DBatchDesc, Draw3DState, FilterMode,
     ForwardHemiViewDesc, MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats, PixelFormat,
@@ -21,13 +23,28 @@ use crate::types::{
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
-use super::profiler::SHADOW_CSM_PASS_LABEL;
+use super::profiler::{SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL};
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
-    ActiveLightingView, ActiveShadowCascade, ClusteredLightingState, DrawGeometrySource,
-    ForwardHemiLightingState, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp,
-    REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
+    ActiveLightingView, ActiveShadowCascade, ActiveShadowPass, ActiveSpotShadowTile,
+    ClusteredLightingState, DrawGeometrySource, ForwardHemiLightingState, GpuStaticBuffer,
+    MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT,
+    TexBindGroupKey, TexBindTarget,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowBufTag {
+    Staging,
+    Static(StaticBufferId),
+}
+
+#[derive(Default)]
+struct ShadowDrawEncodeState {
+    last_pso: Option<(bool, bool)>,
+    last_tex_bg: Option<TexBindGroupKey>,
+    last_vb: Option<ShadowBufTag>,
+    last_ib: Option<ShadowBufTag>,
+}
 
 impl RenderEngine {
     /// Sets the active transient `F11` diagnostic visualization mode (`Off`, `LightClusterHeatmap`,
@@ -203,7 +220,7 @@ impl RenderEngine {
         state.local_light_offset = local_offset;
     }
 
-    /// Uploads the frame's `320`-byte Cascaded Shadow Map uniform block (`@group(0) @binding(3)`).
+    /// Uploads the frame's `336`-byte Cascaded Shadow Map uniform block (`@group(0) @binding(3)`).
     ///
     /// Flushes first if `pending_ops` already contains `DrawScene` ops so earlier scene passes
     /// never read overwritten shadow matrices.
@@ -220,67 +237,164 @@ impl RenderEngine {
             .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&packed));
     }
 
+    /// Uploads the frame's `1552`-byte Spotlight Shadow Atlas uniform block (`@group(0) @binding(7)`).
+    ///
+    /// Flushes first if `pending_ops` already contains `DrawScene` or final `ResolveHdrToLdr`
+    /// (`discard_hdr = true`, which may render the `ShadowAtlas` debug corner preview) so earlier
+    /// passes never read overwritten spotlight shadow metadata or matrices.
+    pub fn set_spot_shadow_uniforms(&mut self, uniforms: &SpotShadowUniforms) {
+        if self.pending_ops.iter().any(|op| {
+            matches!(
+                op,
+                PendingOp::DrawScene { .. } | PendingOp::ResolveHdrToLdr { discard_hdr: true }
+            )
+        }) {
+            self.flush_internal(false);
+        }
+        let packed = pack_spot_shadow_uniforms(uniforms);
+        self.queue
+            .write_buffer(&self.spot_shadow_ub, 0, bytemuck::cast_slice(&packed));
+    }
+
+    pub(super) fn end_active_shadow_pass(&mut self) {
+        match self.active_shadow_pass.take() {
+            Some(ActiveShadowPass::Csm(active)) if active.staged => {
+                self.pending_ops.push(PendingOp::EndShadowCascade);
+            }
+            Some(ActiveShadowPass::Spot(active)) if active.staged => {
+                self.pending_ops.push(PendingOp::EndSpotShadowTile);
+            }
+            _ => {}
+        }
+    }
+
     /// Opens depth-only shadow rendering for CSM cascade `layer` (`0..active_layers`).
     ///
     /// Clears the target layer to `1.0` on initial entry; if a mid-frame staging or bind-group
     /// flush occurs while the cascade is open, subsequent draws automatically resume the same
     /// layer with `LoadOp::Load` (`clear = false`) so earlier casters are never erased.
     pub fn begin_shadow_cascade(&mut self, layer: u8, light_view_proj: &[f32; 16]) {
+        self.end_active_shadow_pass();
         if u32::from(layer) >= self.shadow_targets.active_layers() {
-            self.active_shadow_cascade = None;
             return;
         }
-        self.end_shadow_cascade();
         // Flush before opening the new cascade if staging is nearly full so `flush_internal`
         // never clears `needs_clear` on an unstaged cascade.
         let needed_bytes = self.shadow_pass_uniform_stride_words * 4;
         self.maybe_flush_for_staging(needed_bytes);
-        self.active_shadow_cascade = Some(ActiveShadowCascade {
+        self.active_shadow_pass = Some(ActiveShadowPass::Csm(ActiveShadowCascade {
             layer,
             light_view_proj: *light_view_proj,
             staged: false,
             needs_clear: true,
-        });
+        }));
         // Stage immediately so even an empty cascade clears its depth layer to 1.0 cleanly.
-        self.ensure_active_shadow_cascade_staged();
+        self.ensure_active_shadow_pass_staged();
     }
 
     /// Closes the currently open CSM shadow cascade pass (if any).
     pub fn end_shadow_cascade(&mut self) {
-        if let Some(active) = self.active_shadow_cascade.take()
-            && active.staged
-        {
-            self.pending_ops.push(PendingOp::EndShadowCascade);
+        if matches!(self.active_shadow_pass, Some(ActiveShadowPass::Csm(_))) {
+            self.end_active_shadow_pass();
         }
     }
 
-    /// Ensures the open shadow cascade's `BeginShadowCascade` op and `ShadowPassUniforms` are
-    /// staged in the current flush arena. Call strictly AFTER both `maybe_flush_for_staging` and
-    /// `ensure_tex_bind_group` so mid-frame flushes resume with `clear = false` (`LoadOp::Load`).
-    fn ensure_active_shadow_cascade_staged(&mut self) {
-        let Some(active) = &mut self.active_shadow_cascade else {
-            return;
-        };
-        if active.staged {
+    /// Opens incremental depth-only shadow rendering for a dirty spotlight atlas tile.
+    ///
+    /// Multiple contiguous `begin_spot_shadow_tile` / `end_spot_shadow_tile` calls are coalesced
+    /// into ONE `"ShadowSpot"` `RenderPass` with `LoadOp::Load` + scissored depth-clear quads per
+    /// dirty tile so untouched cached static tiles remain intact.
+    pub fn begin_spot_shadow_tile(
+        &mut self,
+        slot: u32,
+        viewport: [u32; 4],
+        light_view_proj: &[f32; 16],
+    ) {
+        self.end_active_shadow_pass();
+        let layout = self.spot_shadow_targets.active_layout();
+        if !layout.is_enabled()
+            || (slot as usize) >= layout.max_slots
+            || viewport[2] == 0
+            || viewport[3] == 0
+            || viewport[0].saturating_add(viewport[2]) > layout.width
+            || viewport[1].saturating_add(viewport[3]) > layout.height
+        {
             return;
         }
-        let layer = active.layer;
-        let clear = active.needs_clear;
-        let clamp_near_in_vs = !self.adapter_info.supports_depth_clip_control;
-        let words =
-            pack_shadow_pass_uniforms(&active.light_view_proj, 15.0 / 255.0, clamp_near_in_vs);
-        let pass_ub_off = push_aligned_uniform(
-            &mut self.staging.shadow_pass_uniforms,
-            self.shadow_pass_uniform_stride_words,
-            &words,
-        );
-        active.staged = true;
-        active.needs_clear = false;
-        self.pending_ops.push(PendingOp::BeginShadowCascade {
-            layer,
-            clear,
-            pass_ub_off,
-        });
+        // Flush before opening the new tile if staging is nearly full so `flush_internal`
+        // never clears `needs_tile_clear` on an unstaged tile.
+        let needed_bytes = self.shadow_pass_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.active_shadow_pass = Some(ActiveShadowPass::Spot(ActiveSpotShadowTile {
+            viewport,
+            light_view_proj: *light_view_proj,
+            staged: false,
+            needs_tile_clear: true,
+        }));
+        // Stage immediately so even an empty dirty tile clears its depth rect to 1.0 cleanly.
+        self.ensure_active_shadow_pass_staged();
+    }
+
+    /// Closes the currently open spotlight shadow atlas tile (if any).
+    pub fn end_spot_shadow_tile(&mut self) {
+        if matches!(self.active_shadow_pass, Some(ActiveShadowPass::Spot(_))) {
+            self.end_active_shadow_pass();
+        }
+    }
+
+    /// Ensures the active CSM cascade or spotlight tile's begin op and `ShadowPassUniforms` are
+    /// staged in the current flush arena. Call strictly AFTER both `maybe_flush_for_staging` and
+    /// `ensure_tex_bind_group` so mid-frame flushes resume without re-clearing earlier casters.
+    fn ensure_active_shadow_pass_staged(&mut self) {
+        match &mut self.active_shadow_pass {
+            Some(ActiveShadowPass::Csm(active)) => {
+                if active.staged {
+                    return;
+                }
+                let layer = active.layer;
+                let clear = active.needs_clear;
+                let clamp_near_in_vs = !self.adapter_info.supports_depth_clip_control;
+                let words = pack_shadow_pass_uniforms(
+                    &active.light_view_proj,
+                    15.0 / 255.0,
+                    clamp_near_in_vs,
+                );
+                let pass_ub_off = push_aligned_uniform(
+                    &mut self.staging.shadow_pass_uniforms,
+                    self.shadow_pass_uniform_stride_words,
+                    &words,
+                );
+                active.staged = true;
+                active.needs_clear = false;
+                self.pending_ops.push(PendingOp::BeginShadowCascade {
+                    layer,
+                    clear,
+                    pass_ub_off,
+                });
+            }
+            Some(ActiveShadowPass::Spot(active)) => {
+                if active.staged {
+                    return;
+                }
+                let viewport = active.viewport;
+                let clear_tile = active.needs_tile_clear;
+                // Perspective spot shadows MUST clip near plane cleanly (`clamp_near_in_vs = false`).
+                let words = pack_shadow_pass_uniforms(&active.light_view_proj, 15.0 / 255.0, false);
+                let pass_ub_off = push_aligned_uniform(
+                    &mut self.staging.shadow_pass_uniforms,
+                    self.shadow_pass_uniform_stride_words,
+                    &words,
+                );
+                active.staged = true;
+                active.needs_tile_clear = false;
+                self.pending_ops.push(PendingOp::BeginSpotShadowTile {
+                    viewport,
+                    clear_tile,
+                    pass_ub_off,
+                });
+            }
+            None => {}
+        }
     }
 
     fn resolve_shadow_cutout_bg(
@@ -329,7 +443,7 @@ impl RenderEngine {
         vertices: &[Vertex3D],
         indices: Option<&[u32]>,
     ) {
-        if self.active_shadow_cascade.is_none() || vertices.len() < 3 {
+        if self.active_shadow_pass.is_none() || vertices.len() < 3 {
             return;
         }
         let tri_indices: Option<Vec<u32>> = match desc.primitive {
@@ -395,7 +509,7 @@ impl RenderEngine {
         self.maybe_flush_for_staging(needed_bytes);
         let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
         // Strictly AFTER both `maybe_flush_for_staging` and `ensure_tex_bind_group`.
-        self.ensure_active_shadow_cascade_staged();
+        self.ensure_active_shadow_pass_staged();
         if cutout && let Some(tex_id) = desc.cutout_texture {
             self.mark_texture_used_in_epoch(tex_id);
         }
@@ -445,7 +559,7 @@ impl RenderEngine {
         first_index: u32,
         index_count: u32,
     ) -> Result<(), RenderError> {
-        if self.active_shadow_cascade.is_none() {
+        if self.active_shadow_pass.is_none() {
             return Ok(());
         }
         if !matches!(desc.primitive, PrimitiveType::TriangleList) {
@@ -480,7 +594,7 @@ impl RenderEngine {
         self.maybe_flush_for_staging(needed_bytes);
         let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
         // Strictly AFTER both `maybe_flush_for_staging` and `ensure_tex_bind_group`.
-        self.ensure_active_shadow_cascade_staged();
+        self.ensure_active_shadow_pass_staged();
         if cutout && let Some(tex_id) = desc.cutout_texture {
             self.mark_texture_used_in_epoch(tex_id);
         }
@@ -1342,7 +1456,7 @@ impl RenderEngine {
         self.flush_internal(false);
     }
 
-    fn flush_internal(&mut self, discard_transient_end: bool) {
+    pub(super) fn flush_internal(&mut self, discard_transient_end: bool) {
         if self.pending_ops.is_empty() {
             return;
         }
@@ -1495,6 +1609,11 @@ impl RenderEngine {
                 start: usize,
                 end: usize,
             },
+            ShadowSpotPass {
+                full_clear: bool,
+                start: usize,
+                end: usize,
+            },
             SnapshotScene,
             CaptureGlassRefraction {
                 target: TextureId,
@@ -1535,8 +1654,31 @@ impl RenderEngine {
         let mut idx = 0usize;
         while idx < ops.len() {
             match &ops[idx] {
-                PendingOp::CullClusteredView { .. } | PendingOp::EndShadowCascade => {
+                PendingOp::CullClusteredView { .. }
+                | PendingOp::EndShadowCascade
+                | PendingOp::EndSpotShadowTile => {
                     idx += 1;
+                }
+                PendingOp::BeginSpotShadowTile { .. } => {
+                    let full_clear =
+                        core::mem::take(&mut self.spot_shadow_targets.atlas_needs_full_clear);
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::BeginSpotShadowTile { .. }
+                                | PendingOp::DrawShadow { .. }
+                                | PendingOp::EndSpotShadowTile
+                                | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::ShadowSpotPass {
+                        full_clear,
+                        start,
+                        end: idx,
+                    });
                 }
                 PendingOp::BeginShadowCascade {
                     layer,
@@ -1752,6 +1894,24 @@ impl RenderEngine {
                     );
                     self.profiler
                         .record_cpu_pass(SHADOW_CSM_PASS_LABEL, cpu_start.elapsed());
+                }
+                PlannedSegment::ShadowSpotPass {
+                    full_clear,
+                    start,
+                    end,
+                } => {
+                    let ts_token = self
+                        .profiler
+                        .reserve_pass_timestamps(SHADOW_SPOT_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_spot_shadow_pass(
+                        &mut encoder,
+                        full_clear,
+                        &ops[start..end],
+                        ts_token,
+                    );
+                    self.profiler
+                        .record_cpu_pass(SHADOW_SPOT_PASS_LABEL, cpu_start.elapsed());
                 }
                 PlannedSegment::SnapshotScene => {
                     if let Some((grab_tex, _, gw, gh, _)) = &self.targets.grabbed_scene
@@ -2007,7 +2167,7 @@ impl RenderEngine {
         // unstaged so the next draw resumes cleanly (shadow cascades resume with LoadOp::Load).
         if discard_transient_end {
             self.active_lighting_view = None;
-            self.active_shadow_cascade = None;
+            self.active_shadow_pass = None;
         } else {
             if let Some(active) = &mut self.active_lighting_view {
                 match active {
@@ -2015,11 +2175,16 @@ impl RenderEngine {
                     ActiveLightingView::ForwardHemi(f) => f.staged = false,
                 }
             }
-            if let Some(cascade) = &mut self.active_shadow_cascade
-                && cascade.staged
-            {
-                cascade.staged = false;
-                cascade.needs_clear = false;
+            match &mut self.active_shadow_pass {
+                Some(ActiveShadowPass::Csm(cascade)) if cascade.staged => {
+                    cascade.staged = false;
+                    cascade.needs_clear = false;
+                }
+                Some(ActiveShadowPass::Spot(tile)) if tile.staged => {
+                    tile.staged = false;
+                    tile.needs_tile_clear = false;
+                }
+                _ => {}
             }
         }
     }
@@ -2032,7 +2197,7 @@ impl RenderEngine {
     /// returns `Ok(())`.
     pub fn present(&mut self) -> Result<(), RenderError> {
         self.active_lighting_view = None;
-        self.active_shadow_cascade = None;
+        self.active_shadow_pass = None;
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
@@ -2455,8 +2620,10 @@ impl RenderEngine {
                 PendingOp::ClearFull { .. }
                 | PendingOp::CullClusteredView { .. }
                 | PendingOp::BeginShadowCascade { .. }
+                | PendingOp::BeginSpotShadowTile { .. }
                 | PendingOp::DrawShadow { .. }
                 | PendingOp::EndShadowCascade
+                | PendingOp::EndSpotShadowTile
                 | PendingOp::ResolveHdrToLdr { .. }
                 | PendingOp::ClearLdr { .. }
                 | PendingOp::DrawLdr2D { .. }
@@ -2512,107 +2679,219 @@ impl RenderEngine {
         pass.set_bind_group(0, pass_bg, &[pass_ub_off]);
         pass.set_bind_group(1, obj_bg, &[]);
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ShadowBufTag {
-            Staging,
-            Static(StaticBufferId),
-        }
-
-        let mut last_pso: Option<(bool, bool)> = None;
-        let mut last_tex_bg: Option<TexBindGroupKey> = None;
-        let mut last_vb: Option<ShadowBufTag> = None;
-        let mut last_ib: Option<ShadowBufTag> = None;
-
+        let mut state = ShadowDrawEncodeState::default();
         for op in ops {
-            let PendingOp::DrawShadow {
+            if let PendingOp::DrawShadow {
                 cutout,
                 cull_cw,
                 tex_bg_key,
                 object_index,
                 geometry,
             } = op
-            else {
-                continue;
-            };
-
-            let (vb_buf, vb_tag, ib_info, draw_range) = match *geometry {
-                DrawGeometrySource::Staging {
-                    first_vertex,
-                    vertex_count,
-                    index_range,
-                } => {
-                    let Some((vb, _)) = &self.buffers.scene_vb else {
-                        continue;
-                    };
-                    let ib = if let Some((first_idx, idx_count)) = index_range {
-                        let Some((ib, _)) = &self.buffers.scene_ib else {
-                            continue;
-                        };
-                        Some((ib, ShadowBufTag::Staging, first_idx, idx_count))
-                    } else {
-                        None
-                    };
-                    (vb, ShadowBufTag::Staging, ib, (first_vertex, vertex_count))
-                }
-                DrawGeometrySource::Static {
-                    buffer,
-                    first_index,
-                    index_count,
-                } => {
-                    let Some(sb) = self.get_static_buffer(buffer) else {
-                        continue;
-                    };
-                    (
-                        &sb.vertex_buffer,
-                        ShadowBufTag::Static(buffer),
-                        Some((
-                            &sb.index_buffer,
-                            ShadowBufTag::Static(buffer),
-                            first_index,
-                            index_count,
-                        )),
-                        (0, 0),
-                    )
-                }
-            };
-
-            let eff_cutout = *cutout
-                && tex_bg_key
-                    .and_then(|k| self.tex_bind_groups.get(&k))
-                    .is_some();
-            let pso_key = (eff_cutout, *cull_cw);
-            if last_pso != Some(pso_key) {
-                let pl = match pso_key {
-                    (false, false) => &self.pipeline.shadow_opaque_none,
-                    (false, true) => &self.pipeline.shadow_opaque_cw,
-                    (true, false) => &self.pipeline.shadow_cutout_none,
-                    (true, true) => &self.pipeline.shadow_cutout_cw,
-                };
-                pass.set_pipeline(pl);
-                last_pso = Some(pso_key);
-            }
-            if eff_cutout
-                && let Some(k) = *tex_bg_key
-                && last_tex_bg != Some(k)
-                && let Some(tbg) = self.tex_bind_groups.get(&k)
             {
-                pass.set_bind_group(2, tbg, &[]);
-                last_tex_bg = Some(k);
+                self.encode_shadow_draw_op(
+                    &mut pass,
+                    false,
+                    *cutout,
+                    *cull_cw,
+                    *tex_bg_key,
+                    *object_index,
+                    *geometry,
+                    &mut state,
+                );
             }
-            if last_vb != Some(vb_tag) {
-                pass.set_vertex_buffer(0, vb_buf.slice(..));
-                last_vb = Some(vb_tag);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_shadow_draw_op(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        perspective: bool,
+        cutout: bool,
+        cull_cw: bool,
+        tex_bg_key: Option<TexBindGroupKey>,
+        object_index: u32,
+        geometry: DrawGeometrySource,
+        state: &mut ShadowDrawEncodeState,
+    ) {
+        let (vb_buf, vb_tag, ib_info, draw_range) = match geometry {
+            DrawGeometrySource::Staging {
+                first_vertex,
+                vertex_count,
+                index_range,
+            } => {
+                let Some((vb, _)) = &self.buffers.scene_vb else {
+                    return;
+                };
+                let ib = if let Some((first_idx, idx_count)) = index_range {
+                    let Some((ib, _)) = &self.buffers.scene_ib else {
+                        return;
+                    };
+                    Some((ib, ShadowBufTag::Staging, first_idx, idx_count))
+                } else {
+                    None
+                };
+                (vb, ShadowBufTag::Staging, ib, (first_vertex, vertex_count))
             }
-            let inst = *object_index..(*object_index + 1);
-            if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
-                if last_ib != Some(ib_tag) {
-                    pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    last_ib = Some(ib_tag);
+            DrawGeometrySource::Static {
+                buffer,
+                first_index,
+                index_count,
+            } => {
+                let Some(sb) = self.get_static_buffer(buffer) else {
+                    return;
+                };
+                (
+                    &sb.vertex_buffer,
+                    ShadowBufTag::Static(buffer),
+                    Some((
+                        &sb.index_buffer,
+                        ShadowBufTag::Static(buffer),
+                        first_index,
+                        index_count,
+                    )),
+                    (0, 0),
+                )
+            }
+        };
+
+        let eff_cutout = cutout
+            && tex_bg_key
+                .and_then(|k| self.tex_bind_groups.get(&k))
+                .is_some();
+        let pso_key = (eff_cutout, cull_cw);
+        if state.last_pso != Some(pso_key) {
+            let pl = match (perspective, pso_key) {
+                (false, (false, false)) => &self.pipeline.shadow_opaque_none,
+                (false, (false, true)) => &self.pipeline.shadow_opaque_cw,
+                (false, (true, false)) => &self.pipeline.shadow_cutout_none,
+                (false, (true, true)) => &self.pipeline.shadow_cutout_cw,
+                (true, (false, false)) => &self.pipeline.spot_shadow_opaque_none,
+                (true, (false, true)) => &self.pipeline.spot_shadow_opaque_cw,
+                (true, (true, false)) => &self.pipeline.spot_shadow_cutout_none,
+                (true, (true, true)) => &self.pipeline.spot_shadow_cutout_cw,
+            };
+            pass.set_pipeline(pl);
+            state.last_pso = Some(pso_key);
+        }
+        if eff_cutout
+            && let Some(k) = tex_bg_key
+            && state.last_tex_bg != Some(k)
+            && let Some(tbg) = self.tex_bind_groups.get(&k)
+        {
+            pass.set_bind_group(2, tbg, &[]);
+            state.last_tex_bg = Some(k);
+        }
+        if state.last_vb != Some(vb_tag) {
+            pass.set_vertex_buffer(0, vb_buf.slice(..));
+            state.last_vb = Some(vb_tag);
+        }
+        let inst = object_index..(object_index + 1);
+        if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
+            if state.last_ib != Some(ib_tag) {
+                pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
+                state.last_ib = Some(ib_tag);
+            }
+            pass.draw_indexed(first_idx..(first_idx + idx_count), 0, inst);
+        } else {
+            let (first_vertex, vertex_count) = draw_range;
+            pass.draw(first_vertex..(first_vertex + vertex_count), inst);
+        }
+    }
+
+    fn encode_spot_shadow_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        full_clear: bool,
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some(atlas) = &self.spot_shadow_targets.active else {
+            return;
+        };
+        let depth_load = if full_clear {
+            wgpu::LoadOp::Clear(1.0)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-spot-shadow-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &atlas.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        let pass_bg_opt = self.buffers.shadow_pass_ub.as_ref().map(|(_, _, bg)| bg);
+        let obj_bg_opt = self.buffers.shadow_obj_bg.as_ref();
+
+        let mut tile_ready_for_draws = false;
+        let mut state = ShadowDrawEncodeState::default();
+
+        for op in ops {
+            match op {
+                PendingOp::BeginSpotShadowTile {
+                    viewport,
+                    clear_tile,
+                    pass_ub_off,
+                } => {
+                    let [vx, vy, vw, vh] = *viewport;
+                    if vw == 0 || vh == 0 {
+                        tile_ready_for_draws = false;
+                        continue;
+                    }
+                    pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(vx, vy, vw, vh);
+                    // Always clear dirty tiles when the atlas pass opened with LoadOp::Load,
+                    // even if this tile has 0 casters or `shadow_obj_bg` is `None`.
+                    if !full_clear && *clear_tile {
+                        pass.set_pipeline(&self.pipeline.spot_tile_clear_pipeline);
+                        pass.draw(0..3, 0..1);
+                    }
+                    state.last_pso = None;
+                    state.last_tex_bg = None;
+                    if let (Some(pass_bg), Some(obj_bg)) = (pass_bg_opt, obj_bg_opt) {
+                        pass.set_bind_group(0, pass_bg, &[*pass_ub_off]);
+                        pass.set_bind_group(1, obj_bg, &[]);
+                        tile_ready_for_draws = true;
+                    } else {
+                        tile_ready_for_draws = false;
+                    }
                 }
-                pass.draw_indexed(first_idx..(first_idx + idx_count), 0, inst);
-            } else {
-                let (first_vertex, vertex_count) = draw_range;
-                pass.draw(first_vertex..(first_vertex + vertex_count), inst);
+                PendingOp::EndSpotShadowTile => {
+                    tile_ready_for_draws = false;
+                }
+                PendingOp::DrawShadow {
+                    cutout,
+                    cull_cw,
+                    tex_bg_key,
+                    object_index,
+                    geometry,
+                } => {
+                    if !tile_ready_for_draws {
+                        continue;
+                    }
+                    self.encode_shadow_draw_op(
+                        &mut pass,
+                        true,
+                        *cutout,
+                        *cull_cw,
+                        *tex_bg_key,
+                        *object_index,
+                        *geometry,
+                        &mut state,
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -2648,7 +2927,7 @@ impl RenderEngine {
 
         for op in ops {
             match op {
-                PendingOp::ResolveHdrToLdr { .. } => {
+                PendingOp::ResolveHdrToLdr { discard_hdr } => {
                     pass.set_viewport(
                         0.0,
                         0.0,
@@ -2667,6 +2946,32 @@ impl RenderEngine {
                     pass.set_bind_group(0, &self.identity_blit_bg, &[0]);
                     pass.set_bind_group(1, &self.targets.scene_hdr_blit_bg, &[]);
                     pass.draw(0..3, 0..1);
+                    if *discard_hdr
+                        && self.render_debug_view == RenderDebugView::ShadowAtlas
+                        && let Some(atlas) = &self.spot_shadow_targets.active
+                    {
+                        let sw = self.targets.scene_width;
+                        let sh = self.targets.scene_height;
+                        let pad = 12u32.min(sw / 8).min(sh / 8);
+                        let max_w = sw.saturating_sub(pad.saturating_mul(2)).max(1);
+                        let max_h = sh.saturating_sub(pad.saturating_mul(2)).max(1);
+                        let cols = atlas.layout.grid_cols.max(1);
+                        let rows = atlas.layout.grid_rows.max(1);
+                        let target_w = ((sw * 38) / 100).max(128).min(max_w);
+                        let mut pw = target_w;
+                        let mut ph = (pw * rows / cols).max(1);
+                        if ph > max_h {
+                            ph = max_h;
+                            pw = (ph * cols / rows).max(1).min(max_w);
+                        }
+                        let px = sw.saturating_sub(pw.saturating_add(pad));
+                        let py = sh.saturating_sub(ph.saturating_add(pad));
+                        pass.set_viewport(px as f32, py as f32, pw as f32, ph as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(px, py, pw, ph);
+                        pass.set_pipeline(&self.pipeline.spot_atlas_preview_pipeline);
+                        pass.set_bind_group(0, &self.spot_shadow_targets.preview_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
                     last_2d_blend = None;
                     last_tex_bg = None;
                     last_viewport = None;
@@ -2790,8 +3095,10 @@ impl RenderEngine {
                 | PendingOp::ClearSubRect { .. }
                 | PendingOp::CullClusteredView { .. }
                 | PendingOp::BeginShadowCascade { .. }
+                | PendingOp::BeginSpotShadowTile { .. }
                 | PendingOp::DrawShadow { .. }
                 | PendingOp::EndShadowCascade
+                | PendingOp::EndSpotShadowTile
                 | PendingOp::DrawScene { .. }
                 | PendingOp::DrawHdr2D { .. }
                 | PendingOp::ClearLdr { .. }

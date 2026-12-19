@@ -3,8 +3,9 @@ use openkor_render::{
     CabDashboardParts, ChasePanelParts, ClearFlags, ClusteredViewDesc, CsmCascadeCache,
     EffectsQualityTable, FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES,
     MarineRenderer, PixelViewport, PrecipitationLiveInput, PrecipitationVisuals, RenderEngine,
-    RenderError, SceneAssetBank, SceneSubmitter, ScissorRect, ShadowQuality, TERRAIN_GRID_BOUNDS,
-    TerrainRenderer, UiRenderer, VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
+    RenderError, SceneAssetBank, SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache,
+    SpotShadowKey, SpotShadowUniforms, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer,
+    VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
     WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
     WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
     build_mirror_camera, build_perspective_proj, compute_csm_strength, map_scene_light,
@@ -143,6 +144,10 @@ pub struct LiveWorldRenderer {
     pub shadow_quality: ShadowQuality,
     /// Staggered far-cascade CSM matrix & split cache (invalidated on world load, teleport, or quality change).
     pub(in crate::live_game) csm_cache: CsmCascadeCache,
+    /// Deviation DEV-036: shared spotlight shadow atlas scheduler & static-cone cache.
+    pub(in crate::live_game) spot_cache: SpotShadowAtlasCache,
+    pub(in crate::live_game) spot_atlas_needs_invalidate: bool,
+    last_spot_time: Option<f64>,
     /// Retail Cab-view `xpyramid` FOV scale (`1.2..=2.0`, adjusted with `Home`/`End`).
     pub cab_xpyramid: f32,
     /// Exact column-major 4×4 `(view_4x4, proj_4x4)` from the last main 3D render pass
@@ -272,6 +277,9 @@ impl LiveWorldRenderer {
             clustered_lighting: false,
             shadow_quality: ShadowQuality::Off,
             csm_cache: CsmCascadeCache::default(),
+            spot_cache: SpotShadowAtlasCache::default(),
+            spot_atlas_needs_invalidate: false,
+            last_spot_time: None,
             cab_xpyramid: 2.0,
             last_main_view_proj: None,
             last_top_mirror_rect: None,
@@ -368,8 +376,17 @@ impl LiveWorldRenderer {
         self.precipitation.reset();
         self.wind_particles.reset();
         self.last_precip_time = None;
-        self.csm_cache.invalidate();
+        self.last_spot_time = None;
+        self.invalidate_shadow_caches();
         self.interp.clear();
+    }
+
+    /// Invalidates both CSM cascade and spotlight shadow atlas caches (call on world load, reset,
+    /// teleport, room-stream change, or `ShadowQuality` change).
+    pub(in crate::live_game) fn invalidate_shadow_caches(&mut self) {
+        self.csm_cache.invalidate();
+        self.spot_cache.invalidate();
+        self.spot_atlas_needs_invalidate = true;
     }
 
     /// Captures start-of-tick `prev` render poses right before `host.step_frame()` runs.
@@ -773,7 +790,15 @@ impl LiveWorldRenderer {
                 }
             }
             for lamp in &mirror_scene_lamps {
-                mirror_local_lights.push(map_scene_light(lamp));
+                let mut mapped = map_scene_light(lamp);
+                if mapped.kind == LightType::Spot {
+                    let key = SpotShadowKey::static_spot(mapped.position, mapped.direction);
+                    if let Some(&(slot, strength)) = cl.spot_assignments.get(&key) {
+                        mapped.shadow_slot = slot;
+                        mapped.shadow_strength = strength;
+                    }
+                }
+                mirror_local_lights.push(mapped);
             }
             prioritize_clustered_local_lights(&mut mirror_local_lights, mirror_cam_pos);
             let mirror_root_view = PortalViewState::from_camera(&mirror_cam);
@@ -1323,6 +1348,8 @@ impl LiveWorldRenderer {
                     self.room_caster_spheres.insert(rid, sph);
                 }
             }
+            self.spot_cache.invalidate_tiles();
+            self.spot_atlas_needs_invalidate = true;
         }
         for &nid in &self.faza8_cached_nodes {
             base_overrides.set_switch(&host.env.scene.graph, nid, faza_phase);
@@ -1555,9 +1582,30 @@ impl LiveWorldRenderer {
                 host.env.scene.sync_terrain_solid_trees(trees);
             }
 
-            // Deviation DEV-035: Sun/Moon Cascaded Shadow Map passes execute strictly BEFORE
-            // `engine.clear()` and Pass 0.5/1/3 so the main HDR `ScenePass` remains one unbroken
-            // render pass with zero mid-frame color/depth reload on mobile TBDR GPUs.
+            // Deviation DEV-035 + DEV-036: hoist pure-CPU light gathering BEFORE `engine.clear()`
+            // so both Sun/Moon CSM (`ShadowCSM`) and the shared Headlight & Spotlight Shadow Atlas
+            // (`ShadowSpot`) execute strictly before `engine.clear()` and Pass 0.5/1/3, keeping
+            // the main HDR `ScenePass` one unbroken render pass with TBDR `StoreOp::Discard`.
+            let mut hoisted_clustered: Option<(passes::ClusteredFrameLights, Vec<LightDesc>)> =
+                if self.clustered_lighting {
+                    let clustered =
+                        self.gather_clustered_frame_lights(host, &frame_ctx, &vehicle_items);
+                    let scene_lamps: Vec<LightDesc> = collect_cluster_lights_in_frustum(
+                        &host.env.scene.graph,
+                        base_layered,
+                        &clustered.exclude_clusters,
+                        &main_cam,
+                        main_cam.far_z as f32,
+                        eff_alpha,
+                    )
+                    .iter()
+                    .map(map_scene_light)
+                    .collect();
+                    Some((clustered, scene_lamps))
+                } else {
+                    None
+                };
+
             self.render_csm_shadow_passes(
                 engine,
                 host,
@@ -1568,6 +1616,44 @@ impl LiveWorldRenderer {
                 terrain_active_cluster,
                 &vehicle_items,
             )?;
+
+            if let Some((ref mut clustered, ref mut scene_lamps)) = hoisted_clustered {
+                let assignments = self.render_spot_shadow_atlas_passes(
+                    engine,
+                    host,
+                    &frame_ctx,
+                    &main_mvp,
+                    &main_visible_trees,
+                    terrain_active_cluster,
+                    &vehicle_items,
+                    clustered,
+                    scene_lamps,
+                )?;
+                for (l, key_opt) in clustered
+                    .dynamic_lights
+                    .iter_mut()
+                    .zip(clustered.dynamic_shadow_keys.iter())
+                {
+                    if let Some(key) = key_opt
+                        && let Some(&(slot, strength)) = assignments.get(key)
+                    {
+                        l.shadow_slot = slot;
+                        l.shadow_strength = strength;
+                    }
+                }
+                for l in scene_lamps.iter_mut() {
+                    if l.kind == LightType::Spot {
+                        let key = SpotShadowKey::static_spot(l.position, l.direction);
+                        if let Some(&(slot, strength)) = assignments.get(&key) {
+                            l.shadow_slot = slot;
+                            l.shadow_strength = strength;
+                        }
+                    }
+                }
+                clustered.spot_assignments = assignments;
+            } else {
+                engine.set_spot_shadow_uniforms(&SpotShadowUniforms::default());
+            }
 
             engine.clear(
                 ClearFlags::COLOR_AND_DEPTH,
@@ -1655,91 +1741,80 @@ impl LiveWorldRenderer {
                 total_batches += stats.batches_submitted;
             }
 
-            // Pass 2: Gather external lights (Classic 8-light path vs Clustered Forward+ DEV-034).
-            let (extra_lights, clustered_frame, main_scene_lamps) = if self.clustered_lighting {
-                let clustered =
-                    self.gather_clustered_frame_lights(host, &frame_ctx, &vehicle_items);
-                let scene_lamps: Vec<LightDesc> = collect_cluster_lights_in_frustum(
-                    &host.env.scene.graph,
-                    base_layered,
-                    &clustered.exclude_clusters,
-                    &main_cam,
-                    main_cam.far_z as f32,
-                    eff_alpha,
-                )
-                .iter()
-                .map(map_scene_light)
-                .collect();
-                let mut main_local_lights =
-                    Vec::with_capacity(clustered.dynamic_lights.len() + scene_lamps.len());
-                main_local_lights.extend_from_slice(&clustered.dynamic_lights);
-                main_local_lights.extend_from_slice(&scene_lamps);
-                prioritize_clustered_local_lights(&mut main_local_lights, cam_pos);
-                self.last_active_lights_count =
-                    (clustered.directional_lights.len() + main_local_lights.len()) as u32;
-                self.last_lights = clustered
-                    .directional_lights
-                    .iter()
-                    .chain(main_local_lights.iter())
-                    .enumerate()
-                    .take(32)
-                    .map(|(slot, l)| DevLightInspectRow {
-                        slot,
-                        kind: match l.kind {
-                            LightType::Directional => "DIR",
-                            LightType::Spot => "SPOT",
-                            LightType::Point => "PNT",
+            // Pass 2: Activate Clustered Forward+ (using CPU-gathered & spot-shadow-stamped lights)
+            // or gather Classic 8-light path strictly after Pass 1 sky dome.
+            let (extra_lights, clustered_frame, main_scene_lamps) =
+                if let Some((clustered, scene_lamps)) = hoisted_clustered {
+                    let mut main_local_lights =
+                        Vec::with_capacity(clustered.dynamic_lights.len() + scene_lamps.len());
+                    main_local_lights.extend_from_slice(&clustered.dynamic_lights);
+                    main_local_lights.extend_from_slice(&scene_lamps);
+                    prioritize_clustered_local_lights(&mut main_local_lights, cam_pos);
+                    self.last_active_lights_count =
+                        (clustered.directional_lights.len() + main_local_lights.len()) as u32;
+                    self.last_lights = clustered
+                        .directional_lights
+                        .iter()
+                        .chain(main_local_lights.iter())
+                        .enumerate()
+                        .take(32)
+                        .map(|(slot, l)| DevLightInspectRow {
+                            slot,
+                            kind: match l.kind {
+                                LightType::Directional => "DIR",
+                                LightType::Spot => "SPOT",
+                                LightType::Point => "PNT",
+                            },
+                            diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                            range: l.range,
+                            pos_or_dir: if l.kind == LightType::Directional {
+                                l.direction
+                            } else {
+                                l.position
+                            },
+                        })
+                        .collect();
+                    engine.begin_clustered_view(&ClusteredViewDesc {
+                        view_matrix: main_view_4x4,
+                        proj_matrix: main_dev_vp.proj_4x4,
+                        pixel_viewport: PixelViewport {
+                            x: main_dev_vp.rect[0],
+                            y: main_dev_vp.rect[1],
+                            width: main_dev_vp.rect[2],
+                            height: main_dev_vp.rect[3],
+                            min_depth: 0.0,
+                            max_depth: 1.0,
                         },
-                        diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
-                        range: l.range,
-                        pos_or_dir: if l.kind == LightType::Directional {
-                            l.direction
-                        } else {
-                            l.position
-                        },
-                    })
-                    .collect();
-                engine.begin_clustered_view(&ClusteredViewDesc {
-                    view_matrix: main_view_4x4,
-                    proj_matrix: main_dev_vp.proj_4x4,
-                    pixel_viewport: PixelViewport {
-                        x: main_dev_vp.rect[0],
-                        y: main_dev_vp.rect[1],
-                        width: main_dev_vp.rect[2],
-                        height: main_dev_vp.rect[3],
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    },
-                    near_z: main_cam.near_z as f32,
-                    far_z: main_cam.far_z as f32,
-                    sky_ambient: clustered.sky_ambient,
-                    ground_ambient: clustered.ground_ambient,
-                    hemi_up: [0.0, 0.0, 1.0],
-                    directional_lights: &clustered.directional_lights,
-                    local_lights: &main_local_lights,
-                });
-                (Vec::new(), Some(clustered), scene_lamps)
-            } else {
-                let classic_lights = self.gather_frame_lights(host, &frame_ctx, &vehicle_items);
-                self.last_active_lights_count = classic_lights.len() as u32;
-                self.last_lights = classic_lights
-                    .iter()
-                    .enumerate()
-                    .take(8)
-                    .map(|(slot, l)| DevLightInspectRow {
-                        slot,
-                        kind: match l.light_type {
-                            openkor_scene::SceneLightType::Directional => "DIR",
-                            openkor_scene::SceneLightType::Spot => "SPOT",
-                            openkor_scene::SceneLightType::Point => "PNT",
-                        },
-                        diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
-                        range: l.range,
-                        pos_or_dir: [l.position.x, l.position.y, l.position.z],
-                    })
-                    .collect();
-                (classic_lights, None, Vec::new())
-            };
+                        near_z: main_cam.near_z as f32,
+                        far_z: main_cam.far_z as f32,
+                        sky_ambient: clustered.sky_ambient,
+                        ground_ambient: clustered.ground_ambient,
+                        hemi_up: [0.0, 0.0, 1.0],
+                        directional_lights: &clustered.directional_lights,
+                        local_lights: &main_local_lights,
+                    });
+                    (Vec::new(), Some(clustered), scene_lamps)
+                } else {
+                    let classic_lights = self.gather_frame_lights(host, &frame_ctx, &vehicle_items);
+                    self.last_active_lights_count = classic_lights.len() as u32;
+                    self.last_lights = classic_lights
+                        .iter()
+                        .enumerate()
+                        .take(8)
+                        .map(|(slot, l)| DevLightInspectRow {
+                            slot,
+                            kind: match l.light_type {
+                                openkor_scene::SceneLightType::Directional => "DIR",
+                                openkor_scene::SceneLightType::Spot => "SPOT",
+                                openkor_scene::SceneLightType::Point => "PNT",
+                            },
+                            diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                            range: l.range,
+                            pos_or_dir: [l.position.x, l.position.y, l.position.z],
+                        })
+                        .collect();
+                    (classic_lights, None, Vec::new())
+                };
 
             let main_world_res = (|| -> Result<Option<PrecipitationLiveInput>, RenderError> {
                 // Pass 3: Storm lightning backdrop (`m_528` drawn before rooms, matching retail

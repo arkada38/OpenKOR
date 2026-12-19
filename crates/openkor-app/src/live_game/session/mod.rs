@@ -963,7 +963,7 @@ impl LiveGameSession {
     /// teleports, vehicle swaps, or world loads take effect immediately without visual stretch.
     fn snap_interp_after_mutation(&mut self) {
         self.renderer.clear_interp_poses();
-        self.renderer.csm_cache.invalidate();
+        self.renderer.invalidate_shadow_caches();
         self.host.env.scene.graph.snap_dynamic_poses();
         self.last_render_alpha = 1.0;
     }
@@ -2010,7 +2010,7 @@ impl LiveGameSession {
         if let Some(req_sq) = self.pending_shadow_quality_update.take() {
             engine.set_shadow_quality(req_sq);
             self.renderer.shadow_quality = req_sq;
-            self.renderer.csm_cache.invalidate();
+            self.renderer.invalidate_shadow_caches();
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }

@@ -7360,6 +7360,9 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             openkor_ui::RenderDebugView::ShadowCascades => {
                 openkor_render::RenderDebugView::ShadowCascades
             }
+            openkor_ui::RenderDebugView::ShadowAtlas => {
+                openkor_render::RenderDebugView::ShadowAtlas
+            }
         };
         assert_eq!(engine.render_debug_view(), expected_engine_dbg);
 
@@ -7434,6 +7437,7 @@ fn phase3_clustered_local_light_priority_sorts_deterministically_and_caps_at_512
                 phi: 0.0,
                 falloff: 1.0,
                 grazing_lift: 0.0,
+                ..LightDesc::default()
             }
         })
         .collect();
@@ -7606,5 +7610,209 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
         live.host.oracle_frame_snapshot(0, false),
         headless.host.oracle_frame_snapshot(0, false),
         "Phase 4 CSM Ultra must remain 100% Oracle bit-exact"
+    );
+}
+
+#[test]
+fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance() {
+    use openkor_render::{RenderConfig, ShadowQuality};
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            shadows_override: Some(openkor_ui::ShadowQuality::High),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session with --shadows high");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    // Set nighttime (hour = 23.0) with headlights enabled on both sessions identically.
+    live.host.world.core.weather.dev_set_hour(23.0);
+    headless.host.world.core.weather.dev_set_hour(23.0);
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(v) = live.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 1;
+    }
+    if let Some(pcar) = headless
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&headless.host.world.core.vehicles)
+        && let Some(v) = headless.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 1;
+    }
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::High,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: true,
+            shadows: openkor_ui::ShadowQuality::High,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::ShadowAtlas),
+    ]);
+
+    // 1. Nighttime High + ShadowAtlas debug view: aggregated ShadowSpot row + Oracle invariance.
+    for step in 0..3 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let batches = live
+            .render(&mut engine, 1.0)
+            .expect("Phase 4.2 night High render");
+        assert!(batches > 0);
+        let _ = engine.present();
+        live.renderer.sync_pass_timings(&engine);
+
+        assert_eq!(engine.shadow_quality(), ShadowQuality::High);
+        assert_eq!(engine.effective_spot_atlas_layout().max_slots, 8);
+        assert_eq!(
+            engine.render_debug_view(),
+            openkor_render::RenderDebugView::ShadowAtlas
+        );
+        let spot_entries: Vec<_> = live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .filter(|p| p.label == "ShadowSpot")
+            .collect();
+        assert_eq!(
+            spot_entries.len(),
+            1,
+            "PassProfiler must emit exactly one aggregated ShadowSpot entry at night, got {:?}",
+            live.renderer.last_pass_timings
+        );
+        assert!(spot_entries[0].cpu_ms >= 0.0);
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "Phase 4.2 nighttime High rendering must stay bit-exact Oracle invariant on frame {step}"
+        );
+    }
+
+    // 2. Switch to Low (1 player-only slot, 512x512).
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Low,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::Low,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_low = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 4.2 night Low render");
+    assert!(batches_low > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert_eq!(engine.effective_spot_atlas_layout().max_slots, 1);
+    assert_eq!(
+        live.renderer
+            .last_pass_timings
+            .iter()
+            .filter(|p| p.label == "ShadowSpot")
+            .count(),
+        1
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false)
+    );
+
+    // 3. Switch to Classic (!clustered_lighting) + ShadowQuality::High -> ShadowSpot must be skipped!
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Custom,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::High,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_classic = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 4.2 Classic render");
+    assert!(batches_classic > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(
+        !live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "ShadowSpot"),
+        "Classic (!clustered_lighting) must skip ShadowSpot pass, got {:?}",
+        live.renderer.last_pass_timings
+    );
+
+    // 4. Switch to ShadowQuality::Off -> ShadowSpot absent, ShadowAtlas debug view safe.
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Classic,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: false,
+            shadows: openkor_ui::ShadowQuality::Off,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
+    ]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_off = live.render(&mut engine, 1.0).expect("Phase 4.2 Off render");
+    assert!(batches_off > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(!engine.effective_spot_atlas_layout().is_enabled());
+    assert!(
+        !live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "ShadowSpot")
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false)
     );
 }

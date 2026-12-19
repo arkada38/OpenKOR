@@ -1264,5 +1264,7 @@ pub fn build_storm_lightning_directional_light(
         theta: 0.0,
         phi: 0.0,
         grazing_lift: 0.0,
+        shadow_slot: -1,
+        shadow_strength: 0.0,
     })
 }

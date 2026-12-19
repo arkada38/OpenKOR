@@ -867,6 +867,10 @@ pub struct LightDesc {
     pub phi: f32,
     /// Grazing-angle `N·L` lift (`0.0` = standard Lambert; `> 0.0` = `BeamShape` headlight/siren lift).
     pub grazing_lift: f32,
+    /// Assigned spotlight shadow atlas slot (`-1` = unshadowed, `0..16` = active atlas slot).
+    pub shadow_slot: i32,
+    /// Smooth spotlight shadow strength (`0.0..=1.0`, ignored when `shadow_slot < 0`).
+    pub shadow_strength: f32,
 }
 
 impl Default for LightDesc {
@@ -883,6 +887,8 @@ impl Default for LightDesc {
             theta: 0.0,
             phi: 0.0,
             grazing_lift: 0.0,
+            shadow_slot: -1,
+            shadow_strength: 0.0,
         }
     }
 }
@@ -896,10 +902,11 @@ pub enum RenderDebugView {
     LightClusterHeatmap = 1,
     LinearDepth = 2,
     ShadowCascades = 3,
+    ShadowAtlas = 4,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -907,7 +914,8 @@ impl RenderDebugView {
             Self::Off => Self::LightClusterHeatmap,
             Self::LightClusterHeatmap => Self::LinearDepth,
             Self::LinearDepth => Self::ShadowCascades,
-            Self::ShadowCascades => Self::Off,
+            Self::ShadowCascades => Self::ShadowAtlas,
+            Self::ShadowAtlas => Self::Off,
         }
     }
 }

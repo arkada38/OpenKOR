@@ -94,6 +94,8 @@ impl SurfaceFlags {
     pub const IS_FOLIAGE: u32 = 1 << 9;
     /// Sky-dome / celestial / horizon-dome surface isolated from world clustered lights.
     pub const IS_SKY: u32 = 1 << 10;
+    /// Water surface (rivers, lakes, sea) receiving directional CSM shadow attenuation.
+    pub const IS_WATER: u32 = 1 << 11;
 }
 
 /// Resolved presentation/material semantics attached to a cluster material slot.
@@ -173,6 +175,9 @@ impl MaterialOverrideRule {
             }
             if cls == SurfaceClass::Foliage {
                 mat.flags |= SurfaceFlags::IS_FOLIAGE;
+            }
+            if cls == SurfaceClass::Water {
+                mat.flags |= SurfaceFlags::IS_WATER;
             }
         }
         if let Some(r) = self.roughness {
@@ -380,6 +385,14 @@ impl MaterialOverrides {
                         &mut rule,
                         &mut any_valid,
                     ),
+                    "is_water" => apply_flag_key(
+                        sec_trimmed,
+                        &key,
+                        val,
+                        SurfaceFlags::IS_WATER,
+                        &mut rule,
+                        &mut any_valid,
+                    ),
                     _ => {
                         log::warn!("materials.ini [{sec_trimmed}]: unknown key '{key}'");
                     }
@@ -507,14 +520,19 @@ pub(crate) fn classify_retail_material(
     } else if has_any(&["water", "river", "sea", "lake", "wf_", "refl_water"]) {
         SemanticMaterial::from_class(
             SurfaceClass::Water,
-            SurfaceFlags::REFLECTIVE | SurfaceFlags::WET_SURFACE | SurfaceFlags::RECEIVES_SHADOW,
+            SurfaceFlags::REFLECTIVE
+                | SurfaceFlags::WET_SURFACE
+                | SurfaceFlags::RECEIVES_SHADOW
+                | SurfaceFlags::IS_WATER,
         )
     } else if has_any(&["glass", "windshield", "window", "steklo"]) {
-        let mut flags = SurfaceFlags::REFRACTIVE_GLASS | SurfaceFlags::REFLECTIVE;
+        let mut flags = SurfaceFlags::REFRACTIVE_GLASS
+            | SurfaceFlags::REFLECTIVE
+            | SurfaceFlags::RECEIVES_SHADOW;
         // Opaque building window facades (`MaterialSpec::alpha <= 0.01`, non-translucent texture)
-        // cast and receive directional shadows while translucent glass stays excluded.
+        // cast shadows while translucent glass receives shadows without casting solid ones.
         if alpha_kind != Some(TextureAlphaKind::SoftTranslucent) && spec.alpha <= 0.01 {
-            flags |= SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
+            flags |= SurfaceFlags::CASTS_SHADOW;
         }
         SemanticMaterial::from_class(SurfaceClass::Glass, flags)
     } else if has_any(&[
@@ -814,7 +832,8 @@ is_foliage = false
         let baa20 = classify_retail_material("baa20", None, &opaque_spec, None, &empty);
         assert_ne!(baa20.class, SurfaceClass::Foliage);
 
-        // Opaque building window facade casts & receives shadows; translucent glass does not.
+        // Opaque building window facade casts & receives shadows; translucent glass receives
+        // shadows without casting solid ones, and Water carries IS_WATER | RECEIVES_SHADOW.
         let op_win = classify_retail_material("mat_window", None, &opaque_spec, None, &empty);
         assert_eq!(op_win.class, SurfaceClass::Glass);
         assert_ne!(op_win.flags & SurfaceFlags::CASTS_SHADOW, 0);
@@ -828,7 +847,23 @@ is_foliage = false
             &empty,
         );
         assert_eq!(tr_win.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        assert_ne!(tr_win.flags & SurfaceFlags::RECEIVES_SHADOW, 0);
         let tr_spec_win = classify_retail_material("mat_window", None, &trans_spec, None, &empty);
         assert_eq!(tr_spec_win.flags & SurfaceFlags::CASTS_SHADOW, 0);
+        assert_ne!(tr_spec_win.flags & SurfaceFlags::RECEIVES_SHADOW, 0);
+
+        let river = classify_retail_material("mat_river_01", None, &opaque_spec, None, &empty);
+        assert_eq!(river.class, SurfaceClass::Water);
+        assert_ne!(river.flags & SurfaceFlags::IS_WATER, 0);
+        assert_ne!(river.flags & SurfaceFlags::RECEIVES_SHADOW, 0);
+
+        let water_ov = MaterialOverrides::parse_ini(
+            b"[custom_pond]\nclass = water\n\n[not_water]\nclass = water\nis_water = false\n",
+        );
+        let pond = classify_retail_material("custom_pond", None, &opaque_spec, None, &water_ov);
+        assert_eq!(pond.class, SurfaceClass::Water);
+        assert_ne!(pond.flags & SurfaceFlags::IS_WATER, 0);
+        let non_water = classify_retail_material("not_water", None, &opaque_spec, None, &water_ov);
+        assert_eq!(non_water.flags & SurfaceFlags::IS_WATER, 0);
     }
 }

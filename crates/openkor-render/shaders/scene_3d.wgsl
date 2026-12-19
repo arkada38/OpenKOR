@@ -450,15 +450,88 @@ fn sample_csm_shadow(
     return mix(1.0, vis, eff_strength);
 }
 
+fn sample_spot_shadow_raw(
+    slot_idx: u32,
+    world_pos: vec3<f32>,
+    world_norm: vec3<f32>,
+    clip_xy: vec2<f32>,
+    is_foliage_or_ds: bool,
+) -> f32 {
+    if (
+        spot_shadow.spot_meta.z == 0u
+        || slot_idx >= 16u
+        || (spot_shadow.spot_meta.x & (1u << slot_idx)) == 0u
+    ) {
+        return 1.0;
+    }
+    let slot = spot_shadow.slots[slot_idx];
+    let clip0 = slot.light_view_proj * vec4<f32>(world_pos, 1.0);
+    if (clip0.w <= 1e-4) {
+        return 1.0;
+    }
+    let n_bias_texels = select(1.25, 0.5, is_foliage_or_ds);
+    let n_bias = clamp(clip0.w * slot.bias_params.x * n_bias_texels, 0.015, 0.35);
+    let clip = slot.light_view_proj * vec4<f32>(world_pos + world_norm * n_bias, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if (ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    let uv_raw = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv_raw.x < 0.0 || uv_raw.x > 1.0 || uv_raw.y < 0.0 || uv_raw.y > 1.0) {
+        return 1.0;
+    }
+    let margin = (slot.bias_params.z + 0.5) * slot.bias_params.w;
+    let uv_tile = clamp(uv_raw, vec2<f32>(margin), vec2<f32>(1.0 - margin));
+    let uv_atlas = slot.uv_rect.xy + uv_tile * slot.uv_rect.zw;
+    let cmp_depth = clamp(ndc.z - slot.bias_params.y, 0.0, 1.0);
+    let texel_atlas = slot.bias_params.w * slot.uv_rect.zw;
+
+    var vis = 1.0;
+    if (spot_shadow.spot_meta.y == 0u) {
+        let o = texel_atlas * 0.5;
+        let s0 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(-o.x, -o.y), cmp_depth);
+        let s1 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(o.x, -o.y), cmp_depth);
+        let s2 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(-o.x, o.y), cmp_depth);
+        let s3 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(o.x, o.y), cmp_depth);
+        vis = (s0 + s1 + s2 + s3) * 0.25;
+    } else {
+        let angle = ign_noise(clip_xy) * 6.2831853;
+        let ca = cos(angle);
+        let sa = sin(angle);
+        let radius = texel_atlas * slot.bias_params.z;
+        var sum = 0.0;
+        for (var i = 0u; i < 9u; i = i + 1u) {
+            let d = POISSON_9[i];
+            let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+            sum = sum + textureSampleCompareLevel(
+                t_spot_shadow_atlas,
+                s_shadow_cmp,
+                uv_atlas + rot * radius,
+                cmp_depth,
+            );
+        }
+        vis = sum * (1.0 / 9.0);
+    }
+    return vis;
+}
+
 fn eval_single_light(
     l: GpuLight,
     world_pos: vec3<f32>,
     world_norm: vec3<f32>,
+    clip_xy: vec2<f32>,
     mat_diff: vec3<f32>,
     mat_amb: vec3<f32>,
     modern: bool,
     is_foliage: bool,
+    is_foliage_or_ds: bool,
     dir_shadow: f32,
+    can_receive_spot: bool,
+    last_spot_slot: ptr<function, i32>,
+    last_spot_raw_vis: ptr<function, f32>,
 ) -> vec3<f32> {
     let lt = u32(l.spot_dir_type.w + 0.5);
     if (lt == 3u) {
@@ -510,6 +583,9 @@ fn eval_single_light(
                 spot = pow(t, falloff);
             }
         }
+        if (spot <= 0.0) {
+            return vec3<f32>(0.0);
+        }
         att = att * spot;
     }
     let ndotl_raw = dot(world_norm, l_vec);
@@ -524,7 +600,24 @@ fn eval_single_light(
             ndotl = clamp((ndotl_raw + w) / (1.0 + w), 0.0, 1.0);
         }
     }
-    return att * (l.ambient.rgb * mat_amb + ndotl * l.diffuse.rgb * mat_diff);
+    var light_shadow = 1.0;
+    if (can_receive_spot && ndotl > 0.0 && l.pos_dir.w >= 0.0 && l.ambient.w > 0.001) {
+        let slot_i = i32(l.pos_dir.w + 0.5);
+        var raw_vis = *last_spot_raw_vis;
+        if (slot_i != *last_spot_slot) {
+            raw_vis = sample_spot_shadow_raw(
+                u32(slot_i),
+                world_pos,
+                world_norm,
+                clip_xy,
+                is_foliage_or_ds,
+            );
+            *last_spot_slot = slot_i;
+            *last_spot_raw_vis = raw_vis;
+        }
+        light_shadow = mix(1.0, raw_vis, l.ambient.w);
+    }
+    return att * (l.ambient.rgb * mat_amb + (ndotl * light_shadow) * l.diffuse.rgb * mat_diff);
 }
 
 fn frag_view_z(world_pos: vec3<f32>) -> f32 {
@@ -576,6 +669,11 @@ fn heatmap_color(cnt: u32) -> vec3<f32> {
     return vec3<f32>(0.95, 0.08, 0.42);
 }
 
+struct LitResult {
+    color: vec4<f32>,
+    dir_shadow: f32,
+};
+
 fn eval_per_pixel_lights(
     v_color_lin: vec4<f32>,
     world_pos: vec3<f32>,
@@ -586,9 +684,10 @@ fn eval_per_pixel_lights(
     light_count: u32,
     eff_mode: u32,
     is_foliage: bool,
-    can_receive_shadow: bool,
+    can_receive_csm: bool,
+    can_receive_spot: bool,
     is_foliage_or_ds: bool,
-) -> vec4<f32> {
+) -> LitResult {
     let diff_src = mat.flags1.x & 0xFu;
     let amb_src = (mat.flags1.x >> 4u) & 0xFu;
     let emis_src = (mat.flags1.x >> 8u) & 0xFu;
@@ -599,14 +698,18 @@ fn eval_per_pixel_lights(
     let n_len = length(world_norm_in);
     let world_norm = select(vec3<f32>(0.0, 0.0, 1.0), world_norm_in / n_len, n_len > 1e-6);
 
+    var last_spot_slot: i32 = -1;
+    var last_spot_raw_vis: f32 = 1.0;
+
     if (eff_mode == 0u) {
         var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb.rgb;
         let count = min(light_count, 8u);
         var applied_dir_shadow = false;
+        var primary_dir_shadow = 1.0;
         for (var i = 0u; i < count; i = i + 1u) {
             let l = lights[light_offset + i];
             var dir_shadow = 1.0;
-            if (can_receive_shadow && !applied_dir_shadow && u32(l.spot_dir_type.w + 0.5) == 3u) {
+            if (can_receive_csm && !applied_dir_shadow && u32(l.spot_dir_type.w + 0.5) == 3u) {
                 dir_shadow = sample_csm_shadow(
                     world_pos,
                     world_norm,
@@ -614,20 +717,29 @@ fn eval_per_pixel_lights(
                     clip_xy,
                     is_foliage_or_ds,
                 );
+                primary_dir_shadow = dir_shadow;
                 applied_dir_shadow = true;
             }
             accum = accum + eval_single_light(
                 l,
                 world_pos,
                 world_norm,
+                clip_xy,
                 mat_diff.rgb,
                 mat_amb.rgb,
                 false,
                 false,
+                is_foliage_or_ds,
                 dir_shadow,
+                false,
+                &last_spot_slot,
+                &last_spot_raw_vis,
             );
         }
-        return vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0));
+        return LitResult(
+            vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0)),
+            primary_dir_shadow,
+        );
     }
 
     // Modern modes (1 = ClusteredForward, 2 = ForwardHemi): hemisphere ambient + global dir lights.
@@ -637,10 +749,11 @@ fn eval_per_pixel_lights(
 
     let dir_off = frame.cluster_meta.y;
     let dir_cnt = min(frame.cluster_meta.z, 8u);
+    var primary_dir_shadow = 1.0;
     for (var d = 0u; d < dir_cnt; d = d + 1u) {
         let l = lights[dir_off + d];
         var dir_shadow = 1.0;
-        if (d == 0u && can_receive_shadow && eff_mode == 1u) {
+        if (d == 0u && can_receive_csm && eff_mode == 1u) {
             dir_shadow = sample_csm_shadow(
                 world_pos,
                 world_norm,
@@ -648,16 +761,22 @@ fn eval_per_pixel_lights(
                 clip_xy,
                 is_foliage_or_ds,
             );
+            primary_dir_shadow = dir_shadow;
         }
         accum = accum + eval_single_light(
             l,
             world_pos,
             world_norm,
+            clip_xy,
             mat_diff.rgb,
             mat_amb.rgb,
             true,
             is_foliage,
+            is_foliage_or_ds,
             dir_shadow,
+            false,
+            &last_spot_slot,
+            &last_spot_raw_vis,
         );
     }
 
@@ -669,15 +788,21 @@ fn eval_per_pixel_lights(
         let cnt = min(cluster_data[base], CLUSTER_MAX_LIGHTS);
         for (var i = 0u; i < cnt; i = i + 1u) {
             let l_idx = cluster_data[base + 1u + i];
+            let l = lights[local_off + l_idx];
             accum = accum + eval_single_light(
-                lights[local_off + l_idx],
+                l,
                 world_pos,
                 world_norm,
+                clip_xy,
                 mat_diff.rgb,
                 mat_amb.rgb,
                 true,
                 is_foliage,
+                is_foliage_or_ds,
                 1.0,
+                can_receive_spot,
+                &last_spot_slot,
+                &last_spot_raw_vis,
             );
         }
     } else {
@@ -687,15 +812,23 @@ fn eval_per_pixel_lights(
                 lights[local_off + i],
                 world_pos,
                 world_norm,
+                clip_xy,
                 mat_diff.rgb,
                 mat_amb.rgb,
                 true,
                 is_foliage,
+                is_foliage_or_ds,
                 1.0,
+                false,
+                &last_spot_slot,
+                &last_spot_raw_vis,
             );
         }
     }
-    return vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0));
+    return LitResult(
+        vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0)),
+        primary_dir_shadow,
+    );
 }
 
 @fragment
@@ -721,20 +854,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let t0 = select(vec4<f32>(1.0), t0_raw, has_tex0 != 0u);
 
     let is_sky = (mat.flags2.w & SURFACE_IS_SKY) != 0u;
+    let is_water = (mat.flags2.w & SURFACE_IS_WATER) != 0u;
     let is_foliage = (mat.flags2.w & SURFACE_IS_FOLIAGE) != 0u;
     let is_foliage_or_ds = (mat.flags2.w & (SURFACE_IS_FOLIAGE | SURFACE_DOUBLE_SIDED)) != 0u;
     let raw_mode = frame.frame_flags.w & 0xFFu;
     let eff_mode = select(raw_mode, 0u, is_sky || mat.flags0.x != 0u);
-    let can_receive_shadow = shadow.shadow_meta.z != 0u
-        && eff_mode != 2u
+    let base_receives_shadow = eff_mode != 2u
         && !is_sky
         && mat.flags0.x == 0u
         && (mat.flags2.w & SURFACE_RECEIVES_SHADOW) != 0u;
+    let can_receive_csm = base_receives_shadow && shadow.shadow_meta.z != 0u;
+    let can_receive_spot = base_receives_shadow && spot_shadow.spot_meta.z != 0u;
     let view_z = frag_view_z(in.world_pos);
 
     var lit_diffuse = in.v_color_lin;
+    var primary_dir_shadow = 1.0;
     if (mat.flags0.z != 0u) {
-        lit_diffuse = eval_per_pixel_lights(
+        let lit = eval_per_pixel_lights(
             in.v_color_lin,
             in.world_pos,
             in.world_norm,
@@ -744,15 +880,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             in.light_count,
             eff_mode,
             is_foliage,
-            can_receive_shadow,
+            can_receive_csm,
+            can_receive_spot,
             is_foliage_or_ds,
         );
+        lit_diffuse = lit.color;
+        primary_dir_shadow = lit.dir_shadow;
     }
 
     var cur = run_stage(mat.stage0_op, lit_diffuse, t0, has_tex0, lit_diffuse);
     if (mat.stage0_op.x > 1u && mat.stage1_op.x > 1u) {
-        let t1 = select(vec4<f32>(1.0), t1_raw, has_tex1 != 0u);
+        var t1 = select(vec4<f32>(1.0), t1_raw, has_tex1 != 0u);
+        if (is_water && mat.flags0.z != 0u && can_receive_csm && has_tex1 != 0u) {
+            t1 = vec4<f32>(t1.rgb * mix(0.68, 1.0, primary_dir_shadow), t1.a);
+        }
         cur = run_stage(mat.stage1_op, cur, t1, has_tex1, lit_diffuse);
+    }
+    if (is_water && mat.flags0.z == 0u && can_receive_csm) {
+        let n_len_w = length(in.world_norm);
+        let world_norm_w = select(
+            vec3<f32>(0.0, 0.0, 1.0),
+            in.world_norm / n_len_w,
+            n_len_w > 1e-6,
+        );
+        let water_csm = sample_csm_shadow(
+            in.world_pos,
+            world_norm_w,
+            shadow.sun_dir.xyz,
+            in.clip_pos.xy,
+            false,
+        );
+        cur = vec4<f32>(cur.rgb * mix(0.45, 1.0, water_csm), cur.a);
     }
 
     // Keep derivatives in uniform control flow for MSAA alpha_to_coverage.

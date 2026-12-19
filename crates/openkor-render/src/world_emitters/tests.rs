@@ -1675,23 +1675,28 @@ fn phase3_clustered_vehicle_lights_hemisphere_ambient_and_downward_lightning() {
     );
     // 2 headlights + 2 brake + 1 reverse + 1 siren = 6 lights
     assert_eq!(lights.len(), 6);
-    assert_eq!(lights[0].kind, LightType::Spot);
+    assert_eq!(lights[0].role, VehicleLightRole::HeadlightLeft);
+    assert_eq!(lights[1].role, VehicleLightRole::HeadlightRight);
+    assert_eq!(lights[0].light.kind, LightType::Spot);
     assert!(
-        (lights[0].position[1] - 23.15).abs() < 1e-4,
+        (lights[0].light.position[1] - 23.15).abs() < 1e-4,
         "headlight nudged +0.15 m forward"
     );
-    assert!((lights[0].grazing_lift - 0.55).abs() < 1e-5);
-    assert!(lights[0].direction[1] > 0.9 && lights[0].direction[2] < -0.05);
-    assert!((lights[0].range - 75.0).abs() < 1e-4);
+    assert!((lights[0].light.grazing_lift - 0.55).abs() < 1e-5);
+    assert!(lights[0].light.direction[1] > 0.9 && lights[0].light.direction[2] < -0.05);
+    assert!((lights[0].light.range - 75.0).abs() < 1e-4);
     // Brake lights
-    assert!((lights[2].range - 10.0).abs() < 1e-4);
-    assert!(lights[2].diffuse[0] > 1.0 && lights[2].diffuse[1] < 0.2);
-    assert!((lights[2].grazing_lift - 0.25).abs() < 1e-5);
+    assert_eq!(lights[2].role, VehicleLightRole::TailBrake);
+    assert!((lights[2].light.range - 10.0).abs() < 1e-4);
+    assert!(lights[2].light.diffuse[0] > 1.0 && lights[2].light.diffuse[1] < 0.2);
+    assert!((lights[2].light.grazing_lift - 0.25).abs() < 1e-5);
     // Reverse light
-    assert!((lights[4].range - 14.0).abs() < 1e-4);
-    assert!(lights[4].diffuse[0] > 1.0 && lights[4].diffuse[2] > 1.0);
+    assert_eq!(lights[4].role, VehicleLightRole::Reverse);
+    assert!((lights[4].light.range - 14.0).abs() < 1e-4);
+    assert!(lights[4].light.diffuse[0] > 1.0 && lights[4].light.diffuse[2] > 1.0);
     // Siren spotlight
-    assert!((lights[5].grazing_lift - 0.28).abs() < 1e-5);
+    assert_eq!(lights[5].role, VehicleLightRole::Siren);
+    assert!((lights[5].light.grazing_lift - 0.28).abs() < 1e-5);
 
     // 2. Single broken lamp + high beam + subtle night taillights (brakes off)
     let one_broken_high = VehicleLampGeometry {
@@ -1716,13 +1721,15 @@ fn phase3_clustered_vehicle_lights_hemisphere_ambient_and_downward_lightning() {
     );
     // 1 surviving left headlight + 2 subtle night taillights = 3 lights
     assert_eq!(lights_hi.len(), 3);
-    assert!((lights_hi[0].range - 145.0).abs() < 1e-4);
+    assert_eq!(lights_hi[0].role, VehicleLightRole::HeadlightLeft);
+    assert!((lights_hi[0].light.range - 145.0).abs() < 1e-4);
     assert!(
-        lights_hi[0].direction[2] > lights[0].direction[2],
+        lights_hi[0].light.direction[2] > lights[0].light.direction[2],
         "high beam pitches flatter than low beam"
     );
+    assert_eq!(lights_hi[1].role, VehicleLightRole::TailBrake);
     assert!(
-        (lights_hi[1].range - 4.5).abs() < 1e-4,
+        (lights_hi[1].light.range - 4.5).abs() < 1e-4,
         "night taillight range is 4.5 m"
     );
 

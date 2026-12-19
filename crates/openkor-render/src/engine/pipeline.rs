@@ -8,8 +8,9 @@ use crate::math::{GpuTopology, NormBlendFactor, ScenePipelineKey};
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE,
     GPU_LIGHT_SIZE, MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE,
-    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, UI_2D_UNIFORMS_SIZE, clear_wgsl,
-    light_cull_wgsl, overlay_wgsl, resolve_blit_wgsl, scene_3d_wgsl, shadow_depth_wgsl, ui_2d_wgsl,
+    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE,
+    UI_2D_UNIFORMS_SIZE, clear_wgsl, light_cull_wgsl, overlay_wgsl, resolve_blit_wgsl,
+    scene_3d_wgsl, shadow_depth_wgsl, spot_atlas_preview_wgsl, ui_2d_wgsl,
 };
 use crate::types::CompareFunc;
 
@@ -37,6 +38,13 @@ pub(crate) struct FramePipeline {
     pub(crate) shadow_opaque_cw: wgpu::RenderPipeline,
     pub(crate) shadow_cutout_none: wgpu::RenderPipeline,
     pub(crate) shadow_cutout_cw: wgpu::RenderPipeline,
+    pub(crate) spot_shadow_opaque_none: wgpu::RenderPipeline,
+    pub(crate) spot_shadow_opaque_cw: wgpu::RenderPipeline,
+    pub(crate) spot_shadow_cutout_none: wgpu::RenderPipeline,
+    pub(crate) spot_shadow_cutout_cw: wgpu::RenderPipeline,
+    pub(crate) spot_tile_clear_pipeline: wgpu::RenderPipeline,
+    pub(crate) spot_atlas_preview_bgl: wgpu::BindGroupLayout,
+    pub(crate) spot_atlas_preview_pipeline: wgpu::RenderPipeline,
 
     pub(crate) ui_2d_shader: wgpu::ShaderModule,
     pub(crate) ui_2d_uniform_bgl: wgpu::BindGroupLayout,
@@ -136,6 +144,26 @@ impl FramePipeline {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
+                    },
                     count: None,
                 },
             ],
@@ -321,6 +349,7 @@ impl FramePipeline {
             false,
             None,
             supports_depth_clip_control,
+            false,
         );
         let shadow_opaque_cw = create_shadow_pipeline(
             device,
@@ -329,6 +358,7 @@ impl FramePipeline {
             false,
             Some(wgpu::Face::Back),
             supports_depth_clip_control,
+            false,
         );
         let shadow_cutout_none = create_shadow_pipeline(
             device,
@@ -337,6 +367,7 @@ impl FramePipeline {
             true,
             None,
             supports_depth_clip_control,
+            false,
         );
         let shadow_cutout_cw = create_shadow_pipeline(
             device,
@@ -345,7 +376,159 @@ impl FramePipeline {
             true,
             Some(wgpu::Face::Back),
             supports_depth_clip_control,
+            false,
         );
+        let spot_shadow_opaque_none = create_shadow_pipeline(
+            device,
+            &shadow_opaque_pl,
+            &shadow_shader,
+            false,
+            None,
+            false,
+            true,
+        );
+        let spot_shadow_opaque_cw = create_shadow_pipeline(
+            device,
+            &shadow_opaque_pl,
+            &shadow_shader,
+            false,
+            Some(wgpu::Face::Back),
+            false,
+            true,
+        );
+        let spot_shadow_cutout_none = create_shadow_pipeline(
+            device,
+            &shadow_cutout_pl,
+            &shadow_shader,
+            true,
+            None,
+            false,
+            true,
+        );
+        let spot_shadow_cutout_cw = create_shadow_pipeline(
+            device,
+            &shadow_cutout_pl,
+            &shadow_shader,
+            true,
+            Some(wgpu::Face::Back),
+            false,
+            true,
+        );
+        let spot_tile_clear_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("openkor-spot-tile-clear-pl"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let spot_tile_clear_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-spot-tile-clear-pso"),
+                layout: Some(&spot_tile_clear_pl),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_clear"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: SCENE_DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let spot_atlas_preview_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-spot-atlas-preview-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(spot_atlas_preview_wgsl().into()),
+        });
+        let spot_atlas_preview_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("openkor-spot-atlas-preview-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let spot_atlas_preview_pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-spot-atlas-preview-pl"),
+                bind_group_layouts: &[Some(&spot_atlas_preview_bgl)],
+                immediate_size: 0,
+            });
+        let spot_atlas_preview_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-spot-atlas-preview-pso"),
+                layout: Some(&spot_atlas_preview_pl),
+                vertex: wgpu::VertexState {
+                    module: &spot_atlas_preview_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &spot_atlas_preview_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_LDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
         // 2. Dedicated 2D UI / HUD / sprite shader & dual HDR/LDR pipelines.
         let ui_2d_src = ui_2d_wgsl();
@@ -590,6 +773,13 @@ impl FramePipeline {
             shadow_opaque_cw,
             shadow_cutout_none,
             shadow_cutout_cw,
+            spot_shadow_opaque_none,
+            spot_shadow_opaque_cw,
+            spot_shadow_cutout_none,
+            spot_shadow_cutout_cw,
+            spot_tile_clear_pipeline,
+            spot_atlas_preview_bgl,
+            spot_atlas_preview_pipeline,
             ui_2d_shader,
             ui_2d_uniform_bgl,
             ui_2d_pipeline_layout,
@@ -947,12 +1137,30 @@ fn create_shadow_pipeline(
     cutout: bool,
     cull_mode: Option<wgpu::Face>,
     supports_depth_clip_control: bool,
+    perspective: bool,
 ) -> wgpu::RenderPipeline {
-    let label = match (cutout, cull_mode.is_some()) {
-        (false, false) => "openkor-shadow-opaque-none-pso",
-        (false, true) => "openkor-shadow-opaque-cw-pso",
-        (true, false) => "openkor-shadow-cutout-none-pso",
-        (true, true) => "openkor-shadow-cutout-cw-pso",
+    let label = match (perspective, cutout, cull_mode.is_some()) {
+        (false, false, false) => "openkor-shadow-opaque-none-pso",
+        (false, false, true) => "openkor-shadow-opaque-cw-pso",
+        (false, true, false) => "openkor-shadow-cutout-none-pso",
+        (false, true, true) => "openkor-shadow-cutout-cw-pso",
+        (true, false, false) => "openkor-spot-shadow-opaque-none-pso",
+        (true, false, true) => "openkor-spot-shadow-opaque-cw-pso",
+        (true, true, false) => "openkor-spot-shadow-cutout-none-pso",
+        (true, true, true) => "openkor-spot-shadow-cutout-cw-pso",
+    };
+    let bias = if perspective {
+        wgpu::DepthBiasState {
+            constant: 1,
+            slope_scale: 1.5,
+            clamp: 0.0005,
+        }
+    } else {
+        wgpu::DepthBiasState {
+            constant: 2,
+            slope_scale: 2.0,
+            clamp: 0.02,
+        }
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -968,7 +1176,7 @@ fn create_shadow_pipeline(
             strip_index_format: None,
             front_face: wgpu::FrontFace::Ccw,
             cull_mode,
-            unclipped_depth: supports_depth_clip_control,
+            unclipped_depth: !perspective && supports_depth_clip_control,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
         },
@@ -977,11 +1185,7 @@ fn create_shadow_pipeline(
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 2.0,
-                clamp: 0.02,
-            },
+            bias,
         }),
         multisample: wgpu::MultisampleState {
             count: 1,

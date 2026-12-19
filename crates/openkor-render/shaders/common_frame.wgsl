@@ -7,6 +7,7 @@ const SURFACE_DOUBLE_SIDED: u32 = 4u;     // 1 << 2
 const SURFACE_RECEIVES_SHADOW: u32 = 16u; // 1 << 4
 const SURFACE_IS_FOLIAGE: u32 = 512u;     // 1 << 9
 const SURFACE_IS_SKY: u32 = 1024u;        // 1 << 10
+const SURFACE_IS_WATER: u32 = 2048u;      // 1 << 11
 
 const CLUSTER_DIM_X: u32 = 16u;
 const CLUSTER_DIM_Y: u32 = 8u;
@@ -64,7 +65,19 @@ struct ShadowUniforms {
     shadow_cam_pos: vec4<f32>,              // offset 272 (16 bytes: xyz = main_cam_world_pos, w = fade_start)
     shadow_params: vec4<f32>,               // offset 288 (16 bytes: strength, fade_end, normal_bias_scale, foliage_bias_scale)
     shadow_meta: vec4<u32>,                 // offset 304 (16 bytes: cascade_count, filter_mode, csm_enabled, pad)
-};
+    sun_dir: vec4<f32>,                     // offset 320 (16 bytes: normalized light-to-ground direction xyz, z <= 0)
+}; // 336 bytes total
+
+struct SpotShadowSlot {
+    light_view_proj: mat4x4<f32>, // offset 0  (64 bytes)
+    uv_rect: vec4<f32>,           // offset 64 (16 bytes: u_min, v_min, u_scale, v_scale)
+    bias_params: vec4<f32>,       // offset 80 (16 bytes: texel_world_per_m, depth_bias_ndc, filter_radius_texels, inv_tile_res)
+}; // 96 bytes/slot
+
+struct SpotShadowUniforms {
+    slots: array<SpotShadowSlot, 16>, // offset 0    (1536 bytes)
+    spot_meta: vec4<u32>,             // offset 1536 (16 bytes: active_slot_mask, filter_mode, atlas_enabled, grid_cols | (grid_rows << 8))
+}; // 1552 bytes total
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> lights: array<GpuLight>;
@@ -72,6 +85,8 @@ struct ShadowUniforms {
 @group(0) @binding(3) var<uniform> shadow: ShadowUniforms;
 @group(0) @binding(4) var t_csm_shadow: texture_depth_2d_array;
 @group(0) @binding(5) var s_shadow_cmp: sampler_comparison;
+@group(0) @binding(6) var t_spot_shadow_atlas: texture_depth_2d;
+@group(0) @binding(7) var<uniform> spot_shadow: SpotShadowUniforms;
 
 @group(1) @binding(0) var t_tex0: texture_2d<f32>;
 @group(1) @binding(1) var s_tex0: sampler;

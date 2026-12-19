@@ -1,15 +1,17 @@
-use openkor_math::{Mat3x4, Vec3};
+use openkor_math::{Mat3x4, Plane, Vec3};
 use openkor_render::{
     ClearFlags, CsmCameraBasis, CsmPlanInput, EffectsQualityTable, ForwardHemiViewDesc,
     FrameRenderParams, LightDesc, LightType, PrecipitationLiveInput, RenderEngine, RenderError,
-    ScissorRect, ShadowQuality, UiRenderer, VehicleLampGeometry, VehicleVisuals, Vertex3D,
-    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WindParticlesLiveInput,
-    WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
-    build_light_aligned_view_state, build_storm_lightning_directional_light,
+    ScissorRect, ShadowQuality, SpotDynamicMover, SpotShadowCandidate, SpotShadowKey,
+    SpotShadowUniforms, TERRAIN_GRID_BOUNDS, UiRenderer, VehicleLampGeometry, VehicleLightRole,
+    VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams,
+    WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
+    build_light_aligned_view_state, build_static_spot_shadow_candidate,
+    build_storm_lightning_directional_light, build_vehicle_headlight_shadow_candidate,
     compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
-    map_scene_light, project_vehicle_shadow_quad, resolve_cab_dashboard_parts,
-    resolve_chase_panel_parts, retail_cab_daylight_scale, retail_tree_shadow_spec,
-    shadow_casters_to_visibility_frame,
+    frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
+    project_vehicle_shadow_quad, resolve_cab_dashboard_parts, resolve_chase_panel_parts,
+    retail_cab_daylight_scale, retail_tree_shadow_spec, shadow_casters_to_visibility_frame,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, DrawPacketKind,
@@ -18,7 +20,7 @@ use openkor_scene::{
     build_d3d_camera_matrices, collect_shadow_casters_with_room_bounds,
     collect_visible_interpolated_with_overrides, compile_fog_ambient,
     compile_procedural_tree_batch, compile_scene_draws_with_overrides, compile_scene_light,
-    sphere_intersects_ortho_planes, view_sphere_clip,
+    view_sphere_clip,
 };
 use openkor_ui::{LogicalCanvas, SideMirrorOverlay, UiColor, UiDrawList, UiImageRef, UiRect};
 use openkor_vfs::Vfs;
@@ -27,7 +29,7 @@ use openkor_world::host::SceneQueryKind;
 use openkor_world::ids::TruckCarId;
 use openkor_world::native_host::NativeWorldHost;
 use openkor_world::native_scene::NativeSceneAdapter;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::config::extract_camera_yaw;
 use super::super::interp::{PrevCabState, PrevVehiclePose, beacon_angle_from_phase};
@@ -81,6 +83,12 @@ pub(super) struct ClusteredFrameLights {
     pub(super) directional_lights: Vec<LightDesc>,
     /// Dynamic world local lights (fader, FX flashes, pump fires, vehicle lights).
     pub(super) dynamic_lights: Vec<LightDesc>,
+    /// Parallel spotlight shadow key per `dynamic_lights` entry (`Some` for forward vehicle headlights).
+    pub(super) dynamic_shadow_keys: Vec<Option<SpotShadowKey>>,
+    /// Merged virtual headlight shadow projector candidates (1 per vehicle with active headlights).
+    pub(super) spot_candidates: Vec<SpotShadowCandidate>,
+    /// Active `SpotShadowKey -> (slot, strength)` assignments from this frame's spot shadow plan.
+    pub(super) spot_assignments: BTreeMap<SpotShadowKey, (i32, f32)>,
     /// Same dynamic local lights excluding the player's own forward headlights (for `Pass 5.5` cab).
     pub(super) cab_dynamic_lights: Vec<LightDesc>,
     /// Non-map cluster IDs (`COMMON`, `TRUCKS`, etc.) excluded as outer roots during frustum lamp scans.
@@ -1060,6 +1068,9 @@ impl LiveWorldRenderer {
         }
 
         let mut dynamic_lights: Vec<LightDesc> = Vec::with_capacity(vehicle_items.len() * 4 + 8);
+        let mut dynamic_shadow_keys: Vec<Option<SpotShadowKey>> =
+            Vec::with_capacity(vehicle_items.len() * 4 + 8);
+        let mut spot_candidates: Vec<SpotShadowCandidate> = Vec::with_capacity(vehicle_items.len());
         let mut cab_dynamic_lights: Vec<LightDesc> =
             Vec::with_capacity(vehicle_items.len() * 4 + 8);
 
@@ -1080,6 +1091,7 @@ impl LiveWorldRenderer {
                 {
                     let mapped = map_scene_light(&desc);
                     dynamic_lights.push(mapped);
+                    dynamic_shadow_keys.push(None);
                     cab_dynamic_lights.push(mapped);
                 }
             }
@@ -1104,8 +1116,11 @@ impl LiveWorldRenderer {
                     phi: 0.0,
                     falloff: 1.0,
                     grazing_lift: 0.0,
+                    shadow_slot: -1,
+                    shadow_strength: 0.0,
                 };
                 dynamic_lights.push(ld);
+                dynamic_shadow_keys.push(None);
                 cab_dynamic_lights.push(ld);
             }
         }
@@ -1126,8 +1141,11 @@ impl LiveWorldRenderer {
                     phi: 0.0,
                     falloff: 1.0,
                     grazing_lift: 0.0,
+                    shadow_slot: -1,
+                    shadow_strength: 0.0,
                 };
                 dynamic_lights.push(ld);
+                dynamic_shadow_keys.push(None);
                 cab_dynamic_lights.push(ld);
             }
         }
@@ -1164,29 +1182,51 @@ impl LiveWorldRenderer {
                 rev_len += 1;
             }
             let parts = self.car_parts_cache.get(&item.car_type);
-            let build_vehicle_lights = |with_headlights: bool| {
-                self.vehicles.build_world_vehicle_lights_clustered(
-                    &host.env.scene.graph,
-                    parts,
-                    item.model_idx,
-                    &item.visual_world_mat,
-                    with_headlights,
-                    item.lamps,
-                    &stop_buf[..stop_len],
-                    &rev_buf[..rev_len],
-                    item.brakes_on,
-                    item.taillights_on,
-                    item.reversing,
-                    item.siren_on,
-                    item.beacon_angle,
-                )
+            let v_lights = self.vehicles.build_world_vehicle_lights_clustered(
+                &host.env.scene.graph,
+                parts,
+                item.model_idx,
+                &item.visual_world_mat,
+                item.headlights_on,
+                item.lamps,
+                &stop_buf[..stop_len],
+                &rev_buf[..rev_len],
+                item.brakes_on,
+                item.taillights_on,
+                item.reversing,
+                item.siren_on,
+                item.beacon_angle,
+            );
+            let mut veh_headlights = [LightDesc::default(); 2];
+            let mut veh_hl_count = 0usize;
+            let veh_shadow_key = if item.is_player {
+                SpotShadowKey::PlayerHeadlights
+            } else {
+                SpotShadowKey::VehicleHeadlights(item.owner_key)
             };
-            let v_lights = build_vehicle_lights(item.headlights_on);
-            dynamic_lights.extend_from_slice(&v_lights);
-            if !item.is_player || !item.headlights_on {
-                cab_dynamic_lights.extend_from_slice(&v_lights);
-            } else if item.brakes_on || item.taillights_on || item.reversing || item.siren_on {
-                cab_dynamic_lights.extend(build_vehicle_lights(false));
+            for vl in &v_lights {
+                let is_headlight = matches!(
+                    vl.role,
+                    VehicleLightRole::HeadlightLeft | VehicleLightRole::HeadlightRight
+                );
+                if is_headlight && veh_hl_count < 2 {
+                    veh_headlights[veh_hl_count] = vl.light;
+                    veh_hl_count += 1;
+                }
+                dynamic_lights.push(vl.light);
+                dynamic_shadow_keys.push(is_headlight.then_some(veh_shadow_key));
+                if !item.is_player || !is_headlight {
+                    cab_dynamic_lights.push(vl.light);
+                }
+            }
+            if veh_hl_count > 0
+                && let Some(cand) = build_vehicle_headlight_shadow_candidate(
+                    item.owner_key,
+                    item.is_player,
+                    &veh_headlights[..veh_hl_count],
+                )
+            {
+                spot_candidates.push(cand);
             }
         }
 
@@ -1212,6 +1252,9 @@ impl LiveWorldRenderer {
             ground_ambient,
             directional_lights,
             dynamic_lights,
+            dynamic_shadow_keys,
+            spot_candidates,
+            spot_assignments: BTreeMap::new(),
             cab_dynamic_lights,
             exclude_clusters,
         }
@@ -2411,6 +2454,8 @@ impl LiveWorldRenderer {
                         l.direction = [dn.x, dn.y, dn.z];
                     }
                 }
+                l.shadow_slot = -1;
+                l.shadow_strength = 0.0;
                 cab_locals.push(l);
             }
             let kf = k as f32;
@@ -2717,7 +2762,6 @@ impl LiveWorldRenderer {
         } else {
             0.0
         };
-        let tree_sway_arg = (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
 
         // Prepare light-aligned `ENV/aa` foliage shadow geometry and cutout textures once per
         // frame (before the cascade loop) instead of re-running `place_plants_nearest` per cascade.
@@ -2747,179 +2791,346 @@ impl LiveWorldRenderer {
                 continue;
             }
             engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
-
-            // 1. Static/instanced rooms + light-aligned `$$TreeGenerator1` & `$$People` cutouts.
-            let mut casters = collect_shadow_casters_with_room_bounds(
-                &host.env.scene.graph,
+            self.submit_shadow_casters_for_frustum(
+                engine,
+                host,
+                ctx,
                 base_layered,
                 &exclude_clusters,
                 &task.ortho_planes,
-                ctx.main_cam,
-                ctx.eff_alpha,
-                Some(&self.room_caster_spheres),
-            );
-            // Suppress phantom trees inside the main frustum that were not visible in Pass 4a
-            // (e.g. behind portal walls or knocked-down trees), while keeping behind/off-screen trees.
-            casters.packets.retain(|pkt| {
-                if pkt.kind == DrawPacketKind::ProceduralTree
-                    && view_sphere_clip(
-                        main_mvp,
-                        ctx.main_cam.near_z,
-                        ctx.main_cam.far_z,
-                        true,
-                        pkt.world_sphere,
-                    ) == FrustumClipFlags::INSIDE
-                {
-                    main_visible_trees.contains(&pkt.node)
-                } else {
-                    true
-                }
-            });
-            if !casters.packets.is_empty() {
-                let shadow_vis = shadow_casters_to_visibility_frame(&casters.packets, light_view);
-                let compiled = compile_scene_draws_with_overrides(
-                    &host.env.scene.graph,
-                    base_layered,
-                    &shadow_vis,
-                    None,
-                    &[],
-                    &[],
-                    &[],
-                    tree_sway_arg,
-                    ctx.compile_opts,
-                    |c| self.assets.palette_for_cluster(c),
-                    |c, idx| self.assets.tex_meta(c, idx),
-                    |c, idx| self.assets.mask_dims(c, idx),
-                );
-                let _ = self.submitter.submit_compiled_shadow_frame(
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    &compiled,
-                    Some(ctx.vfs),
-                )?;
-            }
-
-            // 2. Heightfield terrain (single merged static draw) + prebuilt light-aligned foliage.
-            if terrain_active_cluster.is_some()
-                && let Some(terrain) = self.terrain.as_mut()
-            {
-                let _ = terrain.render_shadow_casters_prepared(engine, true)?;
-            }
-
-            // 3. Live vehicles, trailers, police, helicopters, AND cab-view player truck
-            //    (intentionally ignores `item.hidden_in_retail_cam` so the player's tractor casts
-            //    its shadow onto the road even from interior cab view).
-            for item in vehicle_items {
-                let vpos = Vec3::new(
-                    item.visual_world_mat.m[9],
-                    item.visual_world_mat.m[10],
-                    item.visual_world_mat.m[11],
-                );
-                if !sphere_intersects_ortho_planes(
-                    &task.ortho_planes,
-                    BoundingSphere::new(vpos, 18.0),
-                ) {
-                    continue;
-                }
-                let parts = self.car_parts_cache.get(&item.car_type);
-                let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
-                let cab_node = parts.and_then(|p| p.cab_node);
-                let desc = WorldVehicleRenderDesc {
-                    body_node: item.body_node,
-                    model_idx: item.model_idx,
-                    sub_model: item.sub_model,
-                    visual_world_mat: item.visual_world_mat,
-                    wheel_nodes,
-                    wheel_mats: &item.wheel_mats,
-                    wheel_count: item.wheel_count,
-                    cab_node,
-                    rock_x: item.rock_x,
-                    rock_y: item.rock_y,
-                    headlights_on: item.headlights_on,
-                    brakes_on: item.brakes_on,
-                    is_copter: item.is_copter,
-                    draw_shadow: false,
-                    shadow_z_local: None,
-                    shadow_ground_plane: None,
-                    switch_overrides: &item.switch_overrides,
-                    hidden_overrides: &item.hidden_overrides,
-                    matrix_overrides: &item.matrix_overrides,
-                    shadow_mesh_verts: None,
-                };
-                let _ = self.vehicles.render_world_vehicle_shadow_with_overrides(
-                    &mut self.submitter,
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    ctx.base_overrides,
-                    &desc,
-                    &task.ortho_planes,
-                    ctx.main_cam,
-                    light_view,
-                    ctx.compile_opts,
-                    Some(ctx.vfs),
-                )?;
-            }
-
-            // 4. Physical `MoverKind::FallingTree` bodies.
-            if !host.env.falling_trees.is_empty() {
-                let mut tree_frame = CompiledSceneFrame::default();
-                for (&mover_id, ft) in &host.env.falling_trees {
-                    let Some(body) = host.world.core.fleet.get(mover_id) else {
-                        continue;
-                    };
-                    let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
-                    let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
-                    if !sphere_intersects_ortho_planes(
-                        &task.ortho_planes,
-                        BoundingSphere::new(tree_pos, (ft.height * 0.85).max(4.0)),
-                    ) {
-                        continue;
-                    }
-                    let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
-                        continue;
-                    };
-                    let pal = self.assets.palette_for_cluster(ft.cluster);
-                    let fog_ambient = compile_fog_ambient(&ctx.weather_out.fog_scope, &pal);
-                    if let Some(batch) = compile_procedural_tree_batch(
-                        ft.cluster,
-                        ft.tree_node,
-                        0,
-                        world_mat,
-                        Vec3::ZERO,
-                        ft.height,
-                        ft.flags,
-                        true,
-                        255,
-                        false,
-                        &cl.materials,
-                        &light_view,
-                        &pal,
-                        &fog_ambient,
-                        &[],
-                        ctx.compile_opts,
-                        |idx| self.assets.tex_meta(ft.cluster, idx),
-                    ) {
-                        tree_frame.batches.push(batch);
-                    }
-                }
-                if !tree_frame.batches.is_empty() {
-                    let _ = self.submitter.submit_compiled_shadow_frame(
-                        engine,
-                        &mut self.assets,
-                        &host.env.scene.graph,
-                        &tree_frame,
-                        Some(ctx.vfs),
-                    )?;
-                }
-            }
-
+                light_view,
+                main_mvp,
+                main_visible_trees,
+                terrain_active_cluster,
+                true,
+                None,
+                None,
+                vehicle_items,
+            )?;
             engine.end_shadow_cascade();
         }
 
         engine.set_csm_shadow_uniforms(&plan.uniforms);
         Ok(())
+    }
+
+    /// Shared shadow-caster submission for a single CSM cascade or spotlight atlas tile
+    /// (rooms + procedural trees/people, optional terrain + foliage, live vehicles, and falling trees).
+    #[allow(clippy::too_many_arguments)]
+    fn submit_shadow_casters_for_frustum(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        base_layered: LayeredOverrides<'_>,
+        exclude_clusters: &[ClusterId],
+        frustum_planes: &[Plane; 6],
+        light_view: PortalViewState,
+        main_mvp: &Mat3x4,
+        main_visible_trees: &BTreeSet<NodeId>,
+        terrain_active_cluster: Option<ClusterId>,
+        draw_terrain_foliage: bool,
+        terrain_cull_aabb: Option<(Vec3, Vec3)>,
+        exclude_owner_key: Option<u64>,
+        vehicle_items: &[VehicleRenderItem],
+    ) -> Result<(), RenderError> {
+        let tree_sway_arg = (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
+
+        // 1. Static/instanced rooms + light-aligned `$$TreeGenerator1` & `$$People` cutouts.
+        let mut casters = collect_shadow_casters_with_room_bounds(
+            &host.env.scene.graph,
+            base_layered,
+            exclude_clusters,
+            frustum_planes,
+            ctx.main_cam,
+            ctx.eff_alpha,
+            Some(&self.room_caster_spheres),
+        );
+        // Suppress phantom trees inside the main frustum that were not visible in Pass 4a
+        // (e.g. behind portal walls or knocked-down trees), while keeping behind/off-screen trees.
+        casters.packets.retain(|pkt| {
+            if pkt.kind == DrawPacketKind::ProceduralTree
+                && view_sphere_clip(
+                    main_mvp,
+                    ctx.main_cam.near_z,
+                    ctx.main_cam.far_z,
+                    true,
+                    pkt.world_sphere,
+                ) == FrustumClipFlags::INSIDE
+            {
+                main_visible_trees.contains(&pkt.node)
+            } else {
+                true
+            }
+        });
+        if !casters.packets.is_empty() {
+            let shadow_vis = shadow_casters_to_visibility_frame(&casters.packets, light_view);
+            let compiled = compile_scene_draws_with_overrides(
+                &host.env.scene.graph,
+                base_layered,
+                &shadow_vis,
+                None,
+                &[],
+                &[],
+                &[],
+                tree_sway_arg,
+                ctx.compile_opts,
+                |c| self.assets.palette_for_cluster(c),
+                |c, idx| self.assets.tex_meta(c, idx),
+                |c, idx| self.assets.mask_dims(c, idx),
+            );
+            let _ = self.submitter.submit_compiled_shadow_frame(
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                &compiled,
+                Some(ctx.vfs),
+            )?;
+        }
+
+        // 2. Heightfield terrain (optionally AABB-culled for local spots) + optional foliage.
+        let terrain_in_frustum = terrain_cull_aabb
+            .is_none_or(|(bmin, bmax)| frustum_intersects_aabb(frustum_planes, bmin, bmax));
+        if terrain_active_cluster.is_some()
+            && terrain_in_frustum
+            && let Some(terrain) = self.terrain.as_mut()
+        {
+            let _ = terrain.render_shadow_casters_prepared(engine, draw_terrain_foliage)?;
+        }
+
+        // 3. Live vehicles, trailers, police, helicopters (optionally skipping owning tractor).
+        for item in vehicle_items {
+            if exclude_owner_key == Some(item.owner_key) {
+                continue;
+            }
+            let vpos = Vec3::new(
+                item.visual_world_mat.m[9],
+                item.visual_world_mat.m[10],
+                item.visual_world_mat.m[11],
+            );
+            if !frustum_intersects_sphere(frustum_planes, vpos, 18.0) {
+                continue;
+            }
+            let parts = self.car_parts_cache.get(&item.car_type);
+            let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
+            let cab_node = parts.and_then(|p| p.cab_node);
+            let desc = WorldVehicleRenderDesc {
+                body_node: item.body_node,
+                model_idx: item.model_idx,
+                sub_model: item.sub_model,
+                visual_world_mat: item.visual_world_mat,
+                wheel_nodes,
+                wheel_mats: &item.wheel_mats,
+                wheel_count: item.wheel_count,
+                cab_node,
+                rock_x: item.rock_x,
+                rock_y: item.rock_y,
+                headlights_on: item.headlights_on,
+                brakes_on: item.brakes_on,
+                is_copter: item.is_copter,
+                draw_shadow: false,
+                shadow_z_local: None,
+                shadow_ground_plane: None,
+                switch_overrides: &item.switch_overrides,
+                hidden_overrides: &item.hidden_overrides,
+                matrix_overrides: &item.matrix_overrides,
+                shadow_mesh_verts: None,
+            };
+            let _ = self.vehicles.render_world_vehicle_shadow_with_overrides(
+                &mut self.submitter,
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                ctx.base_overrides,
+                &desc,
+                frustum_planes,
+                ctx.main_cam,
+                light_view,
+                ctx.compile_opts,
+                Some(ctx.vfs),
+            )?;
+        }
+
+        // 4. Physical `MoverKind::FallingTree` bodies intersecting the shadow frustum.
+        if !host.env.falling_trees.is_empty() {
+            let mut tree_frame = CompiledSceneFrame::default();
+            for (&mover_id, ft) in &host.env.falling_trees {
+                let Some(body) = host.world.core.fleet.get(mover_id) else {
+                    continue;
+                };
+                let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
+                let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
+                if !frustum_intersects_sphere(frustum_planes, tree_pos, (ft.height * 0.85).max(4.0))
+                {
+                    continue;
+                }
+                let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
+                    continue;
+                };
+                let pal = self.assets.palette_for_cluster(ft.cluster);
+                let fog_ambient = compile_fog_ambient(&ctx.weather_out.fog_scope, &pal);
+                if let Some(batch) = compile_procedural_tree_batch(
+                    ft.cluster,
+                    ft.tree_node,
+                    0,
+                    world_mat,
+                    Vec3::ZERO,
+                    ft.height,
+                    ft.flags,
+                    true,
+                    255,
+                    false,
+                    &cl.materials,
+                    &light_view,
+                    &pal,
+                    &fog_ambient,
+                    &[],
+                    ctx.compile_opts,
+                    |idx| self.assets.tex_meta(ft.cluster, idx),
+                ) {
+                    tree_frame.batches.push(batch);
+                }
+            }
+            if !tree_frame.batches.is_empty() {
+                let _ = self.submitter.submit_compiled_shadow_frame(
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    &tree_frame,
+                    Some(ctx.vfs),
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Deviation DEV-036: Renders the shared Headlight & Spotlight Shadow Atlas (`"ShadowSpot"`)
+    /// strictly BEFORE `engine.clear()`, reusing cached `room_caster_spheres`, culling terrain
+    /// bounds, skipping sun-aligned `ENV/aa` foliage quads, skipping owning-tractor self-shadowing
+    /// (while keeping coupled trailers as casters), and preserving untouched static spotlight tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_spot_shadow_atlas_passes(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_mvp: &Mat3x4,
+        main_visible_trees: &BTreeSet<NodeId>,
+        terrain_active_cluster: Option<ClusterId>,
+        vehicle_items: &[VehicleRenderItem],
+        clustered: &ClusteredFrameLights,
+        scene_lamps: &[LightDesc],
+    ) -> Result<BTreeMap<SpotShadowKey, (i32, f32)>, RenderError> {
+        if !self.clustered_lighting || self.shadow_quality == ShadowQuality::Off {
+            self.last_spot_time = None;
+            engine.set_spot_shadow_uniforms(&SpotShadowUniforms::default());
+            return Ok(BTreeMap::new());
+        }
+        if self.spot_atlas_needs_invalidate {
+            self.spot_atlas_needs_invalidate = false;
+            engine.invalidate_spot_shadow_atlas();
+        }
+
+        let mut candidates: Vec<SpotShadowCandidate> =
+            Vec::with_capacity(clustered.spot_candidates.len() + 16);
+        candidates.extend_from_slice(&clustered.spot_candidates);
+        for l in scene_lamps {
+            if let Some((_, cand)) = build_static_spot_shadow_candidate(l) {
+                candidates.push(cand);
+            }
+        }
+
+        let mut dynamic_movers: Vec<SpotDynamicMover> =
+            Vec::with_capacity(vehicle_items.len() + host.env.falling_trees.len());
+        for item in vehicle_items {
+            let vpos = Vec3::new(
+                item.visual_world_mat.m[9],
+                item.visual_world_mat.m[10],
+                item.visual_world_mat.m[11],
+            );
+            dynamic_movers.push(SpotDynamicMover {
+                center: vpos,
+                radius: 10.0,
+            });
+        }
+        for (&mover_id, ft) in &host.env.falling_trees {
+            if let Some(body) = host.world.core.fleet.get(mover_id) {
+                let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
+                let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
+                dynamic_movers.push(SpotDynamicMover {
+                    center: tree_pos,
+                    radius: (ft.height * 0.85).max(4.0),
+                });
+            }
+        }
+
+        let max_dim = engine.adapter_info().max_texture_dimension_2d.max(1);
+        let spot_time = self
+            .last_spot_time
+            .map_or(ctx.frame_time, |prev| prev.max(ctx.frame_time));
+        let raw_dt =
+            self.last_spot_time
+                .map_or(1.0 / 60.0, |prev| (spot_time - prev).clamp(0.0, 0.1)) as f32;
+        self.last_spot_time = Some(spot_time);
+        // When sim time is paused in Free Cam, keep fades progressing smoothly as camera flies.
+        let spot_dt = if ctx.in_free_cam && raw_dt <= 0.0 {
+            1.0 / 60.0
+        } else {
+            raw_dt
+        };
+        let plan = self.spot_cache.plan_frame(
+            self.shadow_quality,
+            max_dim,
+            ctx.cam_pos,
+            spot_dt,
+            &candidates,
+            &dynamic_movers,
+        );
+
+        if !plan.is_enabled() {
+            engine.set_spot_shadow_uniforms(&plan.uniforms);
+            return Ok(plan.assignments);
+        }
+
+        let base_layered = LayeredOverrides::single(ctx.base_overrides);
+        let terrain_bounds = (
+            Vec3::new(
+                TERRAIN_GRID_BOUNDS.origin_x,
+                TERRAIN_GRID_BOUNDS.origin_y,
+                0.0,
+            ),
+            Vec3::new(TERRAIN_GRID_BOUNDS.max_x, TERRAIN_GRID_BOUNDS.max_y, 800.0),
+        );
+
+        for task in &plan.tasks {
+            if !task.render_this_frame {
+                continue;
+            }
+            engine.begin_spot_shadow_tile(task.slot, task.viewport, &task.light_view_proj);
+            // Near plane inward normal (`frustum_planes[4].normal`) is the exact spotlight forward axis.
+            let spot_view = build_light_aligned_view_state(task.frustum_planes[4].normal);
+            self.submit_shadow_casters_for_frustum(
+                engine,
+                host,
+                ctx,
+                base_layered,
+                &clustered.exclude_clusters,
+                &task.frustum_planes,
+                spot_view,
+                main_mvp,
+                main_visible_trees,
+                terrain_active_cluster,
+                false,
+                Some(terrain_bounds),
+                task.exclude_owner_key,
+                vehicle_items,
+            )?;
+            engine.end_spot_shadow_tile();
+        }
+
+        engine.set_spot_shadow_uniforms(&plan.uniforms);
+        Ok(plan.assignments)
     }
 }
 

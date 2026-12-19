@@ -1293,6 +1293,8 @@ pub fn map_scene_light(src: &SceneLightDesc) -> LightDesc {
         theta: src.theta,
         phi: src.phi,
         grazing_lift: 0.0,
+        shadow_slot: -1,
+        shadow_strength: 0.0,
     }
 }
 

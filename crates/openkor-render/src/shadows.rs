@@ -42,7 +42,7 @@ pub const CSM_NORMAL_BIAS_SCALE: f32 = 2.0;
 /// Bias scale clamp applied on `IS_FOLIAGE | DOUBLE_SIDED` surfaces to preserve canopy detail.
 pub const CSM_FOLIAGE_BIAS_SCALE: f32 = 0.25;
 
-/// GPU-ready `320`-byte CSM shadow uniform payload (`@group(0) @binding(3)` in `common_frame.wgsl`).
+/// GPU-ready `336`-byte CSM shadow uniform payload (`@group(0) @binding(3)` in `common_frame.wgsl`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CsmShadowUniforms {
     /// Column-major world-to-light-clip matrices (`x, y ∈ [-1, 1]`, `z ∈ [0, 1]`).
@@ -55,6 +55,8 @@ pub struct CsmShadowUniforms {
     pub shadow_params: [f32; 4],
     /// `[cascade_count, filter_mode, csm_enabled, pad]`.
     pub shadow_meta: [u32; 4],
+    /// Normalized directional light-to-ground vector (`xyz`, `z <= 0`, `w = 0.0`) for unlit water CSM.
+    pub sun_dir: [f32; 4],
 }
 
 impl Default for CsmShadowUniforms {
@@ -71,6 +73,7 @@ impl Default for CsmShadowUniforms {
             shadow_cam_pos: [0.0, 0.0, 0.0, 100.0],
             shadow_params: [0.0, 120.0, CSM_NORMAL_BIAS_SCALE, CSM_FOLIAGE_BIAS_SCALE],
             shadow_meta: [0, 0, 0, 0],
+            sun_dir: [0.0, 0.0, -1.0, 0.0],
         }
     }
 }
@@ -314,6 +317,7 @@ impl CsmCascadeCache {
                 CSM_FOLIAGE_BIAS_SCALE,
             ],
             shadow_meta: [cascade_count as u32, input.quality.filter_mode(), 1, 0],
+            sun_dir: [cur_light_dir.x, cur_light_dir.y, cur_light_dir.z, 0.0],
             ..CsmShadowUniforms::default()
         };
 
