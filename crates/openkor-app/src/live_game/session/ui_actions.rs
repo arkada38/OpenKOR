@@ -138,6 +138,7 @@ impl LiveGameSession {
                 | UiAction::DevClearNearbyTraffic
                 | UiAction::SetPresentationPacing { .. }
                 | UiAction::SetMsaaSamples(_)
+                | UiAction::SetOpenKorGraphics { .. }
                 | UiAction::DevRunScenarioFile { .. }
                 | UiAction::DevStopScenario => self.exec_dev_action(act),
 
@@ -668,7 +669,15 @@ impl LiveGameSession {
                     f32::from(opts.engine_vol) / 100.0,
                     f32::from(opts.skid_vol) / 100.0,
                 );
+                let prev_detail = self.renderer.detail_level;
+                let prev_quality = self.renderer.quality_level;
                 self.apply_graphics_and_controller_options(&opts, true);
+                if self.was_frozen_backdrop
+                    && (self.renderer.detail_level != prev_detail
+                        || self.renderer.quality_level != prev_quality)
+                {
+                    self.needs_scene_grab = true;
+                }
                 // Persist to `TRUCK.INI` on commit, not on live ESC slider drag previews.
                 if !matches!(
                     self.ui.screen,
@@ -1415,17 +1424,56 @@ impl LiveGameSession {
                     render_interpolation,
                 };
                 self.config.lockstep_60hz = false;
-                self.ui.dev_menu.vsync = self.pacing.vsync;
-                self.ui.dev_menu.max_fps = self.pacing.max_fps;
-                self.ui.dev_menu.render_interpolation = self.pacing.render_interpolation;
+                self.ui.options.openkor.vsync = self.pacing.vsync;
+                self.ui.options.openkor.max_fps = self.pacing.max_fps;
+                self.ui.options.openkor.render_interpolation = self.pacing.render_interpolation;
+                self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 if !self.pacing.render_interpolation {
                     self.last_render_alpha = 1.0;
                 }
                 self.pending_pacing_update = Some(self.pacing);
             }
             UiAction::SetMsaaSamples(samples) => {
-                self.ui.dev_menu.msaa_samples = samples;
-                self.pending_msaa_update = Some(samples);
+                let norm = openkor_ui::normalize_msaa_samples(samples);
+                self.ui.options.openkor.msaa_samples = norm;
+                self.ui.dev_menu.sync_from_openkor(&self.ui.options);
+                self.pending_msaa_update = Some(norm);
+                if self.was_frozen_backdrop {
+                    self.needs_scene_grab = true;
+                }
+            }
+            UiAction::SetOpenKorGraphics {
+                preset,
+                msaa_samples,
+                render_scale,
+                no_lod,
+                draw_distance_scale,
+            } => {
+                let norm_msaa = openkor_ui::normalize_msaa_samples(msaa_samples);
+                let clamped_scale = openkor_render::sanitize_render_scale(render_scale);
+                let clamped_dd = if draw_distance_scale.is_finite() {
+                    draw_distance_scale.clamp(1.0, 2.0)
+                } else {
+                    1.0
+                };
+                self.ui.options.openkor.preset = preset;
+                self.ui.options.openkor.msaa_samples = norm_msaa;
+                self.ui.options.openkor.render_scale_pct = ((clamped_scale * 100.0).round() as u32)
+                    .clamp(
+                        openkor_ui::RENDER_SCALE_PCT_MIN,
+                        openkor_ui::RENDER_SCALE_PCT_MAX,
+                    );
+                self.ui.options.openkor.no_lod = no_lod;
+                self.ui.options.openkor.draw_distance_pct = ((clamped_dd * 100.0).round() as u32)
+                    .clamp(
+                        openkor_ui::DRAW_DISTANCE_PCT_MIN,
+                        openkor_ui::DRAW_DISTANCE_PCT_MAX,
+                    );
+                self.ui.dev_menu.sync_from_openkor(&self.ui.options);
+                self.renderer.no_lod = no_lod;
+                self.renderer.draw_distance_scale = clamped_dd;
+                self.pending_msaa_update = Some(norm_msaa);
+                self.pending_render_scale_update = Some(clamped_scale);
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }

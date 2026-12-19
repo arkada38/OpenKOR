@@ -1127,10 +1127,14 @@ fn front_end_list_colors_hold_scroll_esc_thumb_drag_and_hover_fixes() {
         saved_res: 32,
         saved_quality: 100,
         saved_detail: 100,
+        saved_openkor: Box::new(opts.openkor),
+        saved_cli_shadow: Box::new(opts.openkor_cli_shadow),
         selected: 0,
+        scroll: 0,
     };
-    assert_eq!(gfx.hovered_control_id(305.0, 250.0, 800.0, 600.0), None);
-    assert_eq!(gfx.hovered_control_id(595.0, 250.0, 800.0, 600.0), None);
+    // Empty space outside the graphics panel and inside the ring returns None.
+    assert_eq!(gfx.hovered_control_id(200.0, 250.0, 800.0, 600.0), None);
+    assert_eq!(gfx.hovered_control_id(600.0, 250.0, 800.0, 600.0), None);
     let ctrl = UiScreen::open_controls(DEFAULT_RETAIL_KEYS, DEFAULT_COMPACT_ALT_KEYS);
     assert_eq!(ctrl.hovered_control_id(270.0, 170.0, 800.0, 600.0), None);
     assert_eq!(ctrl.hovered_control_id(525.0, 170.0, 800.0, 600.0), None);
@@ -1295,12 +1299,15 @@ fn full_keyboard_and_gamepad_nav_across_menus() {
     );
     assert_eq!(opts.sp.traffic, (orig_traffic + 5).clamp(0, 100));
 
-    // 2. GraphicsOptions: cycle resolution and adjust quality/detail via keyboard
+    // 2. GraphicsOptions: cycle Preset header and step MSAA / Render Scale via keyboard
     let mut gfx = UiScreen::GraphicsOptions {
         saved_res: 32,
         saved_quality: 50,
         saved_detail: 50,
+        saved_openkor: Box::new(opts.openkor),
+        saved_cli_shadow: Box::new(opts.openkor_cli_shadow),
         selected: 0,
+        scroll: 0,
     };
     opts.gfx_res_flag = 32;
     opts.gfx_quality = 50;
@@ -1317,7 +1324,8 @@ fn full_keyboard_and_gamepad_nav_across_menus() {
         &mut k,
         &mut ak,
     );
-    assert_eq!(opts.gfx_res_flag, 48);
+    assert_eq!(opts.openkor.preset, crate::GraphicsPreset::Low);
+    assert_eq!(opts.openkor.render_scale_pct, 75);
     let _ = gfx.handle_nav(
         Some(UiKey::Down),
         0,
@@ -1344,7 +1352,8 @@ fn full_keyboard_and_gamepad_nav_across_menus() {
         &mut k,
         &mut ak,
     );
-    assert_eq!(opts.gfx_quality, 55);
+    assert_eq!(opts.openkor.msaa_samples, 2);
+    assert_eq!(opts.openkor.preset, crate::GraphicsPreset::Custom);
 
     // 3. DriverChoice: Tab to logo/photo and cycle via Right
     let mut dc = UiScreen::open_driver_choice(&vfs, &drv, &opts);
@@ -1777,4 +1786,336 @@ fn retail_multiplayer_screens_flow_and_draw_commands() {
         &mut ak,
     );
     assert_eq!(mp_esc, UiScreen::InGame);
+}
+
+#[test]
+fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
+    use crate::{GraphicsPreset, OPENKOR_INI_PATH, OpenKorGraphicsOrigin};
+    use openkor_vfs::Vfs;
+
+    let vfs = MemoryVfs::new();
+    let mess = MessTable::default();
+    let mut opts = UiOptions {
+        supported_msaa_mask: 0b101, // 1x & 4x only (no 2x)
+        ..UiOptions::default()
+    };
+    let mut ptr = MenuPointerState::default();
+    let tip = TooltipTracker::default();
+    let mut drv = "Driver".to_owned();
+    let mut prof = "Driver.pl1".to_owned();
+    let mut k = DEFAULT_RETAIL_KEYS;
+    let mut ak = DEFAULT_COMPACT_ALT_KEYS;
+    let mut acts = Vec::new();
+
+    // 1. Open Graphics directly from Main Menu ring (`CMD_GRAPHICS`).
+    let mut screen = UiScreen::default();
+    screen.activate_main_cmd(
+        CMD_GRAPHICS,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+        &mut acts,
+    );
+    assert!(matches!(screen, UiScreen::GraphicsOptions { .. }));
+    assert!(screen.is_front_end());
+    assert!(!screen.is_esc_modal());
+
+    // Esc without edits returns to MainMenu without writing openkor.ini or emitting actions.
+    let noop_cancel = screen.handle_nav(
+        Some(UiKey::Escape),
+        0x1B,
+        None,
+        None,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    assert!(noop_cancel.is_empty());
+    assert!(vfs.stat(OPENKOR_INI_PATH).is_err());
+    assert!(matches!(screen, UiScreen::MainMenu { .. }));
+
+    // Re-open Graphics for editing tests.
+    screen.activate_main_cmd(
+        CMD_GRAPHICS,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+        &mut acts,
+    );
+    assert!(matches!(screen, UiScreen::GraphicsOptions { .. }));
+
+    // Draws m\back_main.txr, LOAD.RES arrows/scrollbar, c\def, and g\canc.
+    let mut dl_fe = UiDrawList::new(LogicalCanvas::menu_800x600(), true);
+    screen.draw(&mut dl_fe, &opts, &mess, &ptr, &tip);
+    assert!(dl_fe.commands.iter().any(|c| matches!(
+        c,
+        UiDrawCmd::Image { image, .. } if image.name == "m\\back_main.txr"
+    )));
+    assert!(dl_fe.commands.iter().any(|c| matches!(
+        c,
+        UiDrawCmd::Image { image, .. } if image.name.starts_with("atop_")
+    )));
+    assert!(dl_fe.commands.iter().any(|c| matches!(
+        c,
+        UiDrawCmd::Image { image, .. } if image.name.starts_with("c\\def_")
+    )));
+    assert!(dl_fe.commands.iter().any(|c| matches!(
+        c,
+        UiDrawCmd::Image { image, .. } if image.name.starts_with("g\\canc_")
+    )));
+
+    // Mouse wheel scrolls list down and up cleanly.
+    screen.handle_wheel(-1.0);
+    assert!(matches!(
+        screen,
+        UiScreen::GraphicsOptions { scroll: 1, .. }
+    ));
+    screen.handle_wheel(-1.0);
+    assert!(matches!(
+        screen,
+        UiScreen::GraphicsOptions { scroll: 2, .. }
+    ));
+    screen.handle_wheel(1.0);
+    screen.handle_wheel(1.0);
+    assert!(matches!(
+        screen,
+        UiScreen::GraphicsOptions { scroll: 0, .. }
+    ));
+
+    // Keyboard: step preset Classic -> Low -> Medium -> High, then step MSAA (4x -> 1x on 0b101 mask).
+    for _ in 0..3 {
+        let _ = screen.handle_nav(
+            Some(UiKey::Right),
+            0,
+            None,
+            None,
+            &mut opts,
+            &vfs,
+            &mess,
+            &mut drv,
+            &mut prof,
+            &mut k,
+            &mut ak,
+        );
+    }
+    assert_eq!(opts.openkor.preset, GraphicsPreset::High);
+    assert_eq!(opts.openkor.msaa_samples, 4);
+    assert!(opts.openkor.no_lod);
+    assert_eq!(opts.openkor.draw_distance_pct, 150);
+    assert!(vfs.stat(OPENKOR_INI_PATH).is_ok());
+
+    // Move down through all 9 rows (scrolling past visible 7) to row 8 (Interpolation) and toggle.
+    for _ in 0..9 {
+        let _ = screen.handle_nav(
+            Some(UiKey::Down),
+            0,
+            None,
+            None,
+            &mut opts,
+            &vfs,
+            &mess,
+            &mut drv,
+            &mut prof,
+            &mut k,
+            &mut ak,
+        );
+    }
+    assert!(matches!(
+        screen,
+        UiScreen::GraphicsOptions {
+            selected: 9,
+            scroll: 2,
+            ..
+        }
+    ));
+    let interp_acts = screen.handle_nav(
+        None,
+        0,
+        Some(GamepadNav::Right),
+        None,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    assert!(!opts.openkor.render_interpolation);
+    assert!(matches!(
+        interp_acts.as_slice(),
+        [UiAction::SetPresentationPacing {
+            render_interpolation: false,
+            ..
+        }]
+    ));
+
+    // Retail Cancel (`g\canc` / Esc) rolls back changes to pre-entry snapshot!
+    let _ = screen.handle_nav(
+        Some(UiKey::Escape),
+        0x1B,
+        None,
+        None,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    assert!(matches!(
+        screen,
+        UiScreen::MainMenu {
+            selected_ring: 0,
+            ..
+        }
+    ));
+    assert_eq!(opts.openkor.preset, GraphicsPreset::Classic);
+    assert!(opts.openkor.render_interpolation);
+
+    // 2. Singleplayer EscMenu opens OpenKorGraphics (index 8) with frozen backdrop (`is_esc_modal`).
+    let mut esc = UiScreen::EscMenu { selected: 8 };
+    let _ = esc.handle_nav(
+        Some(UiKey::Enter),
+        0x0D,
+        None,
+        None,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    assert!(matches!(
+        esc,
+        UiScreen::OpenKorGraphics {
+            return_to: OpenKorGraphicsOrigin::EscMenu,
+            ..
+        }
+    ));
+    assert!(esc.is_esc_modal());
+    assert!(!esc.is_front_end());
+
+    // Hit-test & click Preset right arrow on wide 1920x1080 FullViewport (verifies `cw` plumbing).
+    let layout = super::graphics_panel::GraphicsPanelLayout::compute(
+        super::graphics_panel::GraphicsPanelMode::InGameModal,
+        1920.0,
+        1080.0,
+    );
+    let prx = layout.preset_right.x + layout.preset_right.w * 0.5;
+    let pry = layout.preset_right.y + layout.preset_right.h * 0.5;
+    let pbx = layout.preset_box.x + layout.preset_box.w * 0.5;
+    let pby = layout.preset_box.y + layout.preset_box.h * 0.5;
+    assert_eq!(
+        esc.hovered_control_id(pbx, pby, 1920.0, 1080.0),
+        Some(super::graphics_panel::ID_GFX_PRESET_BOX)
+    );
+    assert_eq!(
+        esc.hovered_control_id(prx, pry, 1920.0, 1080.0),
+        Some(super::graphics_panel::ID_GFX_PRESET_RIGHT)
+    );
+    let click_acts = esc.handle_pointer_press(prx, pry, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::Low);
+    assert!(matches!(
+        click_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            preset: GraphicsPreset::Low,
+            ..
+        }]
+    ));
+
+    // Dragging the scrollbar thumb smoothly scrolls down to max_scroll and back up to 0.
+    let thumb0 = layout.thumb_rect(0);
+    let tx = thumb0.x + thumb0.w * 0.5;
+    let ty_top = thumb0.y + thumb0.h * 0.5;
+    let ty_bot = layout.sb_track.y + layout.sb_track.h - 2.0;
+    let _ = esc.handle_pointer_press(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs);
+    assert_eq!(
+        ptr.dragging_list_id,
+        Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
+    );
+    let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 2, .. }));
+    let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
+    let _ = esc.handle_pointer_release(
+        tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof, &mut k,
+        &mut ak,
+    );
+    assert_eq!(ptr.dragging_list_id, None);
+
+    // Back button press+release returns cleanly to EscMenu { selected: 8 }.
+    let br = layout.back_rect.unwrap();
+    let bx = br.x + br.w * 0.5;
+    let by = br.y + br.h * 0.5;
+    let _ = esc.handle_pointer_press(bx, by, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs);
+    let _ = esc.handle_pointer_release(
+        bx, by, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof, &mut k,
+        &mut ak,
+    );
+    assert_eq!(esc, UiScreen::EscMenu { selected: 8 });
+
+    // 3. Multiplayer MpEscMenu opens OpenKorGraphics without freezing world (`!is_esc_modal`).
+    let mp_count = mp_esc_buttons(false).len();
+    let mut mp_esc = UiScreen::MpEscMenu {
+        selected: mp_count,
+        is_host: false,
+    };
+    let _ = mp_esc.handle_nav(
+        None,
+        0,
+        Some(GamepadNav::Confirm),
+        None,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    assert!(matches!(
+        mp_esc,
+        UiScreen::OpenKorGraphics {
+            return_to: OpenKorGraphicsOrigin::MpEscMenu { is_host: false },
+            ..
+        }
+    ));
+    assert!(!mp_esc.is_esc_modal());
+    assert!(!mp_esc.is_front_end());
+    let _ = mp_esc.handle_nav(
+        None,
+        0,
+        Some(GamepadNav::Cancel),
+        None,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    assert_eq!(
+        mp_esc,
+        UiScreen::MpEscMenu {
+            selected: mp_count,
+            is_host: false
+        }
+    );
 }

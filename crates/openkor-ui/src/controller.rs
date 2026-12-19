@@ -16,6 +16,7 @@ use crate::input::{
 };
 use crate::menus::{DEFAULT_GAMEPAD_KEYS, DEFAULT_RETAIL_KEYS, MenuPointerState, UiScreen};
 use crate::mess::MessTable;
+use crate::openkor_settings::{OpenKorSettings, normalize_msaa_samples};
 use crate::widgets::{CursorContext, TooltipTracker, draw_retail_cursor};
 
 /// Complete headless UI controller owned by `openkor-app` (`LiveGameSession`).
@@ -140,10 +141,38 @@ impl UiController {
         }
     }
 
-    /// Loads retail `mess.txt` localization entries and `dev_menu.ini` via `vfs`.
+    /// Loads retail `mess.txt` localization entries, `openkor.ini` (migrating legacy user keys
+    /// from `dev_menu.ini` once if absent), and `dev_menu.ini` debug flags/bookmarks via `vfs`.
     pub fn load_mess(&mut self, vfs: &dyn Vfs) {
         self.mess = MessTable::load_from_vfs(vfs);
+        let (openkor, _) = OpenKorSettings::load_or_migrate(vfs);
+        self.options.openkor = openkor;
+        self.options.top_hud = openkor.top_hud;
+        self.options.touch_hud = openkor.touch_hud;
         self.dev_menu.load_ini(vfs, &mut self.options);
+    }
+
+    /// Synchronizes adapter MSAA capabilities (`bit0=1x, bit1=2x, bit2=4x`) and the effective
+    /// active sample count reported by `RenderEngine` across `UiOptions` and `DevMenuState`.
+    ///
+    /// When the adapter clamps MSAA below the loaded/persisted value (e.g. a `1x`-only software
+    /// adapter), the clamp stays runtime-only without flipping persisted `preset` to `Custom` or
+    /// overwriting `openkor.ini`.
+    pub fn sync_msaa_capabilities(&mut self, supported_mask: u8, active_samples: u32) {
+        let norm = normalize_msaa_samples(active_samples);
+        self.options.supported_msaa_mask = supported_mask | 0b001;
+        if norm != self.options.openkor.msaa_samples {
+            self.options
+                .openkor_cli_shadow
+                .preset
+                .get_or_insert(self.options.openkor.preset);
+            self.options
+                .openkor_cli_shadow
+                .msaa_samples
+                .get_or_insert(self.options.openkor.msaa_samples);
+            self.options.openkor.msaa_samples = norm;
+        }
+        self.dev_menu.sync_from_openkor(&self.options);
     }
 
     /// Advances monotonic UI time (in ms) for EditBox 300 ms cursor blink, Controls 500 ms
@@ -373,6 +402,7 @@ impl UiController {
                         &mut self.options,
                         vfs,
                     );
+                    self.dev_menu.sync_from_openkor(&self.options);
                     if self.screen.hit_test_edit_box(lx, ly, ch) && self.wants_text_input() {
                         self.ime_reopen_requested = true;
                     }
@@ -402,7 +432,7 @@ impl UiController {
                 let (lx, ly) = canvas.physical_to_logical(*x, *y, vw, vh);
                 self.menu_ptr.pos = (lx, ly);
                 if self.dev_menu.open {
-                    self.dev_menu.handle_pointer_release(&self.options, vfs);
+                    self.dev_menu.handle_pointer_release(&mut self.options, vfs);
                     return (true, Vec::new());
                 }
                 if let Some(dlg) = self.economy.as_mut() {
@@ -430,6 +460,7 @@ impl UiController {
                         &mut self.active_alt_keys,
                     );
                     self.sync_newly_opened_controls(was_controls, &acts);
+                    self.dev_menu.sync_from_openkor(&self.options);
                     if snap.mp_mode != 0 && matches!(self.screen, UiScreen::EscMenu { .. }) {
                         self.screen = UiScreen::MpEscMenu {
                             selected: 0,
@@ -680,7 +711,7 @@ impl UiController {
                                 self.options.touch_hud.steer_mode =
                                     self.options.touch_hud.steer_mode.toggled();
                                 self.touch.clear_slider_touches();
-                                self.dev_menu.save_ini(vfs, &self.options);
+                                self.options.save_openkor_ini(vfs);
                                 self.touch_drive = self.touch.compute_drive_state_ex(
                                     vw,
                                     vh,
@@ -777,6 +808,7 @@ impl UiController {
                         &mut self.active_alt_keys,
                     );
                     self.sync_newly_opened_controls(was_controls, &acts);
+                    self.dev_menu.sync_from_openkor(&self.options);
                     if snap.mp_mode != 0 && matches!(self.screen, UiScreen::EscMenu { .. }) {
                         self.screen = UiScreen::MpEscMenu {
                             selected: 0,
@@ -902,6 +934,7 @@ impl UiController {
                         &mut self.active_alt_keys,
                     );
                     self.sync_newly_opened_controls(was_controls, &acts);
+                    self.dev_menu.sync_from_openkor(&self.options);
                     if snap.mp_mode != 0 && matches!(self.screen, UiScreen::EscMenu { .. }) {
                         self.screen = UiScreen::MpEscMenu {
                             selected: 0,
@@ -2727,7 +2760,7 @@ mod tests {
         );
         assert!(drop_acts.contains(&UiAction::DropOrdersForfeit));
 
-        // SteerMode switches Buttons -> Slider and persists to dev_menu.ini.
+        // SteerMode switches Buttons -> Slider and persists to openkor.ini.
         let steer_r = find_db(TouchDrawerButton::SteerMode);
         let _ = tap(
             &mut ui,
@@ -2740,8 +2773,9 @@ mod tests {
             ui.options.touch_hud.steer_mode,
             crate::input::TouchSteerMode::Slider
         );
-        let ini_text = String::from_utf8(vfs.read("dev_menu.ini").unwrap()).unwrap();
-        assert!(ini_text.contains("touch_steer_mode=slider"));
+        let ini_text = String::from_utf8(vfs.read(crate::OPENKOR_INI_PATH).unwrap()).unwrap();
+        assert!(ini_text.contains("steer_mode=slider"));
+        assert!(vfs.stat("dev_menu.ini").is_err());
 
         // Opening F2 from drawer freezes world and tapping anywhere dismisses it.
         let f2_r = find_db(TouchDrawerButton::HudF2);

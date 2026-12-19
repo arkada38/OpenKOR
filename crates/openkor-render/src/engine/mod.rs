@@ -13,7 +13,7 @@ use crate::shaders::{
 };
 use crate::types::{
     AdapterInfo, ClearFlags, PassStoreStats, PixelFormat, RenderConfig, RenderError, ScissorRect,
-    StaticBufferId, TextureId,
+    StaticBufferId, TextureId, sanitize_render_scale,
 };
 
 mod init;
@@ -22,9 +22,9 @@ mod submit;
 
 use init::{
     acquire_surface_frame, align_up_u64, create_blit_pipeline, create_clear_pipeline,
-    create_instance, create_ldr_2d_pipeline, create_overlay_pipeline, create_r8_atlas,
-    create_scene_depth, create_scene_hdr_msaa, create_scene_targets, instance_desc_for_display,
-    request_adapter_and_device, select_surface_config,
+    create_hdr_targets, create_instance, create_ldr_2d_pipeline, create_ldr_target,
+    create_overlay_pipeline, create_r8_atlas, create_scene_depth, create_scene_hdr_msaa,
+    instance_desc_for_display, request_adapter_and_device, select_surface_config,
 };
 use resources::create_tex_sampler_bg;
 
@@ -35,6 +35,19 @@ const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Floa
 const REVERSED_Z_FAR: f32 = 0.0;
 const MAX_STAGING_BYTES_PER_FLUSH: usize = 16 * 1024 * 1024;
 const MAX_TEX_BIND_GROUPS: usize = 8192;
+
+#[inline]
+fn scaled_hdr_dims(scene_w: u32, scene_h: u32, render_scale: f32, max_dim: u32) -> (u32, u32) {
+    let cap = max_dim.max(1);
+    let max_side = scene_w.max(scene_h).max(1) as f32;
+    let eff_scale = render_scale.min((cap as f32) / max_side);
+    if (eff_scale - 1.0).abs() <= f32::EPSILON {
+        return (scene_w.clamp(1, cap), scene_h.clamp(1, cap));
+    }
+    let w = ((scene_w as f32) * eff_scale).round() as u32;
+    let h = ((scene_h as f32) * eff_scale).round() as u32;
+    (w.clamp(1, cap), h.clamp(1, cap))
+}
 
 struct ActiveSurface {
     surface: wgpu::Surface<'static>,
@@ -240,6 +253,9 @@ pub struct RenderEngine {
 
     scene_width: u32,
     scene_height: u32,
+    hdr_width: u32,
+    hdr_height: u32,
+    render_scale: f32,
     msaa_samples: u32,
     scene_hdr: wgpu::Texture,
     scene_hdr_view: wgpu::TextureView,
@@ -400,6 +416,7 @@ impl RenderEngine {
             force_fallback_adapter,
             vsync: true,
             msaa_samples: 1,
+            render_scale: 1.0,
         };
         let mut engine =
             Self::init_common(instance, adapter, device, queue, adapter_info, None, cfg)?;
@@ -429,6 +446,9 @@ impl RenderEngine {
         let max_dim = adapter_info.max_texture_dimension_2d.max(1);
         let scene_width = config.width.clamp(1, max_dim);
         let scene_height = config.height.clamp(1, max_dim);
+        let render_scale = sanitize_render_scale(config.render_scale);
+        let (hdr_width, hdr_height) =
+            scaled_hdr_dims(scene_width, scene_height, render_scale, max_dim);
         let msaa_samples = adapter_info.resolve_msaa_samples(config.msaa_samples);
 
         let min_align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(256);
@@ -436,7 +456,8 @@ impl RenderEngine {
         let small_uniform_stride_words =
             (align_up_u64(CLEAR_UNIFORMS_SIZE, min_align) / 4) as usize;
 
-        let targets = create_scene_targets(&device, scene_width, scene_height, msaa_samples);
+        let hdr_targets = create_hdr_targets(&device, hdr_width, hdr_height, msaa_samples);
+        let (scene_ldr, scene_ldr_view) = create_ldr_target(&device, scene_width, scene_height);
 
         // 1x1 white fallback texture for unbound texture stages
         let white_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -665,14 +686,14 @@ impl RenderEngine {
             &device,
             "openkor-scene-hdr-blit-bg",
             &blit_tex_bgl,
-            &targets.hdr_view,
+            &hdr_targets.hdr_view,
             &blit_linear_sampler,
         );
         let scene_ldr_blit_bg = create_tex_sampler_bg(
             &device,
             "openkor-scene-ldr-blit-bg",
             &blit_tex_bgl,
-            &targets.ldr_view,
+            &scene_ldr_view,
             &blit_linear_sampler,
         );
         let identity_hdr_blit_offset = (small_uniform_stride_words * 4) as u32;
@@ -783,14 +804,17 @@ impl RenderEngine {
             splash: None,
             scene_width,
             scene_height,
+            hdr_width,
+            hdr_height,
+            render_scale,
             msaa_samples,
-            scene_hdr: targets.hdr,
-            scene_hdr_view: targets.hdr_view,
-            scene_hdr_msaa: targets.hdr_msaa,
-            scene_ldr: targets.ldr,
-            scene_ldr_view: targets.ldr_view,
-            scene_depth: targets.depth,
-            scene_depth_view: targets.depth_view,
+            scene_hdr: hdr_targets.hdr,
+            scene_hdr_view: hdr_targets.hdr_view,
+            scene_hdr_msaa: hdr_targets.hdr_msaa,
+            scene_ldr,
+            scene_ldr_view,
+            scene_depth: hdr_targets.depth,
+            scene_depth_view: hdr_targets.depth_view,
             scene_hdr_blit_bg,
             scene_ldr_blit_bg,
             hdr_dirty: false,
@@ -865,6 +889,60 @@ impl RenderEngine {
         (self.scene_width, self.scene_height)
     }
 
+    /// Returns current internal 3D HDR/depth target dimensions `(hdr_width, hdr_height)`.
+    pub fn hdr_size(&self) -> (u32, u32) {
+        (self.hdr_width, self.hdr_height)
+    }
+
+    /// Returns the active 3D internal render scale factor (`0.50..=1.50`).
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    /// Returns the dimensions of the target currently receiving `draw_2d_quads*` calls:
+    /// `hdr_size()` while `hdr_dirty` (in-world 2D before `resolve_hdr_to_ldr`), or
+    /// `scene_size()` once resolved/cleared to `scene_ldr`.
+    pub fn active_2d_target_size(&self) -> (u32, u32) {
+        if self.hdr_dirty {
+            self.hdr_size()
+        } else {
+            self.scene_size()
+        }
+    }
+
+    /// Updates the decoupled 3D internal render scale (`0.50..=1.50`, non-finite -> `1.0`),
+    /// reallocating ONLY HDR/MSAA/depth targets and `scene_hdr_blit_bg` when scaled dimensions
+    /// change while leaving `scene_ldr`, `GrabbedScene`, textures, static slabs, and pipelines
+    /// intact. Returns the sanitized effective scale.
+    pub fn set_render_scale(&mut self, scale: f32) -> f32 {
+        let clamped = sanitize_render_scale(scale);
+        self.render_scale = clamped;
+        let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
+        let (new_w, new_h) = scaled_hdr_dims(self.scene_width, self.scene_height, clamped, max_dim);
+        if new_w != self.hdr_width || new_h != self.hdr_height {
+            self.flush();
+            let hdr_targets = create_hdr_targets(&self.device, new_w, new_h, self.msaa_samples);
+            self.hdr_width = new_w;
+            self.hdr_height = new_h;
+            self.scene_hdr = hdr_targets.hdr;
+            self.scene_hdr_view = hdr_targets.hdr_view;
+            self.scene_hdr_msaa = hdr_targets.hdr_msaa;
+            self.scene_depth = hdr_targets.depth;
+            self.scene_depth_view = hdr_targets.depth_view;
+            self.scene_hdr_blit_bg = create_tex_sampler_bg(
+                &self.device,
+                "openkor-scene-hdr-blit-bg",
+                &self.blit_tex_bgl,
+                &self.scene_hdr_view,
+                &self.blit_linear_sampler,
+            );
+            self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            self.flush();
+            self.hdr_dirty = false;
+        }
+        self.render_scale
+    }
+
     /// Returns the active effective scene MSAA sample count (`1`, `2`, or `4`).
     pub fn msaa_samples(&self) -> u32 {
         self.msaa_samples
@@ -903,9 +981,9 @@ impl RenderEngine {
         self.flush();
         self.msaa_samples = target;
         self.scene_hdr_msaa =
-            create_scene_hdr_msaa(&self.device, self.scene_width, self.scene_height, target);
+            create_scene_hdr_msaa(&self.device, self.hdr_width, self.hdr_height, target);
         let (depth, depth_view) =
-            create_scene_depth(&self.device, self.scene_width, self.scene_height, target);
+            create_scene_depth(&self.device, self.hdr_width, self.hdr_height, target);
         self.scene_depth = depth;
         self.scene_depth_view = depth_view;
 
@@ -1220,16 +1298,20 @@ impl RenderEngine {
         }
 
         self.flush();
-        let targets = create_scene_targets(&self.device, w, h, self.msaa_samples);
+        let (new_hdr_w, new_hdr_h) = scaled_hdr_dims(w, h, self.render_scale, max_dim);
+        let hdr_targets = create_hdr_targets(&self.device, new_hdr_w, new_hdr_h, self.msaa_samples);
+        let (scene_ldr, scene_ldr_view) = create_ldr_target(&self.device, w, h);
         self.scene_width = w;
         self.scene_height = h;
-        self.scene_hdr = targets.hdr;
-        self.scene_hdr_view = targets.hdr_view;
-        self.scene_hdr_msaa = targets.hdr_msaa;
-        self.scene_ldr = targets.ldr;
-        self.scene_ldr_view = targets.ldr_view;
-        self.scene_depth = targets.depth;
-        self.scene_depth_view = targets.depth_view;
+        self.hdr_width = new_hdr_w;
+        self.hdr_height = new_hdr_h;
+        self.scene_hdr = hdr_targets.hdr;
+        self.scene_hdr_view = hdr_targets.hdr_view;
+        self.scene_hdr_msaa = hdr_targets.hdr_msaa;
+        self.scene_ldr = scene_ldr;
+        self.scene_ldr_view = scene_ldr_view;
+        self.scene_depth = hdr_targets.depth;
+        self.scene_depth_view = hdr_targets.depth_view;
         self.scene_hdr_blit_bg = create_tex_sampler_bg(
             &self.device,
             "openkor-scene-hdr-blit-bg",

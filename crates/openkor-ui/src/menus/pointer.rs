@@ -8,10 +8,15 @@ use crate::widgets::{
 use openkor_formats::wire::truck::DEFAULT_COMPACT_ALT_KEYS;
 use openkor_vfs::Vfs;
 
+use super::graphics_panel::{
+    CMD_ESC_GRAPHICS, CMD_GFX_DEFAULT, ESC_GRAPHICS_BTN_RECT, GraphicsPanelLayout,
+    GraphicsPanelMode, ID_GFX_BACK, ID_GFX_SCROLL_TRACK, handle_graphics_panel_press,
+    hit_test_graphics_panel, reset_graphics_defaults, scroll_graphics_list,
+};
 use super::saves::read_pl1_avatar;
 use super::screen::{
     DriverFocus, EscLeaveTarget, MP_VEHICLE_MASK_NAMES, MenuPointerState, MpPopupKind,
-    RecordsFocus, SinglePlayerFocus, UiScreen,
+    OpenKorGraphicsOrigin, RecordsFocus, SinglePlayerFocus, UiScreen,
 };
 use super::specs::{
     CMD_CANCEL, CMD_ESC_911, CMD_ESC_CONTROLS, CMD_ESC_EXITSYS, CMD_ESC_MAIN, CMD_ESC_RESTART,
@@ -23,9 +28,9 @@ use super::specs::{
     RECORDS_LIST_TEXT_RECT, SP_LIST_SB_RECT, SP_LIST_TEXT_RECT, apply_esc_sound_slider,
     controls_buttons, controls_grid_hit, driver_buttons, esc_agear_button, esc_ctrl_sliders,
     esc_leave_buttons, esc_load_buttons, esc_opt_buttons, esc_save_buttons, esc_sidebar_transform,
-    esc_sound_sliders, exit_buttons, get_esc_sound_slider, graphics_buttons, graphics_sliders,
-    mp_connect_buttons, mp_esc_buttons, mp_host_buttons, mp_host_sliders, mp_popup_buttons,
-    mp_setup_buttons, records_buttons, scale_rect, sp_buttons, sp_sliders,
+    esc_sound_sliders, exit_buttons, get_esc_sound_slider, mp_connect_buttons, mp_esc_buttons,
+    mp_host_buttons, mp_host_sliders, mp_popup_buttons, mp_setup_buttons, records_buttons,
+    scale_rect, sp_buttons, sp_sliders,
 };
 
 fn arm_list_scroll_pointer(
@@ -77,6 +82,7 @@ fn front_end_in_center_circle(lx: f32, ly: f32) -> bool {
 struct PressCtx<'a> {
     lx: f32,
     ly: f32,
+    cw: f32,
     ch: f32,
     ptr: &'a mut MenuPointerState,
     options: &'a mut UiOptions,
@@ -97,7 +103,7 @@ struct ActivateCtx<'a> {
 impl UiScreen {
     /// Computes hovered interactive control ID (for retail cursor swap & 500 ms tooltip).
     #[must_use]
-    pub fn hovered_control_id(&self, lx: f32, ly: f32, _cw: f32, ch: f32) -> Option<i32> {
+    pub fn hovered_control_id(&self, lx: f32, ly: f32, cw: f32, ch: f32) -> Option<i32> {
         let has_notice = matches!(
             self,
             Self::MainMenu {
@@ -162,21 +168,9 @@ impl UiScreen {
                 }
                 None
             }
-            Self::GraphicsOptions { .. } => {
-                for btn in graphics_buttons() {
-                    if btn.id == 133 || btn.id == 134 {
-                        continue;
-                    }
-                    if btn.rect.contains(lx, ly) {
-                        return Some(btn.id);
-                    }
-                }
-                for sl in graphics_sliders() {
-                    if sl.full_rect(1.0, 0.0, 0.0).contains(lx, ly) {
-                        return Some(sl.id);
-                    }
-                }
-                None
+            Self::GraphicsOptions { scroll, .. } => {
+                let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::FrontEnd, cw, ch);
+                hit_test_graphics_panel(&layout, *scroll, lx, ly)
             }
             Self::Controls {
                 devices,
@@ -281,6 +275,9 @@ impl UiScreen {
                         return Some(btn.id);
                     }
                 }
+                if scale_rect(ESC_GRAPHICS_BTN_RECT, s, ox, oy).contains(lx, ly) {
+                    return Some(CMD_ESC_GRAPHICS);
+                }
                 None
             }
             Self::EscMenu { .. } => {
@@ -290,7 +287,14 @@ impl UiScreen {
                         return Some(btn.id);
                     }
                 }
+                if scale_rect(ESC_GRAPHICS_BTN_RECT, s, ox, oy).contains(lx, ly) {
+                    return Some(CMD_ESC_GRAPHICS);
+                }
                 None
+            }
+            Self::OpenKorGraphics { scroll, .. } => {
+                let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::InGameModal, cw, ch);
+                hit_test_graphics_panel(&layout, *scroll, lx, ly)
             }
             Self::EscSave { list, .. } => {
                 let (s, ox, oy) = esc_sidebar_transform(ch);
@@ -380,7 +384,7 @@ impl UiScreen {
         &mut self,
         lx: f32,
         ly: f32,
-        _cw: f32,
+        cw: f32,
         ch: f32,
         ptr: &mut MenuPointerState,
         options: &mut UiOptions,
@@ -410,18 +414,6 @@ impl UiScreen {
                                 113 => options.mp.traffic = v,
                                 114 => options.mp.day_length = v,
                                 115 => options.mp.weather = v,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Self::GraphicsOptions { .. } => {
-                    for sl in graphics_sliders() {
-                        if sl.id == sid {
-                            let v = sl.value_from_pointer(lx, 1.0, 0.0, 0.0);
-                            match sid {
-                                140 => options.gfx_quality = v,
-                                139 => options.gfx_detail = v,
                                 _ => {}
                             }
                         }
@@ -476,15 +468,6 @@ impl UiScreen {
                         })
                         .contains(lx, ly)
                 }),
-                Self::GraphicsOptions { .. } => graphics_sliders().iter().any(|sl| {
-                    sl.id == held.slider_id
-                        && (if held.dir < 0 {
-                            sl.left_arrow_rect(1.0, 0.0, 0.0)
-                        } else {
-                            sl.right_arrow_rect(1.0, 0.0, 0.0)
-                        })
-                        .contains(lx, ly)
-                }),
                 Self::EscSound { .. } => {
                     let (s, ox, oy) = esc_sidebar_transform(ch);
                     esc_sound_sliders().iter().any(|sl| {
@@ -528,6 +511,17 @@ impl UiScreen {
                     let sb_r = scale_rect(ESC_LOAD_SB_RECT, s, ox, oy);
                     list.scroll =
                         list.scroll_from_pointer(ly, sb_r, ListScrollSkin::EscTextures, s);
+                    return actions;
+                }
+                Self::GraphicsOptions { scroll, .. } if lid == ID_GFX_SCROLL_TRACK => {
+                    let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::FrontEnd, cw, ch);
+                    *scroll = layout.scroll_from_pointer(ly);
+                    return actions;
+                }
+                Self::OpenKorGraphics { scroll, .. } if lid == ID_GFX_SCROLL_TRACK => {
+                    let layout =
+                        GraphicsPanelLayout::compute(GraphicsPanelMode::InGameModal, cw, ch);
+                    *scroll = layout.scroll_from_pointer(ly);
                     return actions;
                 }
                 _ => {
@@ -652,6 +646,9 @@ impl UiScreen {
             | Self::Records { list, .. }
             | Self::EscSave { list, .. }
             | Self::EscLoad { list, .. } => list.scroll_by(step),
+            Self::GraphicsOptions { scroll, .. } | Self::OpenKorGraphics { scroll, .. } => {
+                scroll_graphics_list(scroll, step);
+            }
             _ => {}
         }
     }
@@ -663,7 +660,7 @@ impl UiScreen {
         &mut self,
         lx: f32,
         ly: f32,
-        _cw: f32,
+        cw: f32,
         ch: f32,
         ptr: &mut MenuPointerState,
         options: &mut UiOptions,
@@ -699,6 +696,7 @@ impl UiScreen {
         let ctx = PressCtx {
             lx,
             ly,
+            cw,
             ch,
             ptr,
             options,
@@ -723,7 +721,8 @@ impl UiScreen {
             | Self::EscLoad { .. }
             | Self::EscLeaveConfirm { .. }
             | Self::EscSound { .. }
-            | Self::EscControls { .. } => self.handle_press_esc_pause(ctx),
+            | Self::EscControls { .. }
+            | Self::OpenKorGraphics { .. } => self.handle_press_esc_pause(ctx),
             Self::Loading { .. } | Self::InGame => {}
         }
         actions
@@ -887,58 +886,21 @@ impl UiScreen {
         let PressCtx {
             lx,
             ly,
+            cw,
+            ch,
             ptr,
             options,
+            vfs,
             actions,
-            ..
         } = ctx;
         match self {
-            Self::GraphicsOptions { .. } => {
-                for btn in graphics_buttons() {
-                    if btn.rect.contains(lx, ly) {
-                        match btn.id {
-                            135 => options.gfx_res_flag = 16,
-                            136 => options.gfx_res_flag = 32,
-                            137 => options.gfx_res_flag = 48,
-                            138 => options.gfx_res_flag = 64,
-                            _ => ptr.pressed_button_id = Some(btn.id),
-                        }
-                        return;
-                    }
-                }
-                for sl in graphics_sliders() {
-                    let cur = if sl.id == 140 {
-                        options.gfx_quality
-                    } else {
-                        options.gfx_detail
-                    };
-                    match sl.handle_press(lx, ly, cur, 1.0, 0.0, 0.0) {
-                        SliderPressResult::None => {}
-                        res => {
-                            let v = match res {
-                                SliderPressResult::LeftArrow(v) => {
-                                    ptr.held_slider_arrow = Some(HeldSliderArrow::new(sl.id, -1));
-                                    v
-                                }
-                                SliderPressResult::RightArrow(v) => {
-                                    ptr.held_slider_arrow = Some(HeldSliderArrow::new(sl.id, 1));
-                                    v
-                                }
-                                SliderPressResult::TrackDrag(v) => {
-                                    ptr.dragging_slider_id = Some(sl.id);
-                                    v
-                                }
-                                SliderPressResult::None => cur,
-                            };
-                            if sl.id == 140 {
-                                options.gfx_quality = v;
-                            } else {
-                                options.gfx_detail = v;
-                            }
-                            return;
-                        }
-                    }
-                }
+            Self::GraphicsOptions {
+                selected, scroll, ..
+            } => {
+                let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::FrontEnd, cw, ch);
+                handle_graphics_panel_press(
+                    &layout, selected, scroll, lx, ly, ptr, options, vfs, actions,
+                );
             }
             Self::Controls {
                 devices,
@@ -1144,12 +1106,17 @@ impl UiScreen {
             }
             Self::MpEscMenu { selected, is_host } => {
                 let (s, ox, oy) = esc_sidebar_transform(ch);
-                for (i, btn) in mp_esc_buttons(*is_host).iter().enumerate() {
+                let btns = mp_esc_buttons(*is_host);
+                for (i, btn) in btns.iter().enumerate() {
                     if scale_rect(btn.rect, s, ox, oy).contains(lx, ly) {
                         *selected = i;
                         ptr.pressed_button_id = Some(btn.id);
                         return;
                     }
+                }
+                if scale_rect(ESC_GRAPHICS_BTN_RECT, s, ox, oy).contains(lx, ly) {
+                    *selected = btns.len();
+                    ptr.pressed_button_id = Some(CMD_ESC_GRAPHICS);
                 }
             }
             _ => unreachable!("routed by UiScreen::handle_pointer_press"),
@@ -1160,11 +1127,12 @@ impl UiScreen {
         let PressCtx {
             lx,
             ly,
+            cw,
             ch,
             ptr,
             options,
+            vfs,
             actions,
-            ..
         } = ctx;
         match self {
             Self::EscMenu { selected } => {
@@ -1176,6 +1144,18 @@ impl UiScreen {
                         return;
                     }
                 }
+                if scale_rect(ESC_GRAPHICS_BTN_RECT, s, ox, oy).contains(lx, ly) {
+                    *selected = ESC_MAIN_BUTTONS.len();
+                    ptr.pressed_button_id = Some(CMD_ESC_GRAPHICS);
+                }
+            }
+            Self::OpenKorGraphics {
+                selected, scroll, ..
+            } => {
+                let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::InGameModal, cw, ch);
+                handle_graphics_panel_press(
+                    &layout, selected, scroll, lx, ly, ptr, options, vfs, actions,
+                );
             }
             Self::EscSave {
                 edit,
@@ -1467,11 +1447,6 @@ impl UiScreen {
                         115 => options.mp.weather = (options.mp.weather + delta).clamp(0, 100),
                         _ => ptr.held_slider_arrow = None,
                     },
-                    Self::GraphicsOptions { .. } => match sid {
-                        140 => options.gfx_quality = (options.gfx_quality + delta).clamp(0, 100),
-                        139 => options.gfx_detail = (options.gfx_detail + delta).clamp(0, 100),
-                        _ => ptr.held_slider_arrow = None,
-                    },
                     Self::EscSound { .. } => {
                         let prev = get_esc_sound_slider(options, sid);
                         let next = (prev + delta).clamp(0, 100);
@@ -1597,7 +1572,8 @@ impl UiScreen {
             | Self::EscLoad { .. }
             | Self::EscLeaveConfirm { .. }
             | Self::EscSound { .. }
-            | Self::EscControls { .. } => self.activate_esc_pause_button(ctx),
+            | Self::EscControls { .. }
+            | Self::OpenKorGraphics { .. } => self.activate_esc_pause_button(ctx),
             Self::Loading { .. } | Self::InGame => {}
         }
     }
@@ -1735,6 +1711,7 @@ impl UiScreen {
         let ActivateCtx {
             id,
             options,
+            vfs,
             actions,
             ..
         } = ctx;
@@ -1743,19 +1720,42 @@ impl UiScreen {
                 saved_res,
                 saved_quality,
                 saved_detail,
+                saved_openkor,
+                saved_cli_shadow,
                 ..
             } => match id {
-                132 => {
-                    // Detect 3D Card -> reset to balanced retail defaults
-                    options.gfx_res_flag = 32;
-                    options.gfx_quality = 100;
-                    options.gfx_detail = 100;
+                CMD_GFX_DEFAULT => {
+                    reset_graphics_defaults(options, vfs, actions);
                 }
-                133 | 134 => {}
                 CMD_CANCEL => {
-                    options.gfx_res_flag = *saved_res;
-                    options.gfx_quality = *saved_quality;
-                    options.gfx_detail = *saved_detail;
+                    let openkor_changed = options.openkor != **saved_openkor
+                        || options.openkor_cli_shadow != **saved_cli_shadow;
+                    let retail_changed = options.gfx_res_flag != *saved_res
+                        || options.gfx_quality != *saved_quality
+                        || options.gfx_detail != *saved_detail;
+                    if openkor_changed {
+                        let pacing_changed = options.openkor.vsync != saved_openkor.vsync
+                            || options.openkor.max_fps != saved_openkor.max_fps
+                            || options.openkor.render_interpolation
+                                != saved_openkor.render_interpolation
+                            || options.openkor_cli_shadow.vsync != saved_cli_shadow.vsync
+                            || options.openkor_cli_shadow.max_fps != saved_cli_shadow.max_fps
+                            || options.openkor_cli_shadow.render_interpolation
+                                != saved_cli_shadow.render_interpolation;
+                        options.openkor = **saved_openkor;
+                        options.openkor_cli_shadow = **saved_cli_shadow;
+                        options.save_openkor_ini(vfs);
+                        actions.push(options.graphics_action());
+                        if pacing_changed {
+                            actions.push(options.pacing_action());
+                        }
+                    }
+                    if retail_changed {
+                        options.gfx_res_flag = *saved_res;
+                        options.gfx_quality = *saved_quality;
+                        options.gfx_detail = *saved_detail;
+                        actions.push(UiAction::ApplyOptions(options.clone()));
+                    }
                     *self = Self::MainMenu {
                         selected_ring: 0,
                         notice: None,
@@ -2037,6 +2037,13 @@ impl UiScreen {
                 CMD_ESC_EXITSYS => {
                     actions.push(UiAction::QuitApp);
                 }
+                CMD_ESC_GRAPHICS => {
+                    *self = Self::OpenKorGraphics {
+                        return_to: OpenKorGraphicsOrigin::MpEscMenu { is_host: *is_host },
+                        selected: 0,
+                        scroll: 0,
+                    };
+                }
                 _ => {}
             },
             _ => unreachable!("routed by UiScreen::activate_button_id"),
@@ -2077,6 +2084,13 @@ impl UiScreen {
                         saved_force: options.ffb_force,
                         saved_autgb: options.auto_gearbox,
                         selected: 0,
+                    };
+                }
+                CMD_ESC_GRAPHICS => {
+                    *self = Self::OpenKorGraphics {
+                        return_to: OpenKorGraphicsOrigin::EscMenu,
+                        selected: 0,
+                        scroll: 0,
                     };
                 }
                 CMD_ESC_SOUND => {
@@ -2254,6 +2268,19 @@ impl UiScreen {
                 }
                 _ => {}
             },
+            Self::OpenKorGraphics { return_to, .. } => {
+                if id == ID_GFX_BACK || id == CMD_CANCEL {
+                    *self = match *return_to {
+                        OpenKorGraphicsOrigin::EscMenu => Self::EscMenu {
+                            selected: ESC_MAIN_BUTTONS.len(),
+                        },
+                        OpenKorGraphicsOrigin::MpEscMenu { is_host } => Self::MpEscMenu {
+                            selected: mp_esc_buttons(is_host).len(),
+                            is_host,
+                        },
+                    };
+                }
+            }
             _ => unreachable!("routed by UiScreen::activate_button_id"),
         }
     }

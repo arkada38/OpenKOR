@@ -42,10 +42,10 @@ impl RenderEngine {
             None => ScissorRect {
                 x: 0,
                 y: 0,
-                width: self.scene_width,
-                height: self.scene_height,
+                width: self.hdr_width,
+                height: self.hdr_height,
             },
-            Some(r) => match clamp_scissor_rect(r, self.scene_width, self.scene_height) {
+            Some(r) => match clamp_scissor_rect(r, self.hdr_width, self.hdr_height) {
                 Some(c) => c,
                 None => return,
             },
@@ -53,8 +53,8 @@ impl RenderEngine {
 
         let is_full = clamped.x == 0
             && clamped.y == 0
-            && clamped.width == self.scene_width
-            && clamped.height == self.scene_height;
+            && clamped.width == self.hdr_width
+            && clamped.height == self.hdr_height;
 
         // Route full-frame depth-only clears through the in-pass `clear_depth_pipeline` quad so
         // mid-frame clears (sky -> world, world -> 3D cab) stay inside one render pass instead of
@@ -190,7 +190,7 @@ impl RenderEngine {
         indices: Option<&[u32]>,
     ) -> Result<(), RenderError> {
         let Some(clamped_vp) =
-            clamp_pixel_viewport(state.pixel_viewport, self.scene_width, self.scene_height)
+            clamp_pixel_viewport(state.pixel_viewport, self.hdr_width, self.hdr_height)
         else {
             return Ok(());
         };
@@ -323,7 +323,7 @@ impl RenderEngine {
             )));
         }
         let Some(clamped_vp) =
-            clamp_pixel_viewport(state.pixel_viewport, self.scene_width, self.scene_height)
+            clamp_pixel_viewport(state.pixel_viewport, self.hdr_width, self.hdr_height)
         else {
             return Ok(());
         };
@@ -384,14 +384,12 @@ impl RenderEngine {
         if vertices.len() < 3 {
             return;
         }
-        let Some(clamped_box) =
-            clamp_scissor_rect(desc.output_box, self.scene_width, self.scene_height)
-        else {
+        let (target_w, target_h) = self.active_2d_target_size();
+        let Some(clamped_box) = clamp_scissor_rect(desc.output_box, target_w, target_h) else {
             return;
         };
         let eff_scissor = if let Some(sc) = scissor {
-            let Some(clamped_sc) = clamp_scissor_rect(sc, self.scene_width, self.scene_height)
-            else {
+            let Some(clamped_sc) = clamp_scissor_rect(sc, target_w, target_h) else {
                 return;
             };
             let x0 = clamped_box.x.max(clamped_sc.x);
@@ -750,8 +748,8 @@ impl RenderEngine {
         let full_rect = ScissorRect {
             x: 0,
             y: 0,
-            width: self.scene_width,
-            height: self.scene_height,
+            width: self.hdr_width,
+            height: self.hdr_height,
         };
         let mut stats = PassStoreStats::default();
         let mut segments: Vec<PlannedSegment> = Vec::with_capacity(4);
@@ -1258,12 +1256,12 @@ impl RenderEngine {
         pass.set_viewport(
             0.0,
             0.0,
-            self.scene_width as f32,
-            self.scene_height as f32,
+            self.hdr_width as f32,
+            self.hdr_height as f32,
             0.0,
             1.0,
         );
-        pass.set_scissor_rect(0, 0, self.scene_width, self.scene_height);
+        pass.set_scissor_rect(0, 0, self.hdr_width, self.hdr_height);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.identity_blit_bg, &[self.identity_hdr_blit_offset]);
         pass.set_bind_group(1, &self.scene_hdr_blit_bg, &[]);
@@ -1339,8 +1337,8 @@ impl RenderEngine {
                     pass.set_viewport(
                         0.0,
                         0.0,
-                        self.scene_width as f32,
-                        self.scene_height as f32,
+                        self.hdr_width as f32,
+                        self.hdr_height as f32,
                         0.0,
                         1.0,
                     );

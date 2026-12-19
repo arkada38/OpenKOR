@@ -89,8 +89,12 @@ pub(super) struct MirrorSubviewSpec {
 
 /// Immutable per-frame context shared across `LiveWorldRenderer::render_inner` passes.
 pub(super) struct RenderFrameCtx<'a> {
+    /// Scaled internal 3D HDR dimensions (`engine.hdr_size()`).
     pub(super) w: u32,
     pub(super) h: u32,
+    /// Native output/HUD/LDR dimensions (`engine.scene_size()`).
+    pub(super) native_w: u32,
+    pub(super) native_h: u32,
     pub(super) xpyr: f32,
     pub(super) eff_alpha: f32,
     pub(super) in_free_cam: bool,
@@ -1764,8 +1768,8 @@ impl LiveWorldRenderer {
     ) -> Option<PlayerMirrorGeom> {
         if !ctx.in_free_cam
             && host.world.core.player_view.camera_mode_1400 == 0
-            && ctx.w >= 160
-            && ctx.h >= 120
+            && ctx.native_w >= 160
+            && ctx.native_h >= 120
         {
             player_car.and_then(|pcar| {
                 let pv_car = host.world.core.vehicles.get(pcar)?;
@@ -1818,25 +1822,33 @@ impl LiveWorldRenderer {
             return Ok(0);
         };
         let mut total_batches = 0usize;
+        // Project cab mirror anchors in native `(native_w, native_h)` space so `retail_side_mirror_rects`
+        // keeps its `hi_res` threshold and bezel proportions invariant across render scales, then scale
+        // the resulting rects into `(ctx.w, ctx.h)` for the `scene_hdr` subview & Pass 5.25b bezel.
         let cab_proj_cam = VisibilityCamera {
             view_mat: cab.cab_view_mat,
             proj_mat: ctx.proj_mat,
-            viewport_width: ctx.w as i32,
-            viewport_height: ctx.h as i32,
+            viewport_width: ctx.native_w as i32,
+            viewport_height: ctx.native_h as i32,
             near_z: 0.05,
             far_z: 50.0,
             has_d3d_device: true,
             ..VisibilityCamera::default()
         };
         let cab_root_view = PortalViewState::from_camera(&cab_proj_cam);
-        let cab_dev_vp = cab_root_view.to_device_viewport(&cab_root_view, ctx.params.win_rect);
+        let cab_dev_vp = cab_root_view.to_device_viewport(
+            &cab_root_view,
+            [0, 0, ctx.native_w as i32, ctx.native_h as i32],
+        );
         let (cab_view_4x4, _) = build_d3d_camera_matrices(
             &cab_root_view.cam_view_mat,
             &cab_root_view.proj_mat,
             cab_root_view.near_z,
             None,
         );
-        let (vw_f, vh_f) = (ctx.w as f32, ctx.h as f32);
+        let (vw_f, vh_f) = (ctx.native_w as f32, ctx.native_h as f32);
+        let sx = (ctx.w as f32) / vw_f.max(1.0);
+        let sy = (ctx.h as f32) / vh_f.max(1.0);
         let prefer_left = self.cab_look_yaw >= -0.15;
         let candidates = if prefer_left {
             [(true, pm.p0), (false, pm.p2)]
@@ -1856,9 +1868,23 @@ impl LiveWorldRenderer {
                 vw_f,
                 vh_f,
                 0.15,
-            ) && let Some((frame_rect, mirror_rect, unclipped_glass, asset)) =
-                retail_side_mirror_rects(ctx.w, ctx.h, fx, fy, is_left, ctx.xpyr, self.cab_look_yaw)
+            ) && let Some((native_frame_rect, native_mirror_rect, native_unclipped_glass, asset)) =
+                retail_side_mirror_rects(
+                    ctx.native_w,
+                    ctx.native_h,
+                    fx,
+                    fy,
+                    is_left,
+                    ctx.xpyr,
+                    self.cab_look_yaw,
+                )
             {
+                let mirror_rect = scale_scissor_rect(native_mirror_rect, sx, sy, ctx.w, ctx.h);
+                if mirror_rect.width < 4 || mirror_rect.height < 4 {
+                    continue;
+                }
+                let frame_rect = scale_ui_rect(native_frame_rect, sx, sy);
+                let unclipped_glass = scale_ui_rect(native_unclipped_glass, sx, sy);
                 let mirror_forward_world =
                     Mat3x4::translation(pm.delta + mounted_off).mul_mat(&pm.player_visual_world);
                 let glass_aspect = unclipped_glass.h / unclipped_glass.w.max(1.0);
@@ -1889,7 +1915,7 @@ impl LiveWorldRenderer {
                     ur.submit(engine, &bezel_dl);
                 } else {
                     self.last_side_mirrors.push(SideMirrorOverlay {
-                        frame_rect,
+                        frame_rect: native_frame_rect,
                         is_left,
                     });
                 }
@@ -2226,7 +2252,7 @@ impl LiveWorldRenderer {
                 let mut prev_sw: Vec<(NodeId, i32)> = Vec::with_capacity(9);
 
                 let _ = host.env.scene.graph.set_node_hidden(cp.panel_root, false);
-                let off = compute_chase_panel_local_offset(ctx.w, ctx.h);
+                let off = compute_chase_panel_local_offset(ctx.native_w, ctx.native_h);
                 let _ = host.env.scene.graph.apply_matrix(
                     cp.panel_space,
                     Mat3x4::translation(off),
@@ -2378,8 +2404,8 @@ impl LiveWorldRenderer {
             && host.world.core.player_view.camera_mode_1400 == 0
             && self.show_mirror
             && self.cab_look_yaw.abs() < 0.15
-            && ctx.w >= 160
-            && ctx.h >= 120
+            && ctx.native_w >= 160
+            && ctx.native_h >= 120
         {
             let (mirror_forward_world, hide_player) = if let Some(pm) = mirror_ctx.player_mirror {
                 let off = if pm.passenger {
@@ -2397,24 +2423,53 @@ impl LiveWorldRenderer {
                     true,
                 )
             };
-            let (frame_rect, mirror_rect) = retail_top_mirror_rects(ctx.w, ctx.h, self.top_hud);
-            self.last_top_mirror_rect = Some(frame_rect);
-            let top_aspect = mirror_rect.height as f32 / mirror_rect.width.max(1) as f32;
-            total_batches += self.render_mirror_subview(
-                engine,
-                host,
-                ctx,
-                mirror_ctx,
-                MirrorSubviewSpec {
-                    mirror_forward_world,
-                    mirror_rect,
-                    unclipped_glass: None,
-                    unclipped_fov_w: top_aspect,
-                    hide_player,
-                },
-            )?;
+            let (native_frame_rect, native_mirror_rect) =
+                retail_top_mirror_rects(ctx.native_w, ctx.native_h, self.top_hud);
+            self.last_top_mirror_rect = Some(native_frame_rect);
+            let sx = (ctx.w as f32) / (ctx.native_w.max(1) as f32);
+            let sy = (ctx.h as f32) / (ctx.native_h.max(1) as f32);
+            let mirror_rect = scale_scissor_rect(native_mirror_rect, sx, sy, ctx.w, ctx.h);
+            if mirror_rect.width >= 4 && mirror_rect.height >= 4 {
+                let top_aspect = mirror_rect.height as f32 / mirror_rect.width.max(1) as f32;
+                total_batches += self.render_mirror_subview(
+                    engine,
+                    host,
+                    ctx,
+                    mirror_ctx,
+                    MirrorSubviewSpec {
+                        mirror_forward_world,
+                        mirror_rect,
+                        unclipped_glass: None,
+                        unclipped_fov_w: top_aspect,
+                        hide_player,
+                    },
+                )?;
+            }
         }
 
         Ok(total_batches)
+    }
+}
+
+#[inline]
+fn scale_ui_rect(r: UiRect, sx: f32, sy: f32) -> UiRect {
+    UiRect::new(r.x * sx, r.y * sy, r.w * sx, r.h * sy)
+}
+
+#[inline]
+fn scale_scissor_rect(r: ScissorRect, sx: f32, sy: f32, max_w: u32, max_h: u32) -> ScissorRect {
+    let x0 = ((r.x as f32) * sx).round().clamp(0.0, max_w as f32) as u32;
+    let y0 = ((r.y as f32) * sy).round().clamp(0.0, max_h as f32) as u32;
+    let x1 = (((r.x + r.width) as f32) * sx)
+        .round()
+        .clamp(x0 as f32, max_w as f32) as u32;
+    let y1 = (((r.y + r.height) as f32) * sy)
+        .round()
+        .clamp(y0 as f32, max_h as f32) as u32;
+    ScissorRect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
     }
 }

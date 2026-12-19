@@ -62,6 +62,7 @@ fn new_engine(w: u32, h: u32) -> LockedEngine {
         force_fallback_adapter: false,
         vsync: false,
         msaa_samples: 1,
+        render_scale: 1.0,
     })
     .expect("offscreen wgpu engine must initialize");
     LockedEngine {

@@ -101,8 +101,25 @@ pub struct PassStoreStats {
     pub msaa_seed_blits: u32,
 }
 
+/// Minimum supported 3D internal render scale factor (`50%`).
+pub const RENDER_SCALE_MIN: f32 = 0.50;
+/// Maximum supported 3D internal render scale factor (`150%`).
+pub const RENDER_SCALE_MAX: f32 = 1.50;
+
+/// Clamps a requested 3D render scale factor to [`RENDER_SCALE_MIN`]..=[`RENDER_SCALE_MAX`],
+/// falling back to `1.0` for non-finite inputs (`NaN` / `±inf`).
+#[inline]
+#[must_use]
+pub fn sanitize_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
 /// Configuration for creating a [`crate::RenderEngine`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderConfig {
     /// Initial native target width in pixels (clamped to `>= 1`).
     pub width: u32,
@@ -114,6 +131,8 @@ pub struct RenderConfig {
     pub vsync: bool,
     /// Requested multisample anti-aliasing count (`1`, `2`, or `4`; clamped to highest supported).
     pub msaa_samples: u32,
+    /// Decoupled 3D internal render scale (`0.50..=1.50`, default `1.0`).
+    pub render_scale: f32,
 }
 
 impl Default for RenderConfig {
@@ -124,6 +143,7 @@ impl Default for RenderConfig {
             force_fallback_adapter: false,
             vsync: true,
             msaa_samples: 1,
+            render_scale: 1.0,
         }
     }
 }

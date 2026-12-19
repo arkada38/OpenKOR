@@ -6,6 +6,10 @@ use crate::widgets::{
 };
 use std::sync::Arc;
 
+use super::graphics_panel::{
+    CMD_ESC_GRAPHICS, ESC_GRAPHICS_BTN_RECT, GraphicsPanelLayout, GraphicsPanelMode,
+    draw_esc_graphics_button, draw_graphics_panel,
+};
 use super::screen::{
     DriverFocus, MP_VEHICLE_MASK_NAMES, MenuPointerState, MpPopupKind, RecordsFocus,
     SinglePlayerFocus, UiScreen,
@@ -18,10 +22,10 @@ use super::specs::{
     RECORDS_LIST_SB_RECT, RECORDS_LIST_TEXT_RECT, SP_LIST_SB_RECT, SP_LIST_TEXT_RECT,
     controls_buttons, controls_grid_hit, driver_buttons, esc_agear_button, esc_ctrl_sliders,
     esc_leave_buttons, esc_load_buttons, esc_opt_buttons, esc_save_buttons, esc_sidebar_transform,
-    esc_sound_sliders, exit_buttons, gamepad_binding_label, get_esc_sound_slider, graphics_buttons,
-    graphics_sliders, is_mp_esc_disabled, mp_connect_buttons, mp_esc_buttons, mp_host_buttons,
-    mp_host_sliders, mp_popup_buttons, mp_setup_buttons, records_buttons, scale_rect, sp_buttons,
-    sp_sliders, vk_to_controls_cp1251_bytes,
+    esc_sound_sliders, exit_buttons, gamepad_binding_label, get_esc_sound_slider,
+    is_mp_esc_disabled, mp_connect_buttons, mp_esc_buttons, mp_host_buttons, mp_host_sliders,
+    mp_popup_buttons, mp_setup_buttons, records_buttons, scale_rect, sp_buttons, sp_sliders,
+    vk_to_controls_cp1251_bytes,
 };
 
 struct MenuDrawCtx<'a> {
@@ -78,7 +82,8 @@ impl UiScreen {
             | Self::EscLoad { .. }
             | Self::EscLeaveConfirm { .. }
             | Self::EscSound { .. }
-            | Self::EscControls { .. } => self.draw_esc_pause(ctx),
+            | Self::EscControls { .. }
+            | Self::OpenKorGraphics { .. } => self.draw_esc_pause(ctx),
             Self::InGame => {}
         }
     }
@@ -465,81 +470,22 @@ impl UiScreen {
             ..
         } = ctx;
         match self {
-            Self::GraphicsOptions { selected, .. } => {
+            Self::GraphicsOptions {
+                selected, scroll, ..
+            } => {
+                // Canonical unified scrollable Graphics screen inside the Main Menu ring
+                // (`m\back_main.txr` + ring + `LOAD.RES` arrows/scrollbar/`c\def`/`g\canc`).
                 dl.image_rect(
-                    UiImageRef::load("g\\backGraf.txr"),
+                    UiImageRef::load("m\\back_main.txr"),
                     UiRect::new(0.0, 0.0, 800.0, 600.0),
                     None,
                     UiColor::WHITE,
                     false,
                     false,
                 );
-                dl.image_rect(
-                    UiImageRef::load("g\\backGrafOpt.txr"),
-                    UiRect::new(310.0, 218.0, 329.0, 302.0),
-                    None,
-                    UiColor::WHITE,
-                    false,
-                    false,
-                );
                 draw_front_end_ring(dl, ptr, hovered_id, Some(0));
-                for btn in graphics_buttons() {
-                    let checked = match btn.id {
-                        135 => options.gfx_res_flag == 16,
-                        136 => options.gfx_res_flag == 32,
-                        137 => options.gfx_res_flag == 48,
-                        138 => options.gfx_res_flag == 64,
-                        _ => false,
-                    };
-                    let disabled = btn.id == 133 || btn.id == 134;
-                    let kb_hov = !disabled
-                        && ((*selected == 0 && checked && matches!(btn.id, 135..=138))
-                            || (*selected == 3 && btn.id == 132)
-                            || (*selected == 4 && btn.id == CMD_CANCEL));
-                    btn.draw(
-                        dl,
-                        btn.rect,
-                        hovered_id == Some(btn.id) || kb_hov,
-                        ptr.pressed_button_id == Some(btn.id),
-                        checked,
-                        disabled,
-                    );
-                }
-                // Retail `Shell_516b10`: adapter label centered in [329, 584] at y = 257 in `large.fon`
-                dl.text_retail(
-                    UiFontId::LargeFon,
-                    456.0,
-                    257.0,
-                    1.0,
-                    UiColor::WHITE,
-                    TextAlign::Center,
-                    Some(250.0),
-                    "wgpu Hardware",
-                );
-                for sl in graphics_sliders() {
-                    let v = if sl.id == 140 {
-                        options.gfx_quality
-                    } else {
-                        options.gfx_detail
-                    };
-                    let held_dir = ptr
-                        .held_slider_arrow
-                        .filter(|h| h.slider_id == sl.id)
-                        .map(|h| h.dir);
-                    let kb_focused =
-                        (*selected == 1 && sl.id == 140) || (*selected == 2 && sl.id == 141);
-                    sl.draw(
-                        dl,
-                        v,
-                        ptr.pos,
-                        ptr.dragging_slider_id == Some(sl.id),
-                        held_dir,
-                        kb_focused,
-                        1.0,
-                        0.0,
-                        0.0,
-                    );
-                }
+                let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::FrontEnd, cw, 600.0);
+                draw_graphics_panel(dl, &layout, *selected, *scroll, options, ptr, hovered_id);
                 tooltip.draw_tooltip(dl, mess, CursorContext::FrontEnd, ptr.pos, cw, 1.0);
                 draw_retail_cursor(
                     dl,
@@ -1278,6 +1224,15 @@ impl UiScreen {
                         disabled,
                     );
                 }
+                let gfx_hov =
+                    hovered_id == Some(CMD_ESC_GRAPHICS) || *selected == enabled_btns.len();
+                draw_esc_graphics_button(
+                    dl,
+                    scale_rect(ESC_GRAPHICS_BTN_RECT, s, ox, oy),
+                    gfx_hov,
+                    ptr.pressed_button_id == Some(CMD_ESC_GRAPHICS),
+                    s,
+                );
                 dl.set_scissor(None);
                 tooltip.draw_tooltip(dl, mess, CursorContext::InGameModal, ptr.pos, cw, s);
                 draw_retail_cursor(
@@ -1327,7 +1282,31 @@ impl UiScreen {
                         false,
                     );
                 }
+                let gfx_hov =
+                    hovered_id == Some(CMD_ESC_GRAPHICS) || *selected == ESC_MAIN_BUTTONS.len();
+                draw_esc_graphics_button(
+                    dl,
+                    scale_rect(ESC_GRAPHICS_BTN_RECT, s, ox, oy),
+                    gfx_hov,
+                    ptr.pressed_button_id == Some(CMD_ESC_GRAPHICS),
+                    s,
+                );
                 dl.set_scissor(None);
+                tooltip.draw_tooltip(dl, mess, CursorContext::InGameModal, ptr.pos, cw, s);
+                draw_retail_cursor(
+                    dl,
+                    CursorContext::InGameModal,
+                    ptr.pos,
+                    hovered_id.is_some(),
+                    s,
+                );
+            }
+            Self::OpenKorGraphics {
+                selected, scroll, ..
+            } => {
+                let (s, _, _) = esc_sidebar_transform(ch);
+                let layout = GraphicsPanelLayout::compute(GraphicsPanelMode::InGameModal, cw, ch);
+                draw_graphics_panel(dl, &layout, *selected, *scroll, options, ptr, hovered_id);
                 tooltip.draw_tooltip(dl, mess, CursorContext::InGameModal, ptr.pos, cw, s);
                 draw_retail_cursor(
                     dl,

@@ -1558,6 +1558,7 @@ fn cab_gauges_and_retail_hud_preserve_oracle_invariance() {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         })
     else {
         return;
@@ -1691,6 +1692,7 @@ fn retail_menus_loading_esc_and_f1_pause_render_and_capture_thumbnail() {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         })
     else {
         return;
@@ -1779,7 +1781,10 @@ fn retail_menus_loading_esc_and_f1_pause_render_and_capture_thumbnail() {
         saved_res: live.ui.options.gfx_res_flag,
         saved_quality: live.ui.options.gfx_quality,
         saved_detail: live.ui.options.gfx_detail,
+        saved_openkor: Box::new(live.ui.options.openkor),
+        saved_cli_shadow: Box::new(live.ui.options.openkor_cli_shadow),
         selected: 0,
+        scroll: 0,
     };
     live.render(&mut engine, 0.0).unwrap();
     assert!(dump_frame(&mut engine, "04_graphics_options.ppm"));
@@ -2183,6 +2188,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pacing: PresentationPacing::default(),
         pending_pacing_update: None,
         pending_msaa_update: None,
+        pending_render_scale_update: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -2313,6 +2319,7 @@ fn retail_rain_splashes_windshield_and_wipers_render_cleanly() {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         })
     else {
         return;
@@ -2466,6 +2473,7 @@ fn retail_4d_2b4_economy_f4_f5_gas_service_endgame_and_devmenu_render_cleanly() 
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         })
     else {
         return;
@@ -3704,6 +3712,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pacing: PresentationPacing::default(),
         pending_pacing_update: None,
         pending_msaa_update: None,
+        pending_render_scale_update: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -5219,6 +5228,7 @@ fn test_live_session(
         pacing: PresentationPacing::default(),
         pending_pacing_update: None,
         pending_msaa_update: None,
+        pending_render_scale_update: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -6827,4 +6837,108 @@ fn android_layered_touch_gears_ignition_wipers_slider_and_handbrake_flow() {
     assert!(!live.host.world.core.player_view.engine_key_cruise_6d2060);
     assert_eq!(live.host.env.input.steer_axis, 0.0);
     assert_eq!(live.host.env.input.action_pressed(22), 0);
+}
+
+#[test]
+fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
+    let dir = std::env::var_os("OPENKOR_GAME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(game_dir);
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+    let Ok(mut engine) = openkor_render::RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 0.75,
+    }) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            render_scale_override: Some(0.75),
+            no_lod_override: Some(true),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    assert!((live.render_scale() - 0.75).abs() < 1e-4);
+    assert!(live.renderer.no_lod);
+    assert_eq!(engine.hdr_size(), (960, 540));
+    assert_eq!(engine.scene_size(), (1280, 720));
+
+    // Apply live SetOpenKorGraphics action with draw_distance_scale=1.5 and render_scale=1.25
+    // while frozen backdrop is active -> re-arms needs_scene_grab and updates HDR size.
+    live.was_frozen_backdrop = true;
+    live.needs_scene_grab = false;
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Ultra,
+        msaa_samples: 1,
+        render_scale: 1.25,
+        no_lod: true,
+        draw_distance_scale: 1.5,
+    }]);
+    assert!(live.needs_scene_grab);
+    assert!((live.renderer.draw_distance_scale - 1.5).abs() < 1e-4);
+    assert!(live.renderer.no_lod);
+    live.was_frozen_backdrop = false;
+
+    for _ in 0..3 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let batches = live.render(&mut engine, 1.0).expect("render at 1.25x");
+        assert!(batches > 0);
+        assert_eq!(engine.hdr_size(), (1600, 900));
+        assert_eq!(engine.scene_size(), (1280, 720));
+
+        // Top mirror bezel rect stays in native (1280, 720) space!
+        if let Some(top_r) = live.renderer.last_top_mirror_rect {
+            assert!(
+                top_r.x >= 0.0 && top_r.x + top_r.w <= 1280.5 && top_r.y + top_r.h <= 720.5,
+                "top mirror bezel must stay in native 1280x720 coordinates, got {top_r:?}"
+            );
+        }
+        // Oracle snapshot must remain bit-for-bit identical to unrendered headless session.
+        let snap_live = live.host.oracle_frame_snapshot(0, false);
+        let snap_head = headless.host.oracle_frame_snapshot(0, false);
+        assert_eq!(
+            snap_live, snap_head,
+            "Phase 1 render_scale / no_lod / draw_distance_scale must be 100% Oracle-invariant"
+        );
+    }
+
+    // Switch down to 0.50x (640x360) and verify native top-mirror rect stays identical to 1.25x.
+    let top_rect_at_125 = live.renderer.last_top_mirror_rect;
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Low,
+        msaa_samples: 1,
+        render_scale: 0.50,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+    }]);
+    let _ = live.render(&mut engine, 1.0).expect("render at 0.50x");
+    assert_eq!(engine.hdr_size(), (640, 360));
+    assert_eq!(
+        live.renderer.last_top_mirror_rect, top_rect_at_125,
+        "native top mirror rect must remain invariant across render scales"
+    );
 }

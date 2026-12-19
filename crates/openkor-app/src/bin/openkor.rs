@@ -232,6 +232,27 @@ where
                 }
                 opts.live.msaa_samples_override = Some(samples);
             }
+            "--render-scale" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--render-scale requires a float in 0.50..=1.50".to_owned())?;
+                let scale = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --render-scale: {v} (expected 0.50..=1.50)"))?;
+                if !scale.is_finite()
+                    || !(openkor_render::RENDER_SCALE_MIN..=openkor_render::RENDER_SCALE_MAX)
+                        .contains(&scale)
+                {
+                    return Err(format!(
+                        "invalid --render-scale: {v} (expected {:.2}..={:.2})",
+                        openkor_render::RENDER_SCALE_MIN,
+                        openkor_render::RENDER_SCALE_MAX
+                    ));
+                }
+                opts.live.render_scale_override = Some(scale);
+            }
+            "--no-lod" => opts.live.no_lod_override = Some(true),
+            "--lod" => opts.live.no_lod_override = Some(false),
             "--chase" => opts.live.start_chase_camera = true,
             "--skip-menu" => opts.skip_menu = true,
             "--no-mirror" => opts.live.show_mirror = false,
@@ -280,7 +301,7 @@ where
             "-h" | "--help" => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
+                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
                 );
                 return Err(String::new());
             }
@@ -317,6 +338,7 @@ fn run_headless_capture(mut opts: CliOptions, game_dir: &Path) -> Result<(), Str
         width: opts.width,
         height: opts.height,
         msaa_samples: session.msaa_samples(),
+        render_scale: session.render_scale(),
         ..RenderConfig::default()
     };
     let mut engine =
@@ -606,6 +628,34 @@ mod tests {
         assert_eq!(opts.live.mp_send_rate_hz, 60);
         assert!(parse_cli_from(["--mp-port".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_cli_from(["--mp-send-rate".to_owned(), "999".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_validates_render_scale_and_no_lod_flags() {
+        let opts = parse_cli_from(
+            ["--render-scale", "0.75", "--no-lod"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("valid render-scale and no-lod");
+        assert_eq!(opts.live.render_scale_override, Some(0.75));
+        assert_eq!(opts.live.no_lod_override, Some(true));
+
+        let opts_lod = parse_cli_from(
+            ["--render-scale", "1.50", "--lod"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("valid supersample and --lod");
+        assert_eq!(opts_lod.live.render_scale_override, Some(1.50));
+        assert_eq!(opts_lod.live.no_lod_override, Some(false));
+
+        for bad in ["0.49", "1.51", "NaN", "inf", "abc"] {
+            assert!(
+                parse_cli_from(["--render-scale".to_owned(), bad.to_owned()]).is_err(),
+                "--render-scale {bad} must fail closed"
+            );
+        }
     }
 
     #[test]

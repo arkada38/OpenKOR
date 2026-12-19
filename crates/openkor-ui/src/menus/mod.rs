@@ -6,6 +6,7 @@
 //! `.pl1`/`.mvp` `72×54` thumbnails, and `MessTable` tooltips.
 
 mod draw;
+mod graphics_panel;
 mod nav;
 mod pointer;
 mod saves;
@@ -15,13 +16,14 @@ mod specs;
 #[cfg(test)]
 mod tests;
 
+pub use graphics_panel::{CMD_ESC_GRAPHICS, GFX_ROW_COUNT, GFX_VISIBLE_ROWS};
 pub use saves::{
     SaveEntry, SaveThumbnailPreview, list_pl1_drivers, list_pl1_saves, list_replays,
     read_pl1_avatar,
 };
 pub use screen::{
     DriverFocus, EscLeaveTarget, MP_VEHICLE_MASK_NAMES, MenuPointerState, MpPopupKind,
-    RecordsFocus, SinglePlayerFocus, UiScreen, sanitize_driver_name,
+    OpenKorGraphicsOrigin, RecordsFocus, SinglePlayerFocus, UiScreen, sanitize_driver_name,
 };
 pub use specs::{
     CMD_CANCEL, CMD_CONTROLS, CMD_DEMO, CMD_DRIVER, CMD_ESC_911, CMD_ESC_CONTROLS, CMD_ESC_EXITSYS,

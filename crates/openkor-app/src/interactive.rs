@@ -188,6 +188,7 @@ impl AppDelegate for InteractiveGameApp {
         self.pacer.set_max_fps(pacing.max_fps);
         if let Some(eng) = self.engine.as_mut() {
             eng.set_vsync(pacing.vsync);
+            eng.set_render_scale(self.session.render_scale());
             if let Err(err) = eng.resume_surface(win, w, h) {
                 log::error!("openkor: resume_surface failed: {err}");
             }
@@ -197,18 +198,20 @@ impl AppDelegate for InteractiveGameApp {
                 height: h,
                 vsync: pacing.vsync,
                 msaa_samples: self.session.msaa_samples(),
+                render_scale: self.session.render_scale(),
                 ..RenderConfig::default()
             };
             match RenderEngine::new_with_surface(win, ctx.display_handle(), cfg) {
                 Ok(eng) => {
                     self.session.sync_msaa_from_engine(&eng);
                     log::info!(
-                        "openkor: wgpu initialized on {:?} ({}, vsync={}, max_fps={}, msaa={}x)",
+                        "openkor: wgpu initialized on {:?} ({}, vsync={}, max_fps={}, msaa={}x, scale={:.0}%)",
                         eng.adapter_info().backend,
                         eng.adapter_info().name,
                         pacing.vsync,
                         pacing.max_fps,
                         eng.msaa_samples(),
+                        eng.render_scale() * 100.0,
                     );
                     self.engine = Some(Box::new(eng));
                 }
@@ -315,9 +318,7 @@ impl AppDelegate for InteractiveGameApp {
         let hide_os_cursor = self.session.is_movie_playing()
             || (!self.session.ui.dev_menu.open
                 && (self.session.ui.economy.is_some()
-                    || self.session.ui.screen.is_front_end()
-                    || self.session.ui.screen.is_esc_modal()
-                    || self.session.ui.screen.is_loading()
+                    || self.session.ui.screen != openkor_ui::UiScreen::InGame
                     || self.session.is_replay_playing()));
         ctx.set_game_cursor_hidden(hide_os_cursor);
 

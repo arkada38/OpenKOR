@@ -172,8 +172,10 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pacing: PresentationPacing,
     /// Pending presentation pacing update emitted by `dev_menu` Tab 5 for `openkor`.
     pub(in crate::live_game) pending_pacing_update: Option<PresentationPacing>,
-    /// Pending scene MSAA sample-count change emitted by `dev_menu` Tab 5.
+    /// Pending scene MSAA sample-count change emitted by `dev_menu` Tab 5 or Graphics UI.
     pub(in crate::live_game) pending_msaa_update: Option<u32>,
+    /// Pending decoupled 3D render-scale change emitted by Graphics UI.
+    pub(in crate::live_game) pending_render_scale_update: Option<f32>,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
     pub(in crate::live_game) msaa_synced_from_engine: bool,
     /// Last visual interpolation `alpha` held seamlessly across manual pause/freeze frames.
@@ -255,30 +257,54 @@ impl LiveGameSession {
         let mut active_driver = config.driver_name.clone();
         let mut ui = UiController::new(config.start_in_menu, &config.quicksave_profile);
         ui.load_mess(vfs.as_ref());
-        let mut pacing = PresentationPacing {
-            vsync: config.vsync_override.unwrap_or(ui.dev_menu.vsync),
-            max_fps: config
-                .max_fps_override
-                .unwrap_or(ui.dev_menu.max_fps)
-                .min(1000),
-            render_interpolation: config
-                .render_interpolation_override
-                .unwrap_or(ui.dev_menu.render_interpolation),
-        };
+        // Apply per-field CLI overrides via `openkor_cli_shadow` so disk `openkor.ini` (including
+        // persisted `preset`) is never clobbered when unrelated settings are saved later.
+        if let Some(vsync) = config.vsync_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_vsync(&mut ui.options.openkor, vsync);
+        }
+        if let Some(cap) = config.max_fps_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_max_fps(&mut ui.options.openkor, cap);
+        }
+        if let Some(interp) = config.render_interpolation_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_render_interpolation(&mut ui.options.openkor, interp);
+        }
         if config.lockstep_60hz {
-            pacing.max_fps = 60;
-            pacing.render_interpolation = false;
+            ui.options
+                .openkor_cli_shadow
+                .override_max_fps(&mut ui.options.openkor, 60);
+            ui.options
+                .openkor_cli_shadow
+                .override_render_interpolation(&mut ui.options.openkor, false);
         }
-        // Mirror effective runtime pacing into `dev_menu` while keeping INI-loaded values intact
-        // in `persisted_pacing` so saving unrelated toggles during `--lockstep` never clobbers disk.
-        ui.dev_menu.apply_runtime_pacing_override(
-            pacing.vsync,
-            pacing.max_fps,
-            pacing.render_interpolation,
-        );
         if let Some(msaa) = config.msaa_samples_override {
-            ui.dev_menu.apply_runtime_msaa_override(msaa);
+            ui.options
+                .openkor_cli_shadow
+                .override_msaa(&mut ui.options.openkor, msaa);
         }
+        if let Some(scale) = config.render_scale_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_render_scale(&mut ui.options.openkor, scale);
+        }
+        if let Some(no_lod) = config.no_lod_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_no_lod(&mut ui.options.openkor, no_lod);
+        }
+        ui.dev_menu.sync_from_openkor(&ui.options);
+        renderer.no_lod = ui.options.openkor.no_lod;
+        renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
+        let pacing = PresentationPacing {
+            vsync: ui.options.openkor.vsync,
+            max_fps: ui.options.openkor.max_fps.min(1000),
+            render_interpolation: ui.options.openkor.render_interpolation,
+        };
         if config.quicksave_name.is_empty() {
             let m = ui.mess.get_utf8(103);
             config.quicksave_name = if m.is_empty() {
@@ -435,6 +461,7 @@ impl LiveGameSession {
             pacing,
             pending_pacing_update: None,
             pending_msaa_update: None,
+            pending_render_scale_update: None,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
             in_step_sim: false,
@@ -465,12 +492,18 @@ impl LiveGameSession {
     /// Returns the currently active or requested MSAA sample count (`1`, `2`, or `4`).
     #[must_use]
     pub fn msaa_samples(&self) -> u32 {
-        self.ui.dev_menu.msaa_samples
+        self.ui.options.openkor.msaa_samples
+    }
+
+    /// Returns the currently active or requested decoupled 3D internal render scale (`0.50..=1.50`).
+    #[must_use]
+    pub fn render_scale(&self) -> f32 {
+        self.ui.options.openkor.render_scale()
     }
 
     /// Synchronizes adapter-supported MSAA presets and the active sample count from `engine`.
     pub fn sync_msaa_from_engine(&mut self, engine: &RenderEngine) {
-        self.ui.dev_menu.sync_msaa_capabilities(
+        self.ui.sync_msaa_capabilities(
             engine.adapter_info().supported_msaa_mask,
             engine.msaa_samples(),
         );
@@ -1949,6 +1982,12 @@ impl LiveGameSession {
         if let Some(req_msaa) = self.pending_msaa_update.take() {
             engine.set_msaa_samples(req_msaa);
             self.sync_msaa_from_engine(engine);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        if let Some(req_scale) = self.pending_render_scale_update.take() {
+            engine.set_render_scale(req_scale);
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }

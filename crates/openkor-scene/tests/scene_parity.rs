@@ -580,7 +580,7 @@ fn frustum_clip_portal_narrowing_lod_and_readonly_visibility() {
             true,
             true,
             Some("env"),
-            None
+            LodConfig::default()
         ),
         1
     );
@@ -591,9 +591,137 @@ fn frustum_clip_portal_narrowing_lod_and_readonly_visibility() {
             true,
             true,
             Some("env"),
-            Some(960)
+            LodConfig {
+                hidpi_drawable_height: Some(960),
+                ..LodConfig::default()
+            }
         ),
         0
+    );
+
+    // Phase 1 `no_lod`: forces highest detail across modes 0/1/2 and unnamed SphereInside
+    // while preserving behind-camera/NaN culling on mode 1 and named/non-sphere volumes.
+    let no_lod_cfg = LodConfig {
+        no_lod: true,
+        ..LodConfig::default()
+    };
+    let sel_m0_far = select_lod_slot(
+        0,
+        true,
+        Vec3::new(0.0, 500.0, 0.0),
+        5.0,
+        &[20.0, 50.0, 100.0],
+        &base_state,
+        no_lod_cfg,
+    )
+    .expect("no_lod mode 0 keeps highest detail");
+    assert_eq!(sel_m0_far.primary_slot, 0);
+    assert_eq!(sel_m0_far.primary_alpha, 255);
+    assert_eq!(sel_m0_far.fade_neighbor, None);
+
+    let sel_m1_far = select_lod_slot(
+        1,
+        true,
+        Vec3::new(0.0, 500.0, 0.0),
+        5.0,
+        &[2.0, 10.0, 40.0],
+        &base_state,
+        no_lod_cfg,
+    )
+    .expect("no_lod mode 1 keeps highest detail slot n-1");
+    assert_eq!(sel_m1_far.primary_slot, 2);
+    assert_eq!(sel_m1_far.primary_alpha, 255);
+    assert_eq!(sel_m1_far.fade_neighbor, None);
+
+    assert!(
+        select_lod_slot(
+            1,
+            true,
+            Vec3::new(0.0, -50.0, 0.0),
+            5.0,
+            &[2.0, 10.0, 40.0],
+            &base_state,
+            no_lod_cfg,
+        )
+        .is_none(),
+        "no_lod mode 1 must preserve behind-camera guard"
+    );
+    assert!(
+        select_lod_slot(
+            1,
+            true,
+            Vec3::new(0.0, f32::NAN, 0.0),
+            5.0,
+            &[2.0, 10.0, 40.0],
+            &base_state,
+            no_lod_cfg,
+        )
+        .is_none(),
+        "no_lod mode 1 must preserve NaN guard"
+    );
+
+    let sel_m2_far = select_lod_slot(
+        2,
+        true,
+        Vec3::new(0.0, 500.0, 0.0),
+        5.0,
+        &[20.0, 50.0, 100.0],
+        &base_state,
+        no_lod_cfg,
+    )
+    .expect("no_lod mode 2 keeps highest detail");
+    assert_eq!(sel_m2_far.primary_slot, 0);
+    assert_eq!(sel_m2_far.primary_alpha, 255);
+    assert_eq!(sel_m2_far.fade_neighbor, None);
+
+    // Unnamed SphereInside with slot-0 children forces slot 0 at arbitrary distance.
+    assert_eq!(
+        select_volume_lod(
+            &vol,
+            Vec3::new(4000.0, 0.0, 0.0),
+            true,
+            true,
+            Some("trucks"),
+            no_lod_cfg
+        ),
+        0
+    );
+    // Named SphereInside (trigger/room volume) must NOT be overridden.
+    assert_eq!(
+        select_volume_lod(
+            &vol,
+            Vec3::new(4000.0, 0.0, 0.0),
+            false,
+            true,
+            Some("env"),
+            no_lod_cfg
+        ),
+        1
+    );
+    // Unnamed SphereInside without slot-0 children must NOT be overridden.
+    assert_eq!(
+        select_volume_lod(
+            &vol,
+            Vec3::new(4000.0, 0.0, 0.0),
+            true,
+            false,
+            Some("trucks"),
+            no_lod_cfg
+        ),
+        1
+    );
+    // Non-sphere unnamed volume (e.g. Plane) must NOT be overridden.
+    let plane_vol = SceneShape::Plane(openkor_math::Plane::new(Vec3::new(0.0, 1.0, 0.0), -10.0));
+    assert_eq!(
+        select_volume_lod(
+            &plane_vol,
+            Vec3::new(0.0, -50.0, 0.0),
+            true,
+            true,
+            Some("env"),
+            no_lod_cfg
+        ),
+        1
     );
 
     // Read-only `collect_visible` emits visible mesh packet.

@@ -167,12 +167,10 @@ pub(super) fn select_surface_config(
     })
 }
 
-pub(super) struct SceneTargets {
+pub(super) struct HdrTargets {
     pub hdr: wgpu::Texture,
     pub hdr_view: wgpu::TextureView,
     pub hdr_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
-    pub ldr: wgpu::Texture,
-    pub ldr_view: wgpu::TextureView,
     pub depth: wgpu::Texture,
     pub depth_view: wgpu::TextureView,
 }
@@ -230,12 +228,12 @@ pub(super) fn create_scene_depth(
     (depth, depth_view)
 }
 
-pub(super) fn create_scene_targets(
+pub(super) fn create_hdr_targets(
     device: &wgpu::Device,
     width: u32,
     height: u32,
     sample_count: u32,
-) -> SceneTargets {
+) -> HdrTargets {
     let hdr = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("openkor-scene-hdr"),
         size: wgpu::Extent3d {
@@ -255,6 +253,21 @@ pub(super) fn create_scene_targets(
     });
     let hdr_view = hdr.create_view(&wgpu::TextureViewDescriptor::default());
     let hdr_msaa = create_scene_hdr_msaa(device, width, height, sample_count);
+    let (depth, depth_view) = create_scene_depth(device, width, height, sample_count);
+    HdrTargets {
+        hdr,
+        hdr_view,
+        hdr_msaa,
+        depth,
+        depth_view,
+    }
+}
+
+pub(super) fn create_ldr_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let ldr = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("openkor-scene-ldr"),
         size: wgpu::Extent3d {
@@ -273,16 +286,7 @@ pub(super) fn create_scene_targets(
         texture_binding_view_dimension: None,
     });
     let ldr_view = ldr.create_view(&wgpu::TextureViewDescriptor::default());
-    let (depth, depth_view) = create_scene_depth(device, width, height, sample_count);
-    SceneTargets {
-        hdr,
-        hdr_view,
-        hdr_msaa,
-        ldr,
-        ldr_view,
-        depth,
-        depth_view,
-    }
+    (ldr, ldr_view)
 }
 
 pub(super) fn create_clear_pipeline(

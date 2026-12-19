@@ -49,16 +49,20 @@ pub struct LiveGameConfig {
     pub show_mirror: bool,
     pub start_chase_camera: bool,
     pub start_in_menu: bool,
-    /// Optional tri-state CLI override for swapchain VSync (`None` honors `dev_menu.ini`).
+    /// Optional tri-state CLI override for swapchain VSync (`None` honors `openkor.ini`).
     pub vsync_override: Option<bool>,
-    /// Optional tri-state CLI override for FPS cap `0..=1000` (`None` honors `dev_menu.ini`).
+    /// Optional tri-state CLI override for FPS cap `0..=1000` (`None` honors `openkor.ini`).
     pub max_fps_override: Option<u32>,
-    /// Optional tri-state CLI override for render interpolation (`None` honors `dev_menu.ini`).
+    /// Optional tri-state CLI override for render interpolation (`None` honors `openkor.ini`).
     pub render_interpolation_override: Option<bool>,
     /// Strict 1:1 60 Hz lockstep mode (`max_fps = 60`, `render_interpolation = false`, `alpha = 1.0`).
     pub lockstep_60hz: bool,
-    /// Optional tri-state CLI override for scene MSAA (`1`, `2`, or `4`; `None` honors `dev_menu.ini`).
+    /// Optional tri-state CLI override for scene MSAA (`1`, `2`, or `4`; `None` honors `openkor.ini`).
     pub msaa_samples_override: Option<u32>,
+    /// Optional tri-state CLI override for decoupled 3D render scale (`0.50..=1.50`; `None` honors `openkor.ini`).
+    pub render_scale_override: Option<f32>,
+    /// Optional tri-state CLI override for "No LOD" mode (`None` honors `openkor.ini`).
+    pub no_lod_override: Option<bool>,
     /// Enables retail `.avi` / `.bne` movie playback (intro, demo, in-game, end-game).
     pub enable_movies: bool,
     /// UDP game port for King Enhanced-compatible multiplayer (`--mp-port`, default `27877`).
@@ -88,6 +92,8 @@ impl Default for LiveGameConfig {
             render_interpolation_override: None,
             lockstep_60hz: false,
             msaa_samples_override: None,
+            render_scale_override: None,
+            no_lod_override: None,
             enable_movies: true,
             mp_port: DEFAULT_PORT,
             mp_send_rate_hz: DEFAULT_SEND_RATE_HZ,

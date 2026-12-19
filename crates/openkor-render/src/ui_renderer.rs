@@ -737,12 +737,12 @@ impl UiRenderer {
 
     /// Submits a complete [`UiDrawList`] into `engine` (without calling `engine.present()`).
     pub fn submit(&mut self, engine: &mut RenderEngine, dl: &UiDrawList) {
-        let (sw, sh) = engine.scene_size();
-        if sw == 0 || sh == 0 {
-            return;
-        }
         if dl.clear_black {
             engine.clear_ldr([0.0, 0.0, 0.0, 1.0]);
+        }
+        let (sw, sh) = engine.active_2d_target_size();
+        if sw == 0 || sh == 0 {
+            return;
         }
 
         let (logical_w, logical_h) = dl.canvas.size();
@@ -1608,6 +1608,7 @@ mod tests {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         }) else {
             return;
         };
@@ -1739,6 +1740,7 @@ mod tests {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         }) else {
             return;
         };
@@ -1910,6 +1912,7 @@ mod tests {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         }) else {
             return;
         };
@@ -2391,6 +2394,7 @@ mod tests {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         }) else {
             return;
         };
@@ -2553,6 +2557,7 @@ mod tests {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         }) else {
             return;
         };

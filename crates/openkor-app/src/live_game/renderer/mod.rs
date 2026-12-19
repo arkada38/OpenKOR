@@ -121,6 +121,10 @@ pub struct LiveWorldRenderer {
     pub detail_level: i16,
     /// Retail `TRUCK.INI` `grf` (`0..=100`) gating vehicle shadows (`>= 30`) and extra glares (`>= 50`).
     pub quality_level: i16,
+    /// Deviation DEV-032: when `true`, forces highest LOD detail in main & mirror views.
+    pub no_lod: bool,
+    /// Deviation DEV-032: draw-distance & fog multiplier (`1.0..=2.0`, default `1.0`).
+    pub draw_distance_scale: f32,
     /// Retail Cab-view `xpyramid` FOV scale (`1.2..=2.0`, adjusted with `Home`/`End`).
     pub cab_xpyramid: f32,
     /// Exact column-major 4×4 `(view_4x4, proj_4x4)` from the last main 3D render pass
@@ -239,6 +243,8 @@ impl LiveWorldRenderer {
             show_world_emitters: true,
             detail_level: 100,
             quality_level: 100,
+            no_lod: false,
+            draw_distance_scale: 1.0,
             cab_xpyramid: 2.0,
             last_main_view_proj: None,
             last_top_mirror_rect: None,
@@ -624,6 +630,8 @@ impl LiveWorldRenderer {
             mirror_far_z,
             fog_scope,
         );
+        mirror_cam.lod_config.no_lod = self.no_lod;
+        mirror_cam.lod_config.hidpi_drawable_height = Some(ctx.native_h);
         mirror_cam.proj_mat = build_perspective_proj(1.0, unclipped_fov_w.max(0.1), true, None);
         if let Some(unclipped) = unclipped_glass {
             apply_mirror_subrect_proj(&mut mirror_cam.proj_mat, unclipped, mirror_rect);
@@ -1016,12 +1024,13 @@ impl LiveWorldRenderer {
         };
         self.sync_with_host(engine, host);
 
-        let (w, h) = engine.scene_size();
-        if w == 0 || h == 0 {
+        let (native_w, native_h) = engine.scene_size();
+        let (w, h) = engine.hdr_size();
+        if native_w == 0 || native_h == 0 || w == 0 || h == 0 {
             return Ok(0);
         }
         let eff_alpha = alpha.clamp(0.0, 1.0);
-        let aspect = (w as f32) / (h as f32);
+        let aspect = (native_w as f32) / (native_h as f32);
         let in_free_cam = free_cam.is_some_and(|fc| fc.active);
         let dt_f32 = (host.env.clock.main_view_dt as f32).max(1.0 / 60.0);
 
@@ -1176,7 +1185,20 @@ impl LiveWorldRenderer {
             );
 
             let dtl_frac = f64::from(self.detail_level.clamp(0, 100)) / 100.0;
-            let main_far_z = 600.0 + dtl_frac * 1600.0;
+            let dd_scale = if self.draw_distance_scale.is_finite() {
+                f64::from(self.draw_distance_scale.clamp(1.0, 2.0))
+            } else {
+                1.0
+            };
+            let main_far_z = (600.0 + dtl_frac * 1600.0) * dd_scale;
+            let scaled_fog_scope = if dd_scale > 1.0 {
+                let mut fs = weather_out.fog_scope;
+                fs.fog_start *= dd_scale;
+                fs.fog_end *= dd_scale;
+                fs
+            } else {
+                weather_out.fog_scope
+            };
             let main_cam = VisibilityCamera {
                 view_mat,
                 proj_mat,
@@ -1186,13 +1208,14 @@ impl LiveWorldRenderer {
                 far_z: main_far_z,
                 has_d3d_device: true,
                 lod_config: LodConfig {
-                    hidpi_drawable_height: Some(h),
+                    hidpi_drawable_height: Some(native_h),
+                    no_lod: self.no_lod,
                     ..LodConfig::default()
                 },
-                fog_start: weather_out.fog_scope.fog_start,
-                fog_end: weather_out.fog_scope.fog_end,
-                fog_palette_idx: weather_out.fog_scope.fog_palette_idx,
-                ambient: weather_out.fog_scope.ambient,
+                fog_start: scaled_fog_scope.fog_start,
+                fog_end: scaled_fog_scope.fog_end,
+                fog_palette_idx: scaled_fog_scope.fog_palette_idx,
+                ambient: scaled_fog_scope.ambient,
                 ..VisibilityCamera::default()
             };
             let params = FrameRenderParams {
@@ -1214,6 +1237,8 @@ impl LiveWorldRenderer {
             let frame_ctx = RenderFrameCtx {
                 w,
                 h,
+                native_w,
+                native_h,
                 xpyr,
                 eff_alpha,
                 in_free_cam,
@@ -1322,7 +1347,7 @@ impl LiveWorldRenderer {
                 camera: &main_cam,
                 camera_world_pos: cam_pos,
                 camera_yaw: cam_yaw,
-                fog_scope: weather_out.fog_scope,
+                fog_scope: scaled_fog_scope,
                 global_lights: &extra_lights,
                 frame_time_secs: frame_time,
                 params,
@@ -1596,7 +1621,7 @@ impl LiveWorldRenderer {
                         continue;
                     };
                     let pal = self.assets.palette_for_cluster(ft.cluster);
-                    let fog_ambient = compile_fog_ambient(&weather_out.fog_scope, &pal);
+                    let fog_ambient = compile_fog_ambient(&scaled_fog_scope, &pal);
                     if let Some(batch) = compile_procedural_tree_batch(
                         ft.cluster,
                         ft.tree_node,
@@ -1804,8 +1829,9 @@ pub(super) fn select_live_roots(
             .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.total_cmp(&b.2))
     });
+    let max_surface_dist = far_z.max(2200.0);
     for (inside, surface_dist, _, rid) in ranked {
-        if (inside || surface_dist <= 2200.0) && !roots.contains(&rid) {
+        if (inside || surface_dist <= max_surface_dist) && !roots.contains(&rid) {
             roots.push(rid);
             if roots.len() >= 48 {
                 break;

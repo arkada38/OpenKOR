@@ -47,6 +47,7 @@ fn new_test_engine_msaa(w: u32, h: u32, msaa_samples: u32) -> LockedEngine {
         force_fallback_adapter: false,
         vsync: false,
         msaa_samples,
+        render_scale: 1.0,
     })
     .expect("offscreen wgpu engine (hardware or software fallback) must initialize");
     LockedEngine {
@@ -2724,4 +2725,237 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
         // GrabbedScene captured BEFORE post-resolve blue UI -> still shows red cab at (80, 80)!
         assert_eq!(px_rgba(&grab_a, 128, 80, 80), [204, 0, 0, 255]);
     }
+}
+
+#[test]
+fn decoupled_render_scale_resizes_hdr_targets_and_scales_cleanly_to_native_ldr() {
+    let quad_2d = |x0: f32, y0: f32, x1: f32, y1: f32, col: [f32; 4]| -> [GpuVertex; 6] {
+        let v = |x: f32, y: f32, u: f32, w: f32| GpuVertex {
+            pos: [x, y, 0.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+            color: col,
+            spec: [0.0; 4],
+            uv0: [u, w],
+            uv1: [0.0, 0.0],
+        };
+        [
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y0, 1.0, 0.0),
+            v(x1, y1, 1.0, 1.0),
+            v(x0, y0, 0.0, 0.0),
+            v(x1, y1, 1.0, 1.0),
+            v(x0, y1, 0.0, 1.0),
+        ]
+    };
+
+    let mut engine = new_test_engine(320, 240);
+    assert_eq!(engine.scene_size(), (320, 240));
+    assert_eq!(engine.hdr_size(), (320, 240));
+    assert_eq!(engine.render_scale(), 1.0);
+    assert_eq!(engine.active_2d_target_size(), (320, 240));
+
+    // Out-of-range & non-finite scale clamping.
+    assert_eq!(engine.set_render_scale(f32::NAN), 1.0);
+    assert_eq!(engine.set_render_scale(0.10), 0.50);
+    assert_eq!(engine.hdr_size(), (160, 120));
+    assert_eq!(engine.scene_size(), (320, 240));
+    // set_render_scale must leave hdr_dirty == false so post-reset active_2d_target_size is native.
+    assert_eq!(engine.active_2d_target_size(), (320, 240));
+
+    // Upload a solid green texture before scale switches to ensure resources remain valid.
+    let green_rgba = [0u8, 255, 0, 255];
+    let tex = engine
+        .upload_texture(
+            TextureId::INVALID,
+            &[TextureMipLevel {
+                width: 1,
+                height: 1,
+                pitch: 4,
+                data: &green_rgba,
+            }],
+            TextureUploadDesc {
+                format: PixelFormat::Rgba8,
+                color_key: None,
+                palette: None,
+                generate_mipmaps: false,
+            },
+        )
+        .unwrap();
+
+    // Test 0.50x (160x120), 1.50x (480x360), and 1.00x (320x240) including MSAA toggle at != 1.0.
+    for &(scale, exp_hdr) in &[
+        (0.50f32, (160u32, 120u32)),
+        (1.50, (480, 360)),
+        (1.00, (320, 240)),
+    ] {
+        assert_eq!(engine.set_render_scale(scale), scale);
+        assert_eq!(engine.hdr_size(), exp_hdr);
+        assert_eq!(engine.scene_size(), (320, 240));
+        assert_eq!(engine.active_2d_target_size(), (320, 240));
+
+        // Toggle MSAA 4x -> 1x at non-1.0 render_scale to verify HDR MSAA/depth use hdr_size().
+        let eff_msaa = engine.set_msaa_samples(4);
+        assert!(eff_msaa >= 1);
+
+        // 1. Clear HDR to blue and draw a red 3D quad covering the left half of HDR.
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 1.0, 1.0], 1.0, None);
+        assert_eq!(engine.active_2d_target_size(), exp_hdr);
+
+        let (hw, hh) = exp_hdr;
+        let rhw_st = base_rhw_state(hw, hh);
+        engine
+            .draw_3d(
+                &rhw_st,
+                &rhw_quad_strip(
+                    0.0,
+                    0.0,
+                    (hw / 2) as f32,
+                    hh as f32,
+                    0.5,
+                    [1.0, 0.0, 0.0, 1.0],
+                ),
+                None,
+            )
+            .unwrap();
+
+        // 2. Draw an in-world 2D textured quad on the bottom-right quadrant of HDR.
+        let in_world_desc = Draw2DBatchDesc {
+            source: Quad2DSource::Texture(tex),
+            logical_width: hw,
+            logical_height: hh,
+            output_box: ScissorRect {
+                x: 0,
+                y: 0,
+                width: hw,
+                height: hh,
+            },
+            filter: FilterMode::Nearest,
+            color_key: false,
+            sharp_2d: false,
+        };
+        engine.draw_2d_quads(
+            &in_world_desc,
+            &quad_2d(
+                (hw / 2) as f32,
+                (hh / 2) as f32,
+                hw as f32,
+                hh as f32,
+                [1.0; 4],
+            ),
+        );
+
+        // 3. Resolve HDR -> native LDR (320x240) and draw a yellow post-resolve UI quad on top-right.
+        engine.resolve_hdr_to_ldr();
+        assert_eq!(engine.active_2d_target_size(), (320, 240));
+
+        let ui_desc = Draw2DBatchDesc {
+            source: Quad2DSource::Solid,
+            logical_width: 320,
+            logical_height: 240,
+            output_box: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 240,
+            },
+            filter: FilterMode::Nearest,
+            color_key: false,
+            sharp_2d: false,
+        };
+        engine.draw_2d_quads(
+            &ui_desc,
+            &quad_2d(240.0, 0.0, 320.0, 80.0, [1.0, 1.0, 0.0, 1.0]),
+        );
+
+        let rgba = read_rgba(&mut engine, ReadbackSource::Scene);
+        assert_eq!(rgba.len(), 320 * 240 * 4);
+        // Left half: scaled red 3D quad.
+        assert_eq!(px_rgba(&rgba, 320, 80, 120), [255, 0, 0, 255]);
+        // Top-right corner: crisp yellow native LDR UI quad.
+        assert_eq!(px_rgba(&rgba, 320, 280, 40), [255, 255, 0, 255]);
+        // Mid-right (above bottom-right quad, outside yellow UI): scaled blue HDR clear.
+        assert_eq!(px_rgba(&rgba, 320, 200, 40), [0, 0, 255, 255]);
+        // Bottom-right quadrant: scaled green textured in-world 2D quad.
+        assert_eq!(px_rgba(&rgba, 320, 240, 180), [0, 255, 0, 255]);
+
+        // 4. Verify UiRenderer::submit with clear_black=true while hdr_dirty=true sizes to native LDR.
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.2, 0.2, 0.2, 1.0], 1.0, None);
+        assert_eq!(engine.active_2d_target_size(), exp_hdr);
+        let mut ui_renderer = openkor_render::UiRenderer::new(&mut engine).unwrap();
+        let mut dl = openkor_ui::UiDrawList::new(
+            openkor_ui::LogicalCanvas::FullViewport {
+                width: 320.0,
+                height: 240.0,
+            },
+            true,
+        );
+        dl.rect(
+            openkor_ui::UiRect::new(260.0, 180.0, 40.0, 40.0),
+            openkor_ui::UiColor::rgba(255, 0, 255, 255),
+        );
+        ui_renderer.submit(&mut engine, &dl);
+        assert_eq!(engine.active_2d_target_size(), (320, 240));
+        let ui_px = read_rgba(&mut engine, ReadbackSource::Scene);
+        assert_eq!(px_rgba(&ui_px, 320, 280, 200), [255, 0, 255, 255]);
+        assert_eq!(px_rgba(&ui_px, 320, 10, 10), [0, 0, 0, 255]);
+
+        // 5. Verify `overlay_draw_triangles` renders into native LDR (never HDR viewport) at every scale.
+        engine.overlay_upload_atlas_r8(1, 1, &[255]).unwrap();
+        let cyan = u32::from_le_bytes([0, 255, 255, 255]);
+        let overlay_quad = [
+            OverlayVertex {
+                x: 16.0,
+                y: 16.0,
+                u: 0.0,
+                v: 0.0,
+                rgba: cyan,
+            },
+            OverlayVertex {
+                x: 64.0,
+                y: 16.0,
+                u: 1.0,
+                v: 0.0,
+                rgba: cyan,
+            },
+            OverlayVertex {
+                x: 64.0,
+                y: 64.0,
+                u: 1.0,
+                v: 1.0,
+                rgba: cyan,
+            },
+            OverlayVertex {
+                x: 16.0,
+                y: 16.0,
+                u: 0.0,
+                v: 0.0,
+                rgba: cyan,
+            },
+            OverlayVertex {
+                x: 64.0,
+                y: 64.0,
+                u: 1.0,
+                v: 1.0,
+                rgba: cyan,
+            },
+            OverlayVertex {
+                x: 16.0,
+                y: 64.0,
+                u: 0.0,
+                v: 1.0,
+                rgba: cyan,
+            },
+        ];
+        engine.overlay_draw_triangles(&overlay_quad, 320, 240, None);
+        let ov_px = read_rgba(&mut engine, ReadbackSource::Scene);
+        assert_eq!(px_rgba(&ov_px, 320, 40, 40), [0, 255, 255, 255]);
+        assert_eq!(px_rgba(&ov_px, 320, 10, 10), [0, 0, 0, 255]);
+
+        let _ = engine.set_msaa_samples(1);
+    }
+
+    // Clamp upper bound as well.
+    assert_eq!(engine.set_render_scale(3.0), 1.50);
+    assert_eq!(engine.hdr_size(), (480, 360));
+    engine.destroy_texture(tex);
 }

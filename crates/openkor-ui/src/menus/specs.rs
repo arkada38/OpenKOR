@@ -708,53 +708,6 @@ pub(super) fn driver_buttons() -> [RetailButtonSpec; 6] {
     ]
 }
 
-pub(super) fn graphics_buttons() -> [RetailButtonSpec; 8] {
-    [
-        RetailButtonSpec::push_txr(
-            132,
-            UiPackId::Load,
-            "g\\detect",
-            348.0,
-            157.0,
-            154.0,
-            49.0,
-            false,
-        ),
-        RetailButtonSpec::push_msk(133, UiPackId::Load, "aleft", 324.0, 263.0, 29.0, 29.0, true),
-        RetailButtonSpec::push_msk(
-            134,
-            UiPackId::Load,
-            "aright",
-            536.0,
-            263.0,
-            29.0,
-            29.0,
-            true,
-        ),
-        RetailButtonSpec::radio_txr(135, UiPackId::Load, "g\\small", 329.0, 293.0, 110.0, 35.0),
-        RetailButtonSpec::radio_txr(136, UiPackId::Load, "g\\med", 441.0, 293.0, 110.0, 35.0),
-        RetailButtonSpec::radio_txr(137, UiPackId::Load, "g\\large", 329.0, 330.0, 110.0, 35.0),
-        RetailButtonSpec::radio_txr(138, UiPackId::Load, "g\\huge", 441.0, 330.0, 110.0, 35.0),
-        RetailButtonSpec::push_txr(
-            CMD_CANCEL,
-            UiPackId::Load,
-            "g\\canc",
-            348.0,
-            452.0,
-            154.0,
-            49.0,
-            false,
-        ),
-    ]
-}
-
-pub(super) fn graphics_sliders() -> [RetailSliderSpec; 2] {
-    [
-        RetailSliderSpec::front_end(140, 349.0, 370.0, 182.0),
-        RetailSliderSpec::front_end(139, 349.0, 405.0, 182.0),
-    ]
-}
-
 pub(super) fn controls_buttons() -> [RetailButtonSpec; 4] {
     [
         RetailButtonSpec::push_msk(142, UiPackId::Load, "aleft", 259.0, 157.0, 29.0, 29.0, true),

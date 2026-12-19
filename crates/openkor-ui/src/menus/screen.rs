@@ -2,6 +2,7 @@ use crate::input::{
     MultiplayerStartOptions, SinglePlayerStartOptions, UiAction, UiMovieMode, UiOptions,
 };
 use crate::mess::MessTable;
+use crate::openkor_settings::{OpenKorCliShadow, OpenKorSettings};
 use crate::widgets::{HeldListScroll, HeldSliderArrow, RetailEditBox, RetailListBox};
 use openkor_formats::wire::truck::Pl1Avatar8;
 use openkor_vfs::Vfs;
@@ -59,6 +60,13 @@ pub const MP_VEHICLE_MASK_NAMES: [&str; 11] = [
     "Peter", "Mers", "Frei", "Volvo", "Scania", "Zil", "Daf", "Kamaz", "Reno", "Kenw", "Mack",
 ];
 
+/// Origin screen to return to when closing in-game [`UiScreen::OpenKorGraphics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenKorGraphicsOrigin {
+    EscMenu,
+    MpEscMenu { is_host: bool },
+}
+
 /// Active modal popup state for retail `MenuNode` (`p\MenuPopup{A0,A1,A2,A3,B}.msk`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MpPopupKind {
@@ -105,13 +113,17 @@ pub enum UiScreen {
         /// Active keyboard/gamepad slot (`0`=Name edit, `1`=Logo, `2`=Photo, `3`=Recent list, `4`=Delete).
         nav_row: usize,
     },
-    /// Retail `GraphicsOptions` (`107`, `g\backGraf.txr`, `g\backGrafOpt.txr`).
+    /// Unified canonical scrollable Graphics screen (`107`, inside Main Menu ring).
     GraphicsOptions {
         saved_res: u32,
         saved_quality: i16,
         saved_detail: i16,
-        /// Active keyboard/gamepad row (`0`=Resolution, `1`=Quality, `2`=Detail, `3`=Detect 3D, `4`=Cancel).
+        saved_openkor: Box<OpenKorSettings>,
+        saved_cli_shadow: Box<OpenKorCliShadow>,
+        /// Active keyboard/gamepad slot (`0`=Preset, `1..=9`=Rows, `10`=Default, `11`=Cancel).
         selected: usize,
+        /// First visible scrollable row (`0..=max_scroll`).
+        scroll: usize,
     },
     /// Retail `Controls` (`103`, `c\backCtrl.txr`, `c\backCtrlOpt.txr`, 2×11 action grid).
     Controls {
@@ -214,6 +226,14 @@ pub enum UiScreen {
     },
     /// Multiplayer ESC menu sidebar (`m_16\BackEscMain.txr`, live world, Save/Load disabled).
     MpEscMenu { selected: usize, is_host: bool },
+    /// In-game scrollable Graphics modal opened from `EscMenu` or `MpEscMenu`.
+    OpenKorGraphics {
+        return_to: OpenKorGraphicsOrigin,
+        /// Active keyboard/gamepad slot (`0`=Preset, `1..=9`=Rows, `10`=Back).
+        selected: usize,
+        /// First visible scrollable row (`0..=max_scroll`).
+        scroll: usize,
+    },
 }
 
 pub fn sanitize_driver_name(raw: &str) -> Option<String> {
@@ -351,6 +371,10 @@ impl UiScreen {
                 | Self::EscLeaveConfirm { .. }
                 | Self::EscSound { .. }
                 | Self::EscControls { .. }
+                | Self::OpenKorGraphics {
+                    return_to: OpenKorGraphicsOrigin::EscMenu,
+                    ..
+                }
         )
     }
 
@@ -722,7 +746,10 @@ impl UiScreen {
                     saved_res: options.gfx_res_flag,
                     saved_quality: options.gfx_quality,
                     saved_detail: options.gfx_detail,
+                    saved_openkor: Box::new(options.openkor),
+                    saved_cli_shadow: Box::new(options.openkor_cli_shadow),
                     selected: 0,
+                    scroll: 0,
                 };
             }
             CMD_EXIT => {

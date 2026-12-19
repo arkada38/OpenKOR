@@ -27,7 +27,7 @@ This document defines the long-term architectural plan for upgrading **OpenKOR**
 5. **Strict OpenKOR Invariants & Fixed-Timestep High-FPS Architecture**
    - `#![forbid(unsafe_code)]` across all rendering and domain crates (`crates/openkor-render`, `crates/openkor-scene`, `crates/openkor-ui`, `crates/openkor-app`). Never rely on `unsafe` GPU APIs such as `wgpu::Device::create_pipeline_cache`.
    - Keep simulation/physics strictly on its deterministic **fixed `60 Hz` timestep** (`DEV-003`) so suspension, collisions, `.tr` replays, multiplayer, and `openkor-oracle` remain frame-rate-independent, while keeping **rendering fully unlocked (`60 / 90 / 120 / 144 / 240+ Hz`)** via sub-tick pose interpolation (`alpha`).
-   - Zero impact on simulation determinism, `.pl1` save compatibility, `.tr` replay compatibility, `openkor-oracle`, or `TRUCK.INI` (retail-only keys stay in `TRUCK.INI`; OpenKOR user settings migrate in Phase 1 to `openkor.ini` via `openkor-formats::ini` and `openkor-vfs`, with `dev_menu.ini` reserved for `F11` debug tools and teleport bookmarks).
+   - Zero impact on simulation determinism, `.pl1` save compatibility, `.tr` replay compatibility, `openkor-oracle`, or `TRUCK.INI` (retail-only keys stay in `TRUCK.INI`; OpenKOR user settings live in `openkor.ini` via `openkor-formats::ini` and `openkor-vfs`, with `dev_menu.ini` reserved for `F11` debug tools and teleport bookmarks).
    - All deliberate presentation departures continue to be tracked in [`docs/DEVIATIONS.md`](DEVIATIONS.md).
 
 ---
@@ -136,7 +136,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 - **Unified User Settings (`openkor.ini`) & In-Game Graphics Menu**:
   - Store all OpenKOR user preferences (graphics presets, shadows, reflections, post-processing, MSAA, Render Scale, No-LOD, HUD, touch, and frame pacing: **VSync**, **FPS cap `30 / 60 / 90 / 120 / 144 / Uncapped`**, and **render interpolation**) in `openkor.ini` using the existing zero-dependency `openkor-formats::ini` parser over `openkor-vfs`.
   - Keep `TRUCK.INI` strictly retail-compatible and perform a one-time non-destructive migration of existing user keys from `dev_menu.ini` into `openkor.ini` while preserving CLI-override non-clobbering (`--msaa`, `--vsync`, `--max-fps`), leaving `dev_menu.ini` for `F11` debug tools and teleport bookmarks.
-  - Integrate the pure-Rust `openkor-ui` **Graphics Settings** screen cleanly with retail UI: accessible from Main Menu alongside retail `GraphicsOptions` (`g\backGrafOpt.txr`, keeping retail `Quality`/`Detail` intact in `TRUCK.INI`) and via a programmatic **Graphics** entry in `EscMenu`/`MpEscMenu` (requiring zero new retail `.msk` assets), supporting keyboard, gamepad, and Android touch with `Classic` / `Low` / `Medium` / `High` / `Ultra` / `Custom` presets.
+  - Integrate the pure-Rust `openkor-ui` scrollable **Graphics Settings** screen cleanly with retail UI: unified directly inside the Main Menu ring (`GraphicsOptions` with retail `LOAD.RES` arrows/scrollbar/`c\def`/`g\canc`, keeping retail `Quality`/`Detail` persisted in `TRUCK.INI`) and via a programmatic **Graphics** entry in `EscMenu`/`MpEscMenu` (requiring zero new retail `.msk` assets), supporting keyboard, mouse (+ wheel & thumb drag), gamepad, and Android touch with `Classic` / `Low` / `Medium` / `High` / `Ultra` / `Custom` presets.
 
 ---
 

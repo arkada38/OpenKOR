@@ -1231,6 +1231,7 @@ mod tests {
             force_fallback_adapter: false,
             vsync: false,
             msaa_samples: 1,
+            render_scale: 1.0,
         })
         .expect("offscreen engine");
         let empty = TxrImage {

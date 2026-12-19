@@ -7,6 +7,10 @@ use crate::draw_list::UiRect;
 use crate::hud::{
     ContextPanelSnapshot, HudSnapshot, MapMode, TopHudConfig, top_dash_bar_layout_ex,
 };
+use crate::openkor_settings::{
+    GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings,
+};
+use openkor_vfs::Vfs;
 
 /// Logical UI key decoupled from `winit`/Win32 types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -272,14 +276,21 @@ pub struct UiOptions {
     /// Front-end `Records` replay recording toggle & film name (`r\backRcrdRec.txr`).
     pub record_replay_enabled: bool,
     pub record_replay_name: String,
-    /// Top HUD spacer & scale preferences (`dev_menu.ini` `[DEBUG]`, not written to `TRUCK.INI`).
+    /// Top HUD spacer & scale preferences (`openkor.ini` `[HUD]`, never written to `TRUCK.INI`).
     pub top_hud: TopHudConfig,
-    /// Touchscreen control style & safe-area inset (`dev_menu.ini` `[DEBUG]`, not written to `TRUCK.INI`).
+    /// Touchscreen control style & safe-area inset (`openkor.ini` `[TOUCH]`, never written to `TRUCK.INI`).
     pub touch_hud: TouchHudConfig,
+    /// Unified OpenKOR user settings (`openkor.ini`) — single source of truth across menus and `dev_menu`.
+    pub openkor: OpenKorSettings,
+    /// Per-field persisted CLI-override shadows so CLI flags never clobber `openkor.ini`.
+    pub openkor_cli_shadow: OpenKorCliShadow,
+    /// Adapter-supported MSAA bitmask (`bit0=1x, bit1=2x, bit2=4x`), synced from `RenderEngine`.
+    pub supported_msaa_mask: u8,
 }
 
 impl Default for UiOptions {
     fn default() -> Self {
+        let openkor = OpenKorSettings::default();
         Self {
             master_volume: 1.0,
             music_enabled: true,
@@ -310,11 +321,44 @@ impl Default for UiOptions {
             driver_photo: 0,
             record_replay_enabled: false,
             record_replay_name: String::new(),
-            top_hud: TopHudConfig::default(),
-            touch_hud: TouchHudConfig {
-                steer_mode: TouchSteerMode::Buttons,
-                safe_inset_px: if cfg!(target_os = "android") { 36 } else { 0 },
-            },
+            top_hud: openkor.top_hud,
+            touch_hud: openkor.touch_hud,
+            openkor,
+            openkor_cli_shadow: OpenKorCliShadow::default(),
+            supported_msaa_mask: 0b111,
+        }
+    }
+}
+
+impl UiOptions {
+    /// Persists user preferences to `openkor.ini` via `vfs` while preserving any active CLI-override
+    /// shadows and syncing `top_hud` / `touch_hud`.
+    pub fn save_openkor_ini(&mut self, vfs: &dyn Vfs) {
+        self.openkor.top_hud = self.top_hud.clamped();
+        self.openkor.touch_hud = self.touch_hud.clamped();
+        let disk = self.openkor_cli_shadow.settings_for_disk(&self.openkor);
+        let _ = vfs.write_atomic(OPENKOR_INI_PATH, disk.encode_ini().as_bytes());
+    }
+
+    /// Builds a [`UiAction::SetOpenKorGraphics`] reflecting the active `openkor` settings.
+    #[must_use]
+    pub fn graphics_action(&self) -> UiAction {
+        UiAction::SetOpenKorGraphics {
+            preset: self.openkor.preset,
+            msaa_samples: self.openkor.msaa_samples,
+            render_scale: self.openkor.render_scale(),
+            no_lod: self.openkor.no_lod,
+            draw_distance_scale: self.openkor.draw_distance_scale(),
+        }
+    }
+
+    /// Builds a [`UiAction::SetPresentationPacing`] reflecting the active `openkor` display settings.
+    #[must_use]
+    pub fn pacing_action(&self) -> UiAction {
+        UiAction::SetPresentationPacing {
+            vsync: self.openkor.vsync,
+            max_fps: self.openkor.max_fps,
+            render_interpolation: self.openkor.render_interpolation,
         }
     }
 }
@@ -611,6 +655,14 @@ pub enum UiAction {
     },
     /// Update scene multisample anti-aliasing (`1`, `2`, or `4`, `dev_menu` Tab 5).
     SetMsaaSamples(u32),
+    /// Update OpenKOR graphics settings (`openkor.ini` `[GRAPHICS]`).
+    SetOpenKorGraphics {
+        preset: GraphicsPreset,
+        msaa_samples: u32,
+        render_scale: f32,
+        no_lod: bool,
+        draw_distance_scale: f32,
+    },
     /// Run a `.scn` scenario file inside the live session (`dev_menu` Tab 6).
     DevRunScenarioFile { path: String },
     /// Stop any running live `.scn` scenario (`dev_menu` Tab 6).

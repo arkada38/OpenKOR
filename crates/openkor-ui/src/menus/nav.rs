@@ -2,8 +2,13 @@ use crate::input::{GamepadNav, UiAction, UiKey, UiOptions};
 use crate::mess::MessTable;
 use openkor_vfs::Vfs;
 
+use super::graphics_panel::{
+    CMD_ESC_GRAPHICS, CMD_GFX_DEFAULT, GraphicsNavOutcome, ID_GFX_BACK, handle_graphics_panel_nav,
+};
 use super::saves::read_pl1_avatar;
-use super::screen::{DriverFocus, MpPopupKind, RecordsFocus, SinglePlayerFocus, UiScreen};
+use super::screen::{
+    DriverFocus, MpPopupKind, OpenKorGraphicsOrigin, RecordsFocus, SinglePlayerFocus, UiScreen,
+};
 use super::specs::{
     CMD_CANCEL, CMD_ESC_MAIN, CMD_LOAD_SAVE, CMD_NEW_GAME, CONTROLS_GRID_ROWS, ESC_MAIN_BUTTONS,
     MAIN_RING_BUTTONS, apply_esc_sound_slider, esc_leave_buttons, esc_load_buttons,
@@ -88,7 +93,8 @@ impl UiScreen {
             | Self::EscLoad { .. }
             | Self::EscLeaveConfirm { .. }
             | Self::EscSound { .. }
-            | Self::EscControls { .. } => self.handle_nav_esc_pause(ctx),
+            | Self::EscControls { .. }
+            | Self::OpenKorGraphics { .. } => self.handle_nav_esc_pause(ctx),
             Self::Loading { .. } | Self::InGame => {}
         }
         actions
@@ -484,7 +490,9 @@ impl UiScreen {
         } = ctx;
 
         match self {
-            Self::GraphicsOptions { selected, .. } => {
+            Self::GraphicsOptions {
+                selected, scroll, ..
+            } => {
                 if cancel {
                     self.activate_button_id(
                         CMD_CANCEL,
@@ -495,58 +503,23 @@ impl UiScreen {
                         active_profile,
                         actions,
                     );
-                } else if up {
-                    *selected = selected.checked_sub(1).unwrap_or(4);
-                } else if down {
-                    *selected = (*selected + 1) % 5;
-                } else if left || right {
-                    let delta = if left { -5 } else { 5 };
-                    match *selected {
-                        0 => {
-                            const RES: [u32; 4] = [16, 32, 48, 64];
-                            let idx = RES
-                                .iter()
-                                .position(|&r| r == options.gfx_res_flag)
-                                .unwrap_or(1);
-                            let next = if left {
-                                idx.checked_sub(1).unwrap_or(3)
-                            } else {
-                                (idx + 1) % 4
-                            };
-                            options.gfx_res_flag = RES[next];
-                        }
-                        1 => options.gfx_quality = (options.gfx_quality + delta).clamp(0, 100),
-                        2 => options.gfx_detail = (options.gfx_detail + delta).clamp(0, 100),
-                        _ => {}
-                    }
-                } else if confirm {
-                    match *selected {
-                        3 => self.activate_button_id(
-                            132,
-                            options,
-                            vfs,
-                            mess,
-                            active_driver,
-                            active_profile,
-                            actions,
-                        ),
-                        4 => self.activate_button_id(
-                            CMD_CANCEL,
-                            options,
-                            vfs,
-                            mess,
-                            active_driver,
-                            active_profile,
-                            actions,
-                        ),
-                        _ => {
-                            actions.push(UiAction::ApplyOptions(options.clone()));
-                            *self = Self::MainMenu {
-                                selected_ring: 0,
-                                notice: None,
-                            };
-                        }
-                    }
+                } else if let GraphicsNavOutcome::ActivateFooter(idx) = handle_graphics_panel_nav(
+                    selected, scroll, 2, up, down, left, right, confirm, options, vfs, actions,
+                ) {
+                    let cmd = if idx == 0 {
+                        CMD_GFX_DEFAULT
+                    } else {
+                        CMD_CANCEL
+                    };
+                    self.activate_button_id(
+                        cmd,
+                        options,
+                        vfs,
+                        mess,
+                        active_driver,
+                        active_profile,
+                        actions,
+                    );
                 }
             }
             Self::Controls {
@@ -1016,7 +989,7 @@ impl UiScreen {
             }
             Self::MpEscMenu { selected, is_host } => {
                 let btns = mp_esc_buttons(*is_host);
-                let count = btns.len().max(1);
+                let count = btns.len() + 1; // +1 for programmatic Graphics button
                 if cancel {
                     *self = Self::InGame;
                 } else if up {
@@ -1024,7 +997,11 @@ impl UiScreen {
                 } else if down {
                     *selected = (*selected + 1) % count;
                 } else if confirm {
-                    let id = btns[(*selected).min(count - 1)].id;
+                    let id = if *selected >= btns.len() {
+                        CMD_ESC_GRAPHICS
+                    } else {
+                        btns[*selected].id
+                    };
                     self.activate_button_id(
                         id,
                         options,
@@ -1062,19 +1039,51 @@ impl UiScreen {
 
         match self {
             Self::EscMenu { selected } => {
+                let total = ESC_MAIN_BUTTONS.len() + 1; // 0..8 retail + 8=Graphics
                 if cancel {
                     *self = Self::InGame;
                     actions.push(UiAction::SetPaused(false));
                 } else if up {
-                    *selected = selected
-                        .checked_sub(1)
-                        .unwrap_or(ESC_MAIN_BUTTONS.len() - 1);
+                    *selected = selected.checked_sub(1).unwrap_or(total - 1);
                 } else if down {
-                    *selected = (*selected + 1) % ESC_MAIN_BUTTONS.len();
+                    *selected = (*selected + 1) % total;
                 } else if confirm {
-                    let id = ESC_MAIN_BUTTONS[*selected].id;
+                    let id = if *selected >= ESC_MAIN_BUTTONS.len() {
+                        CMD_ESC_GRAPHICS
+                    } else {
+                        ESC_MAIN_BUTTONS[*selected].id
+                    };
                     self.activate_button_id(
                         id,
+                        options,
+                        vfs,
+                        mess,
+                        active_driver,
+                        active_profile,
+                        actions,
+                    );
+                }
+            }
+            Self::OpenKorGraphics {
+                return_to,
+                selected,
+                scroll,
+            } => {
+                if cancel {
+                    *self = match *return_to {
+                        OpenKorGraphicsOrigin::EscMenu => Self::EscMenu {
+                            selected: ESC_MAIN_BUTTONS.len(),
+                        },
+                        OpenKorGraphicsOrigin::MpEscMenu { is_host } => Self::MpEscMenu {
+                            selected: mp_esc_buttons(is_host).len(),
+                            is_host,
+                        },
+                    };
+                } else if let GraphicsNavOutcome::ActivateFooter(_) = handle_graphics_panel_nav(
+                    selected, scroll, 1, up, down, left, right, confirm, options, vfs, actions,
+                ) {
+                    self.activate_button_id(
+                        ID_GFX_BACK,
                         options,
                         vfs,
                         mess,

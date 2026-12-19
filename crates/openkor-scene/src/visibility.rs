@@ -595,6 +595,10 @@ pub struct LodConfig {
     /// Optional HiDPI drawable height (`HT2_ENABLE_SDL3` scaling in `Lod_Draw` / `Sce_5f8f10`).
     /// `None` preserves strict 480p original retail parity.
     pub hidpi_drawable_height: Option<u32>,
+    /// Deviation DEV-032: when `true`, forces the highest-detail slot on LOD nodes
+    /// (`n - 1` for `mode == 1`, `0` for `mode == 0`/other, zero fade blending) and
+    /// forces slot `0` on unnamed `SphereInside` volume LODs.
+    pub no_lod: bool,
 }
 
 impl Default for LodConfig {
@@ -603,6 +607,7 @@ impl Default for LodConfig {
             detail_setting: 0,
             render_level: 480,
             hidpi_drawable_height: None,
+            no_lod: false,
         }
     }
 }
@@ -632,6 +637,15 @@ pub fn select_lod_slot(
     let n = dists.len();
     if n == 0 {
         return None;
+    }
+    // Deviation DEV-032: when `no_lod` is enabled, keep `mode == 1`'s behind-camera/NaN guard
+    // below and otherwise force the highest-detail slot without alpha crossfade.
+    if cfg.no_lod && mode != 1 {
+        return Some(LodSelection {
+            primary_slot: 0,
+            primary_alpha: 255,
+            fade_neighbor: None,
+        });
     }
     let dist = match mode {
         1 => {
@@ -663,6 +677,13 @@ pub fn select_lod_slot(
         let q = f64::from(100 - cfg.detail_setting) * f64::from(radius) * m * 0.01;
         if le_or_nan(f64::from(dist) + q, 1.0) {
             return None;
+        }
+        if cfg.no_lod {
+            return Some(LodSelection {
+                primary_slot: n - 1,
+                primary_alpha: 255,
+                fade_neighbor: None,
+            });
         }
         if f64::from(dist) < 0.01 {
             (n - 1, dist)
@@ -737,7 +758,7 @@ pub fn select_lod_slot(
 
 /// Retail `Sce_5f8f10` (`src/engine/scene.cpp:1219-1248`): returns slot `0`
 /// (detail inside volume) or slot `1` (outside volume), with optional HiDPI
-/// sphere radius boost for unnamed sphere volumes.
+/// sphere radius boost and `cfg.no_lod` override for unnamed sphere volumes.
 #[must_use]
 pub fn select_volume_lod(
     shape: &SceneShape,
@@ -745,8 +766,15 @@ pub fn select_volume_lod(
     is_unnamed: bool,
     has_slot0_children: bool,
     cluster_name: Option<&str>,
-    hidpi_drawable_height: Option<u32>,
+    cfg: LodConfig,
 ) -> usize {
+    if cfg.no_lod
+        && is_unnamed
+        && has_slot0_children
+        && matches!(shape, SceneShape::SphereInside { .. })
+    {
+        return 0;
+    }
     let mut k = if volume_contains(shape, eye_local) {
         0usize
     } else {
@@ -755,7 +783,7 @@ pub fn select_volume_lod(
     if k == 1
         && is_unnamed
         && has_slot0_children
-        && let Some(draw_h) = hidpi_drawable_height
+        && let Some(draw_h) = cfg.hidpi_drawable_height
         && let SceneShape::SphereInside { center, radius } = shape
     {
         let base_h = if cluster_name.is_some_and(|c| c.eq_ignore_ascii_case("trucks")) {
@@ -1500,7 +1528,7 @@ impl VisibilityWalk<'_> {
                     node.name.is_empty(),
                     has_slot0,
                     cluster_name,
-                    lod_cfg.hidpi_drawable_height,
+                    lod_cfg,
                 );
                 self.visit_slot(node_id, slot, state, scope, depth + 1);
             }

@@ -11,8 +11,10 @@ use crate::hud::{
     DevCatalogRow, HudSnapshot, TOP_HUD_ASYMMETRY_PX, TOP_HUD_MAX_GAP_PX, TOP_HUD_SCALE_PCT_MAX,
     TOP_HUD_SCALE_PCT_MIN, TopHudConfig,
 };
-use crate::input::{
-    GamepadNav, TOUCH_MAX_SAFE_INSET_PX, TouchSteerMode, UiAction, UiKey, UiOptions,
+use crate::input::{GamepadNav, UiAction, UiKey, UiOptions};
+use crate::openkor_settings::{
+    FPS_CAP_PRESETS, GraphicsPreset, fps_cap_label, msaa_label, normalize_msaa_samples,
+    step_preset_u32, step_supported_msaa,
 };
 
 pub const DM_MAX_BOOKMARKS: usize = 24;
@@ -99,17 +101,13 @@ pub struct DevMenuState {
     pub world_traffic: bool,
     pub world_lights: bool,
     pub ini_wireframe: bool,
+    // Mirrored user display/MSAA fields (authoritative copy lives in `UiOptions::openkor` / `openkor.ini`)
     pub vsync: bool,
     pub max_fps: u32,
     pub render_interpolation: bool,
-    /// When CLI flags override runtime pacing, retains the `dev_menu.ini` triple so saving
-    /// unrelated `dev_menu` toggles (Mini-HUD, bookmarks, wireframe) never clobbers disk settings.
-    persisted_pacing: Option<(bool, u32, bool)>,
     pub msaa_samples: u32,
-    /// Adapter-supported MSAA bitmask (`bit0=1x, bit1=2x, bit2=4x`), synced by `LiveGameSession`.
+    /// Adapter-supported MSAA bitmask (`bit0=1x, bit1=2x, bit2=4x`), synced from `UiOptions`.
     pub supported_msaa_mask: u8,
-    /// Retains the `dev_menu.ini` MSAA setting when overridden via CLI `--msaa`.
-    persisted_msaa: Option<u32>,
 
     // Tab 1: Vehicles & Trailers
     pub veh_cat_filter: i32, // -1 = all, 0 = car, 1 = truck, 2 = tractor
@@ -174,10 +172,8 @@ impl Default for DevMenuState {
             vsync: true,
             max_fps: 0,
             render_interpolation: true,
-            persisted_pacing: None,
             msaa_samples: 1,
             supported_msaa_mask: 0b111,
-            persisted_msaa: None,
             veh_cat_filter: -1,
             veh_selected: 0,
             veh_skin: 0,
@@ -234,49 +230,19 @@ impl DevMenuState {
         self.status_ttl_ms = 4500.0;
     }
 
-    /// Applies a one-shot runtime pacing override (e.g. CLI `--lockstep` / `--no-vsync`)
-    /// for display in Tab 5 while preserving the INI-loaded triple in `save_ini` until the user
-    /// explicitly edits a Tab 5 pacing control.
-    pub fn apply_runtime_pacing_override(
-        &mut self,
-        vsync: bool,
-        max_fps: u32,
-        render_interpolation: bool,
-    ) {
-        let clamped_fps = max_fps.min(1000);
-        if (vsync, clamped_fps, render_interpolation)
-            != (self.vsync, self.max_fps, self.render_interpolation)
-        {
-            self.persisted_pacing.get_or_insert((
-                self.vsync,
-                self.max_fps,
-                self.render_interpolation,
-            ));
-            self.vsync = vsync;
-            self.max_fps = clamped_fps;
-            self.render_interpolation = render_interpolation;
-        }
+    /// Mirrors user display & MSAA fields from [`UiOptions::openkor`] into Tab 5's display state.
+    pub fn sync_from_openkor(&mut self, options: &UiOptions) {
+        self.vsync = options.openkor.vsync;
+        self.max_fps = options.openkor.max_fps;
+        self.render_interpolation = options.openkor.render_interpolation;
+        self.msaa_samples = normalize_msaa_samples(options.openkor.msaa_samples);
+        self.supported_msaa_mask = options.supported_msaa_mask | 0b001;
     }
 
-    /// Applies a one-shot runtime MSAA override (e.g. CLI `--msaa 4`) for display in Tab 5
-    /// while preserving the INI-loaded value in `save_ini` until explicitly changed in Tab 5.
-    pub fn apply_runtime_msaa_override(&mut self, samples: u32) {
-        let norm = normalize_msaa_samples(samples);
-        if norm != self.msaa_samples {
-            self.persisted_msaa.get_or_insert(self.msaa_samples);
-            self.msaa_samples = norm;
-        }
-    }
-
-    /// Synchronizes adapter MSAA capabilities (`bit0=1x, bit1=2x, bit2=4x`) and the effective
-    /// active sample count reported by `RenderEngine`.
-    pub fn sync_msaa_capabilities(&mut self, supported_mask: u8, active_samples: u32) {
-        self.supported_msaa_mask = supported_mask | 0b001;
-        self.msaa_samples = normalize_msaa_samples(active_samples);
-    }
-
-    /// Loads `[DEBUG]` flags and `[BOOKMARKS]` from `dev_menu.ini` via `Vfs`.
+    /// Loads `[DEBUG]` debug-only flags and `[BOOKMARKS]` from `dev_menu.ini` via `Vfs`,
+    /// mirroring user display/MSAA fields from `options.openkor`.
     pub fn load_ini(&mut self, vfs: &dyn Vfs, options: &mut UiOptions) {
+        self.sync_from_openkor(options);
         let Ok(bytes) = vfs.read("dev_menu.ini") else {
             return;
         };
@@ -306,41 +272,6 @@ impl DevMenuState {
                         self.ini_wireframe = val != "0";
                         options.wireframe = self.ini_wireframe;
                     }
-                    "vsync" => self.vsync = val != "0",
-                    "max_fps" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            self.max_fps = v.min(1000);
-                        }
-                    }
-                    "render_interpolation" => self.render_interpolation = val != "0",
-                    "msaa" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            self.msaa_samples = normalize_msaa_samples(v);
-                        }
-                    }
-                    "hud_top_gap" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            options.top_hud.gap_px = v.min(TOP_HUD_MAX_GAP_PX);
-                        }
-                    }
-                    "hud_scale_pct" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            options.top_hud.scale_pct =
-                                v.clamp(TOP_HUD_SCALE_PCT_MIN, TOP_HUD_SCALE_PCT_MAX);
-                        }
-                    }
-                    "touch_steer_mode" => {
-                        options.touch_hud.steer_mode = if val.eq_ignore_ascii_case("slider") {
-                            TouchSteerMode::Slider
-                        } else {
-                            TouchSteerMode::Buttons
-                        };
-                    }
-                    "touch_safe_inset" => {
-                        if let Ok(v) = val.parse::<u32>() {
-                            options.touch_hud.safe_inset_px = v.min(TOUCH_MAX_SAFE_INSET_PX);
-                        }
-                    }
                     _ => {}
                 },
                 "BOOKMARKS" if key.starts_with("bm") && self.bookmarks.len() < DM_MAX_BOOKMARKS => {
@@ -365,7 +296,8 @@ impl DevMenuState {
         }
     }
 
-    /// Saves `[DEBUG]` and `[BOOKMARKS]` to `dev_menu.ini` via `Vfs`.
+    /// Saves strictly `[DEBUG]` debug flags and `[BOOKMARKS]` to `dev_menu.ini` via `Vfs`.
+    /// User preferences (`vsync`, `max_fps`, `msaa`, HUD, touch, graphics) live in `openkor.ini`.
     pub fn save_ini(&self, vfs: &dyn Vfs, options: &UiOptions) {
         let mut out = String::new();
         out.push_str("[DEBUG]\r\n");
@@ -379,27 +311,6 @@ impl DevMenuState {
             i32::from(self.world_lights)
         ));
         out.push_str(&format!("wireframe={}\r\n", i32::from(options.wireframe)));
-        let (save_vsync, save_max_fps, save_interp) =
-            self.persisted_pacing
-                .unwrap_or((self.vsync, self.max_fps, self.render_interpolation));
-        out.push_str(&format!("vsync={}\r\n", i32::from(save_vsync)));
-        out.push_str(&format!("max_fps={}\r\n", save_max_fps.min(1000)));
-        out.push_str(&format!(
-            "render_interpolation={}\r\n",
-            i32::from(save_interp)
-        ));
-        let save_msaa = normalize_msaa_samples(self.persisted_msaa.unwrap_or(self.msaa_samples));
-        out.push_str(&format!("msaa={save_msaa}\r\n"));
-        let top_hud = options.top_hud.clamped();
-        out.push_str(&format!("hud_top_gap={}\r\n", top_hud.gap_px));
-        out.push_str(&format!("hud_scale_pct={}\r\n", top_hud.scale_pct));
-        let touch_hud = options.touch_hud.clamped();
-        let steer_str = match touch_hud.steer_mode {
-            TouchSteerMode::Buttons => "buttons",
-            TouchSteerMode::Slider => "slider",
-        };
-        out.push_str(&format!("touch_steer_mode={steer_str}\r\n"));
-        out.push_str(&format!("touch_safe_inset={}\r\n", touch_hud.safe_inset_px));
         out.push_str("\r\n[BOOKMARKS]\r\n");
         out.push_str(&format!("count={}\r\n", self.bookmarks.len()));
         for (i, bm) in self.bookmarks.iter().take(DM_MAX_BOOKMARKS).enumerate() {
@@ -674,7 +585,7 @@ impl DevMenuState {
         actions
     }
 
-    pub fn handle_pointer_release(&mut self, options: &UiOptions, vfs: &dyn Vfs) {
+    pub fn handle_pointer_release(&mut self, options: &mut UiOptions, vfs: &dyn Vfs) {
         let persist_hud = matches!(
             self.active_slider,
             Some(ActiveSlider::HudGap | ActiveSlider::HudScale)
@@ -683,7 +594,7 @@ impl DevMenuState {
         self.active_slider = None;
         self.pointer_down = false;
         if persist_hud {
-            self.save_ini(vfs, options);
+            options.save_openkor_ini(vfs);
         }
     }
 
@@ -1290,14 +1201,6 @@ impl DevMenuState {
         }
     }
 
-    fn pacing_action(&self) -> UiAction {
-        UiAction::SetPresentationPacing {
-            vsync: self.vsync,
-            max_fps: self.max_fps,
-            render_interpolation: self.render_interpolation,
-        }
-    }
-
     fn click_tab_debug(
         &mut self,
         (lx, ly): (f32, f32),
@@ -1333,10 +1236,11 @@ impl DevMenuState {
         // Right column: VSync, Render Interpolation, and FPS Limit preset button.
         let r_vsync = UiRect::new(rx, cy + 4.0, rw, 24.0);
         if r_vsync.contains(lx, ly) {
-            self.vsync = !self.vsync;
-            self.persisted_pacing = None;
-            actions.push(self.pacing_action());
-            self.save_ini(vfs, options);
+            options.openkor.vsync = !options.openkor.vsync;
+            options.openkor_cli_shadow.vsync = None;
+            self.sync_from_openkor(options);
+            actions.push(options.pacing_action());
+            options.save_openkor_ini(vfs);
             self.set_status(if self.vsync {
                 "VSync: ВКЛ"
             } else {
@@ -1346,10 +1250,11 @@ impl DevMenuState {
         }
         let r_interp = UiRect::new(rx, cy + 32.0, rw, 24.0);
         if r_interp.contains(lx, ly) {
-            self.render_interpolation = !self.render_interpolation;
-            self.persisted_pacing = None;
-            actions.push(self.pacing_action());
-            self.save_ini(vfs, options);
+            options.openkor.render_interpolation = !options.openkor.render_interpolation;
+            options.openkor_cli_shadow.render_interpolation = None;
+            self.sync_from_openkor(options);
+            actions.push(options.pacing_action());
+            options.save_openkor_ini(vfs);
             self.set_status(if self.render_interpolation {
                 "Интерполяция кадров: ВКЛ"
             } else {
@@ -1359,10 +1264,11 @@ impl DevMenuState {
         }
         let r_fps = UiRect::new(rx, cy + 64.0, rw, 28.0);
         if r_fps.contains(lx, ly) {
-            self.max_fps = next_fps_cap_preset(self.max_fps);
-            self.persisted_pacing = None;
-            actions.push(self.pacing_action());
-            self.save_ini(vfs, options);
+            options.openkor.max_fps = step_preset_u32(options.openkor.max_fps, &FPS_CAP_PRESETS, 1);
+            options.openkor_cli_shadow.max_fps = None;
+            self.sync_from_openkor(options);
+            actions.push(options.pacing_action());
+            options.save_openkor_ini(vfs);
             let lbl = fps_cap_label(self.max_fps);
             self.set_status(format!("Лимит FPS: {lbl}"));
             return;
@@ -1387,14 +1293,18 @@ impl DevMenuState {
             return;
         }
         if UiRect::new(cx, cy + 158.0, 340.0, 26.0).contains(lx, ly) {
-            let next = next_supported_msaa_preset(self.msaa_samples, self.supported_msaa_mask);
-            if next == self.msaa_samples && (self.supported_msaa_mask & 0b110) == 0 {
+            let mask = options.supported_msaa_mask | 0b001;
+            let next = step_supported_msaa(options.openkor.msaa_samples, mask, 1);
+            if next == options.openkor.msaa_samples && (mask & 0b110) == 0 {
                 self.set_status("MSAA не поддерживается текущим GPU-адаптером");
             } else {
-                self.msaa_samples = next;
-                self.persisted_msaa = None;
+                options.openkor.msaa_samples = next;
+                options.openkor.preset = GraphicsPreset::Custom;
+                options.openkor_cli_shadow.msaa_samples = None;
+                options.openkor_cli_shadow.preset = None;
+                self.sync_from_openkor(options);
                 actions.push(UiAction::SetMsaaSamples(next));
-                self.save_ini(vfs, options);
+                options.save_openkor_ini(vfs);
                 self.set_status(format!("MSAA: {}", msaa_label(next)));
             }
         }
@@ -2850,57 +2760,6 @@ fn format_hud_scale_status(scale_pct: u32) -> String {
     }
 }
 
-fn next_fps_cap_preset(curr: u32) -> u32 {
-    const PRESETS: [u32; 5] = [0, 60, 120, 144, 240];
-    for (i, &p) in PRESETS.iter().enumerate() {
-        if curr == p {
-            return PRESETS[(i + 1) % PRESETS.len()];
-        }
-    }
-    0
-}
-
-fn fps_cap_label(cap: u32) -> String {
-    if cap == 0 {
-        "Без лим.".to_owned()
-    } else {
-        cap.to_string()
-    }
-}
-
-#[inline]
-fn normalize_msaa_samples(samples: u32) -> u32 {
-    if samples >= 4 {
-        4
-    } else if samples >= 2 {
-        2
-    } else {
-        1
-    }
-}
-
-fn next_supported_msaa_preset(curr: u32, supported_mask: u8) -> u32 {
-    const PRESETS: [(u32, u8); 3] = [(1, 0b001), (2, 0b010), (4, 0b100)];
-    let mask = supported_mask | 0b001;
-    let norm = normalize_msaa_samples(curr);
-    let start = PRESETS.iter().position(|&(v, _)| v == norm).unwrap_or(0);
-    for step in 1..=PRESETS.len() {
-        let (val, bit) = PRESETS[(start + step) % PRESETS.len()];
-        if (mask & bit) != 0 {
-            return val;
-        }
-    }
-    1
-}
-
-fn msaa_label(samples: u32) -> &'static str {
-    match normalize_msaa_samples(samples) {
-        2 => "2x",
-        4 => "4x",
-        _ => "Выкл",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3004,8 +2863,8 @@ mod tests {
             }]
         );
 
-        // Cycle FPS cap button through 0 -> 60 -> 120 -> 144 -> 240 -> 0
-        let expected = [60, 120, 144, 240, 0];
+        // Cycle FPS cap button through 0 -> 30 -> 60 -> 90 -> 120 -> 144 -> 240 -> 0
+        let expected = [30, 60, 90, 120, 144, 240, 0];
         for cap in expected {
             let acts = dm.handle_click(rx + 20.0, cy + 74.0, 1280.0, 720.0, &snap, &mut opts, &vfs);
             assert_eq!(dm.max_fps, cap);
@@ -3019,36 +2878,74 @@ mod tests {
             );
         }
 
-        // Leave cap at 144 and verify INI round-trip via Vfs.
-        let _ = dm.handle_click(rx + 20.0, cy + 74.0, 1280.0, 720.0, &snap, &mut opts, &vfs); // 60
-        let _ = dm.handle_click(rx + 20.0, cy + 74.0, 1280.0, 720.0, &snap, &mut opts, &vfs); // 120
-        let _ = dm.handle_click(rx + 20.0, cy + 74.0, 1280.0, 720.0, &snap, &mut opts, &vfs); // 144
+        // Leave cap at 144 and verify `openkor.ini` round-trip via `UiController::load_mess`.
+        for _ in 0..5 {
+            let _ = dm.handle_click(rx + 20.0, cy + 74.0, 1280.0, 720.0, &snap, &mut opts, &vfs);
+        }
         assert_eq!(dm.max_fps, 144);
+        assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_ok());
 
-        let mut dm2 = DevMenuState::default();
-        let mut opts2 = UiOptions::default();
-        dm2.load_ini(&vfs, &mut opts2);
-        assert!(!dm2.vsync);
-        assert_eq!(dm2.max_fps, 144);
-        assert!(!dm2.render_interpolation);
+        let mut ctrl2 = crate::UiController::default();
+        ctrl2.load_mess(&vfs);
+        assert!(!ctrl2.dev_menu.vsync);
+        assert_eq!(ctrl2.dev_menu.max_fps, 144);
+        assert!(!ctrl2.dev_menu.render_interpolation);
 
-        // One-shot CLI override must NOT overwrite `dev_menu.ini` when toggling unrelated Mini-HUD.
-        dm2.apply_runtime_pacing_override(true, 60, false);
+        // One-shot CLI override must NOT overwrite `openkor.ini` when toggling unrelated Mini-HUD
+        // (and `dev_menu.ini` must stay strictly debug-only).
+        ctrl2
+            .options
+            .openkor_cli_shadow
+            .override_vsync(&mut ctrl2.options.openkor, true);
+        ctrl2
+            .options
+            .openkor_cli_shadow
+            .override_max_fps(&mut ctrl2.options.openkor, 60);
+        ctrl2
+            .options
+            .openkor_cli_shadow
+            .override_render_interpolation(&mut ctrl2.options.openkor, false);
+        ctrl2.dev_menu.sync_from_openkor(&ctrl2.options);
         assert_eq!(
-            (dm2.vsync, dm2.max_fps, dm2.render_interpolation),
+            (
+                ctrl2.dev_menu.vsync,
+                ctrl2.dev_menu.max_fps,
+                ctrl2.dev_menu.render_interpolation
+            ),
             (true, 60, false)
         );
-        dm2.tab = DevMenuTab::Debug;
-        let _ = dm2.handle_click(cx + 12.0, cy + 12.0, 1280.0, 720.0, &snap, &mut opts2, &vfs);
-        assert!(dm2.mini_hud);
-
-        let mut dm3 = DevMenuState::default();
-        let mut opts3 = UiOptions::default();
-        dm3.load_ini(&vfs, &mut opts3);
-        assert!(dm3.mini_hud, "unrelated Mini-HUD toggle must persist");
+        ctrl2.dev_menu.tab = DevMenuTab::Debug;
+        let _ = ctrl2.dev_menu.handle_click(
+            cx + 12.0,
+            cy + 12.0,
+            1280.0,
+            720.0,
+            &snap,
+            &mut ctrl2.options,
+            &vfs,
+        );
+        assert!(ctrl2.dev_menu.mini_hud);
+        let dm_text = String::from_utf8(vfs.read("dev_menu.ini").unwrap()).unwrap();
         assert!(
-            !dm3.vsync && dm3.max_fps == 144 && !dm3.render_interpolation,
-            "CLI override must not clobber dev_menu.ini"
+            !dm_text.contains("vsync="),
+            "dev_menu.ini must be debug-only"
+        );
+        assert!(
+            !dm_text.contains("msaa="),
+            "dev_menu.ini must be debug-only"
+        );
+
+        let mut ctrl3 = crate::UiController::default();
+        ctrl3.load_mess(&vfs);
+        assert!(
+            ctrl3.dev_menu.mini_hud,
+            "unrelated Mini-HUD toggle must persist"
+        );
+        assert!(
+            !ctrl3.dev_menu.vsync
+                && ctrl3.dev_menu.max_fps == 144
+                && !ctrl3.dev_menu.render_interpolation,
+            "CLI override must not clobber openkor.ini"
         );
     }
 
@@ -3083,7 +2980,7 @@ mod tests {
         let _ = dm.handle_pointer_move(rx + rw * 0.57, cy + 120.0, 1280.0, 720.0, &mut opts);
         assert_eq!(opts.top_hud.gap_px, 228);
         assert_eq!(dm.status_msg, "Пробел HUD: 228 px (вырез до 200 px)");
-        dm.handle_pointer_release(&opts, &vfs);
+        dm.handle_pointer_release(&mut opts, &vfs);
 
         // Press 75% along `Масштаб HUD` slider (50..=250 -> 200%) and release.
         let _ = dm.handle_click(
@@ -3096,24 +2993,23 @@ mod tests {
             &vfs,
         );
         assert_eq!(opts.top_hud.scale_pct, 200);
-        dm.handle_pointer_release(&opts, &vfs);
+        dm.handle_pointer_release(&mut opts, &vfs);
 
-        // Reload into fresh DevMenuState + UiOptions from `dev_menu.ini`.
-        let mut dm2 = DevMenuState::default();
-        let mut opts2 = UiOptions::default();
-        dm2.load_ini(&vfs, &mut opts2);
-        assert_eq!(opts2.top_hud.gap_px, 228);
-        assert_eq!(opts2.top_hud.scale_pct, 200);
+        // Reload into fresh UiController from `openkor.ini`.
+        let mut ctrl2 = crate::UiController::default();
+        ctrl2.load_mess(&vfs);
+        assert_eq!(ctrl2.options.top_hud.gap_px, 228);
+        assert_eq!(ctrl2.options.top_hud.scale_pct, 200);
 
         // Out-of-range INI values clamp safely.
         vfs.write(
-            "dev_menu.ini",
-            b"[DEBUG]\r\nhud_top_gap=9999\r\nhud_scale_pct=5\r\n",
+            crate::OPENKOR_INI_PATH,
+            b"[HUD]\r\ntop_gap_px=9999\r\nscale_pct=5\r\n",
         )
         .unwrap();
-        dm2.load_ini(&vfs, &mut opts2);
-        assert_eq!(opts2.top_hud.gap_px, TOP_HUD_MAX_GAP_PX);
-        assert_eq!(opts2.top_hud.scale_pct, TOP_HUD_SCALE_PCT_MIN);
+        ctrl2.load_mess(&vfs);
+        assert_eq!(ctrl2.options.top_hud.gap_px, TOP_HUD_MAX_GAP_PX);
+        assert_eq!(ctrl2.options.top_hud.scale_pct, TOP_HUD_SCALE_PCT_MIN);
     }
 
     #[test]
@@ -3130,16 +3026,13 @@ mod tests {
 
     #[test]
     fn debug_tab_msaa_cycles_only_supported_presets_isolates_cli_and_avoids_overlap() {
-        let mut dm = DevMenuState {
-            open: true,
-            tab: DevMenuTab::Debug,
-            ..DevMenuState::default()
-        };
-        let mut opts = UiOptions::default();
+        let mut ctrl = crate::UiController::default();
+        ctrl.dev_menu.open = true;
+        ctrl.dev_menu.tab = DevMenuTab::Debug;
         let snap = HudSnapshot::default();
         let vfs = openkor_vfs::MemoryVfs::new();
 
-        let win = dm.clamped_window(1280.0, 720.0);
+        let win = ctrl.dev_menu.clamped_window(1280.0, 720.0);
         let cx = win.x + 14.0;
         let cy = win.y + 78.0;
         let cw_in = win.w - 28.0;
@@ -3154,86 +3047,118 @@ mod tests {
         assert!(msaa_rect.y + msaa_rect.h < light_hdr_y);
 
         // Adapter supports `{1, 4}` (no 2x): clicking cycles `1 -> 4 -> 1` without getting stuck!
-        dm.sync_msaa_capabilities(0b101, 1);
-        let a1 = dm.handle_click(
+        ctrl.sync_msaa_capabilities(0b101, 1);
+        let a1 = ctrl.dev_menu.handle_click(
             msaa_rect.x + 10.0,
             msaa_rect.y + 10.0,
             1280.0,
             720.0,
             &snap,
-            &mut opts,
+            &mut ctrl.options,
             &vfs,
         );
         assert_eq!(a1, vec![UiAction::SetMsaaSamples(4)]);
-        assert_eq!(dm.msaa_samples, 4);
+        assert_eq!(ctrl.dev_menu.msaa_samples, 4);
+        assert_eq!(ctrl.options.openkor.preset, GraphicsPreset::Custom);
 
-        // Verify INI persisted `msaa=4`.
-        let mut dm_loaded = DevMenuState::default();
-        let mut opts_loaded = UiOptions::default();
-        dm_loaded.load_ini(&vfs, &mut opts_loaded);
-        assert_eq!(dm_loaded.msaa_samples, 4);
+        // Verify `openkor.ini` persisted `msaa=4`.
+        let mut ctrl_loaded = crate::UiController::default();
+        ctrl_loaded.load_mess(&vfs);
+        assert_eq!(ctrl_loaded.dev_menu.msaa_samples, 4);
 
-        let a2 = dm.handle_click(
+        let a2 = ctrl.dev_menu.handle_click(
             msaa_rect.x + 10.0,
             msaa_rect.y + 10.0,
             1280.0,
             720.0,
             &snap,
-            &mut opts,
+            &mut ctrl.options,
             &vfs,
         );
         assert_eq!(a2, vec![UiAction::SetMsaaSamples(1)]);
-        assert_eq!(dm.msaa_samples, 1);
+        assert_eq!(ctrl.dev_menu.msaa_samples, 1);
 
         // CLI override (`msaa=4`) over persisted `msaa=1` must NOT clobber disk on unrelated toggle.
-        dm.apply_runtime_msaa_override(4);
-        assert_eq!(dm.msaa_samples, 4);
-        let _ = dm.handle_click(cx + 10.0, cy + 10.0, 1280.0, 720.0, &snap, &mut opts, &vfs);
-        let mut dm_check = DevMenuState::default();
-        dm_check.load_ini(&vfs, &mut opts_loaded);
+        ctrl.options
+            .openkor_cli_shadow
+            .override_msaa(&mut ctrl.options.openkor, 4);
+        ctrl.dev_menu.sync_from_openkor(&ctrl.options);
+        assert_eq!(ctrl.dev_menu.msaa_samples, 4);
+        let _ = ctrl.dev_menu.handle_click(
+            cx + 10.0,
+            cy + 10.0,
+            1280.0,
+            720.0,
+            &snap,
+            &mut ctrl.options,
+            &vfs,
+        );
+        let mut ctrl_check = crate::UiController::default();
+        ctrl_check.load_mess(&vfs);
         assert_eq!(
-            dm_check.msaa_samples, 1,
-            "CLI --msaa override must not clobber persisted msaa=1 in dev_menu.ini"
+            ctrl_check.dev_menu.msaa_samples, 1,
+            "CLI --msaa override must not clobber persisted msaa=1 in openkor.ini"
         );
 
-        // Software 1x-only adapter emits no SetMsaaSamples action and sets an informative toast.
-        dm.sync_msaa_capabilities(0b001, 1);
-        let a_sw = dm.handle_click(
+        // Software 1x-only adapter emits no SetMsaaSamples action and sets an informative toast,
+        // without flipping persisted preset or overwriting openkor.ini.
+        ctrl.options
+            .openkor
+            .apply_preset(GraphicsPreset::High, 0b111);
+        ctrl.options.openkor_cli_shadow.clear_graphics_shadows();
+        ctrl.options.save_openkor_ini(&vfs);
+        ctrl.sync_msaa_capabilities(0b001, 1);
+        assert_eq!(ctrl.dev_menu.msaa_samples, 1);
+        assert_eq!(ctrl.options.openkor.preset, GraphicsPreset::High);
+        ctrl.options.save_openkor_ini(&vfs);
+        let mut ctrl_after_sw = crate::UiController::default();
+        ctrl_after_sw.load_mess(&vfs);
+        assert_eq!(ctrl_after_sw.options.openkor.preset, GraphicsPreset::High);
+        assert_eq!(ctrl_after_sw.options.openkor.msaa_samples, 4);
+
+        let a_sw = ctrl.dev_menu.handle_click(
             msaa_rect.x + 10.0,
             msaa_rect.y + 10.0,
             1280.0,
             720.0,
             &snap,
-            &mut opts,
+            &mut ctrl.options,
             &vfs,
         );
         assert!(a_sw.is_empty());
-        assert!(dm.status_msg.contains("MSAA"));
+        assert!(ctrl.dev_menu.status_msg.contains("MSAA"));
     }
 
     #[test]
-    fn touch_hud_settings_roundtrip_and_clamp_in_dev_menu_ini() {
+    fn touch_hud_settings_roundtrip_and_clamp_in_openkor_ini() {
         let vfs = MemoryVfs::new();
-        let dm = DevMenuState::default();
         let mut opts = UiOptions::default();
-        opts.touch_hud.steer_mode = TouchSteerMode::Slider;
+        opts.touch_hud.steer_mode = crate::TouchSteerMode::Slider;
         opts.touch_hud.safe_inset_px = 48;
-        dm.save_ini(&vfs, &opts);
+        opts.save_openkor_ini(&vfs);
 
-        let mut dm2 = DevMenuState::default();
-        let mut loaded = UiOptions::default();
-        dm2.load_ini(&vfs, &mut loaded);
-        assert_eq!(loaded.touch_hud.steer_mode, TouchSteerMode::Slider);
-        assert_eq!(loaded.touch_hud.safe_inset_px, 48);
+        let mut ctrl2 = crate::UiController::default();
+        ctrl2.load_mess(&vfs);
+        assert_eq!(
+            ctrl2.options.touch_hud.steer_mode,
+            crate::TouchSteerMode::Slider
+        );
+        assert_eq!(ctrl2.options.touch_hud.safe_inset_px, 48);
 
         // Out-of-range safe inset clamps cleanly to TOUCH_MAX_SAFE_INSET_PX.
         vfs.write(
-            "dev_menu.ini",
-            b"[DEBUG]\r\ntouch_steer_mode=buttons\r\ntouch_safe_inset=999\r\n",
+            crate::OPENKOR_INI_PATH,
+            b"[TOUCH]\r\nsteer_mode=buttons\r\nsafe_inset_px=999\r\n",
         )
         .unwrap();
-        dm2.load_ini(&vfs, &mut loaded);
-        assert_eq!(loaded.touch_hud.steer_mode, TouchSteerMode::Buttons);
-        assert_eq!(loaded.touch_hud.safe_inset_px, TOUCH_MAX_SAFE_INSET_PX);
+        ctrl2.load_mess(&vfs);
+        assert_eq!(
+            ctrl2.options.touch_hud.steer_mode,
+            crate::TouchSteerMode::Buttons
+        );
+        assert_eq!(
+            ctrl2.options.touch_hud.safe_inset_px,
+            crate::TOUCH_MAX_SAFE_INSET_PX
+        );
     }
 }
