@@ -106,7 +106,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 0 — Modern Backend Baseline, Reversed-Z & HDR/LDR Target Boundary
+### Phase 0 — Modern Backend Baseline, Reversed-Z & HDR/LDR Target Boundary *(Done)*
 
 *Remove legacy API constraints, establish `Depth32Float` Reversed-Z, and separate 3D HDR targets from 2D/UI LDR targets while preserving exact D3D7 parity.*
 
@@ -127,7 +127,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 1 — Quick Wins, `openkor.ini` & Graphics Settings Menu
+### Phase 1 — Quick Wins, `openkor.ini` & Graphics Settings Menu *(Done)*
 
 *Ship immediate player-facing improvements in a fast, low-risk milestone before rewriting the 3D shader core.*
 
@@ -140,7 +140,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 2 — Modern 3D Core & Decoupling from Direct3D 7
+### Phase 2 — Modern 3D Core & Decoupling from Direct3D 7 *(Done)*
 
 *Replace the D3D7 state-machine bottleneck with clean semantic materials, compact geometry, linear HDR shading, modular WGSL shaders, and an immutable per-frame override snapshot.*
 
@@ -163,7 +163,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 3 — Reworked Per-Pixel Lighting (Clustered Forward+)
+### Phase 3 — Reworked Per-Pixel Lighting (Clustered Forward+) *(Done)*
 
 *Eliminate Direct3D 7's Gouraud vertex lighting and 8-light-per-object ceiling across all views — without any unnecessary prepass.*
 
@@ -182,26 +182,32 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ### Phase 4 — Dynamic Shadows
 
-*Add full sun/moon and vehicle/spotlight shadows with clean, shimmer-free edges and zero simulation side effects.*
+*Add full sun/moon and vehicle/spotlight shadows with clean, shimmer-free edges and zero simulation side effects. Delivered in two sequential shippable OpenSpec milestones (4.1 CSM & Shadow Infrastructure, then 4.2 Headlight & Spotlight Shadow Atlas).*
 
-- **Side-Effect-Free Shadow Traversal via `PreparedRenderFrame`**
-  - Split `TerrainRenderer` into once-per-frame `update_main_camera_foliage()` (which feeds `last_solid_trees` to physics) and read-only `render_terrain_and_foliage(view)` so shadow views **never** mutate physics colliders or Oracle determinism.
-  - Render shadow views strictly via read-only traversal over `(&SceneGraph, &PreparedRenderFrame)`:
-    - **Portal-free room traversal**: visit every room whose sphere intersects the shadow volume so one-way portals never drop shadow casters.
-    - **Main-camera LOD matching**: evaluate LOD distances from the main camera so shadow silhouettes match on-screen geometry.
-    - **Two-sided rendering**: disable backface culling for single-plane forest walls, fences, and foliage (using fragment `discard` on cutouts at `sample_count = 1`); suppress phantom shadows from portal-culled trees inside the main frustum and handle `$$People` cutouts cleanly.
-- **Sun & Moon Cascaded Shadow Maps (CSM)**
-  - Single active directional shadow caster handing off smoothly between antipodal sun and moon via horizon fade.
-  - **Texel-snapped cascade bounds** (player-centered or frustum-sliced) to prevent edge swimming during motion.
-  - **Staggered far-cascade updates** (storing and uploading each cascade's **cached view-proj matrix from the frame it was last rendered**, preventing 15–30 Hz distant shadow jitter) plus **depth clamping** (using optional `wgpu::Features::DEPTH_CLIP_CONTROL` when supported, with a vertex-shader depth-clamp fallback on Android GPUs without it) so tall buildings/bridges behind the near plane cast full-length shadows.
-- **Headlight & Spotlight Shadow Atlas**
-  - Shared shadow atlas with reserved per-frame slots for the player's headlights and dynamically allocated slots for AI headlights and street spotlights.
-  - Priority selection with **hysteresis and smooth shadow-strength fade** to prevent popping; **static spotlight caching** that only re-renders when a vehicle enters the light cone.
-- **Edge Filtering, World Integration & Debug Views**
-  - Configurable PCF / pixel-noise-rotated Poisson disk filtering with texel-scaled **normal-offset bias** + slope depth bias.
-  - **`blobShadows=auto`**: smoothly fade out retail tree ground blobs and soften vehicle ground decals into subtle contact darkening whenever directional CSM shadows are active.
-  - **Shadow reception on water & glass**: dim sky reflections on water under bridges and shadow lit transparent surfaces using the same maps.
-  - Add **CSM Cascade Overlay & Shadow Atlas Preview** debug views to `F11`.
+- **Vulkan 1.1 Binding & Bias Constraints**
+  - Because fragment `@group(0)` already consumes both allowed storage buffers (`lights` + `cluster_data`), all CSM cascade matrices, split depths, and shadow-atlas slot metadata MUST be passed via a dedicated **`ShadowUniforms` uniform buffer** (and/or aligned fields inside `GpuLight`) plus `texture_depth_2d_array` / `texture_depth_2d` and `sampler_comparison` — **never** a third fragment SSBO.
+  - Apply texel-scaled **normal-offset bias** + slope depth bias carefully on `IS_FOLIAGE` and `TWO_SIDED` geometry (single-plane forest walls, fences, and foliage) using reduced/clamped normal offset so shadows stay anchored without peter-panning.
+
+- **Milestone 4.1 — Shadow Infrastructure & Sun/Moon Cascaded Shadow Maps (CSM)**
+  - **Side-Effect-Free Shadow Traversal via `PreparedRenderFrame`**:
+    - Split `TerrainRenderer` into once-per-frame `update_main_camera_foliage()` (which feeds `last_solid_trees` to physics) and read-only `render_terrain_and_foliage(view)` so shadow views **never** mutate physics colliders or Oracle determinism.
+    - Render shadow views strictly via read-only traversal over `(&SceneGraph, &PreparedRenderFrame)`: **portal-free room traversal** (visit every room whose sphere intersects the shadow volume so one-way portals never drop shadow casters), **main-camera LOD matching** (evaluate LOD distances from the main camera so silhouettes match on-screen geometry), and **two-sided depth rendering** for single-plane forest walls, fences, and foliage (using fragment `discard` on cutouts at `sample_count = 1`, handling `$$People` cutouts cleanly, and suppressing phantom shadows from portal-culled trees inside the main frustum).
+  - **Sun & Moon CSM**:
+    - Single active directional shadow caster handing off smoothly between antipodal sun and moon via horizon fade.
+    - **Texel-snapped cascade bounds** (player-centered or frustum-sliced) to prevent edge swimming during motion.
+    - **Staggered far-cascade updates** (storing and uploading each cascade's **cached view-proj matrix from the frame it was last rendered**, preventing 15–30 Hz distant shadow jitter) plus **depth clamping** (using optional `wgpu::Features::DEPTH_CLIP_CONTROL` when supported, with a vertex-shader depth-clamp fallback on Android GPUs without it) so tall buildings/bridges behind the near plane cast full-length shadows.
+  - **Filtering, `blobShadows=auto`, Settings & Debug View**:
+    - Configurable PCF / pixel-noise-rotated Poisson disk filtering with texel-scaled normal-offset + slope depth bias.
+    - **`blobShadows=auto`**: smoothly fade out retail tree ground blobs (fixing the inverted `shadtree0`/`shadtree1` tree-type mapping in `retail_tree_shadow_spec` at the same time) and soften vehicle ground decals into subtle contact darkening whenever directional CSM shadows are active.
+    - Add shadow quality controls (`openkor.ini` `[GRAPHICS]` + unified Graphics UI) and **CSM Cascade Overlay** debug view to `F11`.
+
+- **Milestone 4.2 — Headlight & Spotlight Shadow Atlas + Transparent Reception**
+  - **Headlight & Spotlight Shadow Atlas**:
+    - Shared shadow atlas with reserved per-frame slots for the player's headlights and dynamically allocated slots for AI headlights and street spotlights.
+    - Priority selection with **hysteresis and smooth shadow-strength fade** to prevent popping; **static spotlight caching** that only re-renders when a vehicle enters the light cone.
+  - **Transparent Reception & Debug View**:
+    - **Shadow reception on water & glass**: dim sky reflections on water under bridges and shadow lit transparent surfaces using the same CSM + atlas maps.
+    - Add **Shadow Atlas Preview** debug view to `F11`.
 
 ---
 
@@ -238,7 +244,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 - **Volumetric Light Beams & Atmospheric Fog (Optional)**: soft depth-aware light shafts from headlights and streetlamps in rain/fog, plus smoother height/horizon fog blending across all 8 weather zones (`W1..W8`).
 - **`FXAA`**: lightweight post-AA fallback when `msaa = 1` is selected.
 - **Camera, High-Refresh Interpolation, Effects & Map Polish**:
-  - **Full `120–240+ Hz` Interpolation Pass**: audit and extend sub-tick `alpha` interpolation across vehicle chassis, trailers, wheel spin/steer, cab rock, camera, dashboard gauges, wipers, particles, and dynamic vehicle lights/shadow transforms so high-refresh displays run with zero 60 Hz judder while simulation remains deterministic at 60 Hz.
+  - **Full `120–240+ Hz` Interpolation Audit**: extend existing sub-tick `alpha` interpolation (already covering camera, chassis, wheels, cab rock, gauges/wipers, sirens, and scene nodes) to newly added Phase 3–5 dynamic render entities (local vehicle lights, shadow cascade/spot transforms, particles, and reflective probe state) so high-refresh displays run with zero 60 Hz judder while simulation remains deterministic at 60 Hz.
   - Anti-aliased full-map and minimap road lines with configurable thickness and icon/label scaling.
   - Optional unified cabin + world zoom (`Home`/`End`) with wider zoom bounds.
   - Wheel-slip tire smoke on asphalt skids/burnouts (opt-in visual enhancement) and improved windshield raindrop distortion.
