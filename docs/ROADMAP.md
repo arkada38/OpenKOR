@@ -267,17 +267,20 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ### Phase 7 — Future-Proofing: Bandwidth Optimization, GPU Instancing, PBR Modding & Platform Tuning
 
-*Unlock modern performance ceilings and long-term community extensibility.*
+*Unlock modern performance ceilings and long-term community extensibility. Delivered in three sequential shippable OpenSpec milestones (7.1 HiDPI / 4K MSAA Bandwidth, Pass Fusion & Platform Profiling, 7.2 GPU Instancing & Batch Consolidation, and 7.3 PBR Mod Overlays, Loading PSO Pre-Warming & Expanded Golden Regression Suite).*
 
-- **HiDPI / 4K MSAA Memory-Bandwidth Optimization & Profiling**
-  - Compact Prepass normal/roughness target format (`Rgba16Float` → 32-bit packed `Rgba8Unorm`/`Rgb10a2Unorm`, cutting MSAA 2×/4× Prepass VRAM and DRAM traffic by 50%), audit `StoreOp::Discard` / MSAA attachment reuse / Hi-Z scaling on 4K Retina displays, and calibrate HiDPI default MSAA / render-scale budgets so `High`/`Ultra` stay smooth even on 4K Retina laptops.
-- **GPU Instancing & Batch Consolidation**
+- **Milestone 7.1 — HiDPI / 4K MSAA Bandwidth, Pass Fusion, Hi-Z Split & Adaptive Scale Profiling**
+  - **Compact 32-bit Prepass Target (`Rgba16Float` → `Rgba8Unorm`)**: pack octahedral normals (`oct_encode * 0.5 + 0.5`), wet-road roughness, and cutout coverage into `Rgba8Unorm` across `PrepassTargets`, `prepass.wgsl`, `gtao.wgsl`, `ssr.wgsl`, and `ssr_composite.wgsl`, cutting MSAA 2×/4× Prepass VRAM and DRAM resolve/read bandwidth by 50%.
+  - **SSR-Only `cab_1x` Allocation & Split Single-Mip Hi-Z Textures**: move `cab_1x` out of `PrepassTargets` into `SsrTargets` (eliminating an unused full-res `Rgba16Float` attachment during standalone Desktop GTAO) and split `depth_hiz` into two separate single-mip `R32Float` textures (`depth_hiz_0` 1/2, `depth_hiz_1` 1/4) to eliminate cross-mip same-texture barrier stalls on Metal/Vulkan.
+  - **TBDR Render-Pass Fusion (`SSR Composite` + `Cab3D Composite` into `PostSsr1x`) & `StoreOp::Discard` Audit**: fuse Pass 6b SSR bilateral composite into the start of Pass 7 `PostSsr1x`, fuse Pass 8 `CabComposite` into the trailing top-mirror `PostSsr1x` pass, merge consecutive `1×` `PostSsr1x` passes cleanly, replace full `mat4x4` per-tap reconstruction in `gtao.wgsl` with scalar projection math, and expose `fused_composite_passes` + `estimated_target_vram_bytes()` telemetry.
+  - **HiDPI-Aware `Auto` 3D Render Scale & Frame-Pacing Calibration**: add `"Авто"` (`render_scale_pct = 0` / `auto` in `openkor.ini`, default for `Medium`/`High`/`Ultra` while keeping `Classic` at explicit `100%` and `Low` at `75%`) resolving cleanly by native drawable long edge (`<= 1920 px` → `100%`, `1921..=2560 px` → `85%`, `> 2560 px` → `67%`) so 3K/4K Retina displays maintain smooth 60–120 FPS with 100% native-sharp 2D HUD/menus, while preserving explicit `50..=150%` and `--render-scale` overrides and `60 / 90 / 120 Hz` pacing profiles for Desktop and Android.
+
+- **Milestone 7.2 — GPU Instancing & Batch Consolidation**
   - Instance high-count world geometry via the `@group(2)` `VERTEX` storage buffer — procedural trees, terrain foliage, streetlamps, rain/snow particles, and skidmarks/debris — cutting CPU draw overhead on Android Vulkan and dense scenes (without over-complicating low-count unique traffic vehicles).
-- **PBR Texture & Material Overlays for Mods**
+
+- **Milestone 7.3 — PBR Texture & Material Overlays for Mods, Loading PSO Pre-Warming & Expanded Golden Regression Suite**
   - Extend `SceneAssetBank` and `openkor-vfs` (`--mod-dir`) to auto-discover optional sidecar PBR maps (`*_normal.png`, `*_roughness.png`, `*_metallic.png`, `*_emissive.png`) alongside retail `.txr`/`.res` slots and merge mod `materials.ini` overrides — letting community texture packs upgrade visuals without code changes.
-- **Platform Profiling, Frame Pacing, Pipeline Warmup & Expanded Golden Regression Suite**
-  - Establish frame-time budgets, smooth jitter-free frame pacing (including **`60 / 90 / 120 Hz`** refresh & battery-friendly profiles on Android displays), safe loading-screen shader/PSO pre-warming, and profile presets on **Apple Silicon (Metal)** and **mid-range Android `arm64-v8a` (Vulkan)**.
-  - Expand the Phase 0 offscreen `wgpu` golden test suite (with an explicit color-space and `scene_ldr` readback parity policy for `rust-render/spec.md`) to cover daytime shadows, nighttime headlights/offscreen streetlamps, rain puddles/SSR, bridge water shadows, and cabin/mirror views.
+  - Complete safe loading-screen shader/PSO pre-warming and expand the Phase 0 offscreen `wgpu` golden test suite (with an explicit color-space and `scene_ldr` readback parity policy for `rust-render/spec.md`) to cover daytime shadows, nighttime headlights/offscreen streetlamps, rain puddles/SSR, bridge water shadows, and cabin/mirror views.
 
 ---
 
