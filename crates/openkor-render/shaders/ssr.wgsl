@@ -1,9 +1,11 @@
 // Optional Desktop Screen-Space Reflections (SSR) raymarch pass (`High` Half-Res / `Ultra` Full-Res).
 // - Zero SSBOs and zero storage textures.
-// - Reads `t_depth_1x` and `t_normal_rough` strictly via `textureLoad` at exact `full_coord = px * div`.
+// - Reads `t_depth_1x`, `t_depth_hiz` (conservative Max-Z Reversed-Z pyramid), and `t_normal_rough`
+//   strictly via `textureLoad` at exact `full_coord = px * div`.
 // - Reconstructs world position from exact full-res pixel center via CPU f64 `inv_view_proj`.
-// - Linear + 4-step binary-refinement raymarch in view space with linear Reversed-Z thickness,
-//   seamless Phase 5.1 EnvProbe cubemap fallback, and rough-asphalt ping-pong temporal stabilization.
+// - Clip-space linear ray stepping (`clip_0 + clip_d * t`), conservative Hi-Z empty-space skipping,
+//   4-step binary refinement, seamless Phase 5.1 EnvProbe cubemap fallback, and rough-asphalt
+//   ping-pong temporal stabilization.
 
 struct SsrUniforms {
     view: mat4x4<f32>,           // offset 0
@@ -25,6 +27,7 @@ struct SsrUniforms {
 @group(0) @binding(4) var t_env_cubemap: texture_cube<f32>;
 @group(0) @binding(5) var t_ssr_prev: texture_2d<f32>;
 @group(0) @binding(6) var s_linear: sampler;
+@group(0) @binding(7) var t_depth_hiz: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
@@ -49,10 +52,12 @@ fn bayer4x4(p: vec2<i32>) -> f32 {
     return (tbl[idx] + 0.5) * (1.0 / 16.0);
 }
 
+// Scalar 2-FMA linear view-space Z reconstruction from Reversed-Z NDC depth (avoids mat4x4 mul).
 fn linear_view_z(ndc_z: f32) -> f32 {
-    let v = u.inv_proj * vec4<f32>(0.0, 0.0, ndc_z, 1.0);
-    let denom = select(1e-6, v.w, abs(v.w) > 1e-6);
-    return v.z / denom;
+    let vz = u.inv_proj[2].z * ndc_z + u.inv_proj[3].z;
+    let vw = u.inv_proj[2].w * ndc_z + u.inv_proj[3].w;
+    let denom = select(1e-6, vw, abs(vw) > 1e-6);
+    return vz / denom;
 }
 
 @fragment
@@ -113,37 +118,59 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let env_lod = clamp(nr.z * env_mip_max, 0.0, env_mip_max);
     let env_col = max(textureSampleLevel(t_env_cubemap, s_linear, refl_cube, env_lod).rgb, vec3<f32>(0.0));
 
-    // View-space raymarch along R with normal-offset bias to eliminate road self-intersection.
-    let ray_origin_ws = world_pos + n_vec * (0.04 + 0.002 * cam_dist);
-    let origin_vs = (u.view * vec4<f32>(ray_origin_ws, 1.0)).xyz;
     let dir_vs_raw = (u.view * vec4<f32>(r_vec, 0.0)).xyz;
     let dir_vs_len = length(dir_vs_raw);
     let dir_vs = select(vec3<f32>(0.0, 0.0, 1.0), dir_vs_raw / dir_vs_len, dir_vs_len > 1e-5);
 
-    let max_steps = clamp(u.ssr_flags.y, 16u, 64u);
-    let is_ultra = max_steps >= 48u;
-    var step_size = select(0.14, 0.12, is_ultra);
-    let step_growth = select(1.095, 1.065, is_ultra);
+    // Early-out before raymarching when fogged reflection weight is negligible (outside
+    // SSRConfidence debug view) or when the reflection ray points back toward the camera
+    // (`dir_fade == 0.0`).
+    let debug_view = u.ssr_flags.z;
+    if ((debug_view != 8u && refl_w < 0.012) || dir_vs.z <= -0.74) {
+        return vec4<f32>(max(env_col * refl_w, vec3<f32>(0.0)), 0.0);
+    }
+
+    // Clip-space linear ray setup: `clip(t) = clip_0 + clip_d * t` (replaces 60 mat4x4 muls).
+    let ray_origin_ws = world_pos + n_vec * (0.04 + 0.002 * cam_dist);
+    let origin_vs = (u.view * vec4<f32>(ray_origin_ws, 1.0)).xyz;
+    let clip_0 = u.proj * vec4<f32>(origin_vs, 1.0);
+    let clip_d = u.proj * vec4<f32>(dir_vs, 0.0);
+
+    let base_max_steps = clamp(u.ssr_flags.y, 16u, 64u);
+    let is_ultra = div <= 1;
+    // Outside standing puddles on rough damp asphalt (`puddle_mask < 0.05 && nr.z > 0.22`),
+    // reflections are heavily blurred/temporally smoothed so fewer steps suffice.
+    let max_steps = select(base_max_steps, min(base_max_steps, 20u), puddle_mask < 0.05 && nr.z > 0.22);
+    var step_size = select(0.16, 0.14, is_ultra);
+    let step_growth = select(1.11, 1.08, is_ultra);
     let jitter = bayer4x4(px);
     var t = max(step_size * jitter, 0.04);
     var prev_t = 0.0;
-    let max_dist = select(62.0, 75.0, is_ultra);
+    let max_dist = select(64.0, 76.0, is_ultra);
+
+    let hiz_levels = i32(textureNumLevels(t_depth_hiz));
+    let max_hiz_mip = min(hiz_levels - 1, 1);
+    var mip: i32 = -1;
+    var fine_steps_left: u32 = 2u;
+    var prev_xy = full_coord;
+    var prev_stride = 1.0;
 
     var hit = false;
     var hit_uv = vec2<f32>(0.0);
     var hit_t = 0.0;
 
     for (var i = 0u; i < max_steps; i = i + 1u) {
-        let cur_vs = origin_vs + dir_vs * t;
-        if (cur_vs.z <= 0.15 || t > max_dist) {
+        let cur_vz = origin_vs.z + dir_vs.z * t;
+        if (cur_vz <= 0.15 || t > max_dist) {
             break;
         }
-        let clip = u.proj * vec4<f32>(cur_vs, 1.0);
+        let clip = clip_0 + clip_d * t;
         if (clip.w <= 1e-4) {
             break;
         }
-        let s_ndc = clip.xyz / clip.w;
-        let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
+        let inv_w = 1.0 / clip.w;
+        let s_ndc_z = clip.z * inv_w;
+        let s_uv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
         if (s_uv.x < 0.0 || s_uv.x > 1.0 || s_uv.y < 0.0 || s_uv.y > 1.0) {
             break;
         }
@@ -152,35 +179,61 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             vec2<i32>(0),
             full_dims_i - vec2<i32>(1),
         );
-        let scene_z = textureLoad(t_depth_1x, s_xy, 0);
-        if (scene_z > 0.0 && s_ndc.z < scene_z) {
-            let scene_vz = linear_view_z(scene_z);
-            let depth_diff = cur_vs.z - scene_vz;
-            // Thickness scales above `step_size` so rays never tunnel through cars, trailers,
-            // poles, or buildings when exponential steps widen past 2-3 m.
+
+        var sampled_z = 0.0;
+        if (mip < 0) {
+            sampled_z = textureLoad(t_depth_1x, s_xy, 0);
+        } else {
+            let shift = u32(mip + 1);
+            let mip_dims = vec2<i32>(textureDimensions(t_depth_hiz, mip));
+            let hiz_xy = clamp(
+                s_xy >> vec2<u32>(shift),
+                vec2<i32>(0),
+                max(mip_dims - vec2<i32>(1), vec2<i32>(0)),
+            );
+            sampled_z = textureLoad(t_depth_hiz, hiz_xy, mip).r;
+        }
+
+        if (sampled_z > 0.0 && s_ndc_z < sampled_z) {
+            if (mip >= 0) {
+                // Coarse Hi-Z cell contains geometry closer than ray: revert step growth,
+                // clamp `t` so we never jump forward past the coarse hit, and march finely.
+                step_size = step_size / step_growth;
+                t = min(t, prev_t + step_size);
+                prev_stride = 1.0;
+                mip = -1;
+                fine_steps_left = 4u;
+                continue;
+            }
+            let scene_vz = linear_view_z(sampled_z);
+            let depth_diff = cur_vz - scene_vz;
             let step_span = max(t - prev_t, step_size);
             let thickness = max(0.45 + 0.07 * t, step_span * 1.65);
             if (depth_diff > 0.0 && depth_diff < thickness) {
-                // 5-step binary refinement between prev_t and t for crisp contact edges.
+                // 4-step binary refinement between `prev_t` and `t` using clip-space interpolation.
                 var lo_t = prev_t;
                 var hi_t = t;
                 var best_uv = s_uv;
                 var best_t = t;
-                for (var b = 0u; b < 5u; b = b + 1u) {
+                for (var b = 0u; b < 4u; b = b + 1u) {
                     let mid_t = 0.5 * (lo_t + hi_t);
-                    let mid_vs = origin_vs + dir_vs * mid_t;
-                    let mid_clip = u.proj * vec4<f32>(mid_vs, 1.0);
+                    let mid_clip = clip_0 + clip_d * mid_t;
                     if (mid_clip.w > 1e-4) {
-                        let mid_ndc = mid_clip.xyz / mid_clip.w;
-                        let mid_uv = vec2<f32>(mid_ndc.x * 0.5 + 0.5, 0.5 - mid_ndc.y * 0.5);
+                        let mid_inv_w = 1.0 / mid_clip.w;
+                        let mid_ndc_z = mid_clip.z * mid_inv_w;
+                        let mid_uv = vec2<f32>(
+                            mid_clip.x * mid_inv_w * 0.5 + 0.5,
+                            0.5 - mid_clip.y * mid_inv_w * 0.5,
+                        );
                         let mid_xy = clamp(
                             vec2<i32>(mid_uv * u.ssr_params.xy),
                             vec2<i32>(0),
                             full_dims_i - vec2<i32>(1),
                         );
                         let mid_scene_z = textureLoad(t_depth_1x, mid_xy, 0);
-                        if (mid_scene_z > 0.0 && mid_ndc.z < mid_scene_z) {
-                            let mid_diff = mid_vs.z - linear_view_z(mid_scene_z);
+                        if (mid_scene_z > 0.0 && mid_ndc_z < mid_scene_z) {
+                            let mid_vz = origin_vs.z + dir_vs.z * mid_t;
+                            let mid_diff = mid_vz - linear_view_z(mid_scene_z);
                             let mid_thickness = max(0.45 + 0.07 * mid_t, step_span * 1.65);
                             if (mid_diff > 0.0 && mid_diff < mid_thickness) {
                                 hi_t = mid_t;
@@ -199,10 +252,37 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 hit_t = best_t;
                 break;
             }
+            // Ray passed behind a thin foreground occluder: keep stepping finely until clear.
+            prev_xy = s_xy;
+            prev_stride = 1.0;
+            prev_t = t;
+            t = t + step_size;
+            step_size = step_size * step_growth;
+        } else {
+            // Empty space (in front of conservative Max-Z): cap stride to at most one Hi-Z cell
+            // in screen space so thin poles/signs/vehicles are never skipped over.
+            let px_delta = f32(max(abs(s_xy.x - prev_xy.x), abs(s_xy.y - prev_xy.y)));
+            let px_per_unit_step = px_delta / max(prev_stride, 1.0);
+            var stride_mul = 1.0;
+            if (mip >= 0) {
+                let cell_size = f32(1u << u32(mip + 1));
+                stride_mul = clamp(cell_size / max(px_per_unit_step, 0.25), 1.0, cell_size);
+            }
+            prev_xy = s_xy;
+            prev_stride = stride_mul;
+            prev_t = t;
+            t = t + step_size * stride_mul;
+            step_size = step_size * step_growth;
+            if (mip < 0) {
+                if (fine_steps_left > 0u) {
+                    fine_steps_left = fine_steps_left - 1u;
+                } else if (t > 1.0 && max_hiz_mip >= 0 && px_per_unit_step <= 2.0) {
+                    mip = 0;
+                }
+            } else if (mip < max_hiz_mip && px_per_unit_step <= 4.0) {
+                mip = mip + 1;
+            }
         }
-        prev_t = t;
-        t = t + step_size;
-        step_size = step_size * step_growth;
     }
 
     var confidence = 0.0;

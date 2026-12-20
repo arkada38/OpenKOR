@@ -99,9 +99,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let debug_view = u.ssr_flags.z;
 
     // Pass-5 debug views (LightClusterHeatmap, LinearDepth, ShadowCascades, PuddleMask, Roughness):
-    // exact no-op so SSR never washes out Pass 5 diagnostic overlays.
+    // discard to avoid unnecessary Rgba16Float ROP read-modify-write bandwidth.
     if (debug_view == 1u || debug_view == 2u || debug_view == 3u || debug_view == 5u || debug_view == 6u) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        discard;
     }
 
     let nr = textureLoad(t_normal_rough, full_xy, 0);
@@ -109,7 +109,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (debug_view == 7u) {
         // Normals debug view: exact replace on geometry (`nr.w > 0`), preserve sky (`nr.w == 0`).
         if (nr.w <= 0.0) {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            discard;
         }
         let n = oct_decode(nr.xy);
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 0.0);
@@ -125,9 +125,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(heat * 0.78, 0.22);
     }
 
-    // Normal SSR (Off / ShadowAtlas): strictly wet SSR pixels receive additive reflection.
+    // Normal SSR (Off / ShadowAtlas): discard dry/matte/sky pixels to skip Rgba16Float ROP traffic.
     if (nr.w <= 0.0 || nr.z > SSR_MAX_ROUGHNESS) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        discard;
     }
     let ssr = sample_ssr_bilateral(full_xy, nr.z);
     return vec4<f32>(max(ssr.rgb, vec3<f32>(0.0)), 1.0);

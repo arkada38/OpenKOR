@@ -6684,6 +6684,106 @@ fn phase5_desktop_prepass_depth_resolve_ssr_cab_msaa_and_debug_views() {
             "msaa={eff_msaa}: Pass-5 Roughness debug view must stay intact under active SSR (road={rough_road:?}, curb={rough_curb:?})"
         );
 
+        // 3b. Dry-day fast path (0 GPU SSR passes), wet->dry->wet history reset, and odd-size Hi-Z.
+        let render_custom_ssr = |eng: &mut RenderEngine,
+                                 w: u32,
+                                 h: u32,
+                                 wetness: f32,
+                                 debug_view: RenderDebugView,
+                                 draw_pillar: bool|
+         -> Vec<u8> {
+            let mut r_st = road_st.clone();
+            let mut p_st = pillar_st.clone();
+            let pv = PixelViewport::full(w, h);
+            let lv = LogicalViewport::new(0.0, 0.0, w as f32, h as f32);
+            r_st.pixel_viewport = pv;
+            r_st.logical_viewport = lv;
+            p_st.pixel_viewport = pv;
+            p_st.logical_viewport = lv;
+            eng.set_render_debug_view(debug_view);
+            eng.set_surface_wetness(wetness, 0.0, 1.0);
+            eng.set_primary_camera_matrices(&view_4x4, &proj_4x4);
+            assert!(eng.begin_prepass());
+            eng.draw_3d(&r_st, &road_verts, None).unwrap();
+            if draw_pillar {
+                eng.draw_3d(&p_st, &pillar_verts, None).unwrap();
+            }
+            eng.end_prepass();
+            eng.clear(ClearFlags::COLOR, [0.95, 0.15, 0.95, 1.0], 1.0, None);
+            eng.begin_clustered_view(&ClusteredViewDesc {
+                view_matrix: view_4x4,
+                proj_matrix: proj_4x4,
+                pixel_viewport: pv,
+                near_z: 0.5,
+                far_z: 200.0,
+                sky_ambient: [0.22, 0.24, 0.28, 1.0],
+                ground_ambient: [0.12, 0.12, 0.14, 1.0],
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &[sun],
+                local_lights: &[],
+            });
+            eng.draw_3d(&r_st, &road_verts, None).unwrap();
+            if draw_pillar {
+                eng.draw_3d(&p_st, &pillar_verts, None).unwrap();
+            }
+            eng.execute_ssr_pass();
+            eng.end_clustered_view();
+            eng.present().unwrap();
+            read_rgba(eng, ReadbackSource::Scene)
+        };
+
+        // Prime wet SSR history with the red pillar, then switch to dry (`wetness = 0.0`).
+        let _ = render_custom_ssr(&mut engine, 128, 128, 1.0, RenderDebugView::Off, true);
+        let fb_dry = render_custom_ssr(&mut engine, 128, 128, 0.0, RenderDebugView::Off, true);
+        let dry_road = px_rgba(&fb_dry, 128, 64, 72);
+        assert!(
+            dry_road[0] <= dry_road[1] + 15,
+            "msaa={eff_msaa}: dry frame must skip SSR reflection on road ({dry_road:?})"
+        );
+        let ssr_dry_row = engine
+            .last_pass_timings()
+            .iter()
+            .find(|p| p.label == "SSR")
+            .expect("dry frame must preserve SSR PassProfiler row");
+        assert_eq!(
+            ssr_dry_row.cpu_ms, 0.0,
+            "msaa={eff_msaa}: dry-day SSR fast path must skip GPU encoding ({ssr_dry_row:?})"
+        );
+
+        // Dry-day SSRConfidence must still render dimmed matte background (not stale wet hits).
+        let fb_dry_conf = render_custom_ssr(
+            &mut engine,
+            128,
+            128,
+            0.0,
+            RenderDebugView::SSRConfidence,
+            true,
+        );
+        let dry_conf_road = px_rgba(&fb_dry_conf, 128, 64, 72);
+        assert!(
+            dry_conf_road[0] < 90 && dry_conf_road[1] < 110,
+            "msaa={eff_msaa}: dry SSRConfidence must show dimmed non-SSR background ({dry_conf_road:?})"
+        );
+
+        // Returning to wet without the pillar must NOT ghost stale red pillar history across dry frames.
+        let fb_wet_again =
+            render_custom_ssr(&mut engine, 128, 128, 1.0, RenderDebugView::Off, false);
+        let wet_again_road = px_rgba(&fb_wet_again, 128, 64, 72);
+        assert!(
+            wet_again_road[2] > wet_again_road[0] + 10,
+            "msaa={eff_msaa}: wet->dry->wet must reset SSR history without stale red ghost ({wet_again_road:?})"
+        );
+
+        // Odd-dimension render target (`129x65`) exercises `depth_hiz` / `depth_hiz_mip` odd borders.
+        engine.resize(129, 65);
+        let fb_odd = render_custom_ssr(&mut engine, 129, 65, 1.0, RenderDebugView::Off, true);
+        let odd_refl = px_rgba(&fb_odd, 129, 64, 37);
+        assert!(
+            odd_refl[0] > odd_refl[2] + 20,
+            "msaa={eff_msaa}: odd-dimension 129x65 Hi-Z SSR must reflect red pillar cleanly ({odd_refl:?})"
+        );
+        engine.resize(128, 128);
+
         // 4. Invalidate history + teardown back to Medium/Off (single-pass TBDR restored).
         engine.invalidate_ssr_history();
         engine.set_render_debug_view(RenderDebugView::Off);

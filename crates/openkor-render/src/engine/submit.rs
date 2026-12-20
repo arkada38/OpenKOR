@@ -534,44 +534,62 @@ impl RenderEngine {
             + self.curr_cam_fwd[2] * self.prev_cam_fwd[2];
         let camera_cut = !self.has_prev_camera_pose || dist_sq > (15.0 * 15.0) || fwd_dot < 0.7;
 
+        let needs_ssr_ray = matches!(
+            self.render_debug_view,
+            RenderDebugView::Off | RenderDebugView::ShadowAtlas | RenderDebugView::SSRConfidence
+        );
+        let run_raymarch = self.surface_wetness > 0.001 && needs_ssr_ray;
+        let run_composite = run_raymarch
+            || matches!(
+                self.render_debug_view,
+                RenderDebugView::Normals | RenderDebugView::SSRConfidence
+            );
+
         let Some(ssr) = self.targets.ssr.as_mut() else {
             return;
         };
-        let history_valid = ssr.ssr_history_valid && !camera_cut;
-        ssr.ssr_curr_index ^= 1;
-        let curr_idx = ssr.ssr_curr_index;
-        ssr.ssr_history_valid = true;
-
-        let ssr_w = ssr.ssr_width;
-        let ssr_h = ssr.ssr_height;
-        let div = ssr.scale_divisor;
-        let max_steps = if div <= 1 { 56 } else { 40 };
-        let packed = pack_ssr_uniforms(&SsrUniformParams {
-            view: self.curr_view,
-            proj_rev: self.curr_proj_rev,
-            prev_view_proj: self.prev_view_proj,
-            cam_world_pos: self.curr_cam_world_pos,
-            env_mip_max: self.env_probe_targets.env_mip_max(),
-            time_secs: self.frame_time_secs,
-            wetness: self.surface_wetness,
-            rain_intensity: self.rain_intensity,
-            history_valid,
-            full_width: self.targets.hdr_width,
-            full_height: self.targets.hdr_height,
-            ssr_width: ssr_w,
-            ssr_height: ssr_h,
-            scale_divisor: div,
-            max_steps,
-            debug_view: self.render_debug_view,
-            frame_index: self.frame_index,
-            fog_params: self.curr_ssr_fog_params,
-        });
-        self.queue
-            .write_buffer(&self.ssr_ub, 0, bytemuck::cast_slice(&packed));
+        let (curr_idx, history_valid, max_steps) = if run_raymarch {
+            let valid = ssr.ssr_history_valid && !camera_cut;
+            ssr.ssr_curr_index ^= 1;
+            ssr.ssr_history_valid = true;
+            let steps = if ssr.scale_divisor <= 1 { 36 } else { 28 };
+            (ssr.ssr_curr_index, valid, steps)
+        } else {
+            ssr.ssr_history_valid = false;
+            (ssr.ssr_curr_index, false, 0)
+        };
+        if run_raymarch || run_composite {
+            let packed = pack_ssr_uniforms(&SsrUniformParams {
+                view: self.curr_view,
+                proj_rev: self.curr_proj_rev,
+                prev_view_proj: self.prev_view_proj,
+                cam_world_pos: self.curr_cam_world_pos,
+                env_mip_max: self.env_probe_targets.env_mip_max(),
+                time_secs: self.frame_time_secs,
+                wetness: self.surface_wetness,
+                rain_intensity: self.rain_intensity,
+                history_valid,
+                full_width: self.targets.hdr_width,
+                full_height: self.targets.hdr_height,
+                ssr_width: ssr.ssr_width,
+                ssr_height: ssr.ssr_height,
+                scale_divisor: ssr.scale_divisor,
+                max_steps,
+                debug_view: self.render_debug_view,
+                frame_index: self.frame_index,
+                fog_params: self.curr_ssr_fog_params,
+            });
+            self.queue
+                .write_buffer(&self.ssr_ub, 0, bytemuck::cast_slice(&packed));
+        }
         self.pending_ops.push(PendingOp::ExecuteSsr {
             ssr_index: curr_idx as u8,
+            run_raymarch,
+            run_composite,
         });
-        self.hdr_dirty = true;
+        if run_composite {
+            self.hdr_dirty = true;
+        }
     }
 
     /// Opens a `1×` HDR scene pass (`PostSsr1x`: `scene_hdr` + `scene_depth_1x`/`scene_depth`)
@@ -2564,6 +2582,8 @@ impl RenderEngine {
             DepthResolve,
             ExecuteSsr {
                 ssr_index: u8,
+                run_raymarch: bool,
+                run_composite: bool,
             },
             PostSsr1xPass {
                 closed: bool,
@@ -2656,9 +2676,15 @@ impl RenderEngine {
                     segments.push(PlannedSegment::DepthResolve);
                     idx += 1;
                 }
-                PendingOp::ExecuteSsr { ssr_index } => {
+                PendingOp::ExecuteSsr {
+                    ssr_index,
+                    run_raymarch,
+                    run_composite,
+                } => {
                     segments.push(PlannedSegment::ExecuteSsr {
                         ssr_index: *ssr_index,
+                        run_raymarch: *run_raymarch,
+                        run_composite: *run_composite,
                     });
                     idx += 1;
                 }
@@ -3071,8 +3097,17 @@ impl RenderEngine {
                         self.depth_1x_valid = true;
                     }
                 }
-                PlannedSegment::ExecuteSsr { ssr_index } => {
-                    self.encode_ssr_passes(&mut encoder, ssr_index as usize);
+                PlannedSegment::ExecuteSsr {
+                    ssr_index,
+                    run_raymarch,
+                    run_composite,
+                } => {
+                    self.encode_ssr_passes(
+                        &mut encoder,
+                        ssr_index as usize,
+                        run_raymarch,
+                        run_composite,
+                    );
                 }
                 PlannedSegment::PostSsr1xPass { closed, start, end } => {
                     let mut depth_store = wgpu::StoreOp::Store;
@@ -4188,78 +4223,134 @@ impl RenderEngine {
         pass.draw(0..3, 0..1);
     }
 
-    fn encode_ssr_passes(&mut self, encoder: &mut wgpu::CommandEncoder, ssr_index: usize) {
+    fn encode_ssr_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        ssr_index: usize,
+        run_raymarch: bool,
+        run_composite: bool,
+    ) {
         let Some(ssr) = &self.targets.ssr else {
             return;
         };
+        if !run_raymarch && !run_composite {
+            // Dry frame (or Pass-5 debug view): skip all GPU Hi-Z, raymarch, and composite work
+            // while keeping the `"SSR"` row visible in `PassProfiler` at 0.00 ms.
+            self.profiler
+                .record_cpu_pass(SSR_PASS_LABEL, std::time::Duration::ZERO);
+            return;
+        }
         let ssr_w = ssr.ssr_width;
         let ssr_h = ssr.ssr_height;
+        let hiz_levels = ssr.hiz_mip_views.len();
         let hdr_w = self.targets.hdr_width;
         let hdr_h = self.targets.hdr_height;
         let idx = ssr_index & 1;
 
-        // Pass 6a: SSR raymarch into current ping-pong target.
-        let ssr_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
-        let ssr_start = std::time::Instant::now();
-        {
-            let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
-            let dst_view = if idx == 0 {
-                &ssr.ssr_ping_view
-            } else {
-                &ssr.ssr_pong_view
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("openkor-ssr-raymarch-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: dst_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.profiler.timestamp_writes(ssr_ts),
-                ..Default::default()
-            });
-            pass.set_viewport(0.0, 0.0, ssr_w as f32, ssr_h as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, ssr_w, ssr_h);
-            pass.set_pipeline(&self.pipeline.ssr_pipeline);
-            pass.set_bind_group(0, &ssr.ssr_bgs[idx], &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.profiler
-            .record_cpu_pass(SSR_PASS_LABEL, ssr_start.elapsed());
+        if run_raymarch {
+            // Pass 6.0: Conservative Reversed-Z Max-Z Hi-Z pyramid (`1/2`, `1/4` res)
+            // for cache-friendly coarse-to-fine empty-space skipping in Pass 6a.
+            for level in 0..hiz_levels {
+                let hiz_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
+                let hiz_start = std::time::Instant::now();
+                {
+                    let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
+                    let (mw, mh) = ssr.hiz_mip_dims[level];
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("openkor-depth-hiz-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &ssr.hiz_mip_views[level],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: self.profiler.timestamp_writes(hiz_ts),
+                        ..Default::default()
+                    });
+                    pass.set_viewport(0.0, 0.0, mw as f32, mh as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, mw, mh);
+                    let pipeline = if level == 0 {
+                        &self.pipeline.depth_hiz_from_depth_pipeline
+                    } else {
+                        &self.pipeline.depth_hiz_from_hiz_pipeline
+                    };
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &ssr.hiz_src_bgs[level], &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                self.profiler
+                    .record_cpu_pass(SSR_PASS_LABEL, hiz_start.elapsed());
+            }
 
-        // Pass 6b: Hazard-free bilateral composite & Normals/SSRConfidence debug into scene_hdr.
-        let comp_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
-        let comp_start = std::time::Instant::now();
-        {
-            let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("openkor-ssr-composite-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.scene_hdr_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.profiler.timestamp_writes(comp_ts),
-                ..Default::default()
-            });
-            pass.set_viewport(0.0, 0.0, hdr_w as f32, hdr_h as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, hdr_w, hdr_h);
-            pass.set_pipeline(&self.pipeline.ssr_composite_pipeline);
-            pass.set_bind_group(0, &ssr.ssr_composite_bgs[idx], &[]);
-            pass.draw(0..3, 0..1);
+            // Pass 6a: SSR raymarch into current ping-pong target.
+            let ssr_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
+            let ssr_start = std::time::Instant::now();
+            {
+                let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
+                let dst_view = if idx == 0 {
+                    &ssr.ssr_ping_view
+                } else {
+                    &ssr.ssr_pong_view
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("openkor-ssr-raymarch-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: self.profiler.timestamp_writes(ssr_ts),
+                    ..Default::default()
+                });
+                pass.set_viewport(0.0, 0.0, ssr_w as f32, ssr_h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, ssr_w, ssr_h);
+                pass.set_pipeline(&self.pipeline.ssr_pipeline);
+                pass.set_bind_group(0, &ssr.ssr_bgs[idx], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.profiler
+                .record_cpu_pass(SSR_PASS_LABEL, ssr_start.elapsed());
         }
-        self.profiler
-            .record_cpu_pass(SSR_PASS_LABEL, comp_start.elapsed());
+
+        if run_composite {
+            // Pass 6b: Hazard-free bilateral composite & Normals/SSRConfidence debug into scene_hdr.
+            let comp_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
+            let comp_start = std::time::Instant::now();
+            {
+                let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("openkor-ssr-composite-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.scene_hdr_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: self.profiler.timestamp_writes(comp_ts),
+                    ..Default::default()
+                });
+                pass.set_viewport(0.0, 0.0, hdr_w as f32, hdr_h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, hdr_w, hdr_h);
+                pass.set_pipeline(&self.pipeline.ssr_composite_pipeline);
+                pass.set_bind_group(0, &ssr.ssr_composite_bgs[idx], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.profiler
+                .record_cpu_pass(SSR_PASS_LABEL, comp_start.elapsed());
+        }
     }
 
     fn encode_post_ssr_1x_pass(

@@ -9,9 +9,9 @@ use crate::shaders::{
     BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE,
     GPU_LIGHT_SIZE, MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE,
     SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE,
-    UI_2D_UNIFORMS_SIZE, clear_wgsl, depth_resolve_wgsl, light_cull_wgsl, overlay_wgsl,
-    prepass_wgsl, resolve_blit_wgsl, scene_3d_wgsl, shadow_depth_wgsl, spot_atlas_preview_wgsl,
-    ssr_composite_wgsl, ssr_wgsl, ui_2d_wgsl,
+    UI_2D_UNIFORMS_SIZE, clear_wgsl, depth_hiz_mip_wgsl, depth_hiz_wgsl, depth_resolve_wgsl,
+    light_cull_wgsl, overlay_wgsl, prepass_wgsl, resolve_blit_wgsl, scene_3d_wgsl,
+    shadow_depth_wgsl, spot_atlas_preview_wgsl, ssr_composite_wgsl, ssr_wgsl, ui_2d_wgsl,
 };
 use crate::types::CompareFunc;
 
@@ -38,6 +38,11 @@ pub(crate) struct FramePipeline {
 
     pub(crate) depth_resolve_bgl: wgpu::BindGroupLayout,
     pub(crate) depth_resolve_pipeline: wgpu::RenderPipeline,
+
+    pub(crate) depth_hiz_from_depth_bgl: wgpu::BindGroupLayout,
+    pub(crate) depth_hiz_from_depth_pipeline: wgpu::RenderPipeline,
+    pub(crate) depth_hiz_from_hiz_bgl: wgpu::BindGroupLayout,
+    pub(crate) depth_hiz_from_hiz_pipeline: wgpu::RenderPipeline,
 
     pub(crate) ssr_bgl: wgpu::BindGroupLayout,
     pub(crate) ssr_pipeline: wgpu::RenderPipeline,
@@ -368,6 +373,109 @@ impl FramePipeline {
                 cache: None,
             });
 
+        // 1a2b. Conservative Reversed-Z Max-Z Hi-Z pyramid downsamplers (`Depth32Float` -> `R32Float` mips).
+        let depth_hiz_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-depth-hiz-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(depth_hiz_wgsl().into()),
+        });
+        let depth_hiz_from_depth_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("openkor-depth-hiz-from-depth-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let depth_hiz_from_depth_pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-depth-hiz-from-depth-pl"),
+                bind_group_layouts: &[Some(&depth_hiz_from_depth_bgl)],
+                immediate_size: 0,
+            });
+        let depth_hiz_from_depth_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-depth-hiz-from-depth-pso"),
+                layout: Some(&depth_hiz_from_depth_pl),
+                vertex: wgpu::VertexState {
+                    module: &depth_hiz_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_hiz_shader,
+                    entry_point: Some("fs_from_depth"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let depth_hiz_mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-depth-hiz-mip-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(depth_hiz_mip_wgsl().into()),
+        });
+        let depth_hiz_from_hiz_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("openkor-depth-hiz-from-hiz-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let depth_hiz_from_hiz_pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-depth-hiz-from-hiz-pl"),
+                bind_group_layouts: &[Some(&depth_hiz_from_hiz_bgl)],
+                immediate_size: 0,
+            });
+        let depth_hiz_from_hiz_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-depth-hiz-from-hiz-pso"),
+                layout: Some(&depth_hiz_from_hiz_pl),
+                vertex: wgpu::VertexState {
+                    module: &depth_hiz_mip_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_hiz_mip_shader,
+                    entry_point: Some("fs_from_hiz"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
         // 1a3. Desktop SSR raymarch & hazard-free ROP (One, SrcAlpha) bilateral composite pipelines.
         let ssr_src = ssr_wgsl();
         let ssr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -441,6 +549,16 @@ impl FramePipeline {
                     binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -1173,6 +1291,10 @@ impl FramePipeline {
             prepass_pipelines: BTreeMap::new(),
             depth_resolve_bgl,
             depth_resolve_pipeline,
+            depth_hiz_from_depth_bgl,
+            depth_hiz_from_depth_pipeline,
+            depth_hiz_from_hiz_bgl,
+            depth_hiz_from_hiz_pipeline,
             ssr_bgl,
             ssr_pipeline,
             ssr_composite_bgl,

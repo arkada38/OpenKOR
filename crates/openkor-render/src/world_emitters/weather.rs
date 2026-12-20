@@ -1179,7 +1179,9 @@ impl WeatherVisuals {
         );
         st.stages[0].address_u = crate::TexAddress::Clamp;
         st.stages[0].address_v = crate::TexAddress::Clamp;
+        st.semantic_material.flags |= crate::SurfaceFlags::IS_SKY;
         st.fog_enable = false;
+        st.z_enable = false;
         st.z_write_enable = false;
         st.alpha_blend_enable = true;
         st.src_blend = BlendFactor::SrcAlpha;

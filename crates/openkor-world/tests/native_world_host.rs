@@ -356,3 +356,61 @@ fn review_regressions_terrain_probes_car_models_and_module_rehoming() {
         "human player car resource must be rehomed to target module"
     );
 }
+
+#[test]
+fn room_al_012_closed_loop_quad_does_not_block_driving_or_911() {
+    let gdir = game_dir();
+    if !gdir.join("ENV/al.b3d").exists() {
+        return;
+    }
+    let vfs = Arc::new(OverlayVfs::new(&gdir));
+    let mut host = NativeWorldHost::new(vfs);
+    host.start_new_game("TestDriver").expect("start_new_game");
+
+    let pcar = host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&host.world.core.vehicles)
+        .expect("player car");
+    let body = host.world.core.vehicles.get(pcar).unwrap().body;
+
+    // Drive north from `room_al_011` (`-1950, -3165`) across the `room_al_012` boundary past
+    // `(-1944, -3144)` where a closed-loop degenerate shoulder quad `[A, B, C, A]` previously
+    // formed a room-wide invisible plane under `HullScene` `SPHERE_SWEEP`.
+    host.ui_teleport_to_xyz(-1950.0, -3165.0, 46.0, 0.0, true);
+    let mut now_ms = 0.0_f64;
+    let gas_vk = host.env.input.bindings.primary_keys[0] as usize;
+    host.env.input.set_key(gas_vk, true);
+    for _ in 0..360 {
+        now_ms += FRAME_STEP_MS;
+        host.step_frame(now_ms);
+    }
+    host.env.input.set_key(gas_vk, false);
+
+    let b = host.world.core.fleet.get(body).unwrap();
+    let m = b.active_matrix();
+    let speed = (f64::from(b.item.vel[0]).powi(2) + f64::from(b.item.vel[1]).powi(2)).sqrt();
+    assert!(
+        m.m[10] > -3140.0 && speed > 5.0,
+        "truck must drive cleanly through room_al_012 without hitting phantom plane: pos=({:.2},{:.2},{:.2}) speed={speed:.2}",
+        m.m[9],
+        m.m[10],
+        m.m[11]
+    );
+
+    // Calling 911 in `room_al_012` must place the truck freely on the road and allow driving away.
+    let _ = host.ui_call_911_recovery(true);
+    let start_pos = host.world.core.fleet.get(body).unwrap().active_matrix();
+    host.env.input.set_key(gas_vk, true);
+    for _ in 0..90 {
+        now_ms += FRAME_STEP_MS;
+        host.step_frame(now_ms);
+    }
+    let end_pos = host.world.core.fleet.get(body).unwrap().active_matrix();
+    let moved = ((end_pos.m[9] - start_pos.m[9]).hypot(end_pos.m[10] - start_pos.m[10])) as f64;
+    assert!(
+        moved > 1.5,
+        "truck must accelerate freely after 911 recovery in room_al_012, moved={moved:.2} m"
+    );
+}

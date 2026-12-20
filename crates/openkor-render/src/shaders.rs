@@ -101,6 +101,8 @@ const LIGHT_CULL_SRC_WGSL: &str = include_str!("../shaders/light_cull.wgsl");
 const SCENE_3D_SRC_WGSL: &str = include_str!("../shaders/scene_3d.wgsl");
 const PREPASS_SRC_WGSL: &str = include_str!("../shaders/prepass.wgsl");
 const DEPTH_RESOLVE_SRC_WGSL: &str = include_str!("../shaders/depth_resolve.wgsl");
+const DEPTH_HIZ_SRC_WGSL: &str = include_str!("../shaders/depth_hiz.wgsl");
+const DEPTH_HIZ_MIP_SRC_WGSL: &str = include_str!("../shaders/depth_hiz_mip.wgsl");
 const SSR_SRC_WGSL: &str = include_str!("../shaders/ssr.wgsl");
 const SSR_COMPOSITE_SRC_WGSL: &str = include_str!("../shaders/ssr_composite.wgsl");
 const SHADOW_DEPTH_SRC_WGSL: &str = include_str!("../shaders/shadow_depth.wgsl");
@@ -152,6 +154,18 @@ pub fn prepass_wgsl() -> String {
 #[must_use]
 pub const fn depth_resolve_wgsl() -> &'static str {
     DEPTH_RESOLVE_SRC_WGSL
+}
+
+/// Conservative Reversed-Z Max-Z Hi-Z mip-0 downsampler (`Depth32Float` -> `R32Float`).
+#[must_use]
+pub const fn depth_hiz_wgsl() -> &'static str {
+    DEPTH_HIZ_SRC_WGSL
+}
+
+/// Conservative Reversed-Z Max-Z Hi-Z mip-to-mip downsampler (`R32Float` -> `R32Float`).
+#[must_use]
+pub const fn depth_hiz_mip_wgsl() -> &'static str {
+    DEPTH_HIZ_MIP_SRC_WGSL
 }
 
 /// Composed Desktop Screen-Space Reflections raymarch shader (`common_wet` + `ssr`).
@@ -1707,10 +1721,12 @@ mod tests {
         else {
             return;
         };
-        let modules: [(&str, String); 12] = [
+        let modules: [(&str, String); 14] = [
             ("scene_3d", scene_3d_wgsl()),
             ("prepass", prepass_wgsl()),
             ("depth_resolve", depth_resolve_wgsl().to_string()),
+            ("depth_hiz", depth_hiz_wgsl().to_string()),
+            ("depth_hiz_mip", depth_hiz_mip_wgsl().to_string()),
             ("ssr", ssr_wgsl()),
             ("ssr_composite", ssr_composite_wgsl()),
             ("shadow_depth", shadow_depth_wgsl().to_string()),

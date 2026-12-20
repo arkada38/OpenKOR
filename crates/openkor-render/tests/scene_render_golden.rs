@@ -103,6 +103,12 @@ fn distinct_color_buckets(rgba: &[u8]) -> usize {
 }
 
 fn retail_game_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("OPENKOR_GAME_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("ENV").join("ap.b3d").is_file() {
+            return Some(p);
+        }
+    }
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -1024,6 +1030,213 @@ fn retail_maps_ap_aa_ak_bf_trucks_and_mirror_render_deterministically() {
                     rest_before, rest_after,
                     "wheel rest frame must stay restored"
                 );
+                // Regression: `common_SizeLight`, `mat_lg_head`, `mat_lg_stop`, `mat_lg_rvrs`,
+                // and `effect_CopGlow*` must classify as EMISSIVE and compile into `PreSsrEmissive`
+                // so Pass 6 SSR reflects truck marker lights, headlights, and beacons in puddles.
+                let clu_mats = &graph.cluster(trucks_clu).unwrap().materials;
+                for mat_name in [
+                    "common_SizeLight",
+                    "mat_lg_head",
+                    "mat_lg_stop",
+                    "mat_lg_rvrs",
+                    "effect_CopGlowRed",
+                    "effect_CopGlowBlue",
+                ] {
+                    let midx = clu_mats
+                        .iter()
+                        .position(|m| m.name.eq_ignore_ascii_case(mat_name))
+                        .unwrap_or_else(|| panic!("missing {mat_name} in TRUCKS.RES"));
+                    let sem = assets.semantic_material(trucks_clu, midx);
+                    assert_ne!(
+                        sem.flags & openkor_render::SurfaceFlags::EMISSIVE,
+                        0,
+                        "{mat_name} must carry SurfaceFlags::EMISSIVE for PreSsrEmissive SSR routing"
+                    );
+                }
+                let storm_idx = vehicles
+                    .models
+                    .iter()
+                    .position(|m| m.name.eq_ignore_ascii_case("Storm"))
+                    .unwrap_or(0);
+                let storm_model = &vehicles.models[storm_idx];
+                let storm_mat = Mat3x4::rotation_z(truck_pose.yaw)
+                    .mul_mat(&Mat3x4::translation(truck_pose.position));
+                let storm_desc = openkor_render::WorldVehicleRenderDesc {
+                    body_node: storm_model.root,
+                    model_idx: Some(storm_idx),
+                    sub_model: 0,
+                    visual_world_mat: storm_mat,
+                    wheel_nodes: &[],
+                    wheel_mats: &[],
+                    wheel_count: 0,
+                    cab_node: storm_model.cab_node,
+                    rock_x: 0.0,
+                    rock_y: 0.0,
+                    headlights_on: true,
+                    brakes_on: true,
+                    is_copter: false,
+                    draw_shadow: false,
+                    shadow_z_local: None,
+                    shadow_ground_plane: None,
+                    switch_overrides: &[],
+                    hidden_overrides: &[],
+                    matrix_overrides: &[],
+                    shadow_mesh_verts: None,
+                };
+                let empty_ov = openkor_scene::SceneOverrides::default();
+                let compiled_storm = vehicles
+                    .compile_world_vehicle_with_overrides(
+                        &assets,
+                        &graph,
+                        &empty_ov,
+                        &storm_desc,
+                        &cam,
+                        &lights,
+                        &glares,
+                        &opts,
+                    )
+                    .expect("compile Storm for PreSsrEmissive check");
+                let pre_ssr_emissive_stats = submitter
+                    .submit_compiled_frame_masked(
+                        &mut engine,
+                        &mut assets,
+                        &graph,
+                        &compiled_storm.vis,
+                        &compiled_storm.frame,
+                        &params,
+                        Some(&vfs),
+                        openkor_render::SubmitPassMask::PreSsrEmissive,
+                    )
+                    .unwrap();
+                let prepass_stats = submitter
+                    .submit_compiled_frame_masked(
+                        &mut engine,
+                        &mut assets,
+                        &graph,
+                        &compiled_storm.vis,
+                        &compiled_storm.frame,
+                        &params,
+                        Some(&vfs),
+                        openkor_render::SubmitPassMask::PrepassOpaque,
+                    )
+                    .unwrap();
+                let main_opaque_stats = submitter
+                    .submit_compiled_frame_masked(
+                        &mut engine,
+                        &mut assets,
+                        &graph,
+                        &compiled_storm.vis,
+                        &compiled_storm.frame,
+                        &params,
+                        Some(&vfs),
+                        openkor_render::SubmitPassMask::MainOpaque,
+                    )
+                    .unwrap();
+                let blended_zw_stats = submitter
+                    .submit_compiled_frame_masked(
+                        &mut engine,
+                        &mut assets,
+                        &graph,
+                        &compiled_storm.vis,
+                        &compiled_storm.frame,
+                        &params,
+                        Some(&vfs),
+                        openkor_render::SubmitPassMask::BlendedZWriters,
+                    )
+                    .unwrap();
+                let soft_trans_stats = submitter
+                    .submit_compiled_frame_masked(
+                        &mut engine,
+                        &mut assets,
+                        &graph,
+                        &compiled_storm.vis,
+                        &compiled_storm.frame,
+                        &params,
+                        Some(&vfs),
+                        openkor_render::SubmitPassMask::SoftTransparent,
+                    )
+                    .unwrap();
+                let all_stats = submitter
+                    .submit_compiled_frame_masked(
+                        &mut engine,
+                        &mut assets,
+                        &graph,
+                        &compiled_storm.vis,
+                        &compiled_storm.frame,
+                        &params,
+                        Some(&vfs),
+                        openkor_render::SubmitPassMask::All,
+                    )
+                    .unwrap();
+                assert!(
+                    pre_ssr_emissive_stats.batches_submitted > 0
+                        && prepass_stats.batches_submitted > 0,
+                    "Storm with lights on must emit PreSsrEmissive batches (got pre_ssr_emissive={}, main_opaque={}, blended_zw={}, soft_trans={})",
+                    pre_ssr_emissive_stats.batches_submitted,
+                    main_opaque_stats.batches_submitted,
+                    blended_zw_stats.batches_submitted,
+                    soft_trans_stats.batches_submitted,
+                );
+                assert_eq!(
+                    main_opaque_stats.batches_submitted
+                        + pre_ssr_emissive_stats.batches_submitted
+                        + blended_zw_stats.batches_submitted
+                        + soft_trans_stats.batches_submitted,
+                    all_stats.batches_submitted,
+                    "SubmitPassMask partition must be disjoint and exhaustive on Storm"
+                );
+                // Verify `common_SizeLight` batch specifically lands in `PreSsrEmissive` (not `SoftTransparent` or `BlendedZWriters`).
+                let sl_idx = clu_mats
+                    .iter()
+                    .position(|m| m.name.eq_ignore_ascii_case("common_SizeLight"))
+                    .unwrap();
+                let has_sl_batch =
+                    compiled_storm.frame.batches.iter().any(|b| {
+                        b.cluster == trucks_clu && b.material.resolved_material_idx == sl_idx
+                    });
+                assert!(
+                    has_sl_batch,
+                    "Storm with headlights_on must emit common_SizeLight marker batches"
+                );
+                {
+                    let mut sl_only = compiled_storm.frame.clone();
+                    sl_only.batches.retain(|b| {
+                        b.cluster == trucks_clu && b.material.resolved_material_idx == sl_idx
+                    });
+                    sl_only.sprites_2d.clear();
+                    let sl_emissive = submitter
+                        .submit_compiled_frame_masked(
+                            &mut engine,
+                            &mut assets,
+                            &graph,
+                            &compiled_storm.vis,
+                            &sl_only,
+                            &params,
+                            Some(&vfs),
+                            openkor_render::SubmitPassMask::PreSsrEmissive,
+                        )
+                        .unwrap();
+                    let sl_main = submitter
+                        .submit_compiled_frame_masked(
+                            &mut engine,
+                            &mut assets,
+                            &graph,
+                            &compiled_storm.vis,
+                            &sl_only,
+                            &params,
+                            Some(&vfs),
+                            openkor_render::SubmitPassMask::MainOpaque,
+                        )
+                        .unwrap();
+                    assert!(
+                        sl_emissive.batches_submitted + sl_main.batches_submitted
+                            == sl_only.batches.len(),
+                        "every common_SizeLight batch must render BEFORE Pass 6 SSR (emissive={}, main={}, total={})",
+                        sl_emissive.batches_submitted,
+                        sl_main.batches_submitted,
+                        sl_only.batches.len()
+                    );
+                }
                 // Regression: verify all 59 discovered retail vehicles compute finite exact
                 // rendered local AABBs (including `Instance` wheels on BMW/DAF/Kamaz) with
                 // valid ground clearance so none float, sink, or drop their shadow below road.

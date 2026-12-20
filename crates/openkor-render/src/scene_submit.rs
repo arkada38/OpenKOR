@@ -157,6 +157,10 @@ pub enum SubmitPassMask {
     PrepassOpaque,
     /// Non-blended pass-0 opaque & A2C/color-key cutouts matching `PrepassOpaque` (plus any non-Z-writing opaque pass-0 batches).
     MainOpaque,
+    /// Z-enabled blended/translucent emissive lamp & marker glares (`common_SizeLight`,
+    /// `mat_lg_head`/`stop`/`rvrs`, `effect_CopGlow*`, streetlamp `$$StaticGlow`/`$$DynamicGlow`)
+    /// drawn in Pass 5 right after `MainOpaque` and BEFORE Pass 6 SSR so wet puddles reflect them.
+    PreSsrEmissive,
     /// Blended Z-writing batches (`1×` `OpaqueCutout`, `SolidHighAlpha`, back-to-front sorted `$$People`).
     BlendedZWriters,
     /// Non-Z-writing pass-1 soft transparents (water, glass, decals, `mat_store_sh`, LOD crossfades),
@@ -270,7 +274,9 @@ impl SceneSubmitter {
             let run_pass = match mask {
                 SubmitPassMask::All => true,
                 SubmitPassMask::PrepassOpaque | SubmitPassMask::MainOpaque => pass == 0,
-                SubmitPassMask::BlendedZWriters => pass == 0 || pass == 1,
+                SubmitPassMask::PreSsrEmissive | SubmitPassMask::BlendedZWriters => {
+                    pass == 0 || pass == 1
+                }
                 SubmitPassMask::SoftTransparent => true,
             };
             if !run_pass {
@@ -292,13 +298,29 @@ impl SceneSubmitter {
                     continue;
                 }
                 if mask != SubmitPassMask::All {
+                    let is_pre_ssr_emissive = |assets: &SceneAssetBank, batch: &SceneDrawBatch| {
+                        let sem = assets
+                            .semantic_material(batch.cluster, batch.material.resolved_material_idx);
+                        (sem.flags & crate::SurfaceFlags::EMISSIVE) != 0
+                            && !is_people_billboard_batch(graph, batch)
+                    };
                     let include = match (mask, pass) {
                         (SubmitPassMask::PrepassOpaque, 0) => {
                             batch.material.z_write_enable && !classify_pass0_blended(assets, batch)
                         }
                         (SubmitPassMask::MainOpaque, 0) => !classify_pass0_blended(assets, batch),
+                        (SubmitPassMask::PreSsrEmissive, 0) => {
+                            classify_pass0_blended(assets, batch)
+                                && is_pre_ssr_emissive(assets, batch)
+                        }
+                        (SubmitPassMask::PreSsrEmissive, 1) => {
+                            is_pre_ssr_emissive(assets, batch)
+                                && !is_solid_high_alpha_zwriter(assets, batch)
+                        }
                         (SubmitPassMask::BlendedZWriters, 0) => {
-                            batch.material.z_write_enable && classify_pass0_blended(assets, batch)
+                            batch.material.z_write_enable
+                                && classify_pass0_blended(assets, batch)
+                                && !is_pre_ssr_emissive(assets, batch)
                         }
                         (SubmitPassMask::BlendedZWriters, 1) => {
                             let is_people = is_people_billboard_batch(graph, batch);
@@ -306,7 +328,9 @@ impl SceneSubmitter {
                                 || (!is_people && is_solid_high_alpha_zwriter(assets, batch))
                         }
                         (SubmitPassMask::SoftTransparent, 0) => {
-                            !batch.material.z_write_enable && classify_pass0_blended(assets, batch)
+                            !batch.material.z_write_enable
+                                && classify_pass0_blended(assets, batch)
+                                && !is_pre_ssr_emissive(assets, batch)
                         }
                         (SubmitPassMask::SoftTransparent, 1) => {
                             let is_people = is_people_billboard_batch(graph, batch);
@@ -314,6 +338,7 @@ impl SceneSubmitter {
                                 !batch.material.z_write_enable
                             } else {
                                 !is_solid_high_alpha_zwriter(assets, batch)
+                                    && !is_pre_ssr_emissive(assets, batch)
                             }
                         }
                         (SubmitPassMask::SoftTransparent, 2) => true,

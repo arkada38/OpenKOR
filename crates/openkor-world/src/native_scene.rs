@@ -1307,29 +1307,24 @@ impl NativeSceneAdapter {
             }
             SceneQueryKind::SlideMove => {
                 let rid = room_id?;
-                let r = self.cast_with_terrain(
-                    rid,
-                    QueryFlags(QueryFlags::HIT_DYNAMIC | QueryFlags::SPHERE_SWEEP),
-                    &mut q,
-                );
+                let flags = if radius > 0.0 {
+                    QueryFlags(QueryFlags::HIT_DYNAMIC | QueryFlags::SPHERE_SWEEP)
+                } else {
+                    QueryFlags(QueryFlags::HIT_DYNAMIC)
+                };
+                let r = self.cast_with_terrain(rid, flags, &mut q);
                 (r != 0).then(|| self.unpack_hit(&q, r, false))
             }
             SceneQueryKind::HullScene => {
                 let rid = room_id?;
-                let r = self.query_parts2(
-                    rid,
-                    QueryFlags(QueryFlags::HIT_DYNAMIC | QueryFlags::SPHERE_SWEEP),
-                    &mut q,
-                );
+                q.radius = 0.0;
+                let r = self.query_parts2(rid, QueryFlags(QueryFlags::HIT_DYNAMIC), &mut q);
                 ((r & 1) != 0).then(|| self.unpack_hit(&q, r, true))
             }
             SceneQueryKind::HullSceneFallback => {
                 let rid = room_id?;
-                let r = self.query_parts1(
-                    rid,
-                    QueryFlags(QueryFlags::HIT_DYNAMIC | QueryFlags::SPHERE_SWEEP),
-                    &mut q,
-                );
+                q.radius = 0.0;
+                let r = self.query_parts1(rid, QueryFlags(QueryFlags::HIT_DYNAMIC), &mut q);
                 ((r & 1) != 0).then(|| self.unpack_hit(&q, r, true))
             }
             SceneQueryKind::BodyLocalSegment => {

@@ -233,8 +233,15 @@ pub fn poly_sweep_hit(
     to: &mut Vec3,
     radius: f32,
 ) -> bool {
-    let cnt = poly.points.len();
-    if cnt < 3 {
+    let vt = &poly.points;
+    // Strip trailing vertices equal to `vt[0]` (retail `.b3d` closed-loop degenerate faces like
+    // `[A, B, C, A]` in `room_al_012` or `[A, B, A]`): otherwise `(vt[cnt - 1] - p) x (vt[0] - p)`
+    // is `(0, 0, 0)` and turns a degenerate face into an infinite invisible plane.
+    let mut eff_cnt = vt.len();
+    while eff_cnt > 0 && vt[eff_cnt - 1] == vt[0] {
+        eff_cnt -= 1;
+    }
+    if eff_cnt < 3 {
         return false;
     }
     let vx = to.x - from.x;
@@ -251,7 +258,6 @@ pub fn poly_sweep_hit(
     let df = f64::from(from.z) * f64::from(n.z)
         + f64::from(from.y) * f64::from(n.y)
         + f64::from(from.x) * f64::from(n.x);
-    let vt = &poly.points;
     let p: Vec3;
 
     if flags.has(QueryFlags::SPHERE_SWEEP) {
@@ -298,7 +304,7 @@ pub fn poly_sweep_hit(
         };
         p = p_out;
 
-        let l = vt[cnt - 1];
+        let l = vt[eff_cnt - 1];
         let lx = l.x - p_test.x;
         let ly = l.y - p_test.y;
         let lz = l.z - p_test.z;
@@ -308,7 +314,7 @@ pub fn poly_sweep_hit(
         let cx = ly * az - lz * ay;
         let cy = lz * ax - az * lx;
         let cz = ay * lx - ly * ax;
-        for &b in &vt[1..cnt] {
+        for &b in &vt[1..eff_cnt] {
             let bx = b.x - p_test.x;
             let by = b.y - p_test.y;
             let bz = b.z - p_test.z;
@@ -355,14 +361,14 @@ pub fn poly_sweep_hit(
         let fx = vt[0].x - p.x;
         let fy = vt[0].y - p.y;
         let fz = vt[0].z - p.z;
-        let l = vt[cnt - 1];
+        let l = vt[eff_cnt - 1];
         let lx = l.x - p.x;
         let ly = l.y - p.y;
         let lz = l.z - p.z;
         let cx = fz * ly - fy * lz;
         let cy = lz * fx - fz * lx;
         let cz = fy * lx - ly * fx;
-        for i in 1..cnt {
+        for i in 1..eff_cnt {
             let e0 = Vec3::new(vt[i - 1].x - p.x, vt[i - 1].y - p.y, vt[i - 1].z - p.z);
             let e1 = Vec3::new(vt[i].x - p.x, vt[i].y - p.y, vt[i].z - p.z);
             let c = e0.cross(e1);
@@ -1905,5 +1911,84 @@ mod sharp_retail_tests {
         assert!(!poly_sweep_edges_inner(
             &angled, &mut far_f, &mut far_t, radius, true
         ));
+    }
+
+    #[test]
+    fn closed_loop_degenerate_quad_never_becomes_infinite_plane() {
+        // Retail `ENV/al.b3d` (`room_al_012`) encodes some off-road triangles as 4-vertex closed
+        // loops `[A, B, C, A]` where `vt[3] == vt[0]`. Both `SPHERE_SWEEP` and thin-segment modes
+        // must strip the trailing duplicate vertex so points outside the triangle never hit.
+        let poly = ScenePolygon::from_points(vec![
+            Vec3::new(-1957.0, -3150.0, 45.0),
+            Vec3::new(-1958.8021, -3138.7031, 45.128_906),
+            Vec3::new(-1961.4115, -3139.556, 44.872_906),
+            Vec3::new(-1957.0, -3150.0, 45.0),
+        ]);
+        // 14 m east of the triangle on its extended plane (`z ~ 46.0`): must MISS in both modes.
+        let mut sf = Vec3::new(-1944.5, -3144.3, 47.5);
+        let mut st = Vec3::new(-1944.5, -3144.3, 44.5);
+        assert!(!poly_sweep_hit(
+            QueryFlags(QueryFlags::SPHERE_SWEEP),
+            &poly,
+            &mut sf,
+            &mut st,
+            0.0,
+        ));
+        let mut rf = Vec3::new(-1944.5, -3144.3, 47.5);
+        let mut rt = Vec3::new(-1944.5, -3144.3, 44.5);
+        assert!(!poly_sweep_hit(QueryFlags(0), &poly, &mut rf, &mut rt, 0.0));
+
+        // Inside the triangle centroid: must still HIT cleanly in both modes.
+        let cx = (-1957.0 - 1958.8021 - 1961.4115) / 3.0;
+        let cy = (-3150.0 - 3138.7031 - 3139.556) / 3.0;
+        let mut hf = Vec3::new(cx, cy, 47.0);
+        let mut ht = Vec3::new(cx, cy, 43.0);
+        assert!(poly_sweep_hit(
+            QueryFlags(QueryFlags::SPHERE_SWEEP),
+            &poly,
+            &mut hf,
+            &mut ht,
+            0.0,
+        ));
+        let mut hrf = Vec3::new(cx, cy, 47.0);
+        let mut hrt = Vec3::new(cx, cy, 43.0);
+        assert!(poly_sweep_hit(
+            QueryFlags(0),
+            &poly,
+            &mut hrf,
+            &mut hrt,
+            0.0
+        ));
+
+        // 2-vertex degenerate loops `[A, B, A]` and `[A, B, A, A]` have zero area and must never
+        // register hits even when manually given a non-zero plane normal.
+        let a = Vec3::new(0.0, 0.0, 0.0);
+        let b = Vec3::new(4.0, 0.0, 0.0);
+        for pts in [vec![a, b, a], vec![a, b, a, a]] {
+            let mut degen = ScenePolygon::from_points(pts);
+            degen.plane = Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            };
+            degen.radius = 100.0;
+            let mut df = Vec3::new(1.0, 1.0, 2.0);
+            let mut dt = Vec3::new(1.0, 1.0, -2.0);
+            assert!(!poly_sweep_hit(
+                QueryFlags(QueryFlags::SPHERE_SWEEP),
+                &degen,
+                &mut df,
+                &mut dt,
+                0.0,
+            ));
+            let mut drf = Vec3::new(1.0, 1.0, 2.0);
+            let mut drt = Vec3::new(1.0, 1.0, -2.0);
+            assert!(!poly_sweep_hit(
+                QueryFlags(0),
+                &degen,
+                &mut drf,
+                &mut drt,
+                0.0,
+            ));
+        }
     }
 }

@@ -216,6 +216,8 @@ enum PendingOp {
     DepthResolve,
     ExecuteSsr {
         ssr_index: u8,
+        run_raymarch: bool,
+        run_composite: bool,
     },
     BeginPostSsr1x,
     ClearPostSsr1x {
@@ -1353,6 +1355,8 @@ impl RenderEngine {
             &self.pipeline.blit_tex_bgl,
             &self.blit_linear_sampler,
             &self.pipeline.depth_resolve_bgl,
+            &self.pipeline.depth_hiz_from_depth_bgl,
+            &self.pipeline.depth_hiz_from_hiz_bgl,
             &self.pipeline.ssr_bgl,
             &self.pipeline.ssr_composite_bgl,
         ));

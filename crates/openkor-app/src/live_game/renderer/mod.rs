@@ -905,6 +905,36 @@ impl LiveWorldRenderer {
             )?;
             batches += stats.batches_submitted;
         }
+        // 1b. Mirrored storm lightning bolts strictly in the sky layer (before terrain, rooms,
+        //     trees, and vehicles so `flash`'s `noz` sheet never draws in front of world geometry).
+        if self.show_world_emitters
+            && let Some(common_clu) = common_cluster
+        {
+            let wv = WeatherVisuals::default();
+            let mirror_weather = RenderWeatherFrameOutput {
+                preset: WeatherPreset::Storm,
+                sky_clear_color,
+                sky_idx,
+                fog_scope,
+                directional_light: ctx.weather_out.directional_light,
+                lightning_flash_active: !self.lightning_bolts.is_empty(),
+            };
+            for bolt in &self.lightning_bolts {
+                if wv.render_lightning_bolt_world(
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    common_clu,
+                    &mirror_emit_ctx,
+                    &mirror_weather,
+                    bolt.pos,
+                    bolt.age,
+                    Some(vfs),
+                )? {
+                    batches += 1;
+                }
+            }
+        }
 
         // 2. Begin per-mirror Clustered Forward+ view strictly AFTER mirrored sky dome (DEV-034).
         let base_layered = LayeredOverrides::single(ctx.base_overrides);
@@ -1188,32 +1218,6 @@ impl LiveWorldRenderer {
                     )?;
                     if wtris > 0 {
                         world_batches += 1;
-                    }
-                }
-                if self.show_world_emitters {
-                    let wv = WeatherVisuals::default();
-                    let mirror_weather = RenderWeatherFrameOutput {
-                        preset: WeatherPreset::Storm,
-                        sky_clear_color,
-                        sky_idx,
-                        fog_scope,
-                        directional_light: ctx.weather_out.directional_light,
-                        lightning_flash_active: !self.lightning_bolts.is_empty(),
-                    };
-                    for bolt in &self.lightning_bolts {
-                        if wv.render_lightning_bolt_world(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            common_clu,
-                            &mirror_emit_ctx,
-                            &mirror_weather,
-                            bolt.pos,
-                            bolt.age,
-                            Some(vfs),
-                        )? {
-                            world_batches += 1;
-                        }
                     }
                 }
                 world_batches +=
@@ -2021,6 +2025,30 @@ impl LiveWorldRenderer {
                     aspect,
                     true,
                 )?;
+                // Storm lightning bolts belong in the sky layer (matching retail `SkyEffect` /
+                // `flash tex 29 noz`): drawn right after sky and strictly BEFORE Pass 5 opaque
+                // terrain/buildings/cutout trees and Pass 7 foliage so geometry occludes them
+                // cleanly and Pass 6 SSR reflects sky bolts in wet puddles.
+                if self.show_world_emitters
+                    && let Some(common_clu) = common_cluster
+                {
+                    let wv = WeatherVisuals::default();
+                    for bolt in &self.lightning_bolts {
+                        if wv.render_lightning_bolt_world(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            common_clu,
+                            &emit_ctx,
+                            weather_out,
+                            bolt.pos,
+                            bolt.age,
+                            Some(vfs),
+                        )? {
+                            total_batches += 1;
+                        }
+                    }
+                }
 
                 // Keep main ClusteredView open across Pass 5 -> Pass 6 -> Pass 7 world transparents,
                 // closing strictly before Pass 5.26 lens flares & Pass 5.25b side mirrors.
@@ -2086,6 +2114,29 @@ impl LiveWorldRenderer {
                         &compiled_vehicles,
                         SubmitPassMask::MainOpaque,
                     )?;
+                    // Pass 5b: Z-tested emissive lamp/marker glares (`common_SizeLight`, `mat_lg_*`,
+                    // streetlamp glows, police beacons) rendered strictly after opaque geometry and
+                    // before Pass 6 SSR so wet-road puddles reflect truck marker lights and lamps.
+                    for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
+                        let stats = self.submitter.submit_compiled_frame_masked(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            vis,
+                            compiled,
+                            &params,
+                            Some(vfs),
+                            SubmitPassMask::PreSsrEmissive,
+                        )?;
+                        total_batches += stats.batches_submitted;
+                    }
+                    total_batches += self.submit_compiled_live_vehicles_pre_ssr_emissive(
+                        engine,
+                        host,
+                        &frame_ctx,
+                        &vehicle_items,
+                        &compiled_vehicles,
+                    )?;
 
                     // Pass 6: SSR raymarch + hazard-free bilateral composite onto scene_hdr.
                     engine.execute_ssr_pass();
@@ -2147,27 +2198,6 @@ impl LiveWorldRenderer {
                         SubmitPassMask::BlendedZWriters,
                     )?;
 
-                    if self.show_world_emitters
-                        && let Some(common_clu) = common_cluster
-                    {
-                        let wv = WeatherVisuals::default();
-                        for bolt in &self.lightning_bolts {
-                            if wv.render_lightning_bolt_world(
-                                engine,
-                                &mut self.assets,
-                                &host.env.scene.graph,
-                                common_clu,
-                                &emit_ctx,
-                                weather_out,
-                                bolt.pos,
-                                bolt.age,
-                                Some(vfs),
-                            )? {
-                                total_batches += 1;
-                            }
-                        }
-                    }
-
                     for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
                         let stats = self.submitter.submit_compiled_frame_masked(
                             engine,
@@ -2217,7 +2247,6 @@ impl LiveWorldRenderer {
                         engine,
                         host,
                         &frame_ctx,
-                        &vehicle_items,
                         &compiled_vehicles,
                     )?;
 

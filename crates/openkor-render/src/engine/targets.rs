@@ -27,6 +27,10 @@ pub(crate) struct SsrTargets {
     pub(crate) normal_rough_1x_view: wgpu::TextureView,
     pub(crate) normal_rough_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
     pub(crate) scene_depth_1x: Option<(wgpu::Texture, wgpu::TextureView)>,
+    pub(crate) _depth_hiz: wgpu::Texture,
+    pub(crate) hiz_mip_views: Vec<wgpu::TextureView>,
+    pub(crate) hiz_mip_dims: Vec<(u32, u32)>,
+    pub(crate) hiz_src_bgs: Vec<wgpu::BindGroup>,
     pub(crate) _ssr_ping: wgpu::Texture,
     pub(crate) ssr_ping_view: wgpu::TextureView,
     pub(crate) _ssr_pong: wgpu::Texture,
@@ -56,6 +60,8 @@ impl SsrTargets {
         blit_tex_bgl: &wgpu::BindGroupLayout,
         blit_linear_sampler: &wgpu::Sampler,
         depth_resolve_bgl: &wgpu::BindGroupLayout,
+        depth_hiz_from_depth_bgl: &wgpu::BindGroupLayout,
+        depth_hiz_from_hiz_bgl: &wgpu::BindGroupLayout,
         ssr_bgl: &wgpu::BindGroupLayout,
         ssr_composite_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
@@ -185,6 +191,61 @@ impl SsrTargets {
         });
 
         let resolved_depth_view = scene_depth_1x.as_ref().map_or(scene_depth_view, |(_, v)| v);
+
+        // Conservative Max-Z Reversed-Z Hi-Z pyramid (`1/2`, `1/4` res, `R32Float`).
+        let hiz_w0 = (hdr_width / 2).max(1);
+        let hiz_h0 = (hdr_height / 2).max(1);
+        let max_levels = (32 - hiz_w0.max(hiz_h0).leading_zeros()).max(1);
+        let hiz_mips = max_levels.min(2);
+        let depth_hiz = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-depth-hiz"),
+            size: wgpu::Extent3d {
+                width: hiz_w0,
+                height: hiz_h0,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: hiz_mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_hiz_full_view = depth_hiz.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut hiz_mip_views = Vec::with_capacity(hiz_mips as usize);
+        let mut hiz_mip_dims = Vec::with_capacity(hiz_mips as usize);
+        for level in 0..hiz_mips {
+            let mw = (hiz_w0 >> level).max(1);
+            let mh = (hiz_h0 >> level).max(1);
+            hiz_mip_dims.push((mw, mh));
+            hiz_mip_views.push(depth_hiz.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("openkor-depth-hiz-mip"),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            }));
+        }
+        let mut hiz_src_bgs = Vec::with_capacity(hiz_mips as usize);
+        hiz_src_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("openkor-depth-hiz-src-0"),
+            layout: depth_hiz_from_depth_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+            }],
+        }));
+        for level in 1..(hiz_mips as usize) {
+            hiz_src_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-depth-hiz-src-mip"),
+                layout: depth_hiz_from_hiz_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hiz_mip_views[level - 1]),
+                }],
+            }));
+        }
+
         let mk_ssr_bg = |label: &'static str, prev_view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -221,6 +282,10 @@ impl SsrTargets {
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::Sampler(env_linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&depth_hiz_full_view),
                     },
                 ],
             })
@@ -332,6 +397,22 @@ impl SsrTargets {
                 ..Default::default()
             });
         }
+        for hiz_view in &hiz_mip_views {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-depth-hiz-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: hiz_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
         queue.submit(core::iter::once(encoder.finish()));
 
         Self {
@@ -345,6 +426,10 @@ impl SsrTargets {
             normal_rough_1x_view,
             normal_rough_msaa,
             scene_depth_1x,
+            _depth_hiz: depth_hiz,
+            hiz_mip_views,
+            hiz_mip_dims,
+            hiz_src_bgs,
             _ssr_ping: ssr_ping,
             ssr_ping_view,
             _ssr_pong: ssr_pong,

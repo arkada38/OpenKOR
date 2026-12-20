@@ -1257,13 +1257,17 @@ impl LiveWorldRenderer {
             let speed = vel.length() as f32;
             let right_axis = Vec3::new(mm.m[0], mm.m[1], mm.m[2]);
             let up_axis = Vec3::new(mm.m[6], mm.m[7], mm.m[8]);
+            // Continuous smoke/flame billboards run at ~20 Hz (matching retail ~15–20 Hz frame
+            // cadence and `WheelDust` / `gas_pump_fires`), preventing 60 Hz overdraw spikes on
+            // high-DPI HDR render targets.
+            let emit_20hz = (self.particle_tick.wrapping_add(car_idx)).is_multiple_of(3);
 
             // 1. Heavy-truck diesel exhaust (`msmoke00..03`, retail `vehicle.cpp:1457-1481` +
             //    `Effect59c420`): fires on `(sync_flags_20900 & 2) && (net_flags_10164 & 0x400)`
             //    (launch/low-speed throttle), cycling `msmoke00..03` over `0.75s`, `0.5m -> 4.0m`.
             let exhaust_active =
                 (ls.sync_flags_20900 & 2) != 0 && (ls.net_flags_10164 & 0x400) != 0;
-            if exhaust_active {
+            if exhaust_active && emit_20hz {
                 for pipe in 0..2 {
                     let p_local = rec.cam_lamp_vecs_1856[pipe * 2];
                     let d_local = rec.cam_lamp_vecs_1856[pipe * 2 + 1];
@@ -1307,7 +1311,7 @@ impl LiveWorldRenderer {
             let st = ls.effect_state;
             if (ls.sync_flags_20900 & 0x100) != 0 && (1..=4).contains(&st) {
                 let raw_n = (ls.effect_curve_val * f64::from(rec.bbox_size[0]) * 3.0) as i32;
-                let n = raw_n.clamp(0, 6);
+                let n = raw_n.clamp(0, 3);
                 let strength = ls.effect_curve_out * 0.6 + 0.4;
                 if n > 0 && strength >= 0.4 {
                     let eng = rec.cam_lamp_vecs_1856[4];
@@ -1389,80 +1393,82 @@ impl LiveWorldRenderer {
                         }
                     }
 
-                    let hi = rec.bbox_max;
-                    let lo = rec.bbox_min;
-                    let lift_z = rec.bbox_size[2] + 1.0;
-                    let q = (strength - 0.4) * 1.666_666_6;
-                    let fwd500 = Vec3::new(ls.mat500.m[3], ls.mat500.m[4], ls.mat500.m[5]);
-                    for _ in 0..n {
-                        let r1 = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * amp;
-                        let r2 = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * amp;
-                        let r3 = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 0.3;
-                        let mut p_loc = Vec3::new(eng[0] + r1, eng[1] + r2, eng[2] + r3);
-                        let mut v_emit = Vec3::new(vel.x, vel.y, vel.z + lift_z);
-                        let e = cg_y - p_loc.y;
-                        if e < 1.0 && e > -1.0 {
-                            p_loc.y += 2.0;
-                            v_emit += fwd500 * (e + 1.0);
-                        }
-                        if clamp_hood {
-                            p_loc.x = p_loc.x.clamp(lo[0], hi[0]);
-                            p_loc.y = p_loc.y.clamp(lo[1], hi[1]);
-                        } else {
-                            let top = hi[1] + 0.5;
-                            if p_loc.y > top {
-                                p_loc.y = top;
-                                p_loc.x =
-                                    (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * hi[0];
-                            } else if p_loc.y < lo[1] {
-                                p_loc.y = lo[1];
-                                p_loc.x =
-                                    (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * hi[0];
-                            } else if p_loc.x > 0.0 {
-                                p_loc.x = hi[0] + 0.1;
-                            } else if p_loc.x < 0.0 {
-                                p_loc.x = lo[0] - 0.1;
+                    if emit_20hz {
+                        let hi = rec.bbox_max;
+                        let lo = rec.bbox_min;
+                        let lift_z = rec.bbox_size[2] + 1.0;
+                        let q = (strength - 0.4) * 1.666_666_6;
+                        let fwd500 = Vec3::new(ls.mat500.m[3], ls.mat500.m[4], ls.mat500.m[5]);
+                        for _ in 0..n {
+                            let r1 = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * amp;
+                            let r2 = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * amp;
+                            let r3 = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 0.3;
+                            let mut p_loc = Vec3::new(eng[0] + r1, eng[1] + r2, eng[2] + r3);
+                            let mut v_emit = Vec3::new(vel.x, vel.y, vel.z + lift_z);
+                            let e = cg_y - p_loc.y;
+                            if e < 1.0 && e > -1.0 {
+                                p_loc.y += 2.0;
+                                v_emit += fwd500 * (e + 1.0);
                             }
-                        }
-                        p_loc.z = p_loc.z.clamp(lo[2], hi[2]);
-                        let wpos = p_loc.transform_point(&mm);
-                        let use_vapor = Self::next_fx_unit(&mut self.bullet_fx_rng) > q;
-                        let spin = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 3.0;
-                        let ang0 =
-                            Self::next_fx_unit(&mut self.bullet_fx_rng) * core::f32::consts::TAU;
-                        self.push_vehicle_particle(VehicleParticle {
-                            kind: VehicleParticleKind::VehicleFireSmoke,
-                            pos: wpos,
-                            vel: v_emit,
-                            age: 0.0,
-                            ttl: 1.50,
-                            size0: 1.0,
-                            size1: 5.0,
-                            alpha0: 1.0,
-                            alpha1: 0.20,
-                            drag: 3.0,
-                            swirl_rad: ang0,
-                            swirl_speed: spin,
-                            tint: [1.0, 1.0, 1.0],
-                            variant: u8::from(use_vapor),
-                        });
-                        if strength > 0.7 {
+                            if clamp_hood {
+                                p_loc.x = p_loc.x.clamp(lo[0], hi[0]);
+                                p_loc.y = p_loc.y.clamp(lo[1], hi[1]);
+                            } else {
+                                let top = hi[1] + 0.5;
+                                if p_loc.y > top {
+                                    p_loc.y = top;
+                                    p_loc.x =
+                                        (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * hi[0];
+                                } else if p_loc.y < lo[1] {
+                                    p_loc.y = lo[1];
+                                    p_loc.x =
+                                        (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * hi[0];
+                                } else if p_loc.x > 0.0 {
+                                    p_loc.x = hi[0] + 0.1;
+                                } else if p_loc.x < 0.0 {
+                                    p_loc.x = lo[0] - 0.1;
+                                }
+                            }
+                            p_loc.z = p_loc.z.clamp(lo[2], hi[2]);
+                            let wpos = p_loc.transform_point(&mm);
+                            let use_vapor = Self::next_fx_unit(&mut self.bullet_fx_rng) > q;
+                            let spin = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 3.0;
+                            let ang0 = Self::next_fx_unit(&mut self.bullet_fx_rng)
+                                * core::f32::consts::TAU;
                             self.push_vehicle_particle(VehicleParticle {
-                                kind: VehicleParticleKind::VehicleFlame,
+                                kind: VehicleParticleKind::VehicleFireSmoke,
                                 pos: wpos,
-                                vel: Vec3::new(v_emit.x, v_emit.y, v_emit.z * 0.8),
+                                vel: v_emit,
                                 age: 0.0,
-                                ttl: 0.75,
-                                size0: 0.5,
-                                size1: 2.5,
-                                alpha0: 0.80,
+                                ttl: 1.50,
+                                size0: 1.0,
+                                size1: 5.0,
+                                alpha0: 1.0,
                                 alpha1: 0.20,
                                 drag: 3.0,
                                 swirl_rad: ang0,
-                                swirl_speed: -spin,
+                                swirl_speed: spin,
                                 tint: [1.0, 1.0, 1.0],
-                                variant: 0,
+                                variant: u8::from(use_vapor),
                             });
+                            if strength > 0.7 {
+                                self.push_vehicle_particle(VehicleParticle {
+                                    kind: VehicleParticleKind::VehicleFlame,
+                                    pos: wpos,
+                                    vel: Vec3::new(v_emit.x, v_emit.y, v_emit.z * 0.8),
+                                    age: 0.0,
+                                    ttl: 0.75,
+                                    size0: 0.5,
+                                    size1: 2.5,
+                                    alpha0: 0.80,
+                                    alpha1: 0.20,
+                                    drag: 3.0,
+                                    swirl_rad: ang0,
+                                    swirl_speed: -spin,
+                                    tint: [1.0, 1.0, 1.0],
+                                    variant: 0,
+                                });
+                            }
                         }
                     }
                 }
@@ -1541,7 +1547,7 @@ impl LiveWorldRenderer {
                 // 2a. Hard-braking white tire smoke (`Effect59d4a0`, `vehicle.cpp:1582-1595`):
                 //     pure untinted white `[1,1,1]`, stationary on road (`vel = 0`), quadratic
                 //     bloom `0 -> sc*4` over `1.28 s`, `alpha 1.0 -> 0.2`, cycles `mvapor00..03`.
-                if brake_smoke && wi < 2 && speed >= 0.5 {
+                if brake_smoke && emit_20hz && wi < 2 && speed >= 0.5 {
                     let sc = if (ls.net_flags_10164 & 0x10000) != 0 {
                         2.0
                     } else {

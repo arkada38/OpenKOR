@@ -1467,14 +1467,60 @@ impl LiveWorldRenderer {
         Ok(total_batches)
     }
 
-    /// Submits Pass 7 (`PostSsr1x`) soft-transparent vehicle meshes (glass, glares, overlays),
-    /// deferred `effect_Shadow` ground decals, and pulsing police siren glows.
-    pub(super) fn submit_compiled_live_vehicles_post_ssr(
+    /// Submits Pass 5b pre-SSR vehicle emissive marker/headlight/brake/reverse lamp glares
+    /// (`common_SizeLight`, `mat_lg_*`) and pulsing police siren glows (`CopGlowRed`/`CopGlowBlue`)
+    /// right after Pass 5 `MainOpaque` and strictly before Pass 6 SSR so wet puddles reflect them.
+    pub(super) fn submit_compiled_live_vehicles_pre_ssr_emissive(
         &mut self,
         engine: &mut RenderEngine,
         host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         vehicle_items: &[VehicleRenderItem],
+        compiled_vehicles: &[CompiledLiveVehicle],
+    ) -> Result<usize, RenderError> {
+        let mut total_batches = 0usize;
+        for cv in compiled_vehicles {
+            let stats = self.submitter.submit_compiled_frame_masked(
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                &cv.compiled.vis,
+                &cv.compiled.frame,
+                &ctx.params,
+                Some(ctx.vfs),
+                SubmitPassMask::PreSsrEmissive,
+            )?;
+            total_batches += stats.batches_submitted;
+            let item = &vehicle_items[cv.item_idx];
+            if item.siren_on
+                && let Some(parts) = self.car_parts_cache.get(&item.car_type)
+            {
+                total_batches += self.vehicles.render_police_siren_glows(
+                    &mut self.submitter,
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    parts,
+                    &item.visual_world_mat,
+                    ctx.cam_pos,
+                    item.siren_phase,
+                    ctx.main_cam,
+                    ctx.compile_opts,
+                    &ctx.params,
+                    Some(ctx.vfs),
+                )?;
+            }
+        }
+        Ok(total_batches)
+    }
+
+    /// Submits Pass 7 (`PostSsr1x`) soft-transparent vehicle meshes (glass, overlays) and
+    /// deferred `effect_Shadow` ground decals.
+    pub(super) fn submit_compiled_live_vehicles_post_ssr(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
         compiled_vehicles: &[CompiledLiveVehicle],
     ) -> Result<usize, RenderError> {
         let mut total_batches = 0usize;
@@ -1503,25 +1549,6 @@ impl LiveWorldRenderer {
                 SubmitPassMask::SoftTransparent,
             )?;
             total_batches += stats.batches_submitted;
-            let item = &vehicle_items[cv.item_idx];
-            if item.siren_on
-                && let Some(parts) = self.car_parts_cache.get(&item.car_type)
-            {
-                total_batches += self.vehicles.render_police_siren_glows(
-                    &mut self.submitter,
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    parts,
-                    &item.visual_world_mat,
-                    ctx.cam_pos,
-                    item.siren_phase,
-                    ctx.main_cam,
-                    ctx.compile_opts,
-                    &ctx.params,
-                    Some(ctx.vfs),
-                )?;
-            }
         }
         Ok(total_batches)
     }

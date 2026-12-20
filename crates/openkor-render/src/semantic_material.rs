@@ -565,14 +565,18 @@ pub(crate) fn classify_retail_material(
         "lamp",
         "glow",
         "flare",
+        "glare",
         "fara",
         "headlight",
+        "sizelight",
+        "copglow",
         "neon",
         "fire",
         "spark",
         "svet",
         "stop_l",
         "mat_l_",
+        "mat_lg_",
     ]) || (spec.flags & 0x2_0000) != 0
     {
         SemanticMaterial::from_class(SurfaceClass::Emissive, SurfaceFlags::EMISSIVE)
