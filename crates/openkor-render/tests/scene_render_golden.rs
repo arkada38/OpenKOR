@@ -1179,12 +1179,20 @@ fn retail_maps_ap_aa_ak_bf_trucks_and_mirror_render_deterministically() {
                     soft_trans_stats.batches_submitted,
                 );
                 assert_eq!(
-                    main_opaque_stats.batches_submitted
-                        + pre_ssr_emissive_stats.batches_submitted
-                        + blended_zw_stats.batches_submitted
-                        + soft_trans_stats.batches_submitted,
-                    all_stats.batches_submitted,
+                    main_opaque_stats.accounted_raw_batches()
+                        + pre_ssr_emissive_stats.accounted_raw_batches()
+                        + blended_zw_stats.accounted_raw_batches()
+                        + soft_trans_stats.accounted_raw_batches(),
+                    all_stats.accounted_raw_batches(),
                     "SubmitPassMask partition must be disjoint and exhaustive on Storm"
+                );
+                assert_eq!(
+                    main_opaque_stats.triangles_submitted
+                        + pre_ssr_emissive_stats.triangles_submitted
+                        + blended_zw_stats.triangles_submitted
+                        + soft_trans_stats.triangles_submitted,
+                    all_stats.triangles_submitted,
+                    "SubmitPassMask partition must preserve exact triangle count on Storm"
                 );
                 // Verify `common_SizeLight` batch specifically lands in `PreSsrEmissive` (not `SoftTransparent` or `BlendedZWriters`).
                 let sl_idx = clu_mats
@@ -1230,11 +1238,11 @@ fn retail_maps_ap_aa_ak_bf_trucks_and_mirror_render_deterministically() {
                         )
                         .unwrap();
                     assert!(
-                        sl_emissive.batches_submitted + sl_main.batches_submitted
+                        sl_emissive.accounted_raw_batches() + sl_main.accounted_raw_batches()
                             == sl_only.batches.len(),
                         "every common_SizeLight batch must render BEFORE Pass 6 SSR (emissive={}, main={}, total={})",
-                        sl_emissive.batches_submitted,
-                        sl_main.batches_submitted,
+                        sl_emissive.accounted_raw_batches(),
+                        sl_main.accounted_raw_batches(),
                         sl_only.batches.len()
                     );
                 }
@@ -1284,8 +1292,10 @@ fn retail_maps_ap_aa_ak_bf_trucks_and_mirror_render_deterministically() {
                         )
                         .unwrap();
                     assert!(
-                        k_stats.batches_submitted >= 10,
-                        "Kamaz must submit chassis + wheels + shadow batches"
+                        k_stats.accounted_raw_batches() >= 10,
+                        "Kamaz must submit chassis + wheels + shadow batches (raw={}, draws={})",
+                        k_stats.accounted_raw_batches(),
+                        k_stats.batches_submitted
                     );
                 }
 

@@ -4,9 +4,9 @@ use openkor_render::{
     EffectsQualityTable, EnvProbeCache, FrameRenderParams, LightDesc, LightType,
     MAX_PROFILED_PASSES, MarineRenderer, PixelViewport, PrecipitationLiveInput,
     PrecipitationVisuals, ReflectionQuality, RenderEngine, RenderError, SceneAssetBank,
-    SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache, SpotShadowKey,
-    SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer,
-    VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
+    SceneSubmitStats, SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache,
+    SpotShadowKey, SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, TerrainRenderer,
+    UiRenderer, VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
     WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
     WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
     build_mirror_camera, build_perspective_proj, compute_csm_strength_for_light, map_scene_light,
@@ -270,6 +270,7 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) last_active_lights_count: u32,
     pub(in crate::live_game) last_lights: Vec<DevLightInspectRow>,
     pub(in crate::live_game) last_pass_timings: Vec<PassTimingEntry>,
+    pub(in crate::live_game) last_scene_submit_stats: SceneSubmitStats,
     material_overrides_loaded: bool,
     /// Single-frame retail antiradar signal captured in `sync_audio_after_step` before clearing
     /// `v.sync.player_dist_20952` (`Vehicle_Sounds`, `vehicle.cpp:3430, 3724`).
@@ -407,6 +408,7 @@ impl LiveWorldRenderer {
             last_active_lights_count: 0,
             last_lights: Vec::new(),
             last_pass_timings: Vec::new(),
+            last_scene_submit_stats: SceneSubmitStats::default(),
             material_overrides_loaded: false,
             last_radar_signal: 0.0,
             last_radar_lamp_slot: 0,
@@ -1966,9 +1968,10 @@ impl LiveWorldRenderer {
 
             let player_mirror_geom =
                 Self::compute_player_mirror_geom(host, &frame_ctx, player_car, player_interp_world);
-            // Always reset per-frame mirror overlay rects even when cab mirrors are inactive.
+            // Always reset per-frame mirror overlay rects and scene-submit counters.
             self.last_top_mirror_rect = None;
             self.last_side_mirrors.clear();
+            self.last_scene_submit_stats = SceneSubmitStats::default();
 
             if prepass_active {
                 // Deviation DEV-038 / DEV-039: Optional Desktop Depth + Compact Normal/Roughness
@@ -2011,6 +2014,13 @@ impl LiveWorldRenderer {
                     &extra_lights,
                 );
 
+                let world_frames: Vec<(&VisibilityFrame, &CompiledSceneFrame)> =
+                    collected_vis.iter().zip(compiled_rooms.iter()).collect();
+                let mut world_and_tree_frames = world_frames.clone();
+                if let Some((ref tree_vis, ref tree_frame)) = compiled_falling_trees {
+                    world_and_tree_frames.push((tree_vis, tree_frame));
+                }
+
                 // Pass 3 (+ Pass 3.5 DepthResolve on msaa > 1): strictly non-blended Z-writers.
                 if engine.begin_prepass() {
                     let prepass_res = (|| -> Result<(), RenderError> {
@@ -2026,30 +2036,16 @@ impl LiveWorldRenderer {
                                 Some(vfs),
                             )?;
                         }
-                        for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
-                            let _ = self.submitter.submit_compiled_frame_masked(
-                                engine,
-                                &mut self.assets,
-                                &host.env.scene.graph,
-                                vis,
-                                compiled,
-                                &params,
-                                Some(vfs),
-                                SubmitPassMask::PrepassOpaque,
-                            )?;
-                        }
-                        if let Some((ref tree_vis, ref tree_frame)) = compiled_falling_trees {
-                            let _ = self.submitter.submit_compiled_frame_masked(
-                                engine,
-                                &mut self.assets,
-                                &host.env.scene.graph,
-                                tree_vis,
-                                tree_frame,
-                                &params,
-                                Some(vfs),
-                                SubmitPassMask::PrepassOpaque,
-                            )?;
-                        }
+                        let pre_stats = self.submitter.submit_compiled_frames_masked(
+                            engine,
+                            &mut self.assets,
+                            &host.env.scene.graph,
+                            &world_and_tree_frames,
+                            &params,
+                            Some(vfs),
+                            SubmitPassMask::PrepassOpaque,
+                        )?;
+                        self.last_scene_submit_stats.add_assign(pre_stats);
                         let _ = self.submit_compiled_live_vehicles_masked(
                             engine,
                             host,
@@ -2131,32 +2127,17 @@ impl LiveWorldRenderer {
                             total_batches += 1;
                         }
                     }
-                    for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
-                        let stats = self.submitter.submit_compiled_frame_masked(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            vis,
-                            compiled,
-                            &params,
-                            Some(vfs),
-                            SubmitPassMask::MainOpaque,
-                        )?;
-                        total_batches += stats.batches_submitted;
-                    }
-                    if let Some((ref tree_vis, ref tree_frame)) = compiled_falling_trees {
-                        let stats = self.submitter.submit_compiled_frame_masked(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            tree_vis,
-                            tree_frame,
-                            &params,
-                            Some(vfs),
-                            SubmitPassMask::MainOpaque,
-                        )?;
-                        total_batches += stats.batches_submitted;
-                    }
+                    let opaque_stats = self.submitter.submit_compiled_frames_masked(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &world_and_tree_frames,
+                        &params,
+                        Some(vfs),
+                        SubmitPassMask::MainOpaque,
+                    )?;
+                    total_batches += opaque_stats.batches_submitted;
+                    self.last_scene_submit_stats.add_assign(opaque_stats);
                     total_batches += self.submit_compiled_live_vehicles_masked(
                         engine,
                         host,
@@ -2167,19 +2148,17 @@ impl LiveWorldRenderer {
                     // Pass 5b: Z-tested emissive lamp/marker glares (`common_SizeLight`, `mat_lg_*`,
                     // streetlamp glows, police beacons) rendered strictly after opaque geometry and
                     // before Pass 6 SSR so wet-road puddles reflect truck marker lights and lamps.
-                    for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
-                        let stats = self.submitter.submit_compiled_frame_masked(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            vis,
-                            compiled,
-                            &params,
-                            Some(vfs),
-                            SubmitPassMask::PreSsrEmissive,
-                        )?;
-                        total_batches += stats.batches_submitted;
-                    }
+                    let emissive_stats = self.submitter.submit_compiled_frames_masked(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &world_frames,
+                        &params,
+                        Some(vfs),
+                        SubmitPassMask::PreSsrEmissive,
+                    )?;
+                    total_batches += emissive_stats.batches_submitted;
+                    self.last_scene_submit_stats.add_assign(emissive_stats);
                     total_batches += self.submit_compiled_live_vehicles_pre_ssr_emissive(
                         engine,
                         host,
@@ -2221,32 +2200,17 @@ impl LiveWorldRenderer {
                             total_batches += 1;
                         }
                     }
-                    for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
-                        let stats = self.submitter.submit_compiled_frame_masked(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            vis,
-                            compiled,
-                            &params,
-                            Some(vfs),
-                            SubmitPassMask::BlendedZWriters,
-                        )?;
-                        total_batches += stats.batches_submitted;
-                    }
-                    if let Some((ref tree_vis, ref tree_frame)) = compiled_falling_trees {
-                        let stats = self.submitter.submit_compiled_frame_masked(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            tree_vis,
-                            tree_frame,
-                            &params,
-                            Some(vfs),
-                            SubmitPassMask::BlendedZWriters,
-                        )?;
-                        total_batches += stats.batches_submitted;
-                    }
+                    let bzw_stats = self.submitter.submit_compiled_frames_masked(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &world_and_tree_frames,
+                        &params,
+                        Some(vfs),
+                        SubmitPassMask::BlendedZWriters,
+                    )?;
+                    total_batches += bzw_stats.batches_submitted;
+                    self.last_scene_submit_stats.add_assign(bzw_stats);
                     total_batches += self.submit_compiled_live_vehicles_masked(
                         engine,
                         host,
@@ -2255,19 +2219,17 @@ impl LiveWorldRenderer {
                         SubmitPassMask::BlendedZWriters,
                     )?;
 
-                    for (vis, compiled) in collected_vis.iter().zip(compiled_rooms.iter()) {
-                        let stats = self.submitter.submit_compiled_frame_masked(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            vis,
-                            compiled,
-                            &params,
-                            Some(vfs),
-                            SubmitPassMask::SoftTransparent,
-                        )?;
-                        total_batches += stats.batches_submitted;
-                    }
+                    let soft_stats = self.submitter.submit_compiled_frames_masked(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &world_frames,
+                        &params,
+                        Some(vfs),
+                        SubmitPassMask::SoftTransparent,
+                    )?;
+                    total_batches += soft_stats.batches_submitted;
+                    self.last_scene_submit_stats.add_assign(soft_stats);
 
                     if self.show_world_emitters
                         && let Some(sea_clu) = sea_active
@@ -2298,6 +2260,7 @@ impl LiveWorldRenderer {
                             SubmitPassMask::SoftTransparent,
                         )?;
                         total_batches += stats.batches_submitted;
+                        self.last_scene_submit_stats.add_assign(stats);
                     }
 
                     total_batches += self.submit_compiled_live_vehicles_post_ssr(
@@ -2528,32 +2491,47 @@ impl LiveWorldRenderer {
 
                     let tree_sway_arg =
                         (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
-                    for vis in &collected_vis {
-                        let compiled = compile_scene_draws_with_overrides(
-                            &host.env.scene.graph,
-                            base_layered,
-                            vis,
-                            None,
-                            &[],
-                            &[],
-                            &extra_lights,
-                            tree_sway_arg,
-                            &compile_opts,
-                            |c| self.assets.palette_for_cluster(c),
-                            |c, idx| self.assets.tex_meta(c, idx),
-                            |c, idx| self.assets.mask_dims(c, idx),
-                        );
-                        let stats = self.submitter.submit_compiled_frame(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            vis,
-                            &compiled,
-                            &params,
-                            Some(vfs),
-                        )?;
-                        total_batches += stats.batches_submitted;
+                    let compiled_rooms: Vec<CompiledSceneFrame> = collected_vis
+                        .iter()
+                        .map(|vis| {
+                            compile_scene_draws_with_overrides(
+                                &host.env.scene.graph,
+                                base_layered,
+                                vis,
+                                None,
+                                &[],
+                                &[],
+                                &extra_lights,
+                                tree_sway_arg,
+                                &compile_opts,
+                                |c| self.assets.palette_for_cluster(c),
+                                |c, idx| self.assets.tex_meta(c, idx),
+                                |c, idx| self.assets.mask_dims(c, idx),
+                            )
+                        })
+                        .collect();
+                    let compiled_falling_trees = self.compile_falling_trees_frame(
+                        host,
+                        &frame_ctx,
+                        &scaled_fog_scope,
+                        &extra_lights,
+                    );
+                    let mut world_frames: Vec<(&VisibilityFrame, &CompiledSceneFrame)> =
+                        collected_vis.iter().zip(compiled_rooms.iter()).collect();
+                    if let Some((ref tree_vis, ref tree_frame)) = compiled_falling_trees {
+                        world_frames.push((tree_vis, tree_frame));
                     }
+                    let stats = self.submitter.submit_compiled_frames_masked(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &world_frames,
+                        &params,
+                        Some(vfs),
+                        SubmitPassMask::All,
+                    )?;
+                    total_batches += stats.batches_submitted;
+                    self.last_scene_submit_stats.add_assign(stats);
 
                     if self.show_world_emitters
                         && let Some(sea_clu) = sea_active
@@ -2570,24 +2548,6 @@ impl LiveWorldRenderer {
                         if tris > 0 {
                             total_batches += 1;
                         }
-                    }
-
-                    if let Some((tree_vis, tree_frame)) = self.compile_falling_trees_frame(
-                        host,
-                        &frame_ctx,
-                        &scaled_fog_scope,
-                        &extra_lights,
-                    ) {
-                        let stats = self.submitter.submit_compiled_frame(
-                            engine,
-                            &mut self.assets,
-                            &host.env.scene.graph,
-                            &tree_vis,
-                            &tree_frame,
-                            &params,
-                            Some(vfs),
-                        )?;
-                        total_batches += stats.batches_submitted;
                     }
 
                     total_batches += self.render_live_vehicles_pass(

@@ -565,6 +565,13 @@ impl LiveGameSession {
         self.ui.options.openkor.is_auto_render_scale()
     }
 
+    /// Returns the aggregated 3D scene submission and consolidation counters from the most recent
+    /// live world render pass.
+    #[must_use]
+    pub fn last_scene_submit_stats(&self) -> openkor_render::SceneSubmitStats {
+        self.renderer.last_scene_submit_stats
+    }
+
     /// Synchronizes adapter-supported MSAA presets and the active sample count from `engine`.
     pub fn sync_msaa_from_engine(&mut self, engine: &RenderEngine) {
         self.ui.sync_msaa_capabilities(

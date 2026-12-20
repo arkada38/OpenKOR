@@ -9311,3 +9311,138 @@ fn phase7_1_hidpi_auto_scale_pass_fusion_and_oracle_parity() {
         headless.host.oracle_frame_snapshot(0, false),
     );
 }
+
+#[test]
+fn phase7_2_gpu_instancing_draw_reduction_and_oracle_parity() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 2,
+        render_scale: 1.0,
+        auto_render_scale: false,
+    }) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 7.2 live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 7.2 headless session");
+
+    // 1. High preset (Desktop Prepass + SSR + CSM + EnvProbe + Clustered): cab & chase views.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::High,
+        msaa_samples: 2,
+        render_scale: 1.0,
+        auto_render_scale: false,
+        no_lod: true,
+        draw_distance_scale: 1.5,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::High,
+        reflections: openkor_ui::ReflectionQuality::High,
+        bloom: true,
+        ao: !cfg!(target_os = "android"),
+        fxaa: true,
+        atmospheric_fog: true,
+        tire_smoke: true,
+    }]);
+
+    for cam_mode in [0, 1] {
+        live.host.world.core.player_view.camera_mode_1400 = cam_mode;
+        headless.host.world.core.player_view.camera_mode_1400 = cam_mode;
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let batches = live
+            .render(&mut engine, 1.0)
+            .expect("Phase 7.2 High preset render");
+        assert!(batches > 0);
+        let _ = engine.present();
+
+        let flush = engine.last_flush_stats();
+        let sub = live.last_scene_submit_stats();
+        assert!(
+            flush.instanced_draw_calls_3d > 0 && flush.instances_drawn_3d > flush.draw_calls_3d,
+            "High preset cam_mode={cam_mode} must emit hardware-instanced 3D draws (flush={flush:?})"
+        );
+        assert!(
+            sub.batches_submitted < sub.accounted_raw_batches(),
+            "High preset cam_mode={cam_mode} must consolidate raw batches (sub={sub:?}, raw={})",
+            sub.accounted_raw_batches()
+        );
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "High preset cam_mode={cam_mode} must preserve bit-exact Oracle parity"
+        );
+    }
+
+    // 2. Classic preset (Single-pass TBDR, no shadows/reflections): chase view must ALSO consolidate.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Classic,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        auto_render_scale: false,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::Off,
+        reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
+    }]);
+    live.host.world.core.player_view.camera_mode_1400 = 1;
+    headless.host.world.core.player_view.camera_mode_1400 = 1;
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_classic = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 7.2 Classic preset render");
+    assert!(batches_classic > 0);
+    let _ = engine.present();
+
+    let flush_classic = engine.last_flush_stats();
+    let sub_classic = live.last_scene_submit_stats();
+    assert!(
+        flush_classic.instanced_draw_calls_3d > 0
+            && flush_classic.instances_drawn_3d > flush_classic.draw_calls_3d,
+        "Classic preset must emit hardware-instanced 3D draws (flush={flush_classic:?})"
+    );
+    assert!(
+        sub_classic.batches_submitted < sub_classic.accounted_raw_batches(),
+        "Classic preset must consolidate raw batches (sub={sub_classic:?}, raw={})",
+        sub_classic.accounted_raw_batches()
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Classic preset must preserve bit-exact Oracle parity"
+    );
+}

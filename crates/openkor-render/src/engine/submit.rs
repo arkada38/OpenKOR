@@ -20,9 +20,9 @@ use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::SpotShadowUniforms;
 use crate::types::{
     ClearFlags, ClusteredViewDesc, CullMode, Draw2DBatchDesc, Draw3DState, FilterMode,
-    ForwardHemiViewDesc, MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats, PixelFormat,
-    PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect, ShadowDrawDesc,
-    StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
+    ForwardHemiViewDesc, InstanceTransform, MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats,
+    PixelFormat, PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect,
+    ShadowDrawDesc, StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
@@ -53,7 +53,30 @@ struct ShadowDrawEncodeState {
     last_ib: Option<ShadowBufTag>,
 }
 
+#[inline]
+fn record_3d_draw_stats(stats: &mut PassStoreStats, instance_count: u32) {
+    stats.draw_calls_3d = stats.draw_calls_3d.saturating_add(1);
+    stats.instances_drawn_3d = stats.instances_drawn_3d.saturating_add(instance_count);
+    if instance_count > 1 {
+        stats.instanced_draw_calls_3d = stats.instanced_draw_calls_3d.saturating_add(1);
+    }
+}
+
 impl RenderEngine {
+    /// Returns `true` if `draw_3d*` calls in the current render phase copy `Draw3DState::lights`
+    /// per draw (`false` during `Prepass` and while a Clustered/ForwardHemi lighting view is
+    /// active, except for `IS_SKY` draws outside `Prepass`).
+    #[inline]
+    #[must_use]
+    pub fn uses_per_draw_lights(&self, is_sky: bool) -> bool {
+        if self.active_env_probe_face.is_none()
+            && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. })
+        {
+            return false;
+        }
+        self.active_lighting_view.is_none() || is_sky
+    }
+
     /// Sets the active transient `F11` diagnostic visualization mode (`Off`, `LightClusterHeatmap`,
     /// or `LinearDepth`).
     pub fn set_render_debug_view(&mut self, view: RenderDebugView) {
@@ -881,14 +904,14 @@ impl RenderEngine {
             return;
         }
 
-        let needed_bytes = (vertices.len() * VERTEX_3D_WORDS
-            + idx_count
-            + OBJECT_INSTANCE_WORDS
-            + self.shadow_pass_uniform_stride_words)
-            * 4;
-        self.maybe_flush_for_staging(needed_bytes);
+        let obj_bytes = OBJECT_INSTANCE_WORDS * 4;
+        let needed_bytes =
+            (vertices.len() * VERTEX_3D_WORDS + idx_count + self.shadow_pass_uniform_stride_words)
+                * 4
+                + obj_bytes;
+        self.maybe_flush_for_staging_with_objects(needed_bytes, obj_bytes);
         let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
-        // Strictly AFTER both `maybe_flush_for_staging` and `ensure_tex_bind_group`.
+        // Strictly AFTER both `maybe_flush_for_staging_with_objects` and `ensure_tex_bind_group`.
         self.ensure_active_shadow_pass_staged();
         if cutout && let Some(tex_id) = desc.cutout_texture {
             self.mark_texture_used_in_epoch(tex_id);
@@ -923,6 +946,7 @@ impl RenderEngine {
             cull_cw: matches!(desc.cull_mode, CullMode::Cw),
             tex_bg_key,
             object_index,
+            instance_count: 1,
             geometry: DrawGeometrySource::Staging {
                 first_vertex,
                 vertex_count,
@@ -931,7 +955,8 @@ impl RenderEngine {
         });
     }
 
-    /// Submits a GPU-resident static slab slice into the currently open CSM shadow cascade.
+    /// Submits a GPU-resident static slab slice into the currently open CSM or spotlight shadow
+    /// pass (single-instance wrapper over [`Self::draw_shadow_3d_static_instanced`]).
     pub fn draw_shadow_3d_static(
         &mut self,
         desc: &ShadowDrawDesc,
@@ -939,7 +964,26 @@ impl RenderEngine {
         first_index: u32,
         index_count: u32,
     ) -> Result<(), RenderError> {
-        if self.active_shadow_pass.is_none() {
+        self.draw_shadow_3d_static_instanced(
+            desc,
+            buffer,
+            first_index,
+            index_count,
+            &[desc.world_matrix],
+        )
+    }
+
+    /// Submits multiple hardware-instanced copies of a GPU-resident static slab slice into the
+    /// currently open CSM or spotlight shadow pass, chunking safely across staging flushes.
+    pub fn draw_shadow_3d_static_instanced(
+        &mut self,
+        desc: &ShadowDrawDesc,
+        buffer: StaticBufferId,
+        first_index: u32,
+        index_count: u32,
+        world_matrices: &[[f32; 16]],
+    ) -> Result<(), RenderError> {
+        if self.active_shadow_pass.is_none() || world_matrices.is_empty() {
             return Ok(());
         }
         if !matches!(desc.primitive, PrimitiveType::TriangleList) {
@@ -970,41 +1014,53 @@ impl RenderEngine {
             return Ok(());
         }
 
-        let needed_bytes = (OBJECT_INSTANCE_WORDS + self.shadow_pass_uniform_stride_words) * 4;
-        self.maybe_flush_for_staging(needed_bytes);
-        let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
-        // Strictly AFTER both `maybe_flush_for_staging` and `ensure_tex_bind_group`.
-        self.ensure_active_shadow_pass_staged();
-        if cutout && let Some(tex_id) = desc.cutout_texture {
-            self.mark_texture_used_in_epoch(tex_id);
-        }
-        if let Some(slot) = self.static_buffers.get_mut(slot_idx)
-            && slot.generation == generation
-            && let Some(entry) = slot.entry.as_mut()
-        {
-            entry.used_in_epoch = self.submit_epoch;
-        }
+        let max_obj_bytes = self.max_objects_staging_bytes();
+        let max_instances_per_chunk = (max_obj_bytes / (OBJECT_INSTANCE_WORDS * 4)).max(1);
+        let cull_cw = matches!(desc.cull_mode, CullMode::Cw);
+        for chunk in world_matrices.chunks(max_instances_per_chunk) {
+            let obj_bytes = chunk.len() * OBJECT_INSTANCE_WORDS * 4;
+            let needed_bytes = obj_bytes + self.shadow_pass_uniform_stride_words * 4;
+            self.maybe_flush_for_staging_with_objects(needed_bytes, obj_bytes);
+            let (cutout, tex_bg_key) = self.resolve_shadow_cutout_bg(desc);
+            // Strictly AFTER both `maybe_flush_for_staging_with_objects` and `ensure_tex_bind_group`.
+            self.ensure_active_shadow_pass_staged();
+            if cutout && let Some(tex_id) = desc.cutout_texture {
+                self.mark_texture_used_in_epoch(tex_id);
+            }
+            if let Some(slot) = self.static_buffers.get_mut(slot_idx)
+                && slot.generation == generation
+                && let Some(entry) = slot.entry.as_mut()
+            {
+                entry.used_in_epoch = self.submit_epoch;
+            }
 
-        let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
-        push_object_instance(
-            &desc.world_matrix,
-            [1.0, 1.0, 1.0, 1.0],
-            0,
-            0,
-            0,
-            &mut self.staging.objects,
-        );
-        self.pending_ops.push(PendingOp::DrawShadow {
-            cutout,
-            cull_cw: matches!(desc.cull_mode, CullMode::Cw),
-            tex_bg_key,
-            object_index,
-            geometry: DrawGeometrySource::Static {
-                buffer,
-                first_index,
-                index_count,
-            },
-        });
+            let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
+            self.staging
+                .objects
+                .reserve(chunk.len() * OBJECT_INSTANCE_WORDS);
+            for world in chunk {
+                push_object_instance(
+                    world,
+                    [1.0, 1.0, 1.0, 1.0],
+                    0,
+                    0,
+                    0,
+                    &mut self.staging.objects,
+                );
+            }
+            self.pending_ops.push(PendingOp::DrawShadow {
+                cutout,
+                cull_cw,
+                tex_bg_key,
+                object_index,
+                instance_count: chunk.len() as u32,
+                geometry: DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                },
+            });
+        }
         Ok(())
     }
 
@@ -1189,14 +1245,15 @@ impl RenderEngine {
         self.hdr_dirty = false;
     }
 
-    /// Shared prepass pipeline/bind-group/uniform packing for `draw_3d` and `draw_3d_static`
+    /// Shared prepass pipeline/bind-group/uniform packing for `draw_3d*` and `draw_3d_static*`
     /// while `ActiveRenderPhase::Prepass` is active. Returns `None` for any draw excluded by the
     /// strictly non-blended Z-writer rule (`!z_write_enable || blend_enable || is_rhw || is_sky`).
-    fn prepare_prepass_draw(
+    fn prepare_prepass_draw_instanced(
         &mut self,
         state: &Draw3DState,
         clip_remap: [f32; 4],
         is_indexed: bool,
+        instances: &[InstanceTransform],
     ) -> Option<(PrepassPipelineKey, TexBindGroupKey, u32, u32, u32)> {
         let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
         if state.is_rhw || is_sky {
@@ -1287,14 +1344,19 @@ impl RenderEngine {
         };
 
         let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
-        push_object_instance(
-            &state.world_matrix,
-            state.unlit_tint_rgba,
-            0,
-            0,
-            state.semantic_material.flags,
-            &mut self.staging.objects,
-        );
+        self.staging
+            .objects
+            .reserve(instances.len() * OBJECT_INSTANCE_WORDS);
+        for inst in instances {
+            push_object_instance(
+                &inst.world_matrix,
+                inst.tint_rgba,
+                0,
+                0,
+                state.semantic_material.flags,
+                &mut self.staging.objects,
+            );
+        }
 
         let packed_mat = PackedMaterialUniforms::from_draw_3d(
             state,
@@ -1312,11 +1374,19 @@ impl RenderEngine {
             false,
         ));
         self.ensure_prepass_pipeline(prepass_key);
-        let mat_uniform_offset = push_aligned_uniform(
-            &mut self.staging.mat_uniforms,
-            self.mat_uniform_stride_words,
-            &packed_mat.words,
-        );
+        let mat_uniform_offset = if let Some((last_mat, last_off)) = &self.last_mat_uniform
+            && *last_mat == packed_mat
+        {
+            *last_off
+        } else {
+            let off = push_aligned_uniform(
+                &mut self.staging.mat_uniforms,
+                self.mat_uniform_stride_words,
+                &packed_mat.words,
+            );
+            self.last_mat_uniform = Some((packed_mat, off));
+            off
+        };
 
         Some((
             prepass_key,
@@ -1328,14 +1398,16 @@ impl RenderEngine {
     }
 
     /// Shared pipeline, texture bind group, epoch-marking, and 3-group uniform/storage packing
-    /// for [`Self::draw_3d`] and [`Self::draw_3d_static`]. Note that `ensure_tex_bind_group` may
-    /// call `self.flush()`, so callers must stamp any additional resource epoch usage strictly
-    /// after this returns.
-    fn prepare_3d_draw(
+    /// for [`Self::draw_3d`], [`Self::draw_3d_instanced`], [`Self::draw_3d_static`], and
+    /// [`Self::draw_3d_static_instanced`]. Note that `ensure_tex_bind_group` may call
+    /// `self.flush()`, so callers must stamp any additional resource epoch usage strictly after
+    /// this returns.
+    fn prepare_3d_draw_instanced(
         &mut self,
         state: &Draw3DState,
         clip_remap: [f32; 4],
         is_indexed: bool,
+        instances: &[InstanceTransform],
     ) -> (ScenePipelineKey, TexBindGroupKey, u32, u32, u32) {
         let s0_active = state.stages[0].color_op > 1;
         let s1_active = s0_active && state.stages[1].color_op > 1;
@@ -1611,16 +1683,21 @@ impl RenderEngine {
             0
         };
 
-        // 3. ObjectInstance appended into @group(2) @binding(0) `objects` SSBO.
+        // 3. ObjectInstance records appended into @group(2) @binding(0) `objects` SSBO.
         let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
-        push_object_instance(
-            &state.world_matrix,
-            state.unlit_tint_rgba,
-            light_offset,
-            light_count as u32,
-            state.semantic_material.flags,
-            &mut self.staging.objects,
-        );
+        self.staging
+            .objects
+            .reserve(instances.len() * OBJECT_INSTANCE_WORDS);
+        for inst in instances {
+            push_object_instance(
+                &inst.world_matrix,
+                inst.tint_rgba,
+                light_offset,
+                light_count as u32,
+                state.semantic_material.flags,
+                &mut self.staging.objects,
+            );
+        }
 
         // 4. MaterialUniforms (@group(2) @binding(1), 176 B <= 256 B).
         let packed_mat = PackedMaterialUniforms::from_draw_3d(
@@ -1692,11 +1769,19 @@ impl RenderEngine {
         } else {
             self.ensure_scene_pipeline(pipeline_key);
         }
-        let mat_uniform_offset = push_aligned_uniform(
-            &mut self.staging.mat_uniforms,
-            self.mat_uniform_stride_words,
-            &packed_mat.words,
-        );
+        let mat_uniform_offset = if let Some((last_mat, last_off)) = &self.last_mat_uniform
+            && *last_mat == packed_mat
+        {
+            *last_off
+        } else {
+            let off = push_aligned_uniform(
+                &mut self.staging.mat_uniforms,
+                self.mat_uniform_stride_words,
+                &packed_mat.words,
+            );
+            self.last_mat_uniform = Some((packed_mat, off));
+            off
+        };
 
         (
             pipeline_key,
@@ -1753,15 +1838,22 @@ impl RenderEngine {
             indices.map_or(0, <[u32]>::len)
         };
         let lights_words_est = state.light_count.min(MAX_SHADER_LIGHTS) * GPU_LIGHT_WORDS;
+        let obj_bytes = OBJECT_INSTANCE_WORDS * 4;
         let needed_bytes = (vertices.len() * VERTEX_3D_WORDS
             + fan_index_est
             + self.frame_uniform_stride_words
             + self.mat_uniform_stride_words
-            + OBJECT_INSTANCE_WORDS
             + lights_words_est)
-            * 4;
-        self.maybe_flush_for_staging(needed_bytes);
+            * 4
+            + obj_bytes;
+        self.maybe_flush_for_staging_with_objects(needed_bytes, obj_bytes);
 
+        let single_inst = [InstanceTransform {
+            world_matrix: state.world_matrix,
+            tint_rgba: state.unlit_tint_rgba,
+        }];
+        let vertex_count = u32::try_from(vertices.len())
+            .map_err(|_| RenderError::InvalidInput("vertex count exceeds u32".into()))?;
         let is_indexed = indices.is_some() || matches!(state.primitive, PrimitiveType::TriangleFan);
         let in_prepass =
             !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. });
@@ -1772,49 +1864,19 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-            )) = self.prepare_prepass_draw(state, clamped_vp.clip_remap, is_indexed)
+            )) = self.prepare_prepass_draw_instanced(
+                state,
+                clamped_vp.clip_remap,
+                is_indexed,
+                &single_inst,
+            )
             else {
                 return Ok(());
             };
-            let first_vertex = u32::try_from(self.staging.scene_verts.len() / VERTEX_3D_WORDS)
-                .map_err(|_| RenderError::InvalidInput("scene vertex staging overflow".into()))?;
-            let vertex_count = u32::try_from(vertices.len())
-                .map_err(|_| RenderError::InvalidInput("vertex count exceeds u32".into()))?;
-            if first_vertex.checked_add(vertex_count).is_none() {
-                return Err(RenderError::InvalidInput(
-                    "scene vertex staging index overflow".into(),
-                ));
-            }
-            push_vertex_3d(vertices, &mut self.staging.scene_verts);
-            let index_range = if matches!(state.primitive, PrimitiveType::TriangleFan) {
-                let first_idx = self.staging.scene_indices.len() as u32;
-                let emitted = match indices {
-                    Some(idx) => triangulate_fan_indexed(
-                        idx,
-                        vertices.len(),
-                        first_vertex,
-                        &mut self.staging.scene_indices,
-                    )
-                    .unwrap_or(0),
-                    None => triangulate_fan_non_indexed(
-                        vertices.len(),
-                        first_vertex,
-                        &mut self.staging.scene_indices,
-                    ),
-                };
-                if emitted == 0 {
-                    return Ok(());
-                }
-                Some((first_idx, emitted as u32))
-            } else if let Some(idx) = indices {
-                let first_idx = self.staging.scene_indices.len() as u32;
-                self.staging.scene_indices.reserve(idx.len());
-                for &i in idx {
-                    self.staging.scene_indices.push(first_vertex + i);
-                }
-                Some((first_idx, idx.len() as u32))
-            } else {
-                None
+            let Some(geometry) =
+                self.stage_3d_geometry(state.primitive, vertices, vertex_count, indices)?
+            else {
+                return Ok(());
             };
             self.pending_ops.push(PendingOp::DrawPrepass {
                 pipeline_key: prepass_key,
@@ -1826,30 +1888,201 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-                geometry: DrawGeometrySource::Staging {
-                    first_vertex,
-                    vertex_count,
-                    index_range,
-                },
+                instance_count: 1,
+                geometry,
             });
             return Ok(());
         }
 
         let (pipeline_key, tex_bg_key, frame_uniform_offset, mat_uniform_offset, object_index) =
-            self.prepare_3d_draw(state, clamped_vp.clip_remap, is_indexed);
+            self.prepare_3d_draw_instanced(state, clamped_vp.clip_remap, is_indexed, &single_inst);
+        let Some(geometry) =
+            self.stage_3d_geometry(state.primitive, vertices, vertex_count, indices)?
+        else {
+            return Ok(());
+        };
 
-        let first_vertex = u32::try_from(self.staging.scene_verts.len() / VERTEX_3D_WORDS)
-            .map_err(|_| RenderError::InvalidInput("scene vertex staging overflow".into()))?;
+        self.push_active_3d_op(
+            in_env_probe,
+            pipeline_key,
+            tex_bg_key,
+            clamped_vp,
+            frame_uniform_offset,
+            mat_uniform_offset,
+            object_index,
+            1,
+            geometry,
+        );
+        Ok(())
+    }
+
+    /// Submits a hardware-instanced dynamic 3D draw sharing a single local-space vertex/index
+    /// slice across `instances`, chunking safely across staging flushes.
+    pub fn draw_3d_instanced(
+        &mut self,
+        state: &Draw3DState,
+        vertices: &[Vertex3D],
+        indices: Option<&[u32]>,
+        instances: &[InstanceTransform],
+    ) -> Result<(), RenderError> {
+        if instances.is_empty() {
+            return Ok(());
+        }
+        let in_env_probe = self.active_env_probe_face.is_some();
+        let (vp_w, vp_h) = if in_env_probe {
+            let res = self.env_probe_targets.active_resolution();
+            (res, res)
+        } else {
+            (self.targets.hdr_width, self.targets.hdr_height)
+        };
+        let Some(clamped_vp) = clamp_pixel_viewport(state.pixel_viewport, vp_w, vp_h) else {
+            return Ok(());
+        };
+
+        let min_v = state.primitive.min_vertices();
+        let draw_count = match indices {
+            Some(idx) => idx.len(),
+            None => vertices.len(),
+        };
+        if vertices.is_empty() || draw_count < min_v {
+            return Ok(());
+        }
+
+        if let Some(idx) = indices {
+            for &i in idx {
+                if (i as usize) >= vertices.len() {
+                    return Err(RenderError::InvalidInput(format!(
+                        "index {i} out of bounds for {} vertices",
+                        vertices.len()
+                    )));
+                }
+            }
+        }
+
+        // Pre-triangulate TriangleFan once before chunking so each chunk stages flat indices.
+        let fan_indices = if matches!(state.primitive, PrimitiveType::TriangleFan) {
+            let mut fan = Vec::new();
+            let emitted = match indices {
+                Some(idx) => triangulate_fan_indexed(idx, vertices.len(), 0, &mut fan).unwrap_or(0),
+                None => triangulate_fan_non_indexed(vertices.len(), 0, &mut fan),
+            };
+            if emitted == 0 {
+                return Ok(());
+            }
+            Some(fan)
+        } else {
+            None
+        };
+        let eff_indices = fan_indices.as_deref().or(indices);
+        let is_indexed = eff_indices.is_some();
         let vertex_count = u32::try_from(vertices.len())
             .map_err(|_| RenderError::InvalidInput("vertex count exceeds u32".into()))?;
+        let verts_bytes = vertices.len().saturating_mul(VERTEX_3D_WORDS * 4);
+        let idx_bytes = eff_indices.map_or(0, |ix| ix.len().saturating_mul(4));
+        let lights_words_est = state.light_count.min(MAX_SHADER_LIGHTS) * GPU_LIGHT_WORDS;
+        let base_uniform_bytes =
+            (self.frame_uniform_stride_words + self.mat_uniform_stride_words + lights_words_est)
+                * 4;
+        let max_obj_bytes = self.max_objects_staging_bytes();
+        let total_budget = MAX_STAGING_BYTES_PER_FLUSH.saturating_sub(
+            verts_bytes
+                .saturating_add(idx_bytes)
+                .saturating_add(base_uniform_bytes),
+        );
+        let avail_obj_bytes = max_obj_bytes.min(total_budget);
+        let chunk_cap = (avail_obj_bytes / (OBJECT_INSTANCE_WORDS * 4)).max(1);
+        let eff_primitive = if fan_indices.is_some() {
+            PrimitiveType::TriangleList
+        } else {
+            state.primitive
+        };
+        let in_prepass =
+            !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. });
+
+        for chunk in instances.chunks(chunk_cap) {
+            let obj_bytes = chunk.len() * OBJECT_INSTANCE_WORDS * 4;
+            let needed_bytes = verts_bytes
+                .saturating_add(idx_bytes)
+                .saturating_add(base_uniform_bytes)
+                .saturating_add(obj_bytes);
+            self.maybe_flush_for_staging_with_objects(needed_bytes, obj_bytes);
+
+            if in_prepass {
+                let Some((
+                    prepass_key,
+                    tex_bg_key,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                )) = self.prepare_prepass_draw_instanced(
+                    state,
+                    clamped_vp.clip_remap,
+                    is_indexed,
+                    chunk,
+                )
+                else {
+                    return Ok(());
+                };
+                // Stage vertices and indices strictly AFTER `maybe_flush_*` and `prepare_*`.
+                let Some(geometry) =
+                    self.stage_3d_geometry(eff_primitive, vertices, vertex_count, eff_indices)?
+                else {
+                    return Ok(());
+                };
+                self.pending_ops.push(PendingOp::DrawPrepass {
+                    pipeline_key: prepass_key,
+                    tex_bg_key,
+                    viewport: clamped_vp.rect,
+                    scissor: clamped_vp.rect,
+                    min_depth: clamped_vp.min_depth,
+                    max_depth: clamped_vp.max_depth,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                    instance_count: chunk.len() as u32,
+                    geometry,
+                });
+                continue;
+            }
+
+            let (pipeline_key, tex_bg_key, frame_uniform_offset, mat_uniform_offset, object_index) =
+                self.prepare_3d_draw_instanced(state, clamped_vp.clip_remap, is_indexed, chunk);
+            let Some(geometry) =
+                self.stage_3d_geometry(eff_primitive, vertices, vertex_count, eff_indices)?
+            else {
+                return Ok(());
+            };
+            self.push_active_3d_op(
+                in_env_probe,
+                pipeline_key,
+                tex_bg_key,
+                clamped_vp,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                chunk.len() as u32,
+                geometry,
+            );
+        }
+        Ok(())
+    }
+
+    fn stage_3d_geometry(
+        &mut self,
+        primitive: PrimitiveType,
+        vertices: &[Vertex3D],
+        vertex_count: u32,
+        indices: Option<&[u32]>,
+    ) -> Result<Option<DrawGeometrySource>, RenderError> {
+        let first_vertex = u32::try_from(self.staging.scene_verts.len() / VERTEX_3D_WORDS)
+            .map_err(|_| RenderError::InvalidInput("scene vertex staging overflow".into()))?;
         if first_vertex.checked_add(vertex_count).is_none() {
             return Err(RenderError::InvalidInput(
                 "scene vertex staging index overflow".into(),
             ));
         }
         push_vertex_3d(vertices, &mut self.staging.scene_verts);
-
-        let index_range = if matches!(state.primitive, PrimitiveType::TriangleFan) {
+        let index_range = if matches!(primitive, PrimitiveType::TriangleFan) {
             let first_idx = self.staging.scene_indices.len() as u32;
             let emitted = match indices {
                 Some(idx) => triangulate_fan_indexed(
@@ -1866,7 +2099,7 @@ impl RenderEngine {
                 ),
             };
             if emitted == 0 {
-                return Ok(());
+                return Ok(None);
             }
             Some((first_idx, emitted as u32))
         } else if let Some(idx) = indices {
@@ -1879,7 +2112,26 @@ impl RenderEngine {
         } else {
             None
         };
+        Ok(Some(DrawGeometrySource::Staging {
+            first_vertex,
+            vertex_count,
+            index_range,
+        }))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_active_3d_op(
+        &mut self,
+        in_env_probe: bool,
+        pipeline_key: ScenePipelineKey,
+        tex_bg_key: TexBindGroupKey,
+        clamped_vp: crate::math::ClampedViewport,
+        frame_uniform_offset: u32,
+        mat_uniform_offset: u32,
+        object_index: u32,
+        instance_count: u32,
+        geometry: DrawGeometrySource,
+    ) {
         if in_env_probe {
             self.pending_ops.push(PendingOp::DrawEnvProbe {
                 pipeline_key,
@@ -1891,11 +2143,8 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-                geometry: DrawGeometrySource::Staging {
-                    first_vertex,
-                    vertex_count,
-                    index_range,
-                },
+                instance_count,
+                geometry,
             });
         } else if matches!(
             self.active_render_phase,
@@ -1912,11 +2161,8 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-                geometry: DrawGeometrySource::Staging {
-                    first_vertex,
-                    vertex_count,
-                    index_range,
-                },
+                instance_count,
+                geometry,
             });
         } else if matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. }) {
             self.pending_ops.push(PendingOp::DrawCabMsaa {
@@ -1929,11 +2175,8 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-                geometry: DrawGeometrySource::Staging {
-                    first_vertex,
-                    vertex_count,
-                    index_range,
-                },
+                instance_count,
+                geometry,
             });
         } else {
             self.hdr_dirty = true;
@@ -1947,18 +2190,15 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-                geometry: DrawGeometrySource::Staging {
-                    first_vertex,
-                    vertex_count,
-                    index_range,
-                },
+                instance_count,
+                geometry,
             });
         }
-        Ok(())
     }
 
     /// Submits an indexed 3D draw reading directly from an immutable GPU-resident [`StaticBufferId`]
-    /// using pre-offset 32-bit indices (`base_vertex == 0`) with zero per-frame vertex/index upload.
+    /// using pre-offset 32-bit indices (`base_vertex == 0`) with zero per-frame vertex/index upload
+    /// (single-instance wrapper over [`Self::draw_3d_static_instanced`]).
     pub fn draw_3d_static(
         &mut self,
         state: &Draw3DState,
@@ -1966,6 +2206,31 @@ impl RenderEngine {
         first_index: u32,
         index_count: u32,
     ) -> Result<(), RenderError> {
+        self.draw_3d_static_instanced(
+            state,
+            buffer,
+            first_index,
+            index_count,
+            &[InstanceTransform {
+                world_matrix: state.world_matrix,
+                tint_rgba: state.unlit_tint_rgba,
+            }],
+        )
+    }
+
+    /// Submits multiple hardware-instanced copies of an indexed slice from an immutable GPU-resident
+    /// [`StaticBufferId`], chunking safely across staging flushes.
+    pub fn draw_3d_static_instanced(
+        &mut self,
+        state: &Draw3DState,
+        buffer: StaticBufferId,
+        first_index: u32,
+        index_count: u32,
+        instances: &[InstanceTransform],
+    ) -> Result<(), RenderError> {
+        if instances.is_empty() {
+            return Ok(());
+        }
         if matches!(state.primitive, PrimitiveType::TriangleFan) {
             return Err(RenderError::InvalidInput(
                 "draw_3d_static does not support TriangleFan topology".into(),
@@ -2005,136 +2270,80 @@ impl RenderEngine {
         }
 
         let lights_words_est = state.light_count.min(MAX_SHADER_LIGHTS) * GPU_LIGHT_WORDS;
-        let needed_bytes = (self.frame_uniform_stride_words
-            + self.mat_uniform_stride_words
-            + OBJECT_INSTANCE_WORDS
-            + lights_words_est)
-            * 4;
-        self.maybe_flush_for_staging(needed_bytes);
-
+        let base_uniform_bytes =
+            (self.frame_uniform_stride_words + self.mat_uniform_stride_words + lights_words_est)
+                * 4;
+        let max_obj_bytes = self.max_objects_staging_bytes();
+        let max_instances_per_chunk = (max_obj_bytes / (OBJECT_INSTANCE_WORDS * 4)).max(1);
         let in_prepass =
             !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. });
-        if in_prepass {
-            let Some((
-                prepass_key,
-                tex_bg_key,
-                frame_uniform_offset,
-                mat_uniform_offset,
-                object_index,
-            )) = self.prepare_prepass_draw(state, clamped_vp.clip_remap, true)
-            else {
-                return Ok(());
-            };
+        let geometry = DrawGeometrySource::Static {
+            buffer,
+            first_index,
+            index_count,
+        };
+
+        for chunk in instances.chunks(max_instances_per_chunk) {
+            let obj_bytes = chunk.len() * OBJECT_INSTANCE_WORDS * 4;
+            let needed_bytes = base_uniform_bytes.saturating_add(obj_bytes);
+            self.maybe_flush_for_staging_with_objects(needed_bytes, obj_bytes);
+
+            if in_prepass {
+                let Some((
+                    prepass_key,
+                    tex_bg_key,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                )) = self.prepare_prepass_draw_instanced(state, clamped_vp.clip_remap, true, chunk)
+                else {
+                    return Ok(());
+                };
+                if let Some(slot) = self.static_buffers.get_mut(slot_idx)
+                    && slot.generation == generation
+                    && let Some(entry) = slot.entry.as_mut()
+                {
+                    entry.used_in_epoch = self.submit_epoch;
+                }
+                self.pending_ops.push(PendingOp::DrawPrepass {
+                    pipeline_key: prepass_key,
+                    tex_bg_key,
+                    viewport: clamped_vp.rect,
+                    scissor: clamped_vp.rect,
+                    min_depth: clamped_vp.min_depth,
+                    max_depth: clamped_vp.max_depth,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                    instance_count: chunk.len() as u32,
+                    geometry,
+                });
+                continue;
+            }
+
+            let (pipeline_key, tex_bg_key, frame_uniform_offset, mat_uniform_offset, object_index) =
+                self.prepare_3d_draw_instanced(state, clamped_vp.clip_remap, true, chunk);
+
+            // Stamp active-epoch usage strictly AFTER `prepare_3d_draw_instanced` (whose
+            // `ensure_tex_bind_group` may call `self.flush()` and advance `submit_epoch`).
             if let Some(slot) = self.static_buffers.get_mut(slot_idx)
                 && slot.generation == generation
                 && let Some(entry) = slot.entry.as_mut()
             {
                 entry.used_in_epoch = self.submit_epoch;
             }
-            self.pending_ops.push(PendingOp::DrawPrepass {
-                pipeline_key: prepass_key,
-                tex_bg_key,
-                viewport: clamped_vp.rect,
-                scissor: clamped_vp.rect,
-                min_depth: clamped_vp.min_depth,
-                max_depth: clamped_vp.max_depth,
-                frame_uniform_offset,
-                mat_uniform_offset,
-                object_index,
-                geometry: DrawGeometrySource::Static {
-                    buffer,
-                    first_index,
-                    index_count,
-                },
-            });
-            return Ok(());
-        }
 
-        let (pipeline_key, tex_bg_key, frame_uniform_offset, mat_uniform_offset, object_index) =
-            self.prepare_3d_draw(state, clamped_vp.clip_remap, true);
-
-        // Stamp active-epoch usage strictly AFTER `prepare_3d_draw` (whose `ensure_tex_bind_group`
-        // may call `self.flush()` and advance `submit_epoch`).
-        if let Some(slot) = self.static_buffers.get_mut(slot_idx)
-            && slot.generation == generation
-            && let Some(entry) = slot.entry.as_mut()
-        {
-            entry.used_in_epoch = self.submit_epoch;
-        }
-
-        if in_env_probe {
-            self.pending_ops.push(PendingOp::DrawEnvProbe {
+            self.push_active_3d_op(
+                in_env_probe,
                 pipeline_key,
                 tex_bg_key,
-                viewport: clamped_vp.rect,
-                scissor: clamped_vp.rect,
-                min_depth: clamped_vp.min_depth,
-                max_depth: clamped_vp.max_depth,
+                clamped_vp,
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
-                geometry: DrawGeometrySource::Static {
-                    buffer,
-                    first_index,
-                    index_count,
-                },
-            });
-        } else if matches!(
-            self.active_render_phase,
-            ActiveRenderPhase::PostSsr1x { .. }
-        ) {
-            self.hdr_dirty = true;
-            self.pending_ops.push(PendingOp::DrawPostSsr1x {
-                pipeline_key,
-                tex_bg_key,
-                viewport: clamped_vp.rect,
-                scissor: clamped_vp.rect,
-                min_depth: clamped_vp.min_depth,
-                max_depth: clamped_vp.max_depth,
-                frame_uniform_offset,
-                mat_uniform_offset,
-                object_index,
-                geometry: DrawGeometrySource::Static {
-                    buffer,
-                    first_index,
-                    index_count,
-                },
-            });
-        } else if matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. }) {
-            self.pending_ops.push(PendingOp::DrawCabMsaa {
-                pipeline_key,
-                tex_bg_key,
-                viewport: clamped_vp.rect,
-                scissor: clamped_vp.rect,
-                min_depth: clamped_vp.min_depth,
-                max_depth: clamped_vp.max_depth,
-                frame_uniform_offset,
-                mat_uniform_offset,
-                object_index,
-                geometry: DrawGeometrySource::Static {
-                    buffer,
-                    first_index,
-                    index_count,
-                },
-            });
-        } else {
-            self.hdr_dirty = true;
-            self.pending_ops.push(PendingOp::DrawScene {
-                pipeline_key,
-                tex_bg_key,
-                viewport: clamped_vp.rect,
-                scissor: clamped_vp.rect,
-                min_depth: clamped_vp.min_depth,
-                max_depth: clamped_vp.max_depth,
-                frame_uniform_offset,
-                mat_uniform_offset,
-                object_index,
-                geometry: DrawGeometrySource::Static {
-                    buffer,
-                    first_index,
-                    index_count,
-                },
-            });
+                chunk.len() as u32,
+                geometry,
+            );
         }
         Ok(())
     }
@@ -3110,6 +3319,7 @@ impl RenderEngine {
                         pass_ub_off,
                         &ops[start..end],
                         ts_token,
+                        &mut stats,
                     );
                     self.profiler
                         .record_cpu_pass(SHADOW_CSM_PASS_LABEL, cpu_start.elapsed());
@@ -3128,6 +3338,7 @@ impl RenderEngine {
                         full_clear,
                         &ops[start..end],
                         ts_token,
+                        &mut stats,
                     );
                     self.profiler
                         .record_cpu_pass(SHADOW_SPOT_PASS_LABEL, cpu_start.elapsed());
@@ -3150,6 +3361,7 @@ impl RenderEngine {
                         clear_color,
                         &ops[start..end],
                         ts_token,
+                        &mut stats,
                     );
                     self.profiler
                         .record_cpu_pass(ENV_PROBE_PASS_LABEL, cpu_start.elapsed());
@@ -3168,7 +3380,14 @@ impl RenderEngine {
                 } => {
                     let ts_token = self.profiler.reserve_pass_timestamps(PREPASS_PASS_LABEL);
                     let cpu_start = std::time::Instant::now();
-                    self.encode_prepass(&mut encoder, clear, closed, &ops[start..end], ts_token);
+                    self.encode_prepass(
+                        &mut encoder,
+                        clear,
+                        closed,
+                        &ops[start..end],
+                        ts_token,
+                        &mut stats,
+                    );
                     self.profiler
                         .record_cpu_pass(PREPASS_PASS_LABEL, cpu_start.elapsed());
                     self.depth_valid = true;
@@ -3269,6 +3488,7 @@ impl RenderEngine {
                         }),
                         &ops[start..end],
                         ts_token,
+                        &mut stats,
                     );
                     self.profiler
                         .record_cpu_pass(POST_SSR_1X_PASS_LABEL, cpu_start.elapsed());
@@ -3291,6 +3511,7 @@ impl RenderEngine {
                         closed,
                         &ops[start..end],
                         ts_token,
+                        &mut stats,
                     );
                     self.profiler
                         .record_cpu_pass(CAB_3D_PASS_LABEL, cpu_start.elapsed());
@@ -3550,6 +3771,7 @@ impl RenderEngine {
                         depth_store,
                         &ops[start..end],
                         scene_ts,
+                        &mut stats,
                     );
                     self.profiler
                         .record_cpu_pass("SceneHDR", scene_start.elapsed());
@@ -3642,6 +3864,7 @@ impl RenderEngine {
         self.profiler.after_submit(&self.device);
         self.staging.clear();
         self.last_frame_uniform = None;
+        self.last_mat_uniform = None;
         self.clustered_view_slots = 0;
         self.submit_epoch = self.submit_epoch.wrapping_add(1).max(1);
         self.last_flush_stats = stats;
@@ -3884,6 +4107,7 @@ impl RenderEngine {
         depth_store: wgpu::StoreOp,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BoundBuf {
@@ -3931,6 +4155,7 @@ impl RenderEngine {
 
         let mut last_pipeline = PassPipeline::None;
         let mut last_frame_off: Option<u32> = None;
+        let mut last_mat_off: Option<u32> = None;
         let mut last_tex_bg: Option<TexBindGroupKey> = None;
         let mut last_vb: Option<BoundBuf> = None;
         let mut last_ib: Option<BoundBuf> = None;
@@ -3969,6 +4194,7 @@ impl RenderEngine {
                     // Incompatible group(0) layout disturbs group(1)/(2) under Vulkan/WebGPU rules.
                     last_pipeline = PassPipeline::Clear;
                     last_frame_off = None;
+                    last_mat_off = None;
                     last_tex_bg = None;
                     last_viewport = None;
                     last_scissor = None;
@@ -3983,6 +4209,7 @@ impl RenderEngine {
                     frame_uniform_offset,
                     mat_uniform_offset,
                     object_index,
+                    instance_count,
                     geometry,
                 } => {
                     let (Some(pl), Some(tbg), Some(frame_bg), Some(obj_mat_bg)) = (
@@ -4064,12 +4291,15 @@ impl RenderEngine {
                         pass.set_bind_group(1, tbg, &[]);
                         last_tex_bg = Some(*tex_bg_key);
                     }
-                    pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                    if switching_layout || last_mat_off != Some(*mat_uniform_offset) {
+                        pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                        last_mat_off = Some(*mat_uniform_offset);
+                    }
                     if last_vb != Some(vb_tag) {
                         pass.set_vertex_buffer(0, vb_buf.slice(..));
                         last_vb = Some(vb_tag);
                     }
-                    let inst = *object_index..(*object_index + 1);
+                    let inst = *object_index..(*object_index + *instance_count);
                     if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
                         if last_ib != Some(ib_tag) {
                             pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -4081,6 +4311,7 @@ impl RenderEngine {
                         let (first_vertex, vertex_count) = draw_range;
                         pass.draw(first_vertex..(first_vertex + vertex_count), inst);
                     }
+                    record_3d_draw_stats(stats, *instance_count);
                 }
                 PendingOp::DrawHdr2D {
                     color_key,
@@ -4126,6 +4357,7 @@ impl RenderEngine {
                     }
                     pass.set_bind_group(0, ubg, &[*uniform_offset]);
                     last_frame_off = None;
+                    last_mat_off = None;
                     if switching_layout || last_tex_bg != Some(*tex_bg_key) {
                         pass.set_bind_group(1, tbg, &[]);
                         last_tex_bg = Some(*tex_bg_key);
@@ -4175,6 +4407,7 @@ impl RenderEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_prepass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -4182,6 +4415,7 @@ impl RenderEngine {
         closed: bool,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BoundBuf {
@@ -4246,6 +4480,7 @@ impl RenderEngine {
 
         let mut last_pipeline: Option<PrepassPipelineKey> = None;
         let mut last_frame_off: Option<u32> = None;
+        let mut last_mat_off: Option<u32> = None;
         let mut last_tex_bg: Option<TexBindGroupKey> = None;
         let mut last_vb: Option<BoundBuf> = None;
         let mut last_ib: Option<BoundBuf> = None;
@@ -4263,6 +4498,7 @@ impl RenderEngine {
                 frame_uniform_offset,
                 mat_uniform_offset,
                 object_index,
+                instance_count,
                 geometry,
             } = op
             else {
@@ -4346,12 +4582,15 @@ impl RenderEngine {
                 pass.set_bind_group(1, tbg, &[]);
                 last_tex_bg = Some(*tex_bg_key);
             }
-            pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+            if last_mat_off != Some(*mat_uniform_offset) {
+                pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                last_mat_off = Some(*mat_uniform_offset);
+            }
             if last_vb != Some(vb_tag) {
                 pass.set_vertex_buffer(0, vb_buf.slice(..));
                 last_vb = Some(vb_tag);
             }
-            let inst = *object_index..(*object_index + 1);
+            let inst = *object_index..(*object_index + *instance_count);
             if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
                 if last_ib != Some(ib_tag) {
                     pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -4362,6 +4601,7 @@ impl RenderEngine {
                 let (first_vertex, vertex_count) = draw_range;
                 pass.draw(first_vertex..(first_vertex + vertex_count), inst);
             }
+            record_3d_draw_stats(stats, *instance_count);
         }
     }
 
@@ -4805,6 +5045,7 @@ impl RenderEngine {
     /// Encodes a `1×` `PostSsr1x` pass, optionally executing a fused prelude fullscreen composite
     /// (`Some((true, ssr_idx))` = Pass 6b SSR composite, `Some((false, _))` = Pass 8 Cab composite)
     /// directly inside the same TBDR render pass before `ops`.
+    #[allow(clippy::too_many_arguments)]
     fn encode_post_ssr_1x_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -4813,6 +5054,7 @@ impl RenderEngine {
         fused_prelude: Option<(bool, usize)>,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         let depth_view = self
             .targets
@@ -4868,9 +5110,10 @@ impl RenderEngine {
                 pass.draw(0..3, 0..1);
             }
         }
-        self.encode_hdr_subpass_ops(&mut pass, ops, false);
+        self.encode_hdr_subpass_ops(&mut pass, ops, false, stats);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_cab_msaa_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -4878,6 +5121,7 @@ impl RenderEngine {
         closed: bool,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         let (Some((_, msaa_view)), Some(ssr)) = (&self.targets.scene_hdr_msaa, &self.targets.ssr)
         else {
@@ -4928,7 +5172,7 @@ impl RenderEngine {
             timestamp_writes: self.profiler.timestamp_writes(ts_token),
             ..Default::default()
         });
-        self.encode_hdr_subpass_ops(&mut pass, ops, true);
+        self.encode_hdr_subpass_ops(&mut pass, ops, true, stats);
     }
 
     /// Shared command recorder for `PostSsr1x` (`is_msaa = false`, `1×` PSOs + real `frame_bg`)
@@ -4938,6 +5182,7 @@ impl RenderEngine {
         pass: &mut wgpu::RenderPass<'_>,
         ops: &[PendingOp],
         is_msaa: bool,
+        stats: &mut PassStoreStats,
     ) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BoundBuf {
@@ -4955,6 +5200,7 @@ impl RenderEngine {
 
         let mut last_pipeline = SubpassPipeline::None;
         let mut last_frame_off: Option<u32> = None;
+        let mut last_mat_off: Option<u32> = None;
         let mut last_tex_bg: Option<TexBindGroupKey> = None;
         let mut last_vb: Option<BoundBuf> = None;
         let mut last_ib: Option<BoundBuf> = None;
@@ -4999,6 +5245,7 @@ impl RenderEngine {
                     pass.draw(0..3, 0..1);
                     last_pipeline = SubpassPipeline::Clear;
                     last_frame_off = None;
+                    last_mat_off = None;
                     last_tex_bg = None;
                     last_viewport = None;
                     last_scissor = None;
@@ -5013,6 +5260,7 @@ impl RenderEngine {
                     frame_uniform_offset,
                     mat_uniform_offset,
                     object_index,
+                    instance_count,
                     geometry,
                 }
                 | PendingOp::DrawCabMsaa {
@@ -5025,6 +5273,7 @@ impl RenderEngine {
                     frame_uniform_offset,
                     mat_uniform_offset,
                     object_index,
+                    instance_count,
                     geometry,
                 } => {
                     let pl_opt = if is_msaa {
@@ -5111,12 +5360,15 @@ impl RenderEngine {
                         pass.set_bind_group(1, tbg, &[]);
                         last_tex_bg = Some(*tex_bg_key);
                     }
-                    pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                    if switching_layout || last_mat_off != Some(*mat_uniform_offset) {
+                        pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                        last_mat_off = Some(*mat_uniform_offset);
+                    }
                     if last_vb != Some(vb_tag) {
                         pass.set_vertex_buffer(0, vb_buf.slice(..));
                         last_vb = Some(vb_tag);
                     }
-                    let inst = *object_index..(*object_index + 1);
+                    let inst = *object_index..(*object_index + *instance_count);
                     if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
                         if last_ib != Some(ib_tag) {
                             pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -5127,6 +5379,7 @@ impl RenderEngine {
                         let (first_vertex, vertex_count) = draw_range;
                         pass.draw(first_vertex..(first_vertex + vertex_count), inst);
                     }
+                    record_3d_draw_stats(stats, *instance_count);
                 }
                 PendingOp::DrawPostSsr1x2D {
                     color_key,
@@ -5182,6 +5435,7 @@ impl RenderEngine {
                     }
                     pass.set_bind_group(0, ubg, &[*uniform_offset]);
                     last_frame_off = None;
+                    last_mat_off = None;
                     if switching_layout || last_tex_bg != Some(*tex_bg_key) {
                         pass.set_bind_group(1, tbg, &[]);
                         last_tex_bg = Some(*tex_bg_key);
@@ -5248,6 +5502,7 @@ impl RenderEngine {
         clear_color: [f32; 4],
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BoundBuf {
@@ -5318,6 +5573,7 @@ impl RenderEngine {
 
         let mut last_pipeline = ProbePipeline::None;
         let mut last_frame_off: Option<u32> = None;
+        let mut last_mat_off: Option<u32> = None;
         let mut last_tex_bg: Option<TexBindGroupKey> = None;
         let mut last_vb: Option<BoundBuf> = None;
         let mut last_ib: Option<BoundBuf> = None;
@@ -5347,6 +5603,7 @@ impl RenderEngine {
                     pass.draw(0..3, 0..1);
                     last_pipeline = ProbePipeline::Clear;
                     last_frame_off = None;
+                    last_mat_off = None;
                     last_tex_bg = None;
                     last_viewport = None;
                     last_scissor = None;
@@ -5361,6 +5618,7 @@ impl RenderEngine {
                     frame_uniform_offset,
                     mat_uniform_offset,
                     object_index,
+                    instance_count,
                     geometry,
                 } => {
                     let (Some(pl), Some(tbg), Some(frame_bg), Some(obj_mat_bg)) = (
@@ -5442,12 +5700,15 @@ impl RenderEngine {
                         pass.set_bind_group(1, tbg, &[]);
                         last_tex_bg = Some(*tex_bg_key);
                     }
-                    pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                    if switching_layout || last_mat_off != Some(*mat_uniform_offset) {
+                        pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                        last_mat_off = Some(*mat_uniform_offset);
+                    }
                     if last_vb != Some(vb_tag) {
                         pass.set_vertex_buffer(0, vb_buf.slice(..));
                         last_vb = Some(vb_tag);
                     }
-                    let inst = *object_index..(*object_index + 1);
+                    let inst = *object_index..(*object_index + *instance_count);
                     if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
                         if last_ib != Some(ib_tag) {
                             pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -5458,6 +5719,7 @@ impl RenderEngine {
                         let (first_vertex, vertex_count) = draw_range;
                         pass.draw(first_vertex..(first_vertex + vertex_count), inst);
                     }
+                    record_3d_draw_stats(stats, *instance_count);
                 }
                 _ => {}
             }
@@ -5519,6 +5781,7 @@ impl RenderEngine {
         pass_ub_off: u32,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         let Some((layer_view, res)) = self.shadow_targets.layer_view(layer) else {
             return;
@@ -5561,6 +5824,7 @@ impl RenderEngine {
                 cull_cw,
                 tex_bg_key,
                 object_index,
+                instance_count,
                 geometry,
             } = op
             {
@@ -5571,8 +5835,10 @@ impl RenderEngine {
                     *cull_cw,
                     *tex_bg_key,
                     *object_index,
+                    *instance_count,
                     *geometry,
                     &mut state,
+                    stats,
                 );
             }
         }
@@ -5587,8 +5853,10 @@ impl RenderEngine {
         cull_cw: bool,
         tex_bg_key: Option<TexBindGroupKey>,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
         state: &mut ShadowDrawEncodeState,
+        stats: &mut PassStoreStats,
     ) {
         let (vb_buf, vb_tag, ib_info, draw_range) = match geometry {
             DrawGeometrySource::Staging {
@@ -5662,7 +5930,7 @@ impl RenderEngine {
             pass.set_vertex_buffer(0, vb_buf.slice(..));
             state.last_vb = Some(vb_tag);
         }
-        let inst = object_index..(object_index + 1);
+        let inst = object_index..(object_index + instance_count);
         if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
             if state.last_ib != Some(ib_tag) {
                 pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -5673,6 +5941,7 @@ impl RenderEngine {
             let (first_vertex, vertex_count) = draw_range;
             pass.draw(first_vertex..(first_vertex + vertex_count), inst);
         }
+        record_3d_draw_stats(stats, instance_count);
     }
 
     fn encode_spot_shadow_pass(
@@ -5681,6 +5950,7 @@ impl RenderEngine {
         full_clear: bool,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
     ) {
         let Some(atlas) = &self.spot_shadow_targets.active else {
             return;
@@ -5750,6 +6020,7 @@ impl RenderEngine {
                     cull_cw,
                     tex_bg_key,
                     object_index,
+                    instance_count,
                     geometry,
                 } => {
                     if !tile_ready_for_draws {
@@ -5762,8 +6033,10 @@ impl RenderEngine {
                         *cull_cw,
                         *tex_bg_key,
                         *object_index,
+                        *instance_count,
                         *geometry,
                         &mut state,
+                        stats,
                     );
                 }
                 _ => {}
@@ -6010,10 +6283,34 @@ impl RenderEngine {
         }
     }
 
+    #[inline]
+    fn max_objects_staging_bytes(&self) -> usize {
+        let limit = usize::try_from(self.device.limits().max_storage_buffer_binding_size)
+            .unwrap_or(usize::MAX);
+        (MAX_STAGING_BYTES_PER_FLUSH / 2).min(limit / 2)
+    }
+
     pub(super) fn maybe_flush_for_staging(&mut self, incoming_bytes: usize) {
         if !self.pending_ops.is_empty()
             && self.staging.approx_bytes().saturating_add(incoming_bytes)
                 > MAX_STAGING_BYTES_PER_FLUSH
+        {
+            self.flush();
+        }
+    }
+
+    pub(super) fn maybe_flush_for_staging_with_objects(
+        &mut self,
+        incoming_bytes: usize,
+        incoming_objects_bytes: usize,
+    ) {
+        if self.pending_ops.is_empty() {
+            return;
+        }
+        let max_obj = self.max_objects_staging_bytes();
+        let curr_obj_bytes = self.staging.objects.len() * 4;
+        if self.staging.approx_bytes().saturating_add(incoming_bytes) > MAX_STAGING_BYTES_PER_FLUSH
+            || curr_obj_bytes.saturating_add(incoming_objects_bytes) > max_obj
         {
             self.flush();
         }

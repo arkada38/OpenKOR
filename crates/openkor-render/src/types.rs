@@ -102,6 +102,34 @@ pub struct PassStoreStats {
     /// Number of Pass 6b SSR Composite / Pass 8 Cab Composite draws fused into a following
     /// `PostSsr1x` render pass (eliminating separate full-res `scene_hdr` `Load+Store` passes).
     pub fused_composite_passes: u32,
+    /// Total GPU 3D and shadow draw calls encoded during the flush.
+    pub draw_calls_3d: u32,
+    /// Subset of `draw_calls_3d` emitted with hardware `instance_count > 1`.
+    pub instanced_draw_calls_3d: u32,
+    /// Total 3D and shadow instances drawn (`sum(instance_count)` across `draw_calls_3d`).
+    pub instances_drawn_3d: u32,
+}
+
+/// Per-instance world transform and sRGB RGBA tint for hardware GPU instancing
+/// (`draw_3d_static_instanced` / `draw_3d_instanced`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InstanceTransform {
+    /// Column-major 4×4 model-to-world matrix.
+    pub world_matrix: [f32; 16],
+    /// Per-instance sRGB RGBA tint (`[1, 1, 1, 1]` by default).
+    pub tint_rgba: [f32; 4],
+}
+
+impl InstanceTransform {
+    /// Creates an [`InstanceTransform`] with the given world matrix and neutral `[1, 1, 1, 1]` tint.
+    #[inline]
+    #[must_use]
+    pub const fn from_world(world_matrix: [f32; 16]) -> Self {
+        Self {
+            world_matrix,
+            tint_rgba: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
 }
 
 /// Minimum supported 3D internal render scale factor (`50%`).
@@ -470,7 +498,7 @@ impl ReadbackFormat {
 }
 
 /// Direct3D 7 primitive topologies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum PrimitiveType {
     PointList = 1,
@@ -513,7 +541,7 @@ impl PrimitiveType {
 }
 
 /// Direct3D 7 depth/alpha comparison function (`D3DCMP_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum CompareFunc {
     Never = 1,
@@ -542,7 +570,7 @@ impl CompareFunc {
 }
 
 /// Direct3D 7 alpha blend factor (`D3DBLEND_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum BlendFactor {
     Zero = 1,
@@ -582,7 +610,7 @@ impl BlendFactor {
 }
 
 /// Direct3D 7 face culling mode (`D3DCULL_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum CullMode {
     None = 1,
@@ -601,7 +629,7 @@ impl CullMode {
 }
 
 /// Direct3D 7 polygon fill mode (`D3DFILL_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum FillMode {
     Point = 1,
@@ -620,7 +648,7 @@ impl FillMode {
 }
 
 /// Direct3D 7 texture addressing mode (`D3DTADDRESS_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum TexAddress {
     Wrap = 1,
@@ -639,7 +667,7 @@ impl TexAddress {
 }
 
 /// Texture filter mode for magnification, minification, and mipmapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FilterMode {
     Nearest,
     Linear,
@@ -657,7 +685,7 @@ impl FilterMode {
 }
 
 /// Direct3D 7 light kind (`D3DLIGHT_*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum LightType {
     Point = 1,

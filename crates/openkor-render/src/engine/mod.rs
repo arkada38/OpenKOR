@@ -12,11 +12,11 @@ use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
     DEFAULT_BLOOM_INTENSITY, FRAME_UNIFORMS_SIZE, GTAO_UNIFORMS_SIZE, GlassRefractMode,
-    MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms, RESOLVE_POST_UNIFORMS_SIZE,
-    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE,
-    pack_blit_uniforms_env_mip_downsample, pack_blit_uniforms_hdr_passthrough,
-    pack_blit_uniforms_mode, pack_resolve_post_uniforms, pack_shadow_uniforms,
-    pack_spot_shadow_uniforms,
+    MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms, PackedMaterialUniforms,
+    RESOLVE_POST_UNIFORMS_SIZE, SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE,
+    SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE, pack_blit_uniforms_env_mip_downsample,
+    pack_blit_uniforms_hdr_passthrough, pack_blit_uniforms_mode, pack_resolve_post_uniforms,
+    pack_shadow_uniforms, pack_spot_shadow_uniforms,
 };
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
@@ -171,6 +171,7 @@ enum PendingOp {
         cull_cw: bool,
         tex_bg_key: Option<TexBindGroupKey>,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
     },
     EndShadowCascade,
@@ -195,6 +196,7 @@ enum PendingOp {
         frame_uniform_offset: u32,
         mat_uniform_offset: u32,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
     },
     EndEnvProbeFace,
@@ -214,6 +216,7 @@ enum PendingOp {
         frame_uniform_offset: u32,
         mat_uniform_offset: u32,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
     },
     EndPrepass,
@@ -240,6 +243,7 @@ enum PendingOp {
         frame_uniform_offset: u32,
         mat_uniform_offset: u32,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
     },
     DrawPostSsr1x2D {
@@ -270,6 +274,7 @@ enum PendingOp {
         frame_uniform_offset: u32,
         mat_uniform_offset: u32,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
     },
     DrawCabMsaa2D {
@@ -292,6 +297,7 @@ enum PendingOp {
         frame_uniform_offset: u32,
         mat_uniform_offset: u32,
         object_index: u32,
+        instance_count: u32,
         geometry: DrawGeometrySource,
     },
     DrawHdr2D {
@@ -714,6 +720,7 @@ pub struct RenderEngine {
     curr_ssr_fog_params: [f32; 4],
     curr_ssr_fog_from_wet: bool,
     last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
+    last_mat_uniform: Option<(PackedMaterialUniforms, u32)>,
     render_debug_view: RenderDebugView,
     surface_wetness: f32,
     rain_intensity: f32,
@@ -1243,6 +1250,7 @@ impl RenderEngine {
             curr_ssr_fog_params: [0.0; 4],
             curr_ssr_fog_from_wet: false,
             last_frame_uniform: None,
+            last_mat_uniform: None,
             render_debug_view: RenderDebugView::Off,
             surface_wetness: 0.0,
             rain_intensity: 0.0,

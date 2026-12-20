@@ -10,7 +10,7 @@ use openkor_vfs::Vfs;
 use crate::formats_upload::TextureAlphaKind;
 
 /// High-level surface category inferred from retail material metadata or `materials.ini`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum SurfaceClass {
     #[default]

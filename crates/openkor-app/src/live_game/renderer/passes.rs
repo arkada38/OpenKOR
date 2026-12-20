@@ -1283,16 +1283,6 @@ impl LiveWorldRenderer {
             self.compile_live_vehicles_for_ssr(host, ctx, vehicle_items, main_mvp, extra_lights);
         let mut total_batches = 0usize;
         for cv in &compiled_vehicles {
-            let stats = self.submitter.submit_compiled_frame(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &cv.compiled.vis,
-                &cv.compiled.frame,
-                &ctx.params,
-                Some(ctx.vfs),
-            )?;
-            total_batches += stats.batches_submitted;
             if let Some(ref shadow_verts) = cv.compiled.shadow_verts
                 && !shadow_verts.is_empty()
             {
@@ -1306,6 +1296,23 @@ impl LiveWorldRenderer {
                     Some(ctx.vfs),
                 )?;
             }
+        }
+        let frames: Vec<(&VisibilityFrame, &CompiledSceneFrame)> = compiled_vehicles
+            .iter()
+            .map(|cv| (&cv.compiled.vis, &cv.compiled.frame))
+            .collect();
+        let stats = self.submitter.submit_compiled_frames_masked(
+            engine,
+            &mut self.assets,
+            &host.env.scene.graph,
+            &frames,
+            &ctx.params,
+            Some(ctx.vfs),
+            SubmitPassMask::All,
+        )?;
+        total_batches += stats.batches_submitted;
+        self.last_scene_submit_stats.add_assign(stats);
+        for cv in &compiled_vehicles {
             let item = &vehicle_items[cv.item_idx];
             if item.siren_on
                 && let Some(parts) = self.car_parts_cache.get(&item.car_type)
@@ -1442,7 +1449,7 @@ impl LiveWorldRenderer {
     }
 
     /// Submits a filtered subset (`PrepassOpaque`, `MainOpaque`, or `BlendedZWriters`) of
-    /// single-compiled live vehicles.
+    /// single-compiled live vehicles in one consolidated multi-frame submission.
     pub(super) fn submit_compiled_live_vehicles_masked(
         &mut self,
         engine: &mut RenderEngine,
@@ -1451,21 +1458,24 @@ impl LiveWorldRenderer {
         compiled_vehicles: &[CompiledLiveVehicle],
         mask: SubmitPassMask,
     ) -> Result<usize, RenderError> {
-        let mut total_batches = 0usize;
-        for cv in compiled_vehicles {
-            let stats = self.submitter.submit_compiled_frame_masked(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &cv.compiled.vis,
-                &cv.compiled.frame,
-                &ctx.params,
-                Some(ctx.vfs),
-                mask,
-            )?;
-            total_batches += stats.batches_submitted;
+        if compiled_vehicles.is_empty() {
+            return Ok(0);
         }
-        Ok(total_batches)
+        let frames: Vec<(&VisibilityFrame, &CompiledSceneFrame)> = compiled_vehicles
+            .iter()
+            .map(|cv| (&cv.compiled.vis, &cv.compiled.frame))
+            .collect();
+        let stats = self.submitter.submit_compiled_frames_masked(
+            engine,
+            &mut self.assets,
+            &host.env.scene.graph,
+            &frames,
+            &ctx.params,
+            Some(ctx.vfs),
+            mask,
+        )?;
+        self.last_scene_submit_stats.add_assign(stats);
+        Ok(stats.batches_submitted)
     }
 
     /// Submits Pass 5b pre-SSR vehicle emissive marker/headlight/brake/reverse lamp glares
@@ -1479,19 +1489,25 @@ impl LiveWorldRenderer {
         vehicle_items: &[VehicleRenderItem],
         compiled_vehicles: &[CompiledLiveVehicle],
     ) -> Result<usize, RenderError> {
-        let mut total_batches = 0usize;
+        if compiled_vehicles.is_empty() {
+            return Ok(0);
+        }
+        let frames: Vec<(&VisibilityFrame, &CompiledSceneFrame)> = compiled_vehicles
+            .iter()
+            .map(|cv| (&cv.compiled.vis, &cv.compiled.frame))
+            .collect();
+        let stats = self.submitter.submit_compiled_frames_masked(
+            engine,
+            &mut self.assets,
+            &host.env.scene.graph,
+            &frames,
+            &ctx.params,
+            Some(ctx.vfs),
+            SubmitPassMask::PreSsrEmissive,
+        )?;
+        self.last_scene_submit_stats.add_assign(stats);
+        let mut total_batches = stats.batches_submitted;
         for cv in compiled_vehicles {
-            let stats = self.submitter.submit_compiled_frame_masked(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &cv.compiled.vis,
-                &cv.compiled.frame,
-                &ctx.params,
-                Some(ctx.vfs),
-                SubmitPassMask::PreSsrEmissive,
-            )?;
-            total_batches += stats.batches_submitted;
             let item = &vehicle_items[cv.item_idx];
             if item.siren_on
                 && let Some(parts) = self.car_parts_cache.get(&item.car_type)
@@ -1524,6 +1540,9 @@ impl LiveWorldRenderer {
         ctx: &RenderFrameCtx<'_>,
         compiled_vehicles: &[CompiledLiveVehicle],
     ) -> Result<usize, RenderError> {
+        if compiled_vehicles.is_empty() {
+            return Ok(0);
+        }
         let mut total_batches = 0usize;
         for cv in compiled_vehicles {
             if let Some(ref shadow_verts) = cv.compiled.shadow_verts
@@ -1539,18 +1558,22 @@ impl LiveWorldRenderer {
                     Some(ctx.vfs),
                 )?;
             }
-            let stats = self.submitter.submit_compiled_frame_masked(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &cv.compiled.vis,
-                &cv.compiled.frame,
-                &ctx.params,
-                Some(ctx.vfs),
-                SubmitPassMask::SoftTransparent,
-            )?;
-            total_batches += stats.batches_submitted;
         }
+        let frames: Vec<(&VisibilityFrame, &CompiledSceneFrame)> = compiled_vehicles
+            .iter()
+            .map(|cv| (&cv.compiled.vis, &cv.compiled.frame))
+            .collect();
+        let stats = self.submitter.submit_compiled_frames_masked(
+            engine,
+            &mut self.assets,
+            &host.env.scene.graph,
+            &frames,
+            &ctx.params,
+            Some(ctx.vfs),
+            SubmitPassMask::SoftTransparent,
+        )?;
+        self.last_scene_submit_stats.add_assign(stats);
+        total_batches += stats.batches_submitted;
         Ok(total_batches)
     }
 
@@ -3212,6 +3235,7 @@ impl LiveWorldRenderer {
                 });
 
                 let mut drawn_rooms: BTreeSet<NodeId> = BTreeSet::new();
+                let mut face_rooms: Vec<(VisibilityFrame, CompiledSceneFrame)> = Vec::new();
                 for (_, _, rid) in room_candidates {
                     if drawn_rooms.contains(&rid) {
                         continue;
@@ -3263,14 +3287,19 @@ impl LiveWorldRenderer {
                         |c, idx| self.assets.tex_meta(c, idx),
                         |c, idx| self.assets.mask_dims(c, idx),
                     );
-                    let _ = self.submitter.submit_compiled_frame(
+                    face_rooms.push((vis, compiled));
+                }
+                if !face_rooms.is_empty() {
+                    let room_refs: Vec<(&VisibilityFrame, &CompiledSceneFrame)> =
+                        face_rooms.iter().map(|(v, f)| (v, f)).collect();
+                    let _ = self.submitter.submit_compiled_frames_masked(
                         engine,
                         &mut self.assets,
                         &host.env.scene.graph,
-                        &vis,
-                        &compiled,
+                        &room_refs,
                         &probe_params,
                         Some(ctx.vfs),
+                        SubmitPassMask::All,
                     )?;
                 }
 
@@ -3388,9 +3417,9 @@ impl LiveWorldRenderer {
                 true
             }
         });
-        if !casters.packets.is_empty() {
+        let room_compiled = if !casters.packets.is_empty() {
             let shadow_vis = shadow_casters_to_visibility_frame(&casters.packets, light_view);
-            let compiled = compile_scene_draws_with_overrides(
+            Some(compile_scene_draws_with_overrides(
                 &host.env.scene.graph,
                 base_layered,
                 &shadow_vis,
@@ -3403,12 +3432,66 @@ impl LiveWorldRenderer {
                 |c| self.assets.palette_for_cluster(c),
                 |c, idx| self.assets.tex_meta(c, idx),
                 |c, idx| self.assets.mask_dims(c, idx),
-            );
-            let _ = self.submitter.submit_compiled_shadow_frame(
+            ))
+        } else {
+            None
+        };
+
+        // Compile physical `MoverKind::FallingTree` casters intersecting the shadow frustum so
+        // standing and falling procedural trees consolidate together in one shadow submission.
+        let mut falling_tree_frame = CompiledSceneFrame::default();
+        if !host.env.falling_trees.is_empty() {
+            for (&mover_id, ft) in &host.env.falling_trees {
+                let Some(body) = host.world.core.fleet.get(mover_id) else {
+                    continue;
+                };
+                let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
+                let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
+                if !frustum_intersects_sphere(frustum_planes, tree_pos, (ft.height * 0.85).max(4.0))
+                {
+                    continue;
+                }
+                let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
+                    continue;
+                };
+                let pal = self.assets.palette_for_cluster(ft.cluster);
+                let fog_ambient = compile_fog_ambient(&ctx.weather_out.fog_scope, &pal);
+                if let Some(batch) = compile_procedural_tree_batch(
+                    ft.cluster,
+                    ft.tree_node,
+                    0,
+                    world_mat,
+                    Vec3::ZERO,
+                    ft.height,
+                    ft.flags,
+                    true,
+                    255,
+                    false,
+                    &cl.materials,
+                    &light_view,
+                    &pal,
+                    &fog_ambient,
+                    &[],
+                    ctx.compile_opts,
+                    |idx| self.assets.tex_meta(ft.cluster, idx),
+                ) {
+                    falling_tree_frame.batches.push(batch);
+                }
+            }
+        }
+        let mut shadow_frames: Vec<&CompiledSceneFrame> = Vec::with_capacity(2);
+        if let Some(ref compiled) = room_compiled {
+            shadow_frames.push(compiled);
+        }
+        if !falling_tree_frame.batches.is_empty() {
+            shadow_frames.push(&falling_tree_frame);
+        }
+        if !shadow_frames.is_empty() {
+            let _ = self.submitter.submit_compiled_shadow_frames(
                 engine,
                 &mut self.assets,
                 &host.env.scene.graph,
-                &compiled,
+                &shadow_frames,
                 Some(ctx.vfs),
             )?;
         }
@@ -3474,57 +3557,6 @@ impl LiveWorldRenderer {
                 ctx.compile_opts,
                 Some(ctx.vfs),
             )?;
-        }
-
-        // 4. Physical `MoverKind::FallingTree` bodies intersecting the shadow frustum.
-        if !host.env.falling_trees.is_empty() {
-            let mut tree_frame = CompiledSceneFrame::default();
-            for (&mover_id, ft) in &host.env.falling_trees {
-                let Some(body) = host.world.core.fleet.get(mover_id) else {
-                    continue;
-                };
-                let world_mat = body.item.mat692.mul_mat(&body.item.mat500);
-                let tree_pos = Vec3::new(world_mat.m[9], world_mat.m[10], world_mat.m[11]);
-                if !frustum_intersects_sphere(frustum_planes, tree_pos, (ft.height * 0.85).max(4.0))
-                {
-                    continue;
-                }
-                let Some(cl) = host.env.scene.graph.cluster(ft.cluster) else {
-                    continue;
-                };
-                let pal = self.assets.palette_for_cluster(ft.cluster);
-                let fog_ambient = compile_fog_ambient(&ctx.weather_out.fog_scope, &pal);
-                if let Some(batch) = compile_procedural_tree_batch(
-                    ft.cluster,
-                    ft.tree_node,
-                    0,
-                    world_mat,
-                    Vec3::ZERO,
-                    ft.height,
-                    ft.flags,
-                    true,
-                    255,
-                    false,
-                    &cl.materials,
-                    &light_view,
-                    &pal,
-                    &fog_ambient,
-                    &[],
-                    ctx.compile_opts,
-                    |idx| self.assets.tex_meta(ft.cluster, idx),
-                ) {
-                    tree_frame.batches.push(batch);
-                }
-            }
-            if !tree_frame.batches.is_empty() {
-                let _ = self.submitter.submit_compiled_shadow_frame(
-                    engine,
-                    &mut self.assets,
-                    &host.env.scene.graph,
-                    &tree_frame,
-                    Some(ctx.vfs),
-                )?;
-            }
         }
 
         Ok(())

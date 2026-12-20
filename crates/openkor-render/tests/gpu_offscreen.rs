@@ -8475,3 +8475,525 @@ fn phase7_1_auto_render_scale_adapts_across_resizes() {
     assert_eq!(engine.scene_size(), (1920, 1080));
     assert_eq!(engine.hdr_size(), (1440, 810));
 }
+
+#[test]
+fn phase7_2_gpu_instancing() {
+    use openkor_render::{
+        CsmCameraBasis, CsmCascadeCache, CsmPlanInput, InstanceTransform, ReflectionQuality,
+        ShadowDrawDesc, ShadowQuality,
+    };
+
+    let mut engine = new_test_engine(128, 128);
+    let view_mat: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 0.0, 20.0, 1.0,
+    ];
+    let near_z = 1.0_f32;
+    let far_z = 100.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_mat: [f32; 16] = [
+        2.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        2.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0,
+    ];
+
+    let unit_quad_verts = [
+        Vertex3D::new(
+            [-0.8, -0.8, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [0.8, -0.8, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [0.8, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-0.8, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    let unit_quad_idx = [0u32, 1, 2, 0, 2, 3];
+    let static_buf = engine
+        .upload_static_buffer(&unit_quad_verts, &unit_quad_idx)
+        .unwrap();
+
+    let translate = |x: f32, y: f32, z: f32| -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            x, y, z, 1.0,
+        ]
+    };
+
+    let mut instances = Vec::with_capacity(16);
+    for gy in 0..4 {
+        for gx in 0..4 {
+            let x = -6.0 + gx as f32 * 4.0;
+            let y = -6.0 + gy as f32 * 4.0;
+            let r = 0.25 + 0.22 * gx as f32;
+            let g = 0.25 + 0.22 * gy as f32;
+            let b = 0.9 - 0.15 * ((gx + gy) as f32 / 2.0);
+            instances.push(InstanceTransform {
+                world_matrix: translate(x, y, 0.0),
+                tint_rgba: [r, g, b, 1.0],
+            });
+        }
+    }
+
+    let mut base_state = Draw3DState {
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        cull_mode: CullMode::None,
+        has_normal: true,
+        lighting_enable: false,
+        ..Draw3DState::default()
+    };
+    base_state.stages[0].color_op = 2; // SelectArg1
+    base_state.stages[0].color_arg1 = 0; // Diffuse
+
+    // 1. Reference: 16 single-instance static draws vs 1 hardware-instanced static draw
+    //    vs 1 hardware-instanced dynamic draw (including TriangleFan).
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    for inst in &instances {
+        let mut st = base_state.clone();
+        st.world_matrix = inst.world_matrix;
+        st.unlit_tint_rgba = inst.tint_rgba;
+        engine.draw_3d_static(&st, static_buf, 0, 6).unwrap();
+    }
+    engine.present().unwrap();
+    let stats_ref = engine.last_flush_stats();
+    assert_eq!(stats_ref.draw_calls_3d, 16);
+    assert_eq!(stats_ref.instanced_draw_calls_3d, 0);
+    assert_eq!(stats_ref.instances_drawn_3d, 16);
+    let fb_ref = read_rgba(&mut engine, ReadbackSource::Scene);
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    // Empty instance slice is a clean Ok(()) no-op.
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &[])
+        .unwrap();
+    engine
+        .draw_3d_instanced(&base_state, &unit_quad_verts, Some(&unit_quad_idx), &[])
+        .unwrap();
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances)
+        .unwrap();
+    engine.present().unwrap();
+    let stats_static_inst = engine.last_flush_stats();
+    assert_eq!(stats_static_inst.draw_calls_3d, 1);
+    assert_eq!(stats_static_inst.instanced_draw_calls_3d, 1);
+    assert_eq!(stats_static_inst.instances_drawn_3d, 16);
+    let fb_static_inst = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_static_inst, fb_ref,
+        "draw_3d_static_instanced must match 16 single-instance draws byte-for-byte"
+    );
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_instanced(
+            &base_state,
+            &unit_quad_verts,
+            Some(&unit_quad_idx),
+            &instances,
+        )
+        .unwrap();
+    engine.present().unwrap();
+    let stats_dyn_inst = engine.last_flush_stats();
+    assert_eq!(stats_dyn_inst.draw_calls_3d, 1);
+    assert_eq!(stats_dyn_inst.instanced_draw_calls_3d, 1);
+    assert_eq!(stats_dyn_inst.instances_drawn_3d, 16);
+    let fb_dyn_inst = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_dyn_inst, fb_ref,
+        "draw_3d_instanced must match 16 single-instance draws byte-for-byte"
+    );
+
+    let mut fan_state = base_state.clone();
+    fan_state.primitive = PrimitiveType::TriangleFan;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_instanced(&fan_state, &unit_quad_verts, None, &instances)
+        .unwrap();
+    engine.present().unwrap();
+    let fb_fan_inst = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_fan_inst, fb_ref,
+        "TriangleFan draw_3d_instanced must match reference byte-for-byte"
+    );
+
+    // 2. MaterialUniforms deduplication & ClearSubRect reset: two identical-material draws
+    //    separated by a scissored ClearSubRect must re-bind @group(2) cleanly on the second draw.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances[..8])
+        .unwrap();
+    engine.clear(
+        ClearFlags::DEPTH,
+        [0.0, 0.0, 0.0, 1.0],
+        1.0,
+        Some(ScissorRect {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 64,
+        }),
+    );
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances[8..])
+        .unwrap();
+    engine.present().unwrap();
+    let fb_split = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_split, fb_ref,
+        "ClearSubRect between identical-material draws must reset last_mat_off and keep parity"
+    );
+
+    // 2b. Interleaved `DrawHdr2D` between identical-material 3D draws must also reset `last_mat_off`.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances[..8])
+        .unwrap();
+    let tiny_2d_quad = [
+        Vertex2D::new([0.0, 0.0], [0.0, 0.0], [0, 0, 0, 255], [0.0, 0.0, 1.0, 1.0]),
+        Vertex2D::new([1.0, 0.0], [1.0, 0.0], [0, 0, 0, 255], [0.0, 0.0, 1.0, 1.0]),
+        Vertex2D::new([1.0, 1.0], [1.0, 1.0], [0, 0, 0, 255], [0.0, 0.0, 1.0, 1.0]),
+    ];
+    engine.draw_2d_quads(
+        &Draw2DBatchDesc {
+            source: Quad2DSource::Solid,
+            filter: FilterMode::Nearest,
+            color_key: false,
+            sharp_2d: false,
+            output_box: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+            },
+            logical_width: 128,
+            logical_height: 128,
+        },
+        &tiny_2d_quad,
+    );
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances[8..])
+        .unwrap();
+    engine.present().unwrap();
+    let fb_split_2d = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_split_2d, fb_ref,
+        "DrawHdr2D between identical-material draws must reset last_mat_off and keep parity"
+    );
+
+    // 3. uses_per_draw_lights contract + Prepass + PostSsr1x + EnvProbe instancing.
+    engine.set_reflection_quality(ReflectionQuality::High);
+    assert!(engine.uses_per_draw_lights(false));
+    assert!(engine.uses_per_draw_lights(true));
+    engine.begin_prepass();
+    assert!(
+        !engine.uses_per_draw_lights(false),
+        "Prepass must report uses_per_draw_lights(false) == false even before begin_clustered_view"
+    );
+    assert!(
+        !engine.uses_per_draw_lights(true),
+        "Prepass must report uses_per_draw_lights(true) == false"
+    );
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances)
+        .unwrap();
+    engine.end_prepass();
+
+    engine.begin_clustered_view(&ClusteredViewDesc {
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        near_z,
+        far_z,
+        sky_ambient: [0.3, 0.3, 0.3, 1.0],
+        ground_ambient: [0.2, 0.2, 0.2, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[],
+    });
+    assert!(!engine.uses_per_draw_lights(false));
+    assert!(engine.uses_per_draw_lights(true));
+
+    engine.clear(ClearFlags::COLOR, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances)
+        .unwrap();
+    engine.execute_ssr_pass();
+    engine.begin_post_ssr_scene_pass();
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances)
+        .unwrap();
+    engine.end_post_ssr_scene_pass();
+    engine.end_clustered_view();
+
+    engine.begin_env_probe_face(0, [0.0, 0.0, 0.0, 1.0]);
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &instances)
+        .unwrap();
+    engine.end_env_probe_face();
+    engine.present().unwrap();
+    let stats_phases = engine.last_flush_stats();
+    assert_eq!(stats_phases.draw_calls_3d, 4);
+    assert_eq!(stats_phases.instanced_draw_calls_3d, 4);
+    assert_eq!(stats_phases.instances_drawn_3d, 64);
+    let fb_phases = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_phases, fb_ref,
+        "Prepass + SceneHDR + PostSsr1x instanced output must match reference"
+    );
+
+    // 4. Shadow CSM instancing parity (`draw_shadow_3d_static_instanced` vs 16 single draws).
+    engine.set_reflection_quality(ReflectionQuality::Off);
+    engine.set_shadow_quality(ShadowQuality::High);
+    let sun_light = LightDesc {
+        kind: LightType::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, -1.0],
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 1000.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+        shadow_slot: -1,
+        shadow_strength: 0.0,
+    };
+    let mut csm_cache = CsmCascadeCache::new();
+    let plan = csm_cache.plan_frame(&CsmPlanInput {
+        quality: ShadowQuality::High,
+        map_resolution: engine.effective_shadow_resolution(),
+        camera: CsmCameraBasis {
+            world_pos: openkor_math::Vec3::new(0.0, 0.0, 20.0),
+            right: openkor_math::Vec3::new(1.0, 0.0, 0.0),
+            up: openkor_math::Vec3::new(0.0, 1.0, 0.0),
+            forward: openkor_math::Vec3::new(0.0, 0.0, -1.0),
+            tan_half_x: 0.5,
+            tan_half_y: 0.5,
+        },
+        light_dir: openkor_math::Vec3::new(0.0, 0.0, -1.0),
+        is_night: false,
+        strength: 1.0,
+        fog_end: 500.0,
+    });
+    let floor_verts = [
+        Vertex3D::new(
+            [-12.0, -12.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [12.0, -12.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [12.0, 12.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-12.0, 12.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    let shadow_mats: Vec<[f32; 16]> = instances
+        .iter()
+        .map(|inst| {
+            let mut m = inst.world_matrix;
+            m[14] = 4.0;
+            m
+        })
+        .collect();
+    let mut lit_floor_st = base_state.clone();
+    lit_floor_st.lighting_enable = true;
+    lit_floor_st.color_vertex = false;
+    lit_floor_st.global_ambient = [0.1, 0.1, 0.1, 1.0];
+    lit_floor_st.light_count = 1;
+    lit_floor_st.lights[0] = sun_light;
+    lit_floor_st.semantic_material.flags = SurfaceFlags::RECEIVES_SHADOW;
+
+    // Single-instance shadows
+    for &task in plan.cascades.iter().take(plan.active_cascades) {
+        engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+        for &m in &shadow_mats {
+            let sdesc = ShadowDrawDesc {
+                world_matrix: m,
+                ..ShadowDrawDesc::default()
+            };
+            engine
+                .draw_shadow_3d_static(&sdesc, static_buf, 0, 6)
+                .unwrap();
+        }
+        engine.end_shadow_cascade();
+    }
+    engine.set_csm_shadow_uniforms(&plan.uniforms);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&lit_floor_st, &floor_verts, Some(&unit_quad_idx))
+        .unwrap();
+    engine.present().unwrap();
+    let fb_shadow_ref = read_rgba(&mut engine, ReadbackSource::Scene);
+
+    // Instanced shadows
+    for &task in plan.cascades.iter().take(plan.active_cascades) {
+        engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+        engine
+            .draw_shadow_3d_static_instanced(&ShadowDrawDesc::default(), static_buf, 0, 6, &[])
+            .unwrap();
+        engine
+            .draw_shadow_3d_static_instanced(
+                &ShadowDrawDesc::default(),
+                static_buf,
+                0,
+                6,
+                &shadow_mats,
+            )
+            .unwrap();
+        engine.end_shadow_cascade();
+    }
+    engine.set_csm_shadow_uniforms(&plan.uniforms);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&lit_floor_st, &floor_verts, Some(&unit_quad_idx))
+        .unwrap();
+    engine.present().unwrap();
+    let stats_shadow_inst = engine.last_flush_stats();
+    assert_eq!(
+        stats_shadow_inst.instanced_draw_calls_3d,
+        plan.active_cascades as u32
+    );
+    assert_eq!(
+        stats_shadow_inst.instances_drawn_3d,
+        (plan.active_cascades * 16 + 1) as u32
+    );
+    let fb_shadow_inst = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        fb_shadow_inst, fb_shadow_ref,
+        "draw_shadow_3d_static_instanced must produce byte-identical CSM shadows"
+    );
+
+    // 5. Multi-chunk staging flush safety (`90_000` instances > `8 MiB / 96 B = 87_381` cap):
+    //    verifies chunked staging + mid-loop flush recovery for both color and shadow instancing.
+    let mut big_instances = vec![
+        InstanceTransform {
+            world_matrix: translate(100.0, 100.0, 0.0),
+            tint_rgba: [0.0, 0.0, 0.0, 1.0],
+        };
+        90_000
+    ];
+    big_instances[89_999] = InstanceTransform {
+        world_matrix: translate(0.0, 0.0, 0.0),
+        tint_rgba: [0.2, 0.95, 0.2, 1.0],
+    };
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_static_instanced(&base_state, static_buf, 0, 6, &big_instances)
+        .unwrap();
+    engine.present().unwrap();
+    let stats_big = engine.last_flush_stats();
+    assert!(
+        stats_big.instanced_draw_calls_3d >= 1 && stats_big.instances_drawn_3d < 90_000,
+        "90_000 static instances must split across >= 2 flushes; final flush had {stats_big:?}"
+    );
+    let fb_big = read_rgba(&mut engine, ReadbackSource::Scene);
+    let center = px_rgba(&fb_big, 128, 64, 64);
+    assert!(
+        center[1] > 180 && center[0] < 100,
+        "final chunk's center green quad must render cleanly after mid-call flush: {center:?}"
+    );
+
+    // Multi-chunk dynamic instanced + multi-chunk shadow instanced flush recovery.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d_instanced(
+            &base_state,
+            &unit_quad_verts,
+            Some(&unit_quad_idx),
+            &big_instances,
+        )
+        .unwrap();
+    engine.present().unwrap();
+    let fb_big_dyn = read_rgba(&mut engine, ReadbackSource::Scene);
+    let center_dyn = px_rgba(&fb_big_dyn, 128, 64, 64);
+    assert!(
+        center_dyn[1] > 180 && center_dyn[0] < 100,
+        "final chunk's dynamic instanced green quad must render after mid-call flush: {center_dyn:?}"
+    );
+
+    let mut big_shadow_mats = vec![translate(100.0, 100.0, 4.0); 90_000];
+    big_shadow_mats[89_999] = translate(0.0, 0.0, 4.0);
+    let c0 = plan.cascades[0];
+    engine.begin_shadow_cascade(c0.layer, &c0.light_view_proj);
+    engine
+        .draw_shadow_3d_static_instanced(
+            &ShadowDrawDesc::default(),
+            static_buf,
+            0,
+            6,
+            &big_shadow_mats,
+        )
+        .unwrap();
+    engine.end_shadow_cascade();
+    engine.set_csm_shadow_uniforms(&plan.uniforms);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&lit_floor_st, &floor_verts, Some(&unit_quad_idx))
+        .unwrap();
+    engine.present().unwrap();
+    let fb_big_sh = read_rgba(&mut engine, ReadbackSource::Scene);
+    let sh_center = px_rgba(&fb_big_sh, 128, 64, 64);
+    let sh_lit = px_rgba(&fb_big_sh, 128, 16, 16);
+    assert!(
+        sh_lit[0] > 180 && sh_center[0] < 120,
+        "final chunk's shadow caster must shadow center after mid-call flush (lit={sh_lit:?}, center={sh_center:?})"
+    );
+}

@@ -1,6 +1,8 @@
 //! Direct pure-Rust `openkor-scene` -> `openkor-render` frame submission: compiled 3D draw
 //! batches, 2D sprites, `BACKFILES` horizon backdrops, sky domes, and rear-view mirrors.
 
+use std::collections::BTreeMap;
+
 use openkor_formats::plm::rgb565_to_rgb888;
 use openkor_math::{Mat3x4, Vec3};
 use openkor_scene::{
@@ -9,8 +11,8 @@ use openkor_scene::{
     LayeredOverrides, MatrixApplyMode, NodeId, PortalViewState, SceneAddressMode,
     SceneBatchGeometry, SceneCompareFunc, SceneCullMode, SceneDrawBatch, SceneFilterMode,
     SceneGraph, SceneLightDesc, SceneLightType, SceneNodeKind, ScenePrimitive, SceneStageOp,
-    SceneVertex3D, ScopedFogAmbient, ShadowCasterPacket, StageTextureSource, VisibilityCamera,
-    VisibilityFrame, build_d3d_camera_matrices, collect_visible,
+    SceneVertex3D, ScopedFogAmbient, ShadowCasterPacket, StageTextureSource, StaticMeshKey,
+    VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices, collect_visible,
     collect_visible_interpolated_with_overrides, compile_scene_draws_with_lights,
     compile_scene_draws_with_overrides, compile_static_mesh_into, compute_sky_placement,
     sphere_merge,
@@ -20,14 +22,580 @@ use openkor_vfs::Vfs;
 use crate::engine::RenderEngine;
 use crate::formats_upload::{SceneAssetBank, TextureAlphaKind};
 use crate::pixels::unpack_d3d_argb;
-use crate::semantic_material::{SurfaceClass, SurfaceFlags};
+use crate::semantic_material::{SemanticMaterial, SurfaceClass, SurfaceFlags};
 use crate::shadows::light_horizontal_right;
 use crate::types::{
     BlendFactor, ClearFlags, CompareFunc, CullMode, Draw2DBatchDesc, Draw3DState, FillMode,
-    FilterMode, LightDesc, LightType, LogicalViewport, MAX_SHADER_LIGHTS, MaterialDesc,
-    PixelViewport, PrimitiveType, Quad2DSource, RenderError, ScissorRect, ShadowDrawDesc,
-    StageState, TexAddress, TextureId, Vertex2D, Vertex3D,
+    FilterMode, HudTransform, InstanceTransform, LightDesc, LightType, LogicalViewport,
+    MAX_SHADER_LIGHTS, MaterialDesc, PixelViewport, PrimitiveType, Quad2DSource, RenderError,
+    ScissorRect, ShadowDrawDesc, StageState, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
+
+/// Maximum vertices packed into a single world-space merged dynamic `TriangleList` draw.
+const MAX_MERGED_DYNAMIC_VERTICES: usize = 65_536;
+
+#[inline]
+const fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        0x7fc0_0000
+    } else if v == 0.0 {
+        0
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn canonical_f32_array<const N: usize>(arr: [f32; N]) -> [u32; N] {
+    arr.map(canonical_f32_bits)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PixelViewportKey {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    min_depth: u32,
+    max_depth: u32,
+}
+
+impl PixelViewportKey {
+    #[inline]
+    fn from_vp(vp: &PixelViewport) -> Self {
+        let PixelViewport {
+            x,
+            y,
+            width,
+            height,
+            min_depth,
+            max_depth,
+        } = *vp;
+        Self {
+            x,
+            y,
+            width,
+            height,
+            min_depth: canonical_f32_bits(min_depth),
+            max_depth: canonical_f32_bits(max_depth),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LogicalViewportKey {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl LogicalViewportKey {
+    #[inline]
+    fn from_vp(vp: &LogicalViewport) -> Self {
+        let LogicalViewport {
+            x,
+            y,
+            width,
+            height,
+        } = *vp;
+        Self {
+            x: canonical_f32_bits(x),
+            y: canonical_f32_bits(y),
+            width: canonical_f32_bits(width),
+            height: canonical_f32_bits(height),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct HudTransformKey {
+    active: bool,
+    apply_to_viewport: bool,
+    src_anchor_x: u32,
+    src_anchor_y: u32,
+    dst_anchor_x: u32,
+    dst_anchor_y: u32,
+    scale_x: u32,
+    scale_y: u32,
+}
+
+impl HudTransformKey {
+    #[inline]
+    fn from_xform(xf: &HudTransform) -> Self {
+        let HudTransform {
+            active,
+            apply_to_viewport,
+            src_anchor_x,
+            src_anchor_y,
+            dst_anchor_x,
+            dst_anchor_y,
+            scale_x,
+            scale_y,
+        } = *xf;
+        Self {
+            active,
+            apply_to_viewport,
+            src_anchor_x: canonical_f32_bits(src_anchor_x),
+            src_anchor_y: canonical_f32_bits(src_anchor_y),
+            dst_anchor_x: canonical_f32_bits(dst_anchor_x),
+            dst_anchor_y: canonical_f32_bits(dst_anchor_y),
+            scale_x: canonical_f32_bits(scale_x),
+            scale_y: canonical_f32_bits(scale_y),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MaterialDescKey {
+    diffuse: [u32; 4],
+    ambient: [u32; 4],
+    emissive: [u32; 4],
+}
+
+impl MaterialDescKey {
+    #[inline]
+    fn from_desc(m: &MaterialDesc) -> Self {
+        let MaterialDesc {
+            diffuse,
+            ambient,
+            emissive,
+        } = *m;
+        Self {
+            diffuse: canonical_f32_array(diffuse),
+            ambient: canonical_f32_array(ambient),
+            emissive: canonical_f32_array(emissive),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SemanticMaterialKey {
+    class: SurfaceClass,
+    flags: u32,
+    roughness: u32,
+    metallic: u32,
+    clearcoat: u32,
+    emissive_gain: u32,
+}
+
+impl SemanticMaterialKey {
+    #[inline]
+    fn from_mat(sem: &SemanticMaterial) -> Self {
+        let SemanticMaterial {
+            class,
+            flags,
+            roughness,
+            metallic,
+            clearcoat,
+            emissive_gain,
+        } = *sem;
+        Self {
+            class,
+            flags,
+            roughness: canonical_f32_bits(roughness),
+            metallic: canonical_f32_bits(metallic),
+            clearcoat: canonical_f32_bits(clearcoat),
+            emissive_gain: canonical_f32_bits(emissive_gain),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct StageStateKey {
+    texture: TextureId,
+    color_op: u32,
+    color_arg1: u32,
+    color_arg2: u32,
+    alpha_op: u32,
+    alpha_arg1: u32,
+    alpha_arg2: u32,
+    tex_coord_index: u32,
+    tex_transform_flags: u32,
+    tex_matrix: [u32; 16],
+    address_u: TexAddress,
+    address_v: TexAddress,
+    mag_filter: FilterMode,
+    min_filter: FilterMode,
+    mip_enabled: bool,
+    planar_refl_active: bool,
+    planar_refl_scale: [u32; 2],
+}
+
+impl StageStateKey {
+    #[inline]
+    fn from_stage(s: &StageState) -> Self {
+        let StageState {
+            texture,
+            color_op,
+            color_arg1,
+            color_arg2,
+            alpha_op,
+            alpha_arg1,
+            alpha_arg2,
+            tex_coord_index,
+            tex_transform_flags,
+            tex_matrix,
+            address_u,
+            address_v,
+            mag_filter,
+            min_filter,
+            mip_enabled,
+            planar_refl_active,
+            planar_refl_scale,
+        } = *s;
+        Self {
+            texture,
+            color_op,
+            color_arg1,
+            color_arg2,
+            alpha_op,
+            alpha_arg1,
+            alpha_arg2,
+            tex_coord_index,
+            tex_transform_flags,
+            tex_matrix: canonical_f32_array(tex_matrix),
+            address_u,
+            address_v,
+            mag_filter,
+            min_filter,
+            mip_enabled,
+            planar_refl_active,
+            planar_refl_scale: canonical_f32_array(planar_refl_scale),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LightDescKey {
+    kind: LightType,
+    position: [u32; 3],
+    direction: [u32; 3],
+    diffuse: [u32; 4],
+    ambient: [u32; 4],
+    attenuation: [u32; 3],
+    range: u32,
+    falloff: u32,
+    theta: u32,
+    phi: u32,
+    grazing_lift: u32,
+    shadow_slot: i32,
+    shadow_strength: u32,
+}
+
+impl LightDescKey {
+    #[inline]
+    fn from_desc(l: &LightDesc) -> Self {
+        let LightDesc {
+            kind,
+            position,
+            direction,
+            diffuse,
+            ambient,
+            attenuation,
+            range,
+            falloff,
+            theta,
+            phi,
+            grazing_lift,
+            shadow_slot,
+            shadow_strength,
+        } = *l;
+        Self {
+            kind,
+            position: canonical_f32_array(position),
+            direction: canonical_f32_array(direction),
+            diffuse: canonical_f32_array(diffuse),
+            ambient: canonical_f32_array(ambient),
+            attenuation: canonical_f32_array(attenuation),
+            range: canonical_f32_bits(range),
+            falloff: canonical_f32_bits(falloff),
+            theta: canonical_f32_bits(theta),
+            phi: canonical_f32_bits(phi),
+            grazing_lift: canonical_f32_bits(grazing_lift),
+            shadow_slot,
+            shadow_strength: canonical_f32_bits(shadow_strength),
+        }
+    }
+}
+
+/// Exhaustive total-order grouping key derived from [`Draw3DState`] (excluding only per-instance
+/// `world_matrix` and `unlit_tint_rgba`, plus per-draw `lights` when the active render phase
+/// ignores per-draw lights). High-selectivity material/texture fields are ordered first for fast
+/// comparison short-circuiting, and `lights` stays an empty `Vec` (zero heap allocation) in
+/// Prepass, Clustered Forward+, ForwardHemi, and unlit draws.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Draw3DGroupKey {
+    stages: [StageStateKey; crate::types::MAX_TEXTURE_STAGES],
+    semantic_material: SemanticMaterialKey,
+    material: MaterialDescKey,
+    tex_factor: [u32; 4],
+    cull_mode: CullMode,
+    alpha_blend_enable: bool,
+    alpha_test_enable: bool,
+    alpha_to_coverage: bool,
+    z_enable: bool,
+    z_write_enable: bool,
+    z_func: CompareFunc,
+    src_blend: BlendFactor,
+    dst_blend: BlendFactor,
+    alpha_func: CompareFunc,
+    alpha_ref: u8,
+    color_key_enable: bool,
+    lighting_enable: bool,
+    color_vertex: bool,
+    diff_mat_src: u32,
+    amb_mat_src: u32,
+    emis_mat_src: u32,
+    global_ambient: [u32; 4],
+    fog_enable: bool,
+    fog_mode: u32,
+    fog_start: u32,
+    fog_end: u32,
+    fog_density: u32,
+    fog_color: [u32; 4],
+    specular_enable: bool,
+    primitive: PrimitiveType,
+    fill_mode: FillMode,
+    is_rhw: bool,
+    has_normal: bool,
+    has_diffuse: bool,
+    has_specular: bool,
+    pixel_viewport: PixelViewportKey,
+    logical_viewport: LogicalViewportKey,
+    hud_xform: HudTransformKey,
+    view_matrix: [u32; 16],
+    proj_matrix: [u32; 16],
+    lights: Vec<LightDescKey>,
+}
+
+impl Draw3DGroupKey {
+    fn from_state(state: &Draw3DState, include_lights: bool) -> Self {
+        let Draw3DState {
+            primitive,
+            is_rhw,
+            has_normal,
+            has_diffuse,
+            has_specular,
+            pixel_viewport,
+            logical_viewport,
+            hud_xform,
+            world_matrix: _,
+            view_matrix,
+            proj_matrix,
+            z_enable,
+            z_write_enable,
+            z_func,
+            cull_mode,
+            fill_mode,
+            alpha_blend_enable,
+            src_blend,
+            dst_blend,
+            alpha_test_enable,
+            alpha_func,
+            alpha_ref,
+            color_key_enable,
+            lighting_enable,
+            color_vertex,
+            diff_mat_src,
+            amb_mat_src,
+            emis_mat_src,
+            global_ambient,
+            material,
+            light_count,
+            lights,
+            fog_enable,
+            fog_mode,
+            fog_start,
+            fog_end,
+            fog_density,
+            fog_color,
+            specular_enable,
+            tex_factor,
+            unlit_tint_rgba: _,
+            semantic_material,
+            alpha_to_coverage,
+            stages,
+        } = state;
+
+        let eff_light_count = if *lighting_enable && include_lights {
+            (*light_count).min(MAX_SHADER_LIGHTS)
+        } else {
+            0
+        };
+        let light_keys = if eff_light_count == 0 {
+            Vec::new()
+        } else {
+            lights
+                .iter()
+                .take(eff_light_count)
+                .map(LightDescKey::from_desc)
+                .collect()
+        };
+
+        Self {
+            stages: [
+                StageStateKey::from_stage(&stages[0]),
+                StageStateKey::from_stage(&stages[1]),
+            ],
+            semantic_material: SemanticMaterialKey::from_mat(semantic_material),
+            material: MaterialDescKey::from_desc(material),
+            tex_factor: canonical_f32_array(*tex_factor),
+            cull_mode: *cull_mode,
+            alpha_blend_enable: *alpha_blend_enable,
+            alpha_test_enable: *alpha_test_enable,
+            alpha_to_coverage: *alpha_to_coverage,
+            z_enable: *z_enable,
+            z_write_enable: *z_write_enable,
+            z_func: *z_func,
+            src_blend: *src_blend,
+            dst_blend: *dst_blend,
+            alpha_func: *alpha_func,
+            alpha_ref: *alpha_ref,
+            color_key_enable: *color_key_enable,
+            lighting_enable: *lighting_enable,
+            color_vertex: *color_vertex,
+            diff_mat_src: *diff_mat_src,
+            amb_mat_src: *amb_mat_src,
+            emis_mat_src: *emis_mat_src,
+            global_ambient: canonical_f32_array(*global_ambient),
+            fog_enable: *fog_enable,
+            fog_mode: *fog_mode,
+            fog_start: canonical_f32_bits(*fog_start),
+            fog_end: canonical_f32_bits(*fog_end),
+            fog_density: canonical_f32_bits(*fog_density),
+            fog_color: canonical_f32_array(*fog_color),
+            specular_enable: *specular_enable,
+            primitive: *primitive,
+            fill_mode: *fill_mode,
+            is_rhw: *is_rhw,
+            has_normal: *has_normal,
+            has_diffuse: *has_diffuse,
+            has_specular: *has_specular,
+            pixel_viewport: PixelViewportKey::from_vp(pixel_viewport),
+            logical_viewport: LogicalViewportKey::from_vp(logical_viewport),
+            hud_xform: HudTransformKey::from_xform(hud_xform),
+            view_matrix: canonical_f32_array(*view_matrix),
+            proj_matrix: canonical_f32_array(*proj_matrix),
+            lights: light_keys,
+        }
+    }
+}
+
+/// Deterministic shadow caster consolidation key (excluding per-instance `world_matrix`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ShadowGroupKey {
+    cull_mode: CullMode,
+    cutout_texture: Option<TextureId>,
+    address_u: TexAddress,
+    address_v: TexAddress,
+}
+
+#[inline]
+fn is_dynamic_merge_eligible(
+    batch: &SceneDrawBatch,
+    state: &Draw3DState,
+    pass: u8,
+    desktop_prepass: bool,
+) -> bool {
+    batch.primitive == ScenePrimitive::TriangleList
+        && !state.is_rhw
+        && state.unlit_tint_rgba == [1.0, 1.0, 1.0, 1.0]
+        && (pass != 0 || !desktop_prepass || state.light_count == 0)
+}
+
+#[inline]
+fn transform_scene_vertex_to_world(v: &SceneVertex3D, world_mat: &Mat3x4) -> Vertex3D {
+    let m = &world_mat.m;
+    let wx = m[0] * v.pos[0] + m[3] * v.pos[1] + m[6] * v.pos[2] + m[9];
+    let wy = m[1] * v.pos[0] + m[4] * v.pos[1] + m[7] * v.pos[2] + m[10];
+    let wz = m[2] * v.pos[0] + m[5] * v.pos[1] + m[8] * v.pos[2] + m[11];
+    let nx = m[0] * v.normal[0] + m[3] * v.normal[1] + m[6] * v.normal[2];
+    let ny = m[1] * v.normal[0] + m[4] * v.normal[1] + m[7] * v.normal[2];
+    let nz = m[2] * v.normal[0] + m[5] * v.normal[1] + m[8] * v.normal[2];
+    let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+    let world_n = if nlen > 1e-6 {
+        [nx / nlen, ny / nlen, nz / nlen]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    Vertex3D::from_d3d_argb([wx, wy, wz], world_n, v.color, v.uv0, v.uv1)
+}
+
+#[inline]
+fn append_rebased_triangle_indices(
+    out_indices: &mut Vec<u32>,
+    base_vtx: u32,
+    vertex_count: usize,
+    indices: &[u32],
+) {
+    if indices.is_empty() {
+        let tri_len = (vertex_count / 3) * 3;
+        out_indices.reserve(tri_len);
+        for i in 0..tri_len {
+            out_indices.push(base_vtx + i as u32);
+        }
+    } else {
+        let tri_len = (indices.len() / 3) * 3;
+        out_indices.reserve(tri_len);
+        for tri in indices[..tri_len].as_chunks::<3>().0 {
+            if (tri[0] as usize) < vertex_count
+                && (tri[1] as usize) < vertex_count
+                && (tri[2] as usize) < vertex_count
+            {
+                out_indices.push(base_vtx + tri[0]);
+                out_indices.push(base_vtx + tri[1]);
+                out_indices.push(base_vtx + tri[2]);
+            }
+        }
+    }
+}
+
+struct StaticDrawGroup {
+    mesh_key: StaticMeshKey,
+    state: Draw3DState,
+    instances: Vec<InstanceTransform>,
+}
+
+struct DynamicDrawGroup {
+    state: Draw3DState,
+    batches: Vec<(usize, usize)>,
+}
+
+enum Pass0ZWriteSlot {
+    Static(usize),
+    DynMerged(usize),
+    Single {
+        frame_idx: usize,
+        batch_idx: usize,
+        state: Box<Draw3DState>,
+    },
+}
+
+enum ConsecutiveRun {
+    Empty,
+    Static {
+        key: (StaticMeshKey, Draw3DGroupKey),
+        state: Box<Draw3DState>,
+        instances: Vec<InstanceTransform>,
+    },
+    DynMerged {
+        key: Draw3DGroupKey,
+        state: Box<Draw3DState>,
+        batches: Vec<(usize, usize)>,
+    },
+}
+
+struct ShadowStaticGroup {
+    mesh_key: StaticMeshKey,
+    desc: ShadowDrawDesc,
+    world_matrices: Vec<[f32; 16]>,
+}
+
+struct ShadowDynamicGroup {
+    desc: ShadowDrawDesc,
+    batches: Vec<(usize, usize)>,
+}
 
 /// Converts an `openkor-math` [`Mat3x4`] into a D3D7 / WGSL column-major 4×4 matrix
 /// matching [`build_d3d_camera_matrices`] (`[m0,m1,m2,0, m3,m4,m5,0, m6,m7,m8,0, m9,m10,m11,1]`).
@@ -137,13 +705,45 @@ impl FrameRenderParams {
     }
 }
 
-/// Draw submission counters returned by [`SceneSubmitter::submit_compiled_frame`].
+/// Draw submission counters returned by [`SceneSubmitter::submit_compiled_frame`] and
+/// [`SceneSubmitter::submit_compiled_frames_masked`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SceneSubmitStats {
+    /// Post-consolidation GPU 3D draw calls submitted.
     pub batches_submitted: usize,
     pub triangles_submitted: usize,
     pub points_submitted: usize,
     pub sprites_submitted: usize,
+    /// Number of static GPU draw calls emitted with `>= 2` hardware instances.
+    pub instanced_batches: usize,
+    /// Total static instances drawn across those instanced draw calls.
+    pub total_instances: usize,
+    /// Extra dynamic batches eliminated by world-space `TriangleList` consolidation.
+    pub dynamic_batches_merged: usize,
+}
+
+impl SceneSubmitStats {
+    /// Total raw pre-consolidation batches represented by this submission:
+    /// `batches_submitted + (total_instances - instanced_batches) + dynamic_batches_merged`.
+    #[inline]
+    #[must_use]
+    pub const fn accounted_raw_batches(&self) -> usize {
+        self.batches_submitted
+            + self.total_instances.saturating_sub(self.instanced_batches)
+            + self.dynamic_batches_merged
+    }
+
+    /// Accumulates another [`SceneSubmitStats`] into `self`.
+    #[inline]
+    pub fn add_assign(&mut self, other: Self) {
+        self.batches_submitted += other.batches_submitted;
+        self.triangles_submitted += other.triangles_submitted;
+        self.points_submitted += other.points_submitted;
+        self.sprites_submitted += other.sprites_submitted;
+        self.instanced_batches += other.instanced_batches;
+        self.total_instances += other.total_instances;
+        self.dynamic_batches_merged += other.dynamic_batches_merged;
+    }
 }
 
 /// Partition mask for [`SceneSubmitter::submit_compiled_frame_masked`], enabling single-compile
@@ -176,7 +776,7 @@ pub struct SceneSubmitter {
     scratch_scene_verts: Vec<SceneVertex3D>,
     scratch_indices: Vec<u32>,
     scratch_quads: Vec<Vertex2D>,
-    scratch_people_order: Vec<(usize, f32)>,
+    scratch_people_order: Vec<(usize, usize, f32)>,
     #[cfg(test)]
     pub(crate) force_dynamic_static_meshes: bool,
 }
@@ -225,10 +825,44 @@ impl SceneSubmitter {
         vfs: Option<&dyn Vfs>,
         mask: SubmitPassMask,
     ) -> Result<SceneSubmitStats, RenderError> {
+        self.submit_compiled_frames_masked(
+            engine,
+            assets,
+            graph,
+            &[(vis, frame)],
+            params,
+            vfs,
+            mask,
+        )
+    }
+
+    /// Submits a filtered partition (`mask`) across multiple pre-compiled `(vis, frame)` pairs
+    /// (e.g., visible rooms, falling trees, or world vehicles), deterministically consolidating
+    /// repeated `Static` meshes into hardware-instanced draw calls and matching `Dynamic`
+    /// `TriangleList` batches into merged world-space draws.
+    ///
+    /// Reorder-independent grouping is strictly limited to Pass 0 Z-writers
+    /// (`pass == 0 && state.z_write_enable`); `!z_write_enable` Pass 0 decals, all Pass 1
+    /// transparents (including back-to-front sorted `$$People`), and all Pass 2 overlays strictly
+    /// preserve draw order and coalesce only consecutive identical runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_compiled_frames_masked(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        frames: &[(&VisibilityFrame, &CompiledSceneFrame)],
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+        mask: SubmitPassMask,
+    ) -> Result<SceneSubmitStats, RenderError> {
         let mut stats = SceneSubmitStats::default();
+        if frames.is_empty() {
+            return Ok(stats);
+        }
         let default_root = PortalViewState::from_camera(&VisibilityCamera::default());
-        let root_view = vis.views.first().unwrap_or(&default_root);
         let msaa_samples = engine.msaa_samples();
+        let desktop_prepass = engine.desktop_prepass_active();
 
         let classify_pass0_blended = |assets: &SceneAssetBank, batch: &SceneDrawBatch| -> bool {
             if !batch.material.alpha_blend_enable {
@@ -255,6 +889,11 @@ impl SceneSubmitter {
                         _ => false,
                     }
             };
+        let is_pre_ssr_emissive = |assets: &SceneAssetBank, batch: &SceneDrawBatch| -> bool {
+            let sem = assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
+            (sem.flags & crate::SurfaceFlags::EMISSIVE) != 0
+                && !is_people_billboard_batch(graph, batch)
+        };
 
         // Submit in 3 deterministic passes:
         //  0. Z-buffered opaque & solid alpha-cutout (`Argb4444AlphaKind::OpaqueCutout`, e.g.
@@ -283,106 +922,295 @@ impl SceneSubmitter {
                 continue;
             }
             self.scratch_people_order.clear();
-            for (batch_idx, batch) in frame.batches.iter().enumerate() {
-                if batch.is_empty() {
-                    continue;
-                }
-                let matches_pass = match pass {
-                    0 => {
-                        batch.material.z_enable && !is_translucent_pass_batch(assets, graph, batch)
-                    }
-                    1 => batch.material.z_enable && is_translucent_pass_batch(assets, graph, batch),
-                    _ => !batch.material.z_enable,
-                };
-                if !matches_pass {
-                    continue;
-                }
-                if mask != SubmitPassMask::All {
-                    let is_pre_ssr_emissive = |assets: &SceneAssetBank, batch: &SceneDrawBatch| {
-                        let sem = assets
-                            .semantic_material(batch.cluster, batch.material.resolved_material_idx);
-                        (sem.flags & crate::SurfaceFlags::EMISSIVE) != 0
-                            && !is_people_billboard_batch(graph, batch)
-                    };
-                    let include = match (mask, pass) {
-                        (SubmitPassMask::PrepassOpaque, 0) => {
-                            batch.material.z_write_enable && !classify_pass0_blended(assets, batch)
+
+            if pass == 0 {
+                let mut static_map: BTreeMap<(StaticMeshKey, Draw3DGroupKey), usize> =
+                    BTreeMap::new();
+                let mut static_groups: Vec<StaticDrawGroup> = Vec::new();
+                let mut dyn_map: BTreeMap<Draw3DGroupKey, usize> = BTreeMap::new();
+                let mut dyn_groups: Vec<DynamicDrawGroup> = Vec::new();
+                let mut zwrite_order: Vec<Pass0ZWriteSlot> = Vec::new();
+                let mut nozw_batches: Vec<(usize, usize, Draw3DState)> = Vec::new();
+
+                for (frame_idx, &(vis, frame)) in frames.iter().enumerate() {
+                    let root_view = vis.views.first().unwrap_or(&default_root);
+                    for (batch_idx, batch) in frame.batches.iter().enumerate() {
+                        if batch.is_empty()
+                            || !batch.material.z_enable
+                            || is_translucent_pass_batch(assets, graph, batch)
+                        {
+                            continue;
                         }
-                        (SubmitPassMask::MainOpaque, 0) => !classify_pass0_blended(assets, batch),
-                        (SubmitPassMask::PreSsrEmissive, 0) => {
-                            classify_pass0_blended(assets, batch)
-                                && is_pre_ssr_emissive(assets, batch)
-                        }
-                        (SubmitPassMask::PreSsrEmissive, 1) => {
-                            is_pre_ssr_emissive(assets, batch)
-                                && !is_solid_high_alpha_zwriter(assets, batch)
-                        }
-                        (SubmitPassMask::BlendedZWriters, 0) => {
-                            batch.material.z_write_enable
-                                && classify_pass0_blended(assets, batch)
-                                && !is_pre_ssr_emissive(assets, batch)
-                        }
-                        (SubmitPassMask::BlendedZWriters, 1) => {
-                            let is_people = is_people_billboard_batch(graph, batch);
-                            (is_people && batch.material.z_write_enable)
-                                || (!is_people && is_solid_high_alpha_zwriter(assets, batch))
-                        }
-                        (SubmitPassMask::SoftTransparent, 0) => {
-                            !batch.material.z_write_enable
-                                && classify_pass0_blended(assets, batch)
-                                && !is_pre_ssr_emissive(assets, batch)
-                        }
-                        (SubmitPassMask::SoftTransparent, 1) => {
-                            let is_people = is_people_billboard_batch(graph, batch);
-                            if is_people {
-                                !batch.material.z_write_enable
-                            } else {
-                                !is_solid_high_alpha_zwriter(assets, batch)
-                                    && !is_pre_ssr_emissive(assets, batch)
+                        if mask != SubmitPassMask::All {
+                            let include = match mask {
+                                SubmitPassMask::PrepassOpaque => {
+                                    batch.material.z_write_enable
+                                        && !classify_pass0_blended(assets, batch)
+                                }
+                                SubmitPassMask::MainOpaque => {
+                                    !classify_pass0_blended(assets, batch)
+                                }
+                                SubmitPassMask::PreSsrEmissive => {
+                                    classify_pass0_blended(assets, batch)
+                                        && is_pre_ssr_emissive(assets, batch)
+                                }
+                                SubmitPassMask::BlendedZWriters => {
+                                    batch.material.z_write_enable
+                                        && classify_pass0_blended(assets, batch)
+                                        && !is_pre_ssr_emissive(assets, batch)
+                                }
+                                SubmitPassMask::SoftTransparent => {
+                                    !batch.material.z_write_enable
+                                        && classify_pass0_blended(assets, batch)
+                                        && !is_pre_ssr_emissive(assets, batch)
+                                }
+                                SubmitPassMask::All => true,
+                            };
+                            if !include {
+                                continue;
                             }
                         }
-                        (SubmitPassMask::SoftTransparent, 2) => true,
-                        _ => false,
-                    };
-                    if !include {
-                        continue;
+
+                        let state = self.prepare_pass_draw_state(
+                            engine, assets, graph, vis, root_view, batch, 0, false, params, vfs,
+                        );
+                        if !state.z_write_enable {
+                            nozw_batches.push((frame_idx, batch_idx, state));
+                            continue;
+                        }
+
+                        let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
+                        let include_lights = engine.uses_per_draw_lights(is_sky);
+                        let state_key = Draw3DGroupKey::from_state(&state, include_lights);
+
+                        match &batch.geometry {
+                            SceneBatchGeometry::Static(mesh_key) => {
+                                let inst = InstanceTransform {
+                                    world_matrix: state.world_matrix,
+                                    tint_rgba: state.unlit_tint_rgba,
+                                };
+                                let map_key = (*mesh_key, state_key);
+                                if let Some(&idx) = static_map.get(&map_key) {
+                                    static_groups[idx].instances.push(inst);
+                                } else {
+                                    let idx = static_groups.len();
+                                    static_map.insert(map_key, idx);
+                                    static_groups.push(StaticDrawGroup {
+                                        mesh_key: *mesh_key,
+                                        state,
+                                        instances: vec![inst],
+                                    });
+                                    zwrite_order.push(Pass0ZWriteSlot::Static(idx));
+                                }
+                            }
+                            SceneBatchGeometry::Dynamic { .. } => {
+                                if is_dynamic_merge_eligible(batch, &state, 0, desktop_prepass) {
+                                    if let Some(&idx) = dyn_map.get(&state_key) {
+                                        dyn_groups[idx].batches.push((frame_idx, batch_idx));
+                                    } else {
+                                        let idx = dyn_groups.len();
+                                        dyn_map.insert(state_key, idx);
+                                        dyn_groups.push(DynamicDrawGroup {
+                                            state,
+                                            batches: vec![(frame_idx, batch_idx)],
+                                        });
+                                        zwrite_order.push(Pass0ZWriteSlot::DynMerged(idx));
+                                    }
+                                } else {
+                                    zwrite_order.push(Pass0ZWriteSlot::Single {
+                                        frame_idx,
+                                        batch_idx,
+                                        state: Box::new(state),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
-                // Defer `$$People` cutout billboards in Pass 1 so we can sort them back-to-front
-                // and preserve retail Z-write + alpha-test (`ALPHAREF = 15, GREATER`,
-                // `renderer.cpp:2421-2423`, `Eff_DrawDecals` `effects.cpp:3718`).
-                if pass == 1 && is_people_billboard_batch(graph, batch) {
-                    let view = vis.views.get(batch.view_idx).unwrap_or(root_view);
-                    self.scratch_people_order
-                        .push((batch_idx, batch_view_depth(batch, view)));
-                    continue;
+
+                // 1. Emit all Pass 0 Z-writing groups in deterministic first-seen order.
+                for slot in zwrite_order {
+                    match slot {
+                        Pass0ZWriteSlot::Static(idx) => {
+                            let group = &static_groups[idx];
+                            self.emit_static_group(
+                                engine,
+                                assets,
+                                graph,
+                                group.mesh_key,
+                                &group.state,
+                                &group.instances,
+                                &mut stats,
+                            )?;
+                        }
+                        Pass0ZWriteSlot::DynMerged(idx) => {
+                            let group = &dyn_groups[idx];
+                            self.emit_dynamic_group(
+                                engine,
+                                frames,
+                                &group.state,
+                                &group.batches,
+                                &mut stats,
+                            )?;
+                        }
+                        Pass0ZWriteSlot::Single {
+                            frame_idx,
+                            batch_idx,
+                            state,
+                        } => {
+                            self.emit_single_dynamic_batch(
+                                engine,
+                                &frames[frame_idx].1.batches[batch_idx],
+                                &state,
+                                &mut stats,
+                            )?;
+                        }
+                    }
                 }
-                self.submit_single_batch(
-                    engine, assets, graph, vis, root_view, batch, pass, false, params, vfs,
-                    &mut stats,
-                )?;
+
+                // 2. Emit `!z_write_enable` Pass 0 batches strictly AFTER Z-writers in original
+                //    order (coalescing only consecutive identical keys).
+                let mut run = ConsecutiveRun::Empty;
+                for (frame_idx, batch_idx, state) in nozw_batches {
+                    let batch = &frames[frame_idx].1.batches[batch_idx];
+                    self.push_order_preserving_batch(
+                        engine,
+                        assets,
+                        graph,
+                        frames,
+                        frame_idx,
+                        batch_idx,
+                        batch,
+                        state,
+                        0,
+                        desktop_prepass,
+                        &mut run,
+                        &mut stats,
+                    )?;
+                }
+                self.flush_consecutive_run(engine, assets, graph, frames, &mut run, &mut stats)?;
+                continue;
             }
+
+            // Pass 1 (Z-buffered translucent) and Pass 2 (!z_enable overlays): strictly preserve
+            // submission order, coalescing only consecutive identical runs.
+            let mut run = ConsecutiveRun::Empty;
+            for (frame_idx, &(vis, frame)) in frames.iter().enumerate() {
+                let root_view = vis.views.first().unwrap_or(&default_root);
+                for (batch_idx, batch) in frame.batches.iter().enumerate() {
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let matches_pass = match pass {
+                        1 => {
+                            batch.material.z_enable
+                                && is_translucent_pass_batch(assets, graph, batch)
+                        }
+                        _ => !batch.material.z_enable,
+                    };
+                    if !matches_pass {
+                        continue;
+                    }
+                    if mask != SubmitPassMask::All {
+                        let include = match (mask, pass) {
+                            (SubmitPassMask::PreSsrEmissive, 1) => {
+                                is_pre_ssr_emissive(assets, batch)
+                                    && !is_solid_high_alpha_zwriter(assets, batch)
+                            }
+                            (SubmitPassMask::BlendedZWriters, 1) => {
+                                let is_people = is_people_billboard_batch(graph, batch);
+                                (is_people && batch.material.z_write_enable)
+                                    || (!is_people && is_solid_high_alpha_zwriter(assets, batch))
+                            }
+                            (SubmitPassMask::SoftTransparent, 1) => {
+                                let is_people = is_people_billboard_batch(graph, batch);
+                                if is_people {
+                                    !batch.material.z_write_enable
+                                } else {
+                                    !is_solid_high_alpha_zwriter(assets, batch)
+                                        && !is_pre_ssr_emissive(assets, batch)
+                                }
+                            }
+                            (SubmitPassMask::SoftTransparent, 2) => true,
+                            _ => false,
+                        };
+                        if !include {
+                            continue;
+                        }
+                    }
+                    // Defer `$$People` cutout billboards in Pass 1 so we can sort them globally
+                    // back-to-front across all frames and preserve retail Z-write + alpha-test
+                    // (`ALPHAREF = 15, GREATER`, `renderer.cpp:2421-2423`, `Eff_DrawDecals`
+                    // `effects.cpp:3718`).
+                    if pass == 1 && is_people_billboard_batch(graph, batch) {
+                        let view = vis.views.get(batch.view_idx).unwrap_or(root_view);
+                        self.scratch_people_order.push((
+                            frame_idx,
+                            batch_idx,
+                            batch_view_depth(batch, view),
+                        ));
+                        continue;
+                    }
+                    let state = self.prepare_pass_draw_state(
+                        engine, assets, graph, vis, root_view, batch, pass, false, params, vfs,
+                    );
+                    self.push_order_preserving_batch(
+                        engine,
+                        assets,
+                        graph,
+                        frames,
+                        frame_idx,
+                        batch_idx,
+                        batch,
+                        state,
+                        pass,
+                        desktop_prepass,
+                        &mut run,
+                        &mut stats,
+                    )?;
+                }
+            }
+            self.flush_consecutive_run(engine, assets, graph, frames, &mut run, &mut stats)?;
+
             if pass == 1 && !self.scratch_people_order.is_empty() {
-                self.scratch_people_order
-                    .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                self.scratch_people_order.sort_by(|a, b| {
+                    b.2.total_cmp(&a.2)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
                 let people_order = std::mem::take(&mut self.scratch_people_order);
                 let res = (|| -> Result<(), RenderError> {
-                    for &(batch_idx, _) in &people_order {
-                        self.submit_single_batch(
+                    let mut people_run = ConsecutiveRun::Empty;
+                    for &(frame_idx, batch_idx, _) in &people_order {
+                        let (vis, frame) = frames[frame_idx];
+                        let root_view = vis.views.first().unwrap_or(&default_root);
+                        let batch = &frame.batches[batch_idx];
+                        let state = self.prepare_pass_draw_state(
+                            engine, assets, graph, vis, root_view, batch, 1, true, params, vfs,
+                        );
+                        self.push_order_preserving_batch(
                             engine,
                             assets,
                             graph,
-                            vis,
-                            root_view,
-                            &frame.batches[batch_idx],
+                            frames,
+                            frame_idx,
+                            batch_idx,
+                            batch,
+                            state,
                             1,
-                            true,
-                            params,
-                            vfs,
+                            desktop_prepass,
+                            &mut people_run,
                             &mut stats,
                         )?;
                     }
-                    Ok(())
+                    self.flush_consecutive_run(
+                        engine,
+                        assets,
+                        graph,
+                        frames,
+                        &mut people_run,
+                        &mut stats,
+                    )
                 })();
                 self.scratch_people_order = people_order;
                 res?;
@@ -393,58 +1221,56 @@ impl SceneSubmitter {
         // matching `Gfx_DrawImage` hardware surface blits). Express coordinates relative to
         // `out_box` so sprites inside narrowed portal viewports align 1:1 with 3D geometry.
         if matches!(mask, SubmitPassMask::All | SubmitPassMask::SoftTransparent) {
-            for spr in &frame.sprites_2d {
-                let Ok(mask) =
-                    assets.get_or_upload_mask(engine, spr.cluster, spr.mask_or_bitmap_idx, vfs)
-                else {
-                    continue;
-                };
-                let view = vis.views.get(spr.view_idx).unwrap_or(root_view);
-                let dev_vp = select_batch_device_viewport(view, root_view, params.win_rect);
-                let out_box = rect_to_scissor(dev_vp.rect);
-                if out_box.width == 0 || out_box.height == 0 {
-                    continue;
+            for &(vis, frame) in frames {
+                let root_view = vis.views.first().unwrap_or(&default_root);
+                for spr in &frame.sprites_2d {
+                    let Ok(mask_tex) =
+                        assets.get_or_upload_mask(engine, spr.cluster, spr.mask_or_bitmap_idx, vfs)
+                    else {
+                        continue;
+                    };
+                    let view = vis.views.get(spr.view_idx).unwrap_or(root_view);
+                    let dev_vp = select_batch_device_viewport(view, root_view, params.win_rect);
+                    let out_box = rect_to_scissor(dev_vp.rect);
+                    if out_box.width == 0 || out_box.height == 0 {
+                        continue;
+                    }
+                    let x0 = (spr.px + params.win_rect[0] - out_box.x as i32) as f32;
+                    let y0 = (spr.py + params.win_rect[1] - out_box.y as i32) as f32;
+                    let x1 = x0 + mask_tex.width as f32;
+                    let y1 = y0 + mask_tex.height as f32;
+                    self.scratch_quads.clear();
+                    push_2d_quad(
+                        &mut self.scratch_quads,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                    engine.draw_2d_quads(
+                        &Draw2DBatchDesc {
+                            source: Quad2DSource::Texture(mask_tex.texture),
+                            filter: FilterMode::Nearest,
+                            color_key: true,
+                            sharp_2d: false,
+                            output_box: out_box,
+                            logical_width: out_box.width,
+                            logical_height: out_box.height,
+                        },
+                        &self.scratch_quads,
+                    );
+                    stats.sprites_submitted += 1;
                 }
-                let x0 = (spr.px + params.win_rect[0] - out_box.x as i32) as f32;
-                let y0 = (spr.py + params.win_rect[1] - out_box.y as i32) as f32;
-                let x1 = x0 + mask.width as f32;
-                let y1 = y0 + mask.height as f32;
-                self.scratch_quads.clear();
-                push_2d_quad(
-                    &mut self.scratch_quads,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    [0.0, 0.0, 1.0, 1.0],
-                    [1.0, 1.0, 1.0, 1.0],
-                );
-                engine.draw_2d_quads(
-                    &Draw2DBatchDesc {
-                        source: Quad2DSource::Texture(mask.texture),
-                        filter: FilterMode::Nearest,
-                        color_key: true,
-                        sharp_2d: false,
-                        output_box: out_box,
-                        logical_width: out_box.width,
-                        logical_height: out_box.height,
-                    },
-                    &self.scratch_quads,
-                );
-                stats.sprites_submitted += 1;
             }
         }
 
         Ok(stats)
     }
 
-    /// Submits all shadow-casting 3D triangle batches in `frame` into the active CSM shadow cascade
-    /// started by [`RenderEngine::begin_shadow_cascade`].
-    ///
-    /// Skips non-Z-buffered overlays, sky/decal/non-casting semantic materials, and soft-translucent
-    /// materials while preserving opaque geometry, solid high-alpha facades, color-key/alpha-cutout
-    /// foliage/fences, and `$$People` cutouts. Static meshes use zero-copy
-    /// [`RenderEngine::draw_shadow_3d_static`].
+    /// Submits all shadow-casting 3D triangle batches in `frame` into the active CSM or spotlight
+    /// shadow pass (single-frame wrapper over [`Self::submit_compiled_shadow_frames`]).
     pub fn submit_compiled_shadow_frame(
         &mut self,
         engine: &mut RenderEngine,
@@ -453,77 +1279,197 @@ impl SceneSubmitter {
         frame: &CompiledSceneFrame,
         vfs: Option<&dyn Vfs>,
     ) -> Result<usize, RenderError> {
-        let mut batches_submitted = 0usize;
-        for batch in &frame.batches {
-            if batch.is_empty()
-                || batch.primitive != ScenePrimitive::TriangleList
-                || !batch.material.z_enable
-            {
-                continue;
-            }
-            let sem = assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
-            if (sem.flags & SurfaceFlags::CASTS_SHADOW) == 0
-                || (sem.flags & (SurfaceFlags::IS_SKY | SurfaceFlags::IS_DECAL)) != 0
-            {
-                continue;
-            }
+        self.submit_compiled_shadow_frames(engine, assets, graph, &[frame], vfs)
+    }
 
-            let is_people = is_people_billboard_batch(graph, batch);
-            let is_foliage = sem.class == SurfaceClass::Foliage;
-            let has_color_key = matches!(
-                batch.material.stages[0].source,
-                StageTextureSource::ClusterTexture {
-                    color_key: Some(_),
-                    ..
-                }
-            );
-            let stage0_alpha_kind = match batch.material.stages[0].source {
-                StageTextureSource::ClusterTexture { tex_idx, .. } => {
-                    Some(assets.tex_alpha_kind(batch.cluster, tex_idx))
-                }
-                _ => None,
-            };
+    /// Submits all shadow-casting 3D triangle batches across `frames` into the active CSM or
+    /// spotlight shadow pass, deterministically instancing repeated static meshes via
+    /// [`RenderEngine::draw_shadow_3d_static_instanced`] and merging matching dynamic
+    /// `TriangleList` casters (such as `$$TreeGenerator1` trees) in world space.
+    pub fn submit_compiled_shadow_frames(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        frames: &[&CompiledSceneFrame],
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
 
-            let needs_cutout = if is_translucent_pass_batch(assets, graph, batch) {
-                if is_people || is_foliage {
-                    true
-                } else if batch.material.z_write_enable
-                    && batch.material.diffuse[3] >= 0.99
-                    && stage0_alpha_kind == Some(TextureAlphaKind::SolidHighAlpha)
+        let mut static_map: BTreeMap<(StaticMeshKey, ShadowGroupKey), usize> = BTreeMap::new();
+        let mut static_groups: Vec<ShadowStaticGroup> = Vec::new();
+        let mut dyn_map: BTreeMap<ShadowGroupKey, usize> = BTreeMap::new();
+        let mut dyn_groups: Vec<ShadowDynamicGroup> = Vec::new();
+
+        for (frame_idx, frame) in frames.iter().enumerate() {
+            for (batch_idx, batch) in frame.batches.iter().enumerate() {
+                if batch.is_empty()
+                    || batch.primitive != ScenePrimitive::TriangleList
+                    || !batch.material.z_enable
                 {
-                    false
-                } else {
                     continue;
                 }
-            } else {
-                has_color_key || is_opaque_cutout_batch(assets, graph, batch)
-            };
+                let sem =
+                    assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
+                if (sem.flags & SurfaceFlags::CASTS_SHADOW) == 0
+                    || (sem.flags & (SurfaceFlags::IS_SKY | SurfaceFlags::IS_DECAL)) != 0
+                {
+                    continue;
+                }
 
-            let cutout_texture = if needs_cutout {
-                let tid = resolve_stage_texture(
-                    engine,
-                    assets,
-                    graph,
-                    batch.cluster,
+                let is_people = is_people_billboard_batch(graph, batch);
+                let is_foliage = sem.class == SurfaceClass::Foliage;
+                let has_color_key = matches!(
                     batch.material.stages[0].source,
-                    vfs,
+                    StageTextureSource::ClusterTexture {
+                        color_key: Some(_),
+                        ..
+                    }
                 );
-                (tid != TextureId::INVALID).then_some(tid)
+                let stage0_alpha_kind = match batch.material.stages[0].source {
+                    StageTextureSource::ClusterTexture { tex_idx, .. } => {
+                        Some(assets.tex_alpha_kind(batch.cluster, tex_idx))
+                    }
+                    _ => None,
+                };
+
+                let needs_cutout = if is_translucent_pass_batch(assets, graph, batch) {
+                    if is_people || is_foliage {
+                        true
+                    } else if batch.material.z_write_enable
+                        && batch.material.diffuse[3] >= 0.99
+                        && stage0_alpha_kind == Some(TextureAlphaKind::SolidHighAlpha)
+                    {
+                        false
+                    } else {
+                        continue;
+                    }
+                } else {
+                    has_color_key || is_opaque_cutout_batch(assets, graph, batch)
+                };
+
+                let cutout_texture = if needs_cutout {
+                    let tid = resolve_stage_texture(
+                        engine,
+                        assets,
+                        graph,
+                        batch.cluster,
+                        batch.material.stages[0].source,
+                        vfs,
+                    );
+                    (tid != TextureId::INVALID).then_some(tid)
+                } else {
+                    None
+                };
+
+                let cull_mode = map_cull(batch.cull_mode);
+                let address_u = map_address(batch.material.stages[0].address_mode_u);
+                let address_v = map_address(batch.material.stages[0].address_mode_v);
+                let world_matrix = mat3x4_to_col_major_4x4(&batch.world_mat);
+                let s_key = ShadowGroupKey {
+                    cull_mode,
+                    cutout_texture,
+                    address_u,
+                    address_v,
+                };
+                let desc = ShadowDrawDesc {
+                    world_matrix,
+                    cull_mode,
+                    cutout_texture,
+                    address_u,
+                    address_v,
+                    ..ShadowDrawDesc::default()
+                };
+
+                match &batch.geometry {
+                    SceneBatchGeometry::Static(mesh_key) => {
+                        let map_key = (*mesh_key, s_key);
+                        if let Some(&idx) = static_map.get(&map_key) {
+                            static_groups[idx].world_matrices.push(world_matrix);
+                        } else {
+                            let idx = static_groups.len();
+                            static_map.insert(map_key, idx);
+                            static_groups.push(ShadowStaticGroup {
+                                mesh_key: *mesh_key,
+                                desc,
+                                world_matrices: vec![world_matrix],
+                            });
+                        }
+                    }
+                    SceneBatchGeometry::Dynamic { .. } => {
+                        if let Some(&idx) = dyn_map.get(&s_key) {
+                            dyn_groups[idx].batches.push((frame_idx, batch_idx));
+                        } else {
+                            let idx = dyn_groups.len();
+                            dyn_map.insert(s_key, idx);
+                            dyn_groups.push(ShadowDynamicGroup {
+                                desc,
+                                batches: vec![(frame_idx, batch_idx)],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut batches_submitted = 0usize;
+
+        #[cfg(test)]
+        let skip_static = self.force_dynamic_static_meshes;
+        #[cfg(not(test))]
+        let skip_static = false;
+
+        for group in &static_groups {
+            if !skip_static
+                && let Some((buf, first_index, index_count)) =
+                    assets.lookup_or_bake_static_mesh(engine, graph, group.mesh_key)
+            {
+                engine.draw_shadow_3d_static_instanced(
+                    &group.desc,
+                    buf,
+                    first_index,
+                    index_count,
+                    &group.world_matrices,
+                )?;
+                batches_submitted += 1;
             } else {
-                None
-            };
+                let palette = assets.palette_for_cluster(group.mesh_key.cluster);
+                if !compile_static_mesh_into(
+                    graph,
+                    group.mesh_key,
+                    &palette,
+                    &mut self.scratch_scene_verts,
+                    &mut self.scratch_indices,
+                ) {
+                    continue;
+                }
+                self.scratch_verts.clear();
+                self.scratch_verts.reserve(self.scratch_scene_verts.len());
+                for v in &self.scratch_scene_verts {
+                    self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                        v.pos, v.normal, v.color, v.uv0, v.uv1,
+                    ));
+                }
+                let idx_opt =
+                    (!self.scratch_indices.is_empty()).then_some(self.scratch_indices.as_slice());
+                for &world_matrix in &group.world_matrices {
+                    let desc = ShadowDrawDesc {
+                        world_matrix,
+                        ..group.desc
+                    };
+                    engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
+                    batches_submitted += 1;
+                }
+            }
+        }
 
-            let desc = ShadowDrawDesc {
-                world_matrix: mat3x4_to_col_major_4x4(&batch.world_mat),
-                cull_mode: map_cull(batch.cull_mode),
-                cutout_texture,
-                address_u: map_address(batch.material.stages[0].address_mode_u),
-                address_v: map_address(batch.material.stages[0].address_mode_v),
-                ..ShadowDrawDesc::default()
-            };
-
-            match &batch.geometry {
-                SceneBatchGeometry::Dynamic { vertices, indices } => {
+        for group in &dyn_groups {
+            if group.batches.len() == 1 {
+                let (frame_idx, batch_idx) = group.batches[0];
+                let batch = &frames[frame_idx].batches[batch_idx];
+                if let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry {
                     self.scratch_verts.clear();
                     self.scratch_verts.reserve(vertices.len());
                     for v in vertices {
@@ -532,53 +1478,66 @@ impl SceneSubmitter {
                         ));
                     }
                     let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
-                    engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
+                    engine.draw_shadow_3d(&group.desc, &self.scratch_verts, idx_opt);
                     batches_submitted += 1;
                 }
-                SceneBatchGeometry::Static(key) => {
-                    #[cfg(test)]
-                    let skip_static = self.force_dynamic_static_meshes;
-                    #[cfg(not(test))]
-                    let skip_static = false;
+                continue;
+            }
 
-                    if !skip_static
-                        && let Some((buf, first_index, index_count)) =
-                            assets.lookup_or_bake_static_mesh(engine, graph, *key)
-                    {
-                        engine.draw_shadow_3d_static(&desc, buf, first_index, index_count)?;
-                        batches_submitted += 1;
-                    } else {
-                        let palette = assets.palette_for_cluster(key.cluster);
-                        if !compile_static_mesh_into(
-                            graph,
-                            *key,
-                            &palette,
-                            &mut self.scratch_scene_verts,
-                            &mut self.scratch_indices,
-                        ) {
-                            continue;
-                        }
-                        self.scratch_verts.clear();
-                        self.scratch_verts.reserve(self.scratch_scene_verts.len());
-                        for v in &self.scratch_scene_verts {
-                            self.scratch_verts.push(Vertex3D::from_d3d_argb(
-                                v.pos, v.normal, v.color, v.uv0, v.uv1,
-                            ));
-                        }
-                        let idx_opt = (!self.scratch_indices.is_empty())
-                            .then_some(self.scratch_indices.as_slice());
-                        engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
+            let merged_desc = ShadowDrawDesc {
+                world_matrix: StageState::identity_matrix(),
+                ..group.desc
+            };
+            self.scratch_verts.clear();
+            self.scratch_indices.clear();
+            for &(frame_idx, batch_idx) in &group.batches {
+                let batch = &frames[frame_idx].batches[batch_idx];
+                let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry else {
+                    continue;
+                };
+                if !self.scratch_verts.is_empty()
+                    && self.scratch_verts.len() + vertices.len() > MAX_MERGED_DYNAMIC_VERTICES
+                {
+                    if !self.scratch_indices.is_empty() {
+                        engine.draw_shadow_3d(
+                            &merged_desc,
+                            &self.scratch_verts,
+                            Some(&self.scratch_indices),
+                        );
                         batches_submitted += 1;
                     }
+                    self.scratch_verts.clear();
+                    self.scratch_indices.clear();
                 }
+                let base_vtx = self.scratch_verts.len() as u32;
+                self.scratch_verts.reserve(vertices.len());
+                for v in vertices {
+                    self.scratch_verts
+                        .push(transform_scene_vertex_to_world(v, &batch.world_mat));
+                }
+                append_rebased_triangle_indices(
+                    &mut self.scratch_indices,
+                    base_vtx,
+                    vertices.len(),
+                    indices,
+                );
+            }
+            if !self.scratch_indices.is_empty() {
+                engine.draw_shadow_3d(
+                    &merged_desc,
+                    &self.scratch_verts,
+                    Some(&self.scratch_indices),
+                );
+                batches_submitted += 1;
             }
         }
+
         Ok(batches_submitted)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn submit_single_batch(
-        &mut self,
+    fn prepare_pass_draw_state(
+        &self,
         engine: &mut RenderEngine,
         assets: &mut SceneAssetBank,
         graph: &SceneGraph,
@@ -589,8 +1548,7 @@ impl SceneSubmitter {
         is_people_cutout: bool,
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
-        stats: &mut SceneSubmitStats,
-    ) -> Result<(), RenderError> {
+    ) -> Draw3DState {
         let view = vis.views.get(batch.view_idx).unwrap_or(root_view);
         // Retail `Render_SetDeviceView` (`renderer.cpp:3430, 4153-4244`) is only called
         // from `Camera_Set`; `Render_PortalView` narrows the portal frustum on CPU for
@@ -655,69 +1613,264 @@ impl SceneSubmitter {
                 }
             }
         }
+        state
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_order_preserving_batch(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        frames: &[(&VisibilityFrame, &CompiledSceneFrame)],
+        frame_idx: usize,
+        batch_idx: usize,
+        batch: &SceneDrawBatch,
+        state: Draw3DState,
+        pass: u8,
+        desktop_prepass: bool,
+        run: &mut ConsecutiveRun,
+        stats: &mut SceneSubmitStats,
+    ) -> Result<(), RenderError> {
+        let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
+        let include_lights = engine.uses_per_draw_lights(is_sky);
+        let state_key = Draw3DGroupKey::from_state(&state, include_lights);
 
         match &batch.geometry {
-            SceneBatchGeometry::Dynamic { vertices, indices } => {
-                self.scratch_verts.clear();
-                self.scratch_verts.reserve(vertices.len());
-                for v in vertices {
-                    self.scratch_verts.push(Vertex3D::from_d3d_argb(
-                        v.pos, v.normal, v.color, v.uv0, v.uv1,
-                    ));
-                }
-
-                let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
-                engine.draw_3d(&state, &self.scratch_verts, idx_opt)?;
-
-                stats.batches_submitted += 1;
-                match batch.primitive {
-                    ScenePrimitive::PointList => stats.points_submitted += self.scratch_verts.len(),
-                    ScenePrimitive::TriangleList => {
-                        let n = idx_opt.map_or(self.scratch_verts.len(), <[u32]>::len);
-                        stats.triangles_submitted += n / 3;
-                    }
-                }
-            }
-            SceneBatchGeometry::Static(key) => {
-                #[cfg(test)]
-                let skip_static = self.force_dynamic_static_meshes;
-                #[cfg(not(test))]
-                let skip_static = false;
-
-                if !skip_static
-                    && let Some((buf, first_index, index_count)) =
-                        assets.lookup_or_bake_static_mesh(engine, graph, *key)
+            SceneBatchGeometry::Static(mesh_key) => {
+                let inst = InstanceTransform {
+                    world_matrix: state.world_matrix,
+                    tint_rgba: state.unlit_tint_rgba,
+                };
+                let full_key = (*mesh_key, state_key);
+                if let ConsecutiveRun::Static { key, instances, .. } = run
+                    && *key == full_key
                 {
-                    engine.draw_3d_static(&state, buf, first_index, index_count)?;
-                    stats.batches_submitted += 1;
-                    stats.triangles_submitted += (index_count as usize) / 3;
-                } else {
-                    let palette = assets.palette_for_cluster(key.cluster);
-                    if !compile_static_mesh_into(
-                        graph,
-                        *key,
-                        &palette,
-                        &mut self.scratch_scene_verts,
-                        &mut self.scratch_indices,
-                    ) {
+                    instances.push(inst);
+                    return Ok(());
+                }
+                self.flush_consecutive_run(engine, assets, graph, frames, run, stats)?;
+                *run = ConsecutiveRun::Static {
+                    key: full_key,
+                    state: Box::new(state),
+                    instances: vec![inst],
+                };
+            }
+            SceneBatchGeometry::Dynamic { .. } => {
+                if is_dynamic_merge_eligible(batch, &state, pass, desktop_prepass) {
+                    if let ConsecutiveRun::DynMerged { key, batches, .. } = run
+                        && *key == state_key
+                    {
+                        batches.push((frame_idx, batch_idx));
                         return Ok(());
                     }
-                    self.scratch_verts.clear();
-                    self.scratch_verts.reserve(self.scratch_scene_verts.len());
-                    for v in &self.scratch_scene_verts {
-                        self.scratch_verts.push(Vertex3D::from_d3d_argb(
-                            v.pos, v.normal, v.color, v.uv0, v.uv1,
-                        ));
-                    }
-                    let idx_opt = (!self.scratch_indices.is_empty())
-                        .then_some(self.scratch_indices.as_slice());
-                    engine.draw_3d(&state, &self.scratch_verts, idx_opt)?;
-                    stats.batches_submitted += 1;
-                    let n = idx_opt.map_or(self.scratch_verts.len(), <[u32]>::len);
-                    stats.triangles_submitted += n / 3;
+                    self.flush_consecutive_run(engine, assets, graph, frames, run, stats)?;
+                    *run = ConsecutiveRun::DynMerged {
+                        key: state_key,
+                        state: Box::new(state),
+                        batches: vec![(frame_idx, batch_idx)],
+                    };
+                } else {
+                    self.flush_consecutive_run(engine, assets, graph, frames, run, stats)?;
+                    self.emit_single_dynamic_batch(engine, batch, &state, stats)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn flush_consecutive_run(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        frames: &[(&VisibilityFrame, &CompiledSceneFrame)],
+        run: &mut ConsecutiveRun,
+        stats: &mut SceneSubmitStats,
+    ) -> Result<(), RenderError> {
+        match std::mem::replace(run, ConsecutiveRun::Empty) {
+            ConsecutiveRun::Empty => Ok(()),
+            ConsecutiveRun::Static {
+                key,
+                state,
+                instances,
+            } => self.emit_static_group(engine, assets, graph, key.0, &state, &instances, stats),
+            ConsecutiveRun::DynMerged { state, batches, .. } => {
+                self.emit_dynamic_group(engine, frames, &state, &batches, stats)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_static_group(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        key: StaticMeshKey,
+        state: &Draw3DState,
+        instances: &[InstanceTransform],
+        stats: &mut SceneSubmitStats,
+    ) -> Result<(), RenderError> {
+        let inst_count = instances.len();
+        if inst_count == 0 {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        let skip_static = self.force_dynamic_static_meshes;
+        #[cfg(not(test))]
+        let skip_static = false;
+
+        if !skip_static
+            && let Some((buf, first_index, index_count)) =
+                assets.lookup_or_bake_static_mesh(engine, graph, key)
+        {
+            engine.draw_3d_static_instanced(state, buf, first_index, index_count, instances)?;
+            stats.batches_submitted += 1;
+            if inst_count > 1 {
+                stats.instanced_batches += 1;
+                stats.total_instances += inst_count;
+            }
+            stats.triangles_submitted += ((index_count as usize) / 3) * inst_count;
+        } else {
+            let palette = assets.palette_for_cluster(key.cluster);
+            if !compile_static_mesh_into(
+                graph,
+                key,
+                &palette,
+                &mut self.scratch_scene_verts,
+                &mut self.scratch_indices,
+            ) {
+                return Ok(());
+            }
+            self.scratch_verts.clear();
+            self.scratch_verts.reserve(self.scratch_scene_verts.len());
+            for v in &self.scratch_scene_verts {
+                self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                    v.pos, v.normal, v.color, v.uv0, v.uv1,
+                ));
+            }
+            let idx_opt =
+                (!self.scratch_indices.is_empty()).then_some(self.scratch_indices.as_slice());
+            engine.draw_3d_instanced(state, &self.scratch_verts, idx_opt, instances)?;
+            stats.batches_submitted += 1;
+            if inst_count > 1 {
+                stats.instanced_batches += 1;
+                stats.total_instances += inst_count;
+            }
+            let n = idx_opt.map_or(self.scratch_verts.len(), <[u32]>::len);
+            stats.triangles_submitted += (n / 3) * inst_count;
+        }
+        Ok(())
+    }
+
+    fn emit_single_dynamic_batch(
+        &mut self,
+        engine: &mut RenderEngine,
+        batch: &SceneDrawBatch,
+        state: &Draw3DState,
+        stats: &mut SceneSubmitStats,
+    ) -> Result<(), RenderError> {
+        let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry else {
+            return Ok(());
+        };
+        self.scratch_verts.clear();
+        self.scratch_verts.reserve(vertices.len());
+        for v in vertices {
+            self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                v.pos, v.normal, v.color, v.uv0, v.uv1,
+            ));
+        }
+
+        let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
+        engine.draw_3d(state, &self.scratch_verts, idx_opt)?;
+
+        stats.batches_submitted += 1;
+        match batch.primitive {
+            ScenePrimitive::PointList => stats.points_submitted += self.scratch_verts.len(),
+            ScenePrimitive::TriangleList => {
+                let n = idx_opt.map_or(self.scratch_verts.len(), <[u32]>::len);
+                stats.triangles_submitted += n / 3;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_dynamic_group(
+        &mut self,
+        engine: &mut RenderEngine,
+        frames: &[(&VisibilityFrame, &CompiledSceneFrame)],
+        state: &Draw3DState,
+        group_batches: &[(usize, usize)],
+        stats: &mut SceneSubmitStats,
+    ) -> Result<(), RenderError> {
+        let raw_count = group_batches.len();
+        if raw_count == 0 {
+            return Ok(());
+        }
+        if raw_count == 1 {
+            let (frame_idx, batch_idx) = group_batches[0];
+            return self.emit_single_dynamic_batch(
+                engine,
+                &frames[frame_idx].1.batches[batch_idx],
+                state,
+                stats,
+            );
+        }
+
+        let mut merged_state = state.clone();
+        merged_state.world_matrix = StageState::identity_matrix();
+        let mut draws_emitted = 0usize;
+        self.scratch_verts.clear();
+        self.scratch_indices.clear();
+
+        for &(frame_idx, batch_idx) in group_batches {
+            let batch = &frames[frame_idx].1.batches[batch_idx];
+            let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry else {
+                continue;
+            };
+            if !self.scratch_verts.is_empty()
+                && self.scratch_verts.len() + vertices.len() > MAX_MERGED_DYNAMIC_VERTICES
+            {
+                if !self.scratch_indices.is_empty() {
+                    engine.draw_3d(
+                        &merged_state,
+                        &self.scratch_verts,
+                        Some(&self.scratch_indices),
+                    )?;
+                    draws_emitted += 1;
+                    stats.triangles_submitted += self.scratch_indices.len() / 3;
+                }
+                self.scratch_verts.clear();
+                self.scratch_indices.clear();
+            }
+            let base_vtx = self.scratch_verts.len() as u32;
+            self.scratch_verts.reserve(vertices.len());
+            for v in vertices {
+                self.scratch_verts
+                    .push(transform_scene_vertex_to_world(v, &batch.world_mat));
+            }
+            append_rebased_triangle_indices(
+                &mut self.scratch_indices,
+                base_vtx,
+                vertices.len(),
+                indices,
+            );
+        }
+
+        if !self.scratch_indices.is_empty() {
+            engine.draw_3d(
+                &merged_state,
+                &self.scratch_verts,
+                Some(&self.scratch_indices),
+            )?;
+            draws_emitted += 1;
+            stats.triangles_submitted += self.scratch_indices.len() / 3;
+        }
+
+        stats.batches_submitted += draws_emitted;
+        stats.dynamic_batches_merged += raw_count.saturating_sub(draws_emitted);
         Ok(())
     }
 
@@ -3404,5 +4557,785 @@ mod tests {
             None,
         );
         assert!(!st.semantic_material.wants_alpha_to_coverage());
+    }
+
+    #[test]
+    fn phase7_2_scene_submit_instancing_consolidation_and_order_preservation() {
+        let _guard = crate::LIB_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // 1. Exhaustive Draw3DGroupKey float canonicalization & field discrimination.
+        let mut s_a = Draw3DState::default();
+        let mut s_b = Draw3DState::default();
+        s_a.fog_start = -0.0;
+        s_b.fog_start = 0.0;
+        s_a.fog_end = f32::NAN;
+        s_b.fog_end = f32::from_bits(0x7fc0_1234);
+        assert_eq!(
+            Draw3DGroupKey::from_state(&s_a, false),
+            Draw3DGroupKey::from_state(&s_b, false),
+            "-0.0 and NaN payloads must canonicalize to equal Draw3DGroupKey"
+        );
+        s_b.hud_xform.active = true;
+        assert_ne!(
+            Draw3DGroupKey::from_state(&s_a, false),
+            Draw3DGroupKey::from_state(&s_b, false),
+            "hud_xform difference must separate Draw3DGroupKey"
+        );
+        s_b.hud_xform.active = false;
+        s_b.stages[0].planar_refl_active = true;
+        assert_ne!(
+            Draw3DGroupKey::from_state(&s_a, false),
+            Draw3DGroupKey::from_state(&s_b, false),
+            "StageState::planar_refl_active must separate Draw3DGroupKey"
+        );
+        s_b.stages[0].planar_refl_active = false;
+        s_b.stages[0].planar_refl_scale = [1.0, 2.0];
+        assert_ne!(
+            Draw3DGroupKey::from_state(&s_a, false),
+            Draw3DGroupKey::from_state(&s_b, false),
+            "StageState::planar_refl_scale must separate Draw3DGroupKey"
+        );
+
+        let mut engine = RenderEngine::new_offscreen(crate::RenderConfig {
+            width: 64,
+            height: 64,
+            ..crate::RenderConfig::default()
+        })
+        .expect("offscreen engine");
+        let mut g = SceneGraph::new();
+        let clu = g.add_empty_cluster("inst_test");
+        let opaque_spec = openkor_formats::scene_res::parse_material_spec("col 1", false);
+        let alpha_red_spec =
+            openkor_formats::scene_res::parse_material_spec("col 1 att 0.5", false);
+        let alpha_blue_spec =
+            openkor_formats::scene_res::parse_material_spec("col 2 att 0.5", false);
+        for (name, spec) in [
+            ("opaque_col", &opaque_spec),
+            ("alpha_red", &alpha_red_spec),
+            ("alpha_blue", &alpha_blue_spec),
+        ] {
+            assert!(g.push_cluster_material(
+                clu,
+                openkor_scene::SceneMaterial {
+                    name: name.into(),
+                    spec: spec.clone(),
+                },
+            ));
+        }
+
+        let vg = g.insert_node(openkor_scene::SceneNode {
+            id: NodeId(0),
+            cluster: clu,
+            alive: true,
+            name: "vg".into(),
+            raw_kind: 7,
+            parent: None,
+            flags: 0,
+            sphere: BoundingSphere::new(Vec3::ZERO, 2.0),
+            slots: vec![Vec::new()],
+            kind: openkor_scene::SceneNodeKind::VertexGroup1 {
+                hit_ref: String::new(),
+                hit_node: None,
+                vertex_kind: 2,
+                extra_uv_count: 0,
+                vertices: vec![
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [-0.6, 0.0, -0.6],
+                        uv: [0.0, 0.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [0.6, 0.0, -0.6],
+                        uv: [1.0, 0.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [0.6, 0.0, 0.6],
+                        uv: [1.0, 1.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                    openkor_formats::b3d::B3dVertexKey {
+                        pos: [-0.6, 0.0, 0.6],
+                        uv: [0.0, 1.0],
+                        extra_uvs: Vec::new(),
+                        attr: openkor_formats::b3d::B3dVertexAttr::Normal([0.0, -1.0, 0.0]),
+                    },
+                ],
+            },
+        });
+        let mesh = g.insert_node(openkor_scene::SceneNode {
+            id: NodeId(0),
+            cluster: clu,
+            alive: true,
+            name: "quad_mesh".into(),
+            raw_kind: 8,
+            parent: Some(vg),
+            flags: 0,
+            sphere: BoundingSphere::new(Vec3::ZERO, 2.0),
+            slots: Vec::new(),
+            kind: openkor_scene::SceneNodeKind::Mesh {
+                mesh_kind: 35,
+                mat_idx: 0,
+                faces: openkor_formats::b3d::B3dMeshFaces::Triangles(vec![
+                    openkor_formats::b3d::B3dTriFace {
+                        flags: 0,
+                        tex_scale: 1.0,
+                        mat_idx: 0,
+                        aux_idx: 0,
+                        vert_count: 3,
+                        indices: [0, 1, 2],
+                    },
+                    openkor_formats::b3d::B3dTriFace {
+                        flags: 0,
+                        tex_scale: 1.0,
+                        mat_idx: 0,
+                        aux_idx: 0,
+                        vert_count: 3,
+                        indices: [0, 2, 3],
+                    },
+                ]),
+            },
+        });
+        let mut assets = SceneAssetBank::new();
+        let res = openkor_formats::scene_res::SceneResFile {
+            mode: openkor_formats::scene_res::SceneResMode::Text,
+            effects: Vec::new(),
+            sound_files: Vec::new(),
+            sounds: Vec::new(),
+            mask_files: Vec::new(),
+            palette_files: Vec::new(),
+            back_files: Vec::new(),
+            colors: Vec::new(),
+            texture_files: Vec::new(),
+            materials: vec![
+                openkor_formats::scene_res::MaterialEntry {
+                    name: "opaque_col".into(),
+                    raw_spec: String::new(),
+                    spec: opaque_spec,
+                },
+                openkor_formats::scene_res::MaterialEntry {
+                    name: "alpha_red".into(),
+                    raw_spec: String::new(),
+                    spec: alpha_red_spec,
+                },
+                openkor_formats::scene_res::MaterialEntry {
+                    name: "alpha_blue".into(),
+                    raw_spec: String::new(),
+                    spec: alpha_blue_spec,
+                },
+            ],
+        };
+        assets.register_cluster_res(clu, res, Vec::new(), "", None, true);
+
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::translation(Vec3::new(0.0, 10.0, 0.0)),
+            proj_mat: build_perspective_proj(1.5, 1.5, false, Some(1.0)),
+            viewport_width: 64,
+            viewport_height: 64,
+            near_z: 0.5,
+            far_z: 100.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let mut vis = VisibilityFrame::default();
+        vis.views.push(PortalViewState::from_camera(&cam));
+        vis.fog_scopes.push(ScopedFogAmbient {
+            fog_start: 100.0,
+            fog_end: 500.0,
+            fog_palette_idx: -1,
+            ambient: [1.0, 1.0, 1.0],
+        });
+        vis.packets.push(openkor_scene::DrawPacket {
+            cluster: clu,
+            node: mesh,
+            kind: openkor_scene::DrawPacketKind::Mesh,
+            world_mat: Mat3x4::IDENTITY,
+            clip_flags: 0,
+            alpha: 255,
+            mirror_parity: false,
+            view_idx: 0,
+            fog_idx: 0,
+            noz_override: false,
+            active_vertex_group: Some(vg),
+            local_light_indices: [0; openkor_scene::MAX_SCOPED_PACKET_LIGHTS],
+            local_light_count: 0,
+            room_env_idx: None,
+        });
+        let template_compiled = compile_scene_draws_with_lights(
+            &g,
+            &vis,
+            None,
+            &[],
+            &[],
+            &[],
+            &DrawCompileOptions::default(),
+            |c| assets.palette_for_cluster(c),
+            |c, tidx| assets.tex_meta(c, tidx),
+            |c, midx| assets.mask_dims(c, midx),
+        );
+        assert_eq!(template_compiled.batches.len(), 1);
+        let template_batch = template_compiled.batches[0].clone();
+        assert!(matches!(
+            template_batch.geometry,
+            SceneBatchGeometry::Static(_)
+        ));
+
+        let mk_static_batch = |x: f32, z: f32, tint: [f32; 4]| {
+            let mut b = template_batch.clone();
+            b.world_mat = Mat3x4::translation(Vec3::new(x, 0.0, z));
+            b.unlit_tint_rgba = Some(tint);
+            b.cull_mode = SceneCullMode::None;
+            b.material.lighting_enable = false;
+            b
+        };
+        let dyn_quad_verts = vec![
+            SceneVertex3D {
+                pos: [-0.4, 0.0, -0.4],
+                normal: [0.0, -1.0, 0.0],
+                color: 0xFF20_E040,
+                specular: 0,
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+            },
+            SceneVertex3D {
+                pos: [0.4, 0.0, -0.4],
+                normal: [0.0, -1.0, 0.0],
+                color: 0xFF20_E040,
+                specular: 0,
+                uv0: [1.0, 0.0],
+                uv1: [0.0, 0.0],
+            },
+            SceneVertex3D {
+                pos: [0.4, 0.0, 0.4],
+                normal: [0.0, -1.0, 0.0],
+                color: 0xFF20_E040,
+                specular: 0,
+                uv0: [1.0, 1.0],
+                uv1: [0.0, 0.0],
+            },
+            SceneVertex3D {
+                pos: [-0.4, 0.0, 0.4],
+                normal: [0.0, -1.0, 0.0],
+                color: 0xFF20_E040,
+                specular: 0,
+                uv0: [0.0, 1.0],
+                uv1: [0.0, 0.0],
+            },
+        ];
+        let mk_dyn_batch = |x: f32, z: f32| {
+            let mut b = template_batch.clone();
+            b.geometry = SceneBatchGeometry::Dynamic {
+                vertices: dyn_quad_verts.clone(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+            };
+            b.world_mat = Mat3x4::translation(Vec3::new(x, 0.0, z));
+            b.unlit_tint_rgba = None;
+            b.cull_mode = SceneCullMode::None;
+            b.material.lighting_enable = false;
+            b
+        };
+
+        // Frame A has 3 static + 2 dynamic; Frame B has 3 static + 2 dynamic.
+        let frame_a = CompiledSceneFrame {
+            batches: vec![
+                mk_static_batch(-3.0, 2.0, [1.0, 0.2, 0.2, 1.0]),
+                mk_dyn_batch(-3.0, -2.0),
+                mk_static_batch(0.0, 2.0, [0.2, 1.0, 0.2, 1.0]),
+                mk_dyn_batch(0.0, -2.0),
+                mk_static_batch(3.0, 2.0, [0.2, 0.2, 1.0, 1.0]),
+            ],
+            sprites_2d: Vec::new(),
+        };
+        let frame_b = CompiledSceneFrame {
+            batches: vec![
+                mk_static_batch(-3.0, 0.0, [1.0, 1.0, 0.2, 1.0]),
+                mk_dyn_batch(3.0, -2.0),
+                mk_static_batch(0.0, 0.0, [1.0, 0.2, 1.0, 1.0]),
+                mk_dyn_batch(0.0, -4.0),
+                mk_static_batch(3.0, 0.0, [0.2, 1.0, 1.0, 1.0]),
+            ],
+            sprites_2d: Vec::new(),
+        };
+
+        let mut submitter = SceneSubmitter::new();
+        let params = FrameRenderParams::full_target(64, 64);
+
+        // Reference: submit each single batch independently (no cross-batch consolidation).
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        for f in [&frame_a, &frame_b] {
+            for b in &f.batches {
+                let single = CompiledSceneFrame {
+                    batches: vec![b.clone()],
+                    sprites_2d: Vec::new(),
+                };
+                submitter
+                    .submit_compiled_frame(
+                        &mut engine,
+                        &mut assets,
+                        &g,
+                        &vis,
+                        &single,
+                        &params,
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        engine.present().unwrap();
+        let mut rgba_ref = vec![0u8; 64 * 64 * 4];
+        engine
+            .readback(
+                crate::ReadbackSource::Scene,
+                None,
+                &mut rgba_ref,
+                64,
+                64,
+                64 * 4,
+                crate::ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+
+        // Consolidated multi-frame submission: 6 static -> 1 instanced draw, 4 dynamic -> 1 merged draw!
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        let stats = submitter
+            .submit_compiled_frames_masked(
+                &mut engine,
+                &mut assets,
+                &g,
+                &[(&vis, &frame_a), (&vis, &frame_b)],
+                &params,
+                None,
+                SubmitPassMask::All,
+            )
+            .unwrap();
+        engine.present().unwrap();
+        let flush_stats = engine.last_flush_stats();
+        assert_eq!(stats.batches_submitted, 2);
+        assert_eq!(stats.instanced_batches, 1);
+        assert_eq!(stats.total_instances, 6);
+        assert_eq!(stats.dynamic_batches_merged, 3);
+        assert_eq!(stats.accounted_raw_batches(), 10);
+        assert_eq!(flush_stats.draw_calls_3d, 2);
+        assert_eq!(flush_stats.instanced_draw_calls_3d, 1);
+        assert_eq!(flush_stats.instances_drawn_3d, 7);
+
+        let mut rgba_cons = vec![0u8; 64 * 64 * 4];
+        engine
+            .readback(
+                crate::ReadbackSource::Scene,
+                None,
+                &mut rgba_cons,
+                64,
+                64,
+                64 * 4,
+                crate::ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+        assert_eq!(
+            rgba_cons, rgba_ref,
+            "consolidated multi-frame instanced + merged dynamic output must match single-batch reference"
+        );
+
+        // 2. Strict order preservation on Pass 1 blended & Pass 2 overlays:
+        //    Distinct-state interleaved red(A) -> blue(B) -> red(A) must NEVER reorder the two red
+        //    batches together (must emit 3 draws and keep final red on top of blue).
+        let mk_blend_batch = |mat_idx: usize, z_enable: bool, y: f32, diff: [f32; 4]| {
+            let mut b = template_batch.clone();
+            b.geometry = SceneBatchGeometry::Dynamic {
+                vertices: vec![
+                    SceneVertex3D {
+                        pos: [-3.0, y, -3.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [0.0, 0.0],
+                        uv1: [0.0, 0.0],
+                    },
+                    SceneVertex3D {
+                        pos: [3.0, y, -3.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [1.0, 0.0],
+                        uv1: [0.0, 0.0],
+                    },
+                    SceneVertex3D {
+                        pos: [3.0, y, 3.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [1.0, 1.0],
+                        uv1: [0.0, 0.0],
+                    },
+                    SceneVertex3D {
+                        pos: [-3.0, y, 3.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [0.0, 1.0],
+                        uv1: [0.0, 0.0],
+                    },
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            };
+            b.world_mat = Mat3x4::IDENTITY;
+            b.unlit_tint_rgba = None;
+            b.cull_mode = SceneCullMode::None;
+            b.material.resolved_material_idx = mat_idx;
+            b.material.diffuse = diff;
+            b.material.z_enable = z_enable;
+            b.material.z_write_enable = false;
+            b.material.lighting_enable = false;
+            b.material.color_vertex = false;
+            b.material.alpha_blend_enable = true;
+            b.material.texture_factor = (((diff[3] * 255.0) as u32) << 24)
+                | (((diff[0] * 255.0) as u32) << 16)
+                | (((diff[1] * 255.0) as u32) << 8)
+                | ((diff[2] * 255.0) as u32);
+            b.material.stages[0].color_op = SceneStageOp::SelectArg1;
+            b.material.stages[0].color_arg1 = 3; // TFactor
+            b.material.stages[0].alpha_op = SceneStageOp::SelectArg1;
+            b.material.stages[0].alpha_arg1 = 3; // TFactor
+            b
+        };
+        for z_enable in [true, false] {
+            let order_frame = CompiledSceneFrame {
+                batches: vec![
+                    mk_blend_batch(1, z_enable, 0.0, [1.0, 0.0, 0.0, 0.5]),
+                    mk_blend_batch(2, z_enable, 0.0, [0.0, 0.0, 1.0, 0.5]),
+                    mk_blend_batch(1, z_enable, 0.0, [1.0, 0.0, 0.0, 0.5]),
+                ],
+                sprites_2d: Vec::new(),
+            };
+            engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            let ord_stats = submitter
+                .submit_compiled_frame(
+                    &mut engine,
+                    &mut assets,
+                    &g,
+                    &vis,
+                    &order_frame,
+                    &params,
+                    None,
+                )
+                .unwrap();
+            engine.present().unwrap();
+            assert_eq!(
+                ord_stats.batches_submitted, 3,
+                "interleaved A-B-A blended batches (z_enable={z_enable}) must never reorder"
+            );
+            let mut rgba_ord = vec![0u8; 64 * 64 * 4];
+            engine
+                .readback(
+                    crate::ReadbackSource::Scene,
+                    None,
+                    &mut rgba_ord,
+                    64,
+                    64,
+                    64 * 4,
+                    crate::ReadbackFormat::Rgba8,
+                )
+                .unwrap();
+            let c = &rgba_ord[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
+            assert!(
+                c[0] > c[2] + 30,
+                "final red layer must remain on top of blue (z_enable={z_enable}, center={c:?})"
+            );
+        }
+
+        // 3. Multi-frame Shadow consolidation: 6 static -> 1 instanced draw, 4 dynamic -> 1 merged draw.
+        engine.set_shadow_quality(crate::ShadowQuality::Low);
+        engine.begin_shadow_cascade(0, &StageState::identity_matrix());
+        let sh_draws = submitter
+            .submit_compiled_shadow_frames(
+                &mut engine,
+                &mut assets,
+                &g,
+                &[&frame_a, &frame_b],
+                None,
+            )
+            .unwrap();
+        engine.end_shadow_cascade();
+        engine.flush();
+        let sh_flush = engine.last_flush_stats();
+        assert_eq!(sh_draws, 2);
+        assert_eq!(sh_flush.draw_calls_3d, 2);
+        assert_eq!(sh_flush.instanced_draw_calls_3d, 1);
+        assert_eq!(sh_flush.instances_drawn_3d, 7);
+
+        // 4. `force_dynamic_static_meshes = true` multi-instance fallback (non-retail CI coverage):
+        //    must stay byte-identical to static slab instancing for color and succeed cleanly for shadow.
+        submitter.force_dynamic_static_meshes = true;
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        let dyn_fb_stats = submitter
+            .submit_compiled_frames_masked(
+                &mut engine,
+                &mut assets,
+                &g,
+                &[(&vis, &frame_a), (&vis, &frame_b)],
+                &params,
+                None,
+                SubmitPassMask::All,
+            )
+            .unwrap();
+        engine.present().unwrap();
+        assert_eq!(dyn_fb_stats.batches_submitted, 2);
+        assert_eq!(dyn_fb_stats.instanced_batches, 1);
+        assert_eq!(dyn_fb_stats.total_instances, 6);
+        let mut rgba_dyn_fb = vec![0u8; 64 * 64 * 4];
+        engine
+            .readback(
+                crate::ReadbackSource::Scene,
+                None,
+                &mut rgba_dyn_fb,
+                64,
+                64,
+                64 * 4,
+                crate::ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+        assert_eq!(
+            rgba_dyn_fb, rgba_ref,
+            "force_dynamic_static_meshes multi-instance fallback must match reference byte-for-byte"
+        );
+        engine.begin_shadow_cascade(0, &StageState::identity_matrix());
+        let sh_fb_draws = submitter
+            .submit_compiled_shadow_frames(
+                &mut engine,
+                &mut assets,
+                &g,
+                &[&frame_a, &frame_b],
+                None,
+            )
+            .unwrap();
+        engine.end_shadow_cascade();
+        engine.flush();
+        assert_eq!(sh_fb_draws, 7); // 6 fallback static draws + 1 merged dynamic draw
+        submitter.force_dynamic_static_meshes = false;
+
+        // 5. Pass 0 `!z_write_enable` decals (`nozw_batches`) must emit strictly AFTER Pass 0
+        //    Z-writers and preserve interleaved A-B-A order without reordering.
+        let mk_nozw_decal = |diff: [f32; 4]| {
+            let mut b = mk_blend_batch(0, true, -0.05, diff);
+            b.material.alpha_blend_enable = false;
+            b.material.z_write_enable = false;
+            b.material.diffuse = [diff[0], diff[1], diff[2], 1.0];
+            b
+        };
+        let mut zwrite_wall = mk_blend_batch(0, true, 0.0, [0.1, 0.9, 0.1, 1.0]);
+        zwrite_wall.material.alpha_blend_enable = false;
+        zwrite_wall.material.z_write_enable = true;
+        zwrite_wall.material.diffuse = [0.1, 0.9, 0.1, 1.0];
+        let nozw_frame = CompiledSceneFrame {
+            batches: vec![
+                mk_nozw_decal([1.0, 0.0, 0.0, 1.0]),
+                mk_nozw_decal([0.0, 0.0, 1.0, 1.0]),
+                mk_nozw_decal([1.0, 0.0, 0.0, 1.0]),
+                zwrite_wall,
+            ],
+            sprites_2d: Vec::new(),
+        };
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        let nozw_stats = submitter
+            .submit_compiled_frame(
+                &mut engine,
+                &mut assets,
+                &g,
+                &vis,
+                &nozw_frame,
+                &params,
+                None,
+            )
+            .unwrap();
+        engine.present().unwrap();
+        assert_eq!(
+            nozw_stats.batches_submitted, 4,
+            "Pass 0 !z_write_enable A-B-A decals must stay unmerged and strictly after Z-writer"
+        );
+        let mut rgba_nozw = vec![0u8; 64 * 64 * 4];
+        engine
+            .readback(
+                crate::ReadbackSource::Scene,
+                None,
+                &mut rgba_nozw,
+                64,
+                64,
+                64 * 4,
+                crate::ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+        let nozw_c = &rgba_nozw[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
+        assert!(
+            nozw_c[0] > 180 && nozw_c[1] < 60 && nozw_c[2] < 60,
+            "final red !z_write_enable decal must render after green Z-writer and over blue decal: {nozw_c:?}"
+        );
+
+        // 6. Pass 3 Prepass <-> Pass 5 depth-equal invariance under `desktop_prepass_active() == true`
+        //    with `clustered_lighting == false` (no `begin_clustered_view`): `light_count == 0`
+        //    dynamic batches merge in BOTH passes while `light_count > 0` stay unmerged in BOTH
+        //    passes so zero pixels drop out on depth-equal testing.
+        engine.set_shadow_quality(crate::ShadowQuality::Off);
+        engine.set_reflection_quality(crate::ReflectionQuality::High);
+        let sun_scene_light = SceneLightDesc {
+            light_type: SceneLightType::Directional,
+            position: Vec3::ZERO,
+            direction: Vec3::new(0.0, 1.0, 0.0),
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.2, 0.2, 0.2, 1.0],
+            specular: [0.0; 4],
+            attenuation: [1.0, 0.0, 0.0],
+            range: 0.0,
+            falloff: 1.0,
+            theta: 0.0,
+            phi: 0.0,
+            fader_priority: 0,
+        };
+        let mut lit_dyn_a = mk_dyn_batch(-2.0, 2.0);
+        lit_dyn_a.material.lighting_enable = true;
+        lit_dyn_a.lights = vec![sun_scene_light];
+        let mut lit_dyn_b = mk_dyn_batch(2.0, 2.0);
+        lit_dyn_b.material.lighting_enable = true;
+        lit_dyn_b.lights = vec![sun_scene_light];
+        let prepass_frame = CompiledSceneFrame {
+            batches: vec![
+                mk_dyn_batch(-2.0, -2.0),
+                mk_dyn_batch(2.0, -2.0),
+                lit_dyn_a,
+                lit_dyn_b,
+            ],
+            sprites_2d: Vec::new(),
+        };
+        engine.begin_prepass();
+        let pre_stats = submitter
+            .submit_compiled_frame_masked(
+                &mut engine,
+                &mut assets,
+                &g,
+                &vis,
+                &prepass_frame,
+                &params,
+                None,
+                SubmitPassMask::PrepassOpaque,
+            )
+            .unwrap();
+        engine.end_prepass();
+        engine.clear(ClearFlags::COLOR, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        let main_stats = submitter
+            .submit_compiled_frame_masked(
+                &mut engine,
+                &mut assets,
+                &g,
+                &vis,
+                &prepass_frame,
+                &params,
+                None,
+                SubmitPassMask::MainOpaque,
+            )
+            .unwrap();
+        engine.execute_ssr_pass();
+        engine.present().unwrap();
+        // 2 unlit quads merged -> 1 draw; 2 lit quads unmerged -> 2 draws => 3 draws in BOTH passes!
+        assert_eq!(pre_stats.batches_submitted, 3);
+        assert_eq!(pre_stats.dynamic_batches_merged, 1);
+        assert_eq!(main_stats.batches_submitted, 3);
+        assert_eq!(main_stats.dynamic_batches_merged, 1);
+        let mut rgba_prepass_out = vec![0u8; 64 * 64 * 4];
+        engine
+            .readback(
+                crate::ReadbackSource::Scene,
+                None,
+                &mut rgba_prepass_out,
+                64,
+                64,
+                64 * 4,
+                crate::ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+        let lit_non_black = rgba_prepass_out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[1] > 40)
+            .count();
+        assert!(
+            lit_non_black >= 16,
+            "Pass 3 Prepass + Pass 5 depth-equal must draw all unlit and lit dynamic quads without dropouts (lit_px={lit_non_black})"
+        );
+
+        // 7. Cross-frame global back-to-front `$$People` sorting: nearer person in `frame_a`
+        //    must still render AFTER farther person in `frame_b` so nearer color stays on top.
+        engine.set_reflection_quality(crate::ReflectionQuality::Off);
+        let people_node = g.insert_node(openkor_scene::SceneNode {
+            id: NodeId(0),
+            cluster: clu,
+            alive: true,
+            name: "people_cb".into(),
+            raw_kind: 18,
+            parent: None,
+            flags: 0,
+            sphere: BoundingSphere::new(Vec3::ZERO, 2.0),
+            slots: Vec::new(),
+            kind: SceneNodeKind::Callback {
+                event_fn: None,
+                target_ref: None,
+                target_node: None,
+                test_fn: "$$People".into(),
+                info: openkor_formats::b3d::B3dInts3 {
+                    a: 0,
+                    b: 0,
+                    values: Vec::new(),
+                },
+            },
+        });
+        let mut near_person = mk_blend_batch(1, true, -2.0, [1.0, 0.0, 0.0, 0.5]);
+        near_person.node = Some(people_node);
+        near_person.material.z_write_enable = false;
+        let mut far_person = mk_blend_batch(2, true, 2.0, [0.0, 0.0, 1.0, 0.5]);
+        far_person.node = Some(people_node);
+        far_person.material.z_write_enable = false;
+        let pf_a = CompiledSceneFrame {
+            batches: vec![near_person],
+            sprites_2d: Vec::new(),
+        };
+        let pf_b = CompiledSceneFrame {
+            batches: vec![far_person],
+            sprites_2d: Vec::new(),
+        };
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        let p_stats = submitter
+            .submit_compiled_frames_masked(
+                &mut engine,
+                &mut assets,
+                &g,
+                &[(&vis, &pf_a), (&vis, &pf_b)],
+                &params,
+                None,
+                SubmitPassMask::All,
+            )
+            .unwrap();
+        engine.present().unwrap();
+        assert_eq!(p_stats.batches_submitted, 2);
+        let mut rgba_people = vec![0u8; 64 * 64 * 4];
+        engine
+            .readback(
+                crate::ReadbackSource::Scene,
+                None,
+                &mut rgba_people,
+                64,
+                64,
+                64 * 4,
+                crate::ReadbackFormat::Rgba8,
+            )
+            .unwrap();
+        let pc = &rgba_people[((32 * 64 + 32) * 4)..((32 * 64 + 32) * 4 + 4)];
+        assert!(
+            pc[0] > pc[2] + 30,
+            "nearer red $$People in frame_a must sort after farther blue $$People in frame_b: {pc:?}"
+        );
     }
 }
