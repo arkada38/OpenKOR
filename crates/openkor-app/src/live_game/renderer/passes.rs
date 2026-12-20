@@ -1674,16 +1674,18 @@ impl LiveWorldRenderer {
                         );
                     }
                     if ctx.fx_q.volumetric_cones && !skip_cab_cones {
-                        let pitch_drop = if high_beam { 0.025 } else { 0.065 };
+                        let pitch_drop = if high_beam { 0.025 } else { 0.06 };
                         let fdir = Vec3::new(
                             item.visual_world_mat.m[3],
                             item.visual_world_mat.m[4],
                             item.visual_world_mat.m[5] - pitch_drop,
                         );
-                        let mode = if high_beam {
-                            GlowConeMode::NarrowLong
+                        // Retail `kLampHead` always uses `GlowConeMode::NarrowLong` (`3.3 m`
+                        // narrow beam); `Wide` is reserved for rear brake and reverse lamps.
+                        let cone_intensity = if high_beam {
+                            dist_fade
                         } else {
-                            GlowConeMode::Wide
+                            dist_fade * 0.78
                         };
                         for (ki, &o) in origins[..count].iter().enumerate() {
                             VehicleVisuals::append_veh_glow_cone_quads(
@@ -1692,11 +1694,11 @@ impl LiveWorldRenderer {
                                 ki as i32,
                                 o,
                                 fdir,
-                                mode,
+                                GlowConeMode::NarrowLong,
                                 cam_right,
                                 cam_up,
                                 [1.0, 0.97, 0.88],
-                                dist_fade,
+                                cone_intensity,
                                 clipped_len,
                                 &mut self.scratch_dust_quads,
                             );

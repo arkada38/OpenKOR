@@ -89,8 +89,24 @@ pub const SHADOW_PASS_UNIFORMS_SIZE: u64 = (SHADOW_PASS_UNIFORMS_WORDS * 4) as u
 pub const SSR_UNIFORMS_WORDS: usize = 100;
 pub const SSR_UNIFORMS_SIZE: u64 = (SSR_UNIFORMS_WORDS * 4) as u64;
 
+/// Word count (`u32`) of WGSL `GtaoUniforms` (`56 * 4 = 224` bytes <= `256` B, 16-byte aligned).
+pub const GTAO_UNIFORMS_WORDS: usize = 56;
+pub const GTAO_UNIFORMS_SIZE: u64 = (GTAO_UNIFORMS_WORDS * 4) as u64;
+
+/// Word count (`u32`) of WGSL `ResolvePostUniforms` (`8 * 4 = 32` bytes, 16-byte aligned).
+pub const RESOLVE_POST_UNIFORMS_WORDS: usize = 8;
+pub const RESOLVE_POST_UNIFORMS_SIZE: u64 = (RESOLVE_POST_UNIFORMS_WORDS * 4) as u64;
+
 /// `FrameUniforms::frame_flags.w` reflection flag bit 4 (`16u`): Pass 5 main-world SSR active.
 pub const REFLECTION_FLAG_SSR_ACTIVE: u32 = 1 << 4;
+
+/// `FrameUniforms::frame_flags.w` post-process flag bit 0 (shifted `<< 24`): Pass 5 exterior GTAO active.
+pub const POST_FLAG_AO_ACTIVE: u32 = 1;
+/// `FrameUniforms::frame_flags.w` post-process flag bit 1 (shifted `<< 24`): HDR Bloom active (applies `emissive_gain` to `EMISSIVE` surfaces).
+pub const POST_FLAG_BLOOM_ACTIVE: u32 = 2;
+
+/// Default HDR Bloom additive intensity applied before `resolve_linear_shoulder`.
+pub const DEFAULT_BLOOM_INTENSITY: f32 = 0.14;
 
 const COMMON_COLOR_WGSL: &str = include_str!("../shaders/common_color.wgsl");
 const COMMON_COTANGENT_WGSL: &str = include_str!("../shaders/common_cotangent.wgsl");
@@ -105,6 +121,12 @@ const DEPTH_HIZ_SRC_WGSL: &str = include_str!("../shaders/depth_hiz.wgsl");
 const DEPTH_HIZ_MIP_SRC_WGSL: &str = include_str!("../shaders/depth_hiz_mip.wgsl");
 const SSR_SRC_WGSL: &str = include_str!("../shaders/ssr.wgsl");
 const SSR_COMPOSITE_SRC_WGSL: &str = include_str!("../shaders/ssr_composite.wgsl");
+const GTAO_SRC_WGSL: &str = include_str!("../shaders/gtao.wgsl");
+const GTAO_BLUR_SRC_WGSL: &str = include_str!("../shaders/gtao_blur.wgsl");
+const BLOOM_DOWNSAMPLE_SRC_WGSL: &str = include_str!("../shaders/bloom_downsample.wgsl");
+const BLOOM_UPSAMPLE_SRC_WGSL: &str = include_str!("../shaders/bloom_upsample.wgsl");
+const RESOLVE_POST_SRC_WGSL: &str = include_str!("../shaders/resolve_post.wgsl");
+const FXAA_SRC_WGSL: &str = include_str!("../shaders/fxaa.wgsl");
 const SHADOW_DEPTH_SRC_WGSL: &str = include_str!("../shaders/shadow_depth.wgsl");
 const SPOT_ATLAS_PREVIEW_SRC_WGSL: &str = include_str!("../shaders/spot_atlas_preview.wgsl");
 const UI_2D_SRC_WGSL: &str = include_str!("../shaders/ui_2d.wgsl");
@@ -178,6 +200,42 @@ pub fn ssr_wgsl() -> String {
 #[must_use]
 pub fn ssr_composite_wgsl() -> String {
     compose_wgsl(&[COMMON_WET_WGSL, SSR_COMPOSITE_SRC_WGSL])
+}
+
+/// Composed Desktop half-res GTAO shader (`common_wet` + `gtao`).
+#[must_use]
+pub fn gtao_wgsl() -> String {
+    compose_wgsl(&[COMMON_WET_WGSL, GTAO_SRC_WGSL])
+}
+
+/// Depth-aware separable bilateral GTAO blur shader (`gtao_blur.wgsl`: `fs_blur_h` / `fs_blur_v`).
+#[must_use]
+pub const fn gtao_blur_wgsl() -> &'static str {
+    GTAO_BLUR_SRC_WGSL
+}
+
+/// Energy-conserving 13-tap HDR Bloom downsample shader (`bloom_downsample.wgsl`).
+#[must_use]
+pub const fn bloom_downsample_wgsl() -> &'static str {
+    BLOOM_DOWNSAMPLE_SRC_WGSL
+}
+
+/// Energy-conserving 9-tap tent HDR Bloom upsample shader (`bloom_upsample.wgsl`).
+#[must_use]
+pub const fn bloom_upsample_wgsl() -> &'static str {
+    BLOOM_UPSAMPLE_SRC_WGSL
+}
+
+/// Composed Pass 9 HDR+Bloom tonemap resolve shader (`common_color` + `resolve_post`).
+#[must_use]
+pub fn resolve_post_wgsl() -> String {
+    compose_wgsl(&[COMMON_COLOR_WGSL, RESOLVE_POST_SRC_WGSL])
+}
+
+/// 3D-only FXAA 3.11 fallback shader (`fxaa.wgsl`).
+#[must_use]
+pub const fn fxaa_wgsl() -> &'static str {
+    FXAA_SRC_WGSL
 }
 
 /// Composed GPU frustum-cluster light culling compute shader (`common_lights` + `light_cull`).
@@ -623,6 +681,10 @@ pub struct FrameLightingPack {
     pub env_mip_max: f32,
     /// Reflection feature bitmask packed into `frame_flags.w` bits `16..24`.
     pub reflection_flags: u32,
+    /// Post-processing feature bitmask packed into `frame_flags.w` bits `24..32` (`POST_FLAG_*`).
+    pub post_flags: u32,
+    /// Reciprocal HDR render-target dimensions `[1.0 / hdr_w, 1.0 / hdr_h]` packed into `hud_xform_{x,y}.w`.
+    pub inv_hdr_size: [f32; 2],
 }
 
 impl FrameLightingPack {
@@ -644,6 +706,8 @@ impl FrameLightingPack {
             rain_intensity: 0.0,
             env_mip_max: 0.0,
             reflection_flags: 0,
+            post_flags: 0,
+            inv_hdr_size: [1.0, 1.0],
         }
     }
 }
@@ -747,7 +811,8 @@ impl PackedFrameUniforms {
             ],
         );
 
-        // 124..132: hud_xform_x, hud_xform_y
+        // 124..132: hud_xform_x (.w = inv_hdr_w), hud_xform_y (.w = inv_hdr_h)
+        let [inv_hdr_w, inv_hdr_h] = lighting.inv_hdr_size;
         if state.is_rhw && state.hud_xform.active && !state.hud_xform.apply_to_viewport {
             push_f4(
                 &mut words,
@@ -756,7 +821,7 @@ impl PackedFrameUniforms {
                     state.hud_xform.src_anchor_x,
                     state.hud_xform.scale_x,
                     state.hud_xform.dst_anchor_x,
-                    0.0,
+                    inv_hdr_w,
                 ],
             );
             push_f4(
@@ -766,18 +831,19 @@ impl PackedFrameUniforms {
                     state.hud_xform.src_anchor_y,
                     state.hud_xform.scale_y,
                     state.hud_xform.dst_anchor_y,
-                    0.0,
+                    inv_hdr_h,
                 ],
             );
         } else {
-            push_f4(&mut words, &mut cur, [0.0, 1.0, 0.0, 0.0]);
-            push_f4(&mut words, &mut cur, [0.0, 1.0, 0.0, 0.0]);
+            push_f4(&mut words, &mut cur, [0.0, 1.0, 0.0, inv_hdr_w]);
+            push_f4(&mut words, &mut cur, [0.0, 1.0, 0.0, inv_hdr_h]);
         }
 
-        // 132..136: frame_flags (frame_index, fog_enable, fog_mode, mode | (debug << 8) | (refl << 16))
+        // 132..136: frame_flags (frame_index, fog_enable, fog_mode, mode | (debug << 8) | (refl << 16) | (post << 24))
         let mode_debug = (lighting.lighting_mode & 0xFF)
             | ((lighting.debug_view as u32) << 8)
-            | ((lighting.reflection_flags & 0xFF) << 16);
+            | ((lighting.reflection_flags & 0xFF) << 16)
+            | ((lighting.post_flags & 0xFF) << 24);
         push_u4(
             &mut words,
             &mut cur,
@@ -1035,10 +1101,23 @@ impl PackedMaterialUniforms {
             &mut cur,
             srgb_rgba_to_linear(state.material.ambient),
         );
+        let linearize_hdr_rgba = |c: [f32; 4]| -> [f32; 4] {
+            let lin_ch = |v: f32| -> f32 {
+                if !v.is_finite() || v <= 0.0 {
+                    return 0.0;
+                }
+                if v <= 1.0 {
+                    crate::pixels::srgb_to_linear_f32(v)
+                } else {
+                    v
+                }
+            };
+            [lin_ch(c[0]), lin_ch(c[1]), lin_ch(c[2]), c[3]]
+        };
         push_f4(
             &mut words,
             &mut cur,
-            srgb_rgba_to_linear(state.material.emissive),
+            linearize_hdr_rgba(state.material.emissive),
         );
         push_f4(&mut words, &mut cur, srgb_rgba_to_linear(state.tex_factor));
 
@@ -1345,6 +1424,62 @@ pub fn pack_overlay_uniforms(screen_w: u32, screen_h: u32) -> [u32; OVERLAY_UNIF
     ]
 }
 
+/// Packs `GtaoUniforms` (`56` `u32` words = `224` bytes) for `gtao.wgsl` and `gtao_blur.wgsl`.
+#[must_use]
+pub fn pack_gtao_uniforms(
+    view: &[f32; 16],
+    proj_rev: &[f32; 16],
+    full_width: u32,
+    full_height: u32,
+    ao_width: u32,
+    ao_height: u32,
+) -> [u32; GTAO_UNIFORMS_WORDS] {
+    let inv_proj = invert_mat4_f64(proj_rev).unwrap_or([
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]);
+    let mut out = [0u32; GTAO_UNIFORMS_WORDS];
+    let mut c = 0usize;
+    for m in [view, proj_rev, &inv_proj] {
+        for &v in m {
+            out[c] = v.to_bits();
+            c += 1;
+        }
+    }
+    for v in [
+        full_width.max(1) as f32,
+        full_height.max(1) as f32,
+        ao_width.max(1) as f32,
+        ao_height.max(1) as f32,
+        1.15_f32, // world radius (m)
+        65.0_f32, // distance fade start (m)
+        85.0_f32, // distance fade end (m)
+        1.35_f32, // contrast power
+    ] {
+        out[c] = v.to_bits();
+        c += 1;
+    }
+    debug_assert_eq!(c, GTAO_UNIFORMS_WORDS);
+    out
+}
+
+/// Packs `ResolvePostUniforms` (`8` `u32` words = `32` bytes) for `resolve_post.wgsl`.
+#[must_use]
+pub fn pack_resolve_post_uniforms(
+    bloom_intensity: f32,
+    write_luma_alpha: bool,
+) -> [u32; RESOLVE_POST_UNIFORMS_WORDS] {
+    [
+        bloom_intensity.max(0.0).to_bits(),
+        0,
+        0,
+        0,
+        u32::from(write_luma_alpha),
+        0,
+        0,
+        0,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,6 +1505,10 @@ mod tests {
         assert_eq!(CLEAR_UNIFORMS_SIZE, 32);
         assert_eq!(BLIT_UNIFORMS_SIZE, 32);
         assert_eq!(OVERLAY_UNIFORMS_SIZE, 16);
+        assert_eq!(GTAO_UNIFORMS_SIZE, 224);
+        assert_eq!(GTAO_UNIFORMS_SIZE % 16, 0);
+        assert_eq!(RESOLVE_POST_UNIFORMS_SIZE, 32);
+        assert_eq!(RESOLVE_POST_UNIFORMS_SIZE % 16, 0);
     }
 
     #[test]
@@ -1445,6 +1584,8 @@ mod tests {
             rain_intensity: 0.5,
             env_mip_max: 7.0,
             reflection_flags: 0x0F,
+            post_flags: POST_FLAG_AO_ACTIVE,
+            inv_hdr_size: [1.0 / 640.0, 1.0 / 480.0],
         };
         let (frame, _vp) =
             PackedFrameUniforms::from_draw_3d(&st, [1.5, 2.0, -0.5, 0.25], &id, 7, &lighting);
@@ -1457,10 +1598,26 @@ mod tests {
         assert_eq!(f32::from_bits(frame.words[120]), 42.5); // time_secs
         assert_eq!(f32::from_bits(frame.words[121]), 0.75); // wetness
         assert_eq!(f32::from_bits(frame.words[123]), 0.5); // rain_intensity
+        assert_eq!(f32::from_bits(frame.words[127]), 1.0 / 640.0); // inv_hdr_w
+        assert_eq!(f32::from_bits(frame.words[131]), 1.0 / 480.0); // inv_hdr_h
         assert_eq!(frame.words[132], 7); // frame_index
         assert_eq!(frame.words[133], 1); // fog_enable
         assert_eq!(frame.words[134], 3); // fog_mode
-        assert_eq!(frame.words[135], 1 | (1 << 8) | (0x0F << 16)); // lighting_mode | debug_view | reflection_flags
+        assert_eq!(
+            frame.words[135],
+            1 | (1 << 8) | (0x0F << 16) | (POST_FLAG_AO_ACTIVE << 24)
+        ); // lighting_mode | debug_view | reflection_flags | post_flags
+
+        let gtao_u = pack_gtao_uniforms(&id, &id, 640, 480, 320, 240);
+        assert_eq!(f32::from_bits(gtao_u[48]), 640.0);
+        assert_eq!(f32::from_bits(gtao_u[49]), 480.0);
+        assert_eq!(f32::from_bits(gtao_u[50]), 320.0);
+        assert_eq!(f32::from_bits(gtao_u[51]), 240.0);
+        assert_eq!(f32::from_bits(gtao_u[52]), 1.15);
+
+        let res_u = pack_resolve_post_uniforms(DEFAULT_BLOOM_INTENSITY, true);
+        assert_eq!(f32::from_bits(res_u[0]), DEFAULT_BLOOM_INTENSITY);
+        assert_eq!(res_u[4], 1);
         assert!((f32::from_bits(frame.words[142]) - 1.0).abs() < 1e-6); // normalized hemi_up.z
         assert_eq!(f32::from_bits(frame.words[144]), 10.0); // cluster_view_rect.x
         assert_eq!(f32::from_bits(frame.words[148]), 0.5); // z_near
@@ -1721,7 +1878,7 @@ mod tests {
         else {
             return;
         };
-        let modules: [(&str, String); 14] = [
+        let modules: [(&str, String); 20] = [
             ("scene_3d", scene_3d_wgsl()),
             ("prepass", prepass_wgsl()),
             ("depth_resolve", depth_resolve_wgsl().to_string()),
@@ -1729,6 +1886,12 @@ mod tests {
             ("depth_hiz_mip", depth_hiz_mip_wgsl().to_string()),
             ("ssr", ssr_wgsl()),
             ("ssr_composite", ssr_composite_wgsl()),
+            ("gtao", gtao_wgsl()),
+            ("gtao_blur", gtao_blur_wgsl().to_string()),
+            ("bloom_downsample", bloom_downsample_wgsl().to_string()),
+            ("bloom_upsample", bloom_upsample_wgsl().to_string()),
+            ("resolve_post", resolve_post_wgsl()),
+            ("fxaa", fxaa_wgsl().to_string()),
             ("shadow_depth", shadow_depth_wgsl().to_string()),
             ("spot_atlas_preview", spot_atlas_preview_wgsl().to_string()),
             ("light_cull", light_cull_wgsl()),

@@ -788,23 +788,25 @@ impl VehicleVisuals {
             }
 
             let is_high = mode >= 2;
-            let pitch_drop = if is_high { 0.03_f32 } else { 0.08_f32 };
+            let pitch_drop = if is_high { 0.025_f32 } else { 0.06_f32 };
             let beam_dir = (fwd - up * pitch_drop).normalized();
-            let (range, theta, phi, atten, diffuse) = if is_high {
+            let (range, theta, phi, falloff, atten, diffuse) = if is_high {
                 (
                     145.0_f32,
-                    22.0_f32.to_radians(),
-                    54.0_f32.to_radians(),
-                    [1.0_f32, 0.022, 0.0005],
-                    [1.65_f32, 1.58, 1.42, 1.0],
+                    14.0_f32.to_radians(),
+                    76.0_f32.to_radians(),
+                    2.4_f32,
+                    [1.0_f32, 0.018, 0.0004],
+                    [1.75_f32, 1.68, 1.50, 1.0],
                 )
             } else {
                 (
                     75.0_f32,
-                    26.0_f32.to_radians(),
-                    64.0_f32.to_radians(),
-                    [1.0_f32, 0.04, 0.0012],
-                    [1.35_f32, 1.28, 1.12, 1.0],
+                    16.0_f32.to_radians(),
+                    86.0_f32.to_radians(),
+                    2.2_f32,
+                    [1.0_f32, 0.032, 0.0010],
+                    [1.45_f32, 1.38, 1.22, 1.0],
                 )
             };
             for &(role, origin) in &origins[..origin_count] {
@@ -819,7 +821,7 @@ impl VehicleVisuals {
                         ambient: [0.0, 0.0, 0.0, 1.0],
                         attenuation: atten,
                         range,
-                        falloff: 1.0,
+                        falloff,
                         theta,
                         phi,
                         grazing_lift: 0.55,
@@ -1440,7 +1442,7 @@ impl VehicleVisuals {
             return false;
         }
         let slice_count: usize = match mode {
-            openkor_scene::GlowConeMode::NarrowLong => 5,
+            openkor_scene::GlowConeMode::NarrowLong => 8,
             openkor_scene::GlowConeMode::Wide | openkor_scene::GlowConeMode::WideAlt => 4,
         };
         let mut emitted = false;
@@ -1450,9 +1452,9 @@ impl VehicleVisuals {
             let dist = span_near + (span_far - span_near) * frac;
             let center = origin + dir_n * dist;
             let half = match mode {
-                openkor_scene::GlowConeMode::NarrowLong => 0.34 + frac * 1.15,
+                openkor_scene::GlowConeMode::NarrowLong => 0.18 + frac * 0.68,
                 openkor_scene::GlowConeMode::Wide | openkor_scene::GlowConeMode::WideAlt => {
-                    0.26 + frac * 0.72
+                    0.22 + frac * 0.52
                 }
             };
             let r = cam_right * half;
@@ -1474,7 +1476,15 @@ impl VehicleVisuals {
                 center + (raw_pts[2] - center) * clip_t[2],
                 center + (raw_pts[3] - center) * clip_t[3],
             ];
-            let alpha_w = (1.0 - dist_ratio as f32).clamp(0.12, 0.95);
+            let near_fade = (frac * 3.5).clamp(0.35, 1.0);
+            let peak_gain = match mode {
+                openkor_scene::GlowConeMode::NarrowLong => 0.24_f32,
+                openkor_scene::GlowConeMode::Wide | openkor_scene::GlowConeMode::WideAlt => {
+                    0.22_f32
+                }
+            };
+            let alpha_w = ((1.0 - dist_ratio as f32).clamp(0.08, 1.0) * near_fade * peak_gain)
+                .clamp(0.02, 0.35);
             let col = [
                 tint[0],
                 tint[1],
@@ -1772,8 +1782,10 @@ impl VehicleVisuals {
         );
         st.fog_enable = false;
         st.alpha_blend_enable = true;
+        // Additive light-scattering blend (`SrcAlpha / One`) so volumetric headlight/lamp mist
+        // beams illuminate rain/fog air rather than darkening the road behind them like grey smoke.
         st.src_blend = BlendFactor::SrcAlpha;
-        st.dst_blend = BlendFactor::InvSrcAlpha;
+        st.dst_blend = BlendFactor::One;
         st.z_enable = true;
         st.z_write_enable = false;
         st.stages[0].address_u = TexAddress::Clamp;
@@ -1786,7 +1798,6 @@ impl VehicleVisuals {
         st.stages[0].alpha_arg2 = 0; // DIFFUSE
         st.stages[1].color_op = 1; // DISABLE
         st.stages[1].alpha_op = 1; // DISABLE
-        st.semantic_material.flags |= crate::SurfaceFlags::SRGB_ALPHA_BLEND;
         engine.draw_3d(&st, beam_verts, None)?;
         Ok(1)
     }

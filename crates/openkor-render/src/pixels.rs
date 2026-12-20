@@ -51,6 +51,28 @@ fn srgb_u8_lut() -> &'static [f32; 256] {
     })
 }
 
+fn linear_to_srgb_u8_lut() -> &'static [u8; 4096] {
+    static LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; 4096];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = linear_to_srgb_u8(i as f32 * (1.0 / 4095.0));
+        }
+        table
+    })
+}
+
+/// Fast LUT-backed linear `[0, 1]` -> sRGB `u8` encoder for CPU mipmap generation.
+#[inline]
+fn linear_to_srgb_u8_fast(c: f32, enc_lut: &[u8; 4096]) -> u8 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        (x * (12.92 * 255.0) + 0.5) as u8
+    } else {
+        enc_lut[(x * 4095.0 + 0.5) as usize]
+    }
+}
+
 /// Quantizes a linear `[0, 1]` channel to an sRGB `u8` (`0..=255`).
 #[inline]
 #[must_use]
@@ -376,6 +398,7 @@ pub fn generate_rgba8_mip_srgb(base: &[u8], width: u32, height: u32) -> Vec<(u32
     }
 
     let lut = srgb_u8_lut();
+    let enc_lut = linear_to_srgb_u8_lut();
     let mut chain = Vec::with_capacity(levels as usize);
     let mut cur_w = width;
     let mut cur_h = height;
@@ -407,7 +430,7 @@ pub fn generate_rgba8_mip_srgb(base: &[u8], width: u32, height: u32) -> Vec<(u32
                             + lut[cur[p10 + c] as usize]
                             + lut[cur[p01 + c] as usize]
                             + lut[cur[p11 + c] as usize]);
-                    next[dst + c] = linear_to_srgb_u8(lin_avg);
+                    next[dst + c] = linear_to_srgb_u8_fast(lin_avg, enc_lut);
                 }
                 let a_sum = u32::from(cur[p00 + 3])
                     + u32::from(cur[p10 + 3])
@@ -904,5 +927,19 @@ mod tests {
             );
         }
         assert_eq!(mip1[3], 128, "alpha channel must average linearly to 128");
+    }
+
+    #[test]
+    fn fast_srgb_encoder_lut_matches_exact_oetf_within_one_lsb() {
+        let enc_lut = linear_to_srgb_u8_lut();
+        for i in 0..=1000 {
+            let x = i as f32 * 0.001;
+            let exact = linear_to_srgb_u8(x);
+            let fast = linear_to_srgb_u8_fast(x, enc_lut);
+            assert!(
+                (i32::from(exact) - i32::from(fast)).abs() <= 1,
+                "x={x}: exact={exact}, fast={fast}"
+            );
+        }
     }
 }

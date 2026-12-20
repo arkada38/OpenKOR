@@ -34,10 +34,11 @@ pub enum RenderDebugView {
     Roughness = 6,
     Normals = 7,
     SSRConfidence = 8,
+    AmbientOcclusion = 9,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> AmbientOcclusion -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -50,7 +51,8 @@ impl RenderDebugView {
             Self::PuddleMask => Self::Roughness,
             Self::Roughness => Self::Normals,
             Self::Normals => Self::SSRConfidence,
-            Self::SSRConfidence => Self::Off,
+            Self::SSRConfidence => Self::AmbientOcclusion,
+            Self::AmbientOcclusion => Self::Off,
         }
     }
 
@@ -68,6 +70,7 @@ impl RenderDebugView {
             Self::Roughness => "Шерохов.",
             Self::Normals => "Нормали",
             Self::SSRConfidence => "SSR",
+            Self::AmbientOcclusion => "AO",
         }
     }
 }
@@ -3490,6 +3493,7 @@ mod tests {
             RenderDebugView::Roughness,
             RenderDebugView::Normals,
             RenderDebugView::SSRConfidence,
+            RenderDebugView::AmbientOcclusion,
             RenderDebugView::Off,
         ];
         for exp in all_views {
@@ -3511,6 +3515,7 @@ mod tests {
         assert_eq!(RenderDebugView::Roughness.label(), "Шерохов.");
         assert_eq!(RenderDebugView::Normals.label(), "Нормали");
         assert_eq!(RenderDebugView::SSRConfidence.label(), "SSR");
+        assert_eq!(RenderDebugView::AmbientOcclusion.label(), "AO");
         // Verify every Tab 5 debug view button label fits comfortably inside the right column
         // even at 620x440 minimum panel width.
         let min_win = dm.clamped_window(620.0, 440.0);

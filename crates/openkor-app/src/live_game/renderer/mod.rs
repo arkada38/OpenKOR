@@ -1284,6 +1284,17 @@ impl LiveWorldRenderer {
             RenderPassMode::Warmup => (None, 1.0, true),
         };
         self.sync_with_host(engine, host);
+        let (prewarm_max, prewarm_budget) = if skip_terrain_solid_trees {
+            (16usize, std::time::Duration::from_millis(4))
+        } else {
+            (2usize, std::time::Duration::from_micros(800))
+        };
+        let _ = self.assets.prewarm_textures_budgeted(
+            engine,
+            Some(host.env.vfs.as_ref()),
+            prewarm_max,
+            prewarm_budget,
+        );
 
         let (native_w, native_h) = engine.scene_size();
         let (w, h) = engine.hdr_size();
@@ -1902,6 +1913,7 @@ impl LiveWorldRenderer {
                     (classic_lights, None, Vec::new(), Vec::new())
                 };
 
+            let prepass_active = engine.desktop_prepass_active();
             let ssr_active = engine.desktop_ssr_active();
             let emit_ctx = WorldEmitterCamera {
                 camera: &main_cam,
@@ -1921,11 +1933,12 @@ impl LiveWorldRenderer {
             self.last_top_mirror_rect = None;
             self.last_side_mirrors.clear();
 
-            if ssr_active {
-                // Deviation DEV-038: Optional Desktop Depth + Compact Normal/Roughness Prepass
-                // (Pass 3) -> Depth Resolve (Pass 3.5) -> Pass 5 MSAA Depth-Equal Opaque ->
-                // Pass 6 Wet-Road SSR + Bilateral Composite -> Pass 7 PostSsr1x (1x transparents +
-                // side mirrors & 2D bezels) -> Pass 8 CabMsaa/CabComposite -> trailing top mirror.
+            if prepass_active {
+                // Deviation DEV-038 / DEV-039: Optional Desktop Depth + Compact Normal/Roughness
+                // Prepass (Pass 3) -> Depth Resolve (Pass 3.5) -> Optional Pass 4 GTAO -> Pass 5
+                // MSAA Depth-Equal Opaque -> Optional Pass 6 Wet-Road SSR + Bilateral Composite ->
+                // Pass 7 PostSsr1x (1x transparents + side mirrors & 2D bezels) -> Pass 8
+                // CabMsaa/CabComposite -> trailing top mirror.
                 let tree_sway_arg =
                     (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
                 let compiled_rooms: Vec<CompiledSceneFrame> = collected_vis
@@ -2138,8 +2151,10 @@ impl LiveWorldRenderer {
                         &compiled_vehicles,
                     )?;
 
-                    // Pass 6: SSR raymarch + hazard-free bilateral composite onto scene_hdr.
-                    engine.execute_ssr_pass();
+                    if ssr_active {
+                        // Pass 6: SSR raymarch + hazard-free bilateral composite onto scene_hdr.
+                        engine.execute_ssr_pass();
+                    }
 
                     // Pass 7: PostSsr1x (1x scene_hdr + 1x scene_depth_1x / scene_depth).
                     // BlendedZWriters + Argb4444 terrain foliage ALWAYS run here (both 1x and 4x

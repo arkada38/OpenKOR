@@ -758,12 +758,14 @@ fn eval_per_pixel_lights(
     can_receive_csm: bool,
     can_receive_spot: bool,
     is_foliage_or_ds: bool,
+    ao: f32,
 ) -> LitResult {
     let diff_src = mat.flags1.x & 0xFu;
     let amb_src = (mat.flags1.x >> 4u) & 0xFu;
     let emis_src = (mat.flags1.x >> 8u) & 0xFu;
     let mat_diff = pick_mat_source(diff_src, mat.mat_diffuse, v_color_lin);
     let mat_amb = pick_mat_source(amb_src, mat.mat_ambient, v_color_lin);
+    let mat_amb_ao = mat_amb.rgb * ao;
     let mat_emis = pick_mat_source(emis_src, mat.mat_emissive, v_color_lin);
     let spec_albedo = clamp(t0_rgb * mat_diff.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
@@ -771,7 +773,7 @@ fn eval_per_pixel_lights(
     var last_spot_raw_vis: f32 = 1.0;
 
     if (SHADING_MODE == 1u) {
-        var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb.rgb;
+        var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb_ao;
         var spec_accum = vec3<f32>(0.0);
         let count = min(light_count, 8u);
         var applied_dir_shadow = false;
@@ -802,7 +804,7 @@ fn eval_per_pixel_lights(
                 view_dir,
                 clip_xy,
                 mat_diff.rgb,
-                mat_amb.rgb,
+                mat_amb_ao,
                 spec_albedo,
                 eff_roughness,
                 metallic,
@@ -828,7 +830,7 @@ fn eval_per_pixel_lights(
     // Modern modes (1 = ClusteredForward, 2 = ForwardHemi): hemisphere ambient + global dir lights.
     let hemi_t = clamp(dot(world_norm, frame.hemi_up.xyz) * 0.5 + 0.5, 0.0, 1.0);
     let hemi_amb = mix(frame.ground_ambient.rgb, frame.ambient_color.rgb, hemi_t);
-    var accum = mat_emis.rgb + hemi_amb * mat_amb.rgb;
+    var accum = mat_emis.rgb + hemi_amb * mat_amb_ao;
     var spec_accum = vec3<f32>(0.0);
 
     let dir_off = frame.cluster_meta.y;
@@ -893,7 +895,7 @@ fn eval_per_pixel_lights(
                 view_dir,
                 clip_xy,
                 mat_diff.rgb,
-                mat_amb.rgb,
+                mat_amb_ao,
                 spec_albedo,
                 eff_roughness,
                 metallic,
@@ -919,7 +921,7 @@ fn eval_per_pixel_lights(
                 view_dir,
                 clip_xy,
                 mat_diff.rgb,
-                mat_amb.rgb,
+                mat_amb_ao,
                 spec_albedo,
                 eff_roughness,
                 metallic,
@@ -1002,7 +1004,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let metallic = clamp(mat.pbr_params.y, 0.0, 1.0);
     let clearcoat = clamp(mat.pbr_params.z, 0.0, 1.0);
     let refl_flags = (frame.frame_flags.w >> 16u) & 0xFFu;
+    let post_flags = (frame.frame_flags.w >> 24u) & 0xFFu;
     let ssr_active = (refl_flags & 16u) != 0u;
+    let ao_active = (post_flags & POST_FLAG_AO_ACTIVE) != 0u && mat.flags0.x == 0u && !is_sky && eff_mode != 2u;
+    var ao = 1.0;
+    if (ao_active) {
+        let ao_uv = clamp(
+            in.clip_pos.xy * vec2<f32>(frame.hud_xform_x.w, frame.hud_xform_y.w),
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
+        );
+        ao = clamp(textureSampleLevel(t_ao, s_env_linear, ao_uv, 0.0).r, 0.28, 1.0);
+    }
     let debug_view_id = select(0u, (frame.frame_flags.w >> 8u) & 0xFFu, DEBUG_VIEW_ON);
     let force_puddle_eval = DEBUG_VIEW_ON && (debug_view_id == 5u || debug_view_id == 6u || debug_view_id == 7u);
 
@@ -1052,6 +1065,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             can_receive_csm,
             can_receive_spot,
             is_foliage_or_ds,
+            ao,
         );
         lit_diffuse = lit.color;
         lit_spec = lit.spec;
@@ -1111,7 +1125,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 // Z-up world direction -> WebGPU Y-up cube lookup vector.
                 let refl_cube = vec3<f32>(refl_ws.x, refl_ws.z, refl_ws.y);
                 let env_lod = clamp(wet_eval.eff_roughness * env_mip_max, 0.0, env_mip_max);
-                let env_col = textureSampleLevel(t_env_cubemap, s_env_linear, refl_cube, env_lod).rgb;
+                let env_col = textureSampleLevel(t_env_cubemap, s_env_linear, refl_cube, env_lod).rgb * ao;
 
                 if (is_water) {
                     let fresnel = 0.02 + 0.98 * fresnel_pow;
@@ -1155,7 +1169,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             refl_cube,
                             clamp(0.08 * env_mip_max, 0.0, env_mip_max),
                         ).rgb;
-                        paint_ibl = paint_ibl + cc_env * (fresnel * clearcoat * 0.55);
+                        paint_ibl = paint_ibl + cc_env * (fresnel * clearcoat * 0.55 * ao);
                     }
                     cur = vec4<f32>(
                         cur.rgb + paint_ibl * mix(0.65, 1.0, primary_dir_shadow),
@@ -1165,6 +1179,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
         cur = vec4<f32>(cur.rgb + lit_spec, cur.a);
+    }
+    if (
+        (post_flags & POST_FLAG_BLOOM_ACTIVE) != 0u
+            && mat.flags0.x == 0u
+            && !is_sky
+            && (mat.flags2.w & SURFACE_EMISSIVE) != 0u
+            && (mat.flags2.w & SURFACE_SRGB_ALPHA_BLEND) == 0u
+            && mat.pbr_params.w > 1.0
+    ) {
+        cur = vec4<f32>(cur.rgb * min(mat.pbr_params.w, 8.0), cur.a);
     }
 
     let alpha_ref = mat.stage1_planar_refl.w;
@@ -1271,6 +1295,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else if (debug_view == 8u && !ssr_active && mat.flags0.x == 0u && !is_sky) {
             let lum = dot(cur.rgb, vec3<f32>(0.299, 0.587, 0.114));
             cur = vec4<f32>(vec3<f32>(0.03, 0.05, 0.12) + vec3<f32>(lum * 0.22), cur.a);
+        } else if (debug_view == 9u && mat.flags0.x == 0u && !is_sky) {
+            cur = vec4<f32>(vec3<f32>(ao), cur.a);
         }
     }
 

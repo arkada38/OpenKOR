@@ -8,11 +8,12 @@ use crate::semantic_material::SurfaceFlags;
 use crate::shaders::{
     CLUSTER_DIM_X, CLUSTER_DIM_Y, CLUSTER_DIM_Z, CLUSTER_VIEW_WORDS, FrameLightingPack,
     GPU_LIGHT_WORDS, MAX_CLUSTERED_VIEWS_PER_FLUSH, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS,
-    PackedFrameUniforms, PackedMaterialUniforms, REFLECTION_FLAG_SSR_ACTIVE, SsrUniformParams,
-    VERTEX_2D_WORDS, VERTEX_3D_WORDS, pack_blit_uniforms, pack_clear_uniforms,
-    pack_cluster_cull_uniforms, pack_overlay_uniforms, pack_shadow_pass_uniforms,
-    pack_shadow_uniforms, pack_spot_shadow_uniforms, pack_ssr_uniforms, pack_ui_2d_uniforms,
-    push_gpu_light, push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
+    POST_FLAG_AO_ACTIVE, POST_FLAG_BLOOM_ACTIVE, PackedFrameUniforms, PackedMaterialUniforms,
+    REFLECTION_FLAG_SSR_ACTIVE, SsrUniformParams, VERTEX_2D_WORDS, VERTEX_3D_WORDS,
+    pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms, pack_gtao_uniforms,
+    pack_overlay_uniforms, pack_shadow_pass_uniforms, pack_shadow_uniforms,
+    pack_spot_shadow_uniforms, pack_ssr_uniforms, pack_ui_2d_uniforms, push_gpu_light,
+    push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
     reverse_z_proj_matrix,
 };
 use crate::shadows::CsmShadowUniforms;
@@ -26,8 +27,9 @@ use crate::types::{
 
 use super::init::{acquire_surface_frame, align_up_u64};
 use super::profiler::{
-    CAB_3D_PASS_LABEL, DEPTH_RESOLVE_PASS_LABEL, ENV_PROBE_PASS_LABEL, POST_SSR_1X_PASS_LABEL,
-    PREPASS_PASS_LABEL, SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL, SSR_PASS_LABEL,
+    BLOOM_PASS_LABEL, CAB_3D_PASS_LABEL, DEPTH_RESOLVE_PASS_LABEL, ENV_PROBE_PASS_LABEL,
+    FXAA_PASS_LABEL, GTAO_PASS_LABEL, POST_SSR_1X_PASS_LABEL, PREPASS_PASS_LABEL,
+    SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL, SSR_PASS_LABEL,
 };
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
@@ -238,7 +240,6 @@ impl RenderEngine {
             self.flush_internal(false);
         }
         let packed = pack_shadow_uniforms(uniforms);
-        self.csm_shadow_enabled = uniforms.shadow_meta[2] != 0;
         self.queue
             .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&packed));
     }
@@ -258,7 +259,6 @@ impl RenderEngine {
             self.flush_internal(false);
         }
         let packed = pack_spot_shadow_uniforms(uniforms);
-        self.spot_shadow_enabled = uniforms.meta[2] != 0;
         self.queue
             .write_buffer(&self.spot_shadow_ub, 0, bytemuck::cast_slice(&packed));
     }
@@ -451,22 +451,23 @@ impl RenderEngine {
 
     /// Opens the optional Desktop Depth + Compact Normal/Roughness Prepass (`Pass 3`).
     ///
-    /// Returns `false` on Android or when `ReflectionQuality < High`, leaving callers on the
-    /// single-pass TBDR Phase 5.1 path with zero Prepass/SSR allocations.
+    /// Returns `false` on Android or when neither Desktop SSR nor Desktop GTAO is enabled,
+    /// leaving callers on the single-pass TBDR path with zero Prepass/AO/SSR allocations.
     pub fn begin_prepass(&mut self) -> bool {
-        if !self.desktop_ssr_active() {
+        if !self.desktop_prepass_active() {
             return false;
         }
         self.end_active_shadow_pass();
         self.end_env_probe_face();
         self.end_active_render_phase();
-        self.sync_ssr_targets();
-        if self.targets.ssr.is_none() {
+        self.sync_desktop_and_post_targets();
+        if self.targets.prepass.is_none() {
             return false;
         }
         let needed_bytes = self.frame_uniform_stride_words * 4;
         self.maybe_flush_for_staging(needed_bytes);
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.curr_ssr_fog_params = [0.0; 4];
         self.curr_ssr_fog_from_wet = false;
         self.active_render_phase = ActiveRenderPhase::Prepass {
@@ -478,8 +479,9 @@ impl RenderEngine {
     }
 
     /// Closes Pass 3 Prepass, resolving `normal_rough_msaa -> normal_rough_1x` (if `msaa > 1`),
-    /// queuing Pass 3.5 `"DepthResolve"` when `msaa_samples > 1`, and arming
-    /// `prepass_ready_this_frame` for Pass 5 depth-equal + `SSR_ACTIVE` shading.
+    /// queuing Pass 3.5 `"DepthResolve"` when `msaa_samples > 1`, executing Pass 4 `"GTAO"` +
+    /// separable bilateral blur when Desktop GTAO is enabled, and arming `prepass_ready_this_frame`
+    /// (and `ao_ready_this_frame`) for Pass 5 shading.
     pub fn end_prepass(&mut self) {
         let ActiveRenderPhase::Prepass {
             staged,
@@ -502,13 +504,38 @@ impl RenderEngine {
         if self.targets.msaa_samples > 1 {
             self.pending_ops.push(PendingOp::DepthResolve);
         }
+        if self.desktop_ao_active() {
+            if self
+                .pending_ops
+                .iter()
+                .any(|op| matches!(op, PendingOp::ExecuteGtao))
+            {
+                self.flush_internal(false);
+            }
+            if let Some(ao) = &self.targets.ao {
+                let packed = pack_gtao_uniforms(
+                    &self.curr_view,
+                    &self.curr_proj_rev,
+                    self.targets.hdr_width,
+                    self.targets.hdr_height,
+                    ao.ao_width,
+                    ao.ao_height,
+                );
+                self.queue
+                    .write_buffer(&self.gtao_ub, 0, bytemuck::cast_slice(&packed));
+                self.pending_ops.push(PendingOp::ExecuteGtao);
+                self.ao_ready_this_frame = true;
+            }
+        }
         self.prepass_ready_this_frame = true;
     }
 
     /// Executes Pass 6 Screen-Space Reflections (`ssr.wgsl` + hazard-free `ssr_composite.wgsl`
-    /// onto `scene_hdr`) and clears `prepass_ready_this_frame` so Pass 7/8 run normal shading.
+    /// onto `scene_hdr`) and clears `prepass_ready_this_frame`/`ao_ready_this_frame` so Pass 7/8
+    /// run normal shading.
     pub fn execute_ssr_pass(&mut self) {
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         if !self.desktop_ssr_active() {
             return;
         }
@@ -597,6 +624,7 @@ impl RenderEngine {
     /// top rear-view mirror. Binds real `frame_bg` and uses `1×` scene/clear/`ui_2d_hdr_1x` PSOs.
     pub fn begin_post_ssr_scene_pass(&mut self) {
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.end_active_shadow_pass();
         self.end_env_probe_face();
         self.end_active_render_phase();
@@ -622,15 +650,16 @@ impl RenderEngine {
     /// inside `PostSsr1x` directly with zero extra cab composite).
     pub fn begin_cab_msaa_pass(&mut self) -> bool {
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.end_active_shadow_pass();
         self.end_env_probe_face();
         self.end_active_render_phase();
         if self.targets.msaa_samples <= 1
             || self
                 .targets
-                .ssr
+                .prepass
                 .as_ref()
-                .and_then(|s| s.cab_1x.as_ref())
+                .and_then(|p| p.cab_1x.as_ref())
                 .is_none()
         {
             return false;
@@ -1094,6 +1123,7 @@ impl RenderEngine {
 
         if is_full && flags.depth {
             self.prepass_ready_this_frame = false;
+            self.ao_ready_this_frame = false;
         }
 
         // Route full-frame depth-only clears through the in-pass `clear_depth_pipeline` quad so
@@ -1129,6 +1159,7 @@ impl RenderEngine {
     pub fn resolve_hdr_to_ldr(&mut self) {
         self.end_active_render_phase();
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         if !self.hdr_dirty {
             return;
         }
@@ -1141,6 +1172,7 @@ impl RenderEngine {
     pub(super) fn auto_resolve_hdr_if_dirty(&mut self, discard_hdr: bool) {
         self.end_active_render_phase();
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         if self.hdr_dirty {
             self.pending_ops
                 .push(PendingOp::ResolveHdrToLdr { discard_hdr });
@@ -1417,6 +1449,8 @@ impl RenderEngine {
                                 rain_intensity: 0.0,
                                 env_mip_max: 0.0,
                                 reflection_flags: 0,
+                                post_flags: 0,
+                                inv_hdr_size: [0.0, 0.0],
                             },
                             false,
                         )
@@ -1440,6 +1474,8 @@ impl RenderEngine {
                                 rain_intensity: 0.0,
                                 env_mip_max: 0.0,
                                 reflection_flags: 0,
+                                post_flags: 0,
+                                inv_hdr_size: [0.0, 0.0],
                             },
                             false,
                         )
@@ -1466,6 +1502,8 @@ impl RenderEngine {
                         rain_intensity: 0.0,
                         env_mip_max: 0.0,
                         reflection_flags: 0,
+                        post_flags: 0,
+                        inv_hdr_size: [0.0, 0.0],
                     },
                     false,
                 ),
@@ -1476,9 +1514,14 @@ impl RenderEngine {
             lighting_pack.wetness = self.surface_wetness;
             lighting_pack.rain_intensity = self.rain_intensity;
             lighting_pack.env_mip_max = self.env_probe_targets.env_mip_max();
+            lighting_pack.inv_hdr_size = [
+                1.0 / (self.targets.hdr_width.max(1) as f32),
+                1.0 / (self.targets.hdr_height.max(1) as f32),
+            ];
             let mut refl_flags = self.reflection_quality.shader_flags();
             let ssr_active_for_draw = !in_post_ssr_1x
                 && !in_cab_msaa
+                && self.desktop_ssr_active()
                 && self.prepass_ready_this_frame
                 && lighting_pack.lighting_mode != 2
                 && !is_sky
@@ -1500,6 +1543,18 @@ impl RenderEngine {
                 }
             }
             lighting_pack.reflection_flags = refl_flags;
+            let ao_active_for_draw = !in_post_ssr_1x
+                && !in_cab_msaa
+                && self.ao_ready_this_frame
+                && lighting_pack.lighting_mode != 2
+                && !is_sky
+                && !state.is_rhw;
+            if ao_active_for_draw {
+                lighting_pack.post_flags |= POST_FLAG_AO_ACTIVE;
+            }
+            if self.bloom_enabled && self.render_debug_view == RenderDebugView::Off {
+                lighting_pack.post_flags |= POST_FLAG_BLOOM_ACTIVE;
+            }
         }
 
         let (packed_frame, view_proj) = PackedFrameUniforms::from_draw_3d(
@@ -1585,13 +1640,17 @@ impl RenderEngine {
             && !is_sky
             && !state.is_rhw
             && (state.semantic_material.flags & SurfaceFlags::RECEIVES_SHADOW) != 0;
-        let csm_on = base_receives_shadow
-            && self.csm_shadow_enabled
-            && (lighting_on || is_water || debug_view_on);
+        // Key `SHADOW_MODE` off static `shadow_quality` rather than per-frame day/night or
+        // headlight uniform toggles (`shadow_meta.z` / `spot_meta.z` already short-circuit
+        // coherently inside `scene_3d.wgsl`), preventing mid-game PSO compilation hitches on
+        // time-of-day, weather, or headlight transitions while keeping `ShadowQuality::Off` at 0.
+        let shadows_active = self.shadow_quality != crate::ShadowQuality::Off;
+        let csm_on =
+            base_receives_shadow && shadows_active && (lighting_on || is_water || debug_view_on);
         let spot_on = lighting_on
             && lighting_pack.lighting_mode == 1
             && base_receives_shadow
-            && self.spot_shadow_enabled;
+            && shadows_active;
         let shadow_mode = u8::from(csm_on) | (u8::from(spot_on) << 1);
         let has_stage1 = state.stages[0].color_op > 1 && state.stages[1].color_op > 1;
         let reflections_on = !in_env_probe
@@ -2580,6 +2639,7 @@ impl RenderEngine {
                 end: usize,
             },
             DepthResolve,
+            ExecuteGtao,
             ExecuteSsr {
                 ssr_index: u8,
                 run_raymarch: bool,
@@ -2674,6 +2734,10 @@ impl RenderEngine {
                 }
                 PendingOp::DepthResolve => {
                     segments.push(PlannedSegment::DepthResolve);
+                    idx += 1;
+                }
+                PendingOp::ExecuteGtao => {
+                    segments.push(PlannedSegment::ExecuteGtao);
                     idx += 1;
                 }
                 PendingOp::ExecuteSsr {
@@ -3097,6 +3161,9 @@ impl RenderEngine {
                         self.depth_1x_valid = true;
                     }
                 }
+                PlannedSegment::ExecuteGtao => {
+                    self.encode_gtao_passes(&mut encoder);
+                }
                 PlannedSegment::ExecuteSsr {
                     ssr_index,
                     run_raymarch,
@@ -3444,15 +3511,69 @@ impl RenderEngine {
                     end,
                     ..
                 } => {
-                    let has_resolve = ops[start..end]
-                        .iter()
-                        .any(|op| matches!(op, PendingOp::ResolveHdrToLdr { .. }));
-                    let ldr_label = if has_resolve { "Resolve+UI" } else { "LdrUI" };
-                    let ldr_ts = self.profiler.reserve_pass_timestamps(ldr_label);
-                    let ldr_start = std::time::Instant::now();
-                    self.encode_ldr_pass(&mut encoder, color_load, &ops[start..end], ldr_ts);
-                    self.profiler
-                        .record_cpu_pass(ldr_label, ldr_start.elapsed());
+                    let starts_with_resolve =
+                        start < end && matches!(ops[start], PendingOp::ResolveHdrToLdr { .. });
+                    if starts_with_resolve {
+                        if self.bloom_enabled && self.render_debug_view == RenderDebugView::Off {
+                            self.sync_bloom_targets();
+                        }
+                        let run_bloom = self.bloom_enabled
+                            && self.render_debug_view == RenderDebugView::Off
+                            && self.targets.bloom.is_some();
+                        if run_bloom {
+                            self.encode_bloom_passes(&mut encoder);
+                        }
+                        if self.fxaa_active() {
+                            self.ensure_fxaa_target();
+                            let res_ts = self.profiler.reserve_pass_timestamps("Resolve");
+                            let res_start = std::time::Instant::now();
+                            self.encode_resolve_for_fxaa_pass(&mut encoder, run_bloom, res_ts);
+                            self.profiler
+                                .record_cpu_pass("Resolve", res_start.elapsed());
+
+                            let fxaa_ts = self.profiler.reserve_pass_timestamps(FXAA_PASS_LABEL);
+                            let fxaa_start = std::time::Instant::now();
+                            self.encode_fxaa_pass(&mut encoder, fxaa_ts);
+                            self.profiler
+                                .record_cpu_pass(FXAA_PASS_LABEL, fxaa_start.elapsed());
+
+                            if start + 1 < end {
+                                let ui_ts = self.profiler.reserve_pass_timestamps("LdrUI");
+                                let ui_start = std::time::Instant::now();
+                                self.encode_ldr_pass(
+                                    &mut encoder,
+                                    wgpu::LoadOp::Load,
+                                    false,
+                                    &ops[(start + 1)..end],
+                                    ui_ts,
+                                );
+                                self.profiler.record_cpu_pass("LdrUI", ui_start.elapsed());
+                            }
+                        } else {
+                            let ldr_ts = self.profiler.reserve_pass_timestamps("Resolve+UI");
+                            let ldr_start = std::time::Instant::now();
+                            self.encode_ldr_pass(
+                                &mut encoder,
+                                color_load,
+                                run_bloom,
+                                &ops[start..end],
+                                ldr_ts,
+                            );
+                            self.profiler
+                                .record_cpu_pass("Resolve+UI", ldr_start.elapsed());
+                        }
+                    } else {
+                        let ldr_ts = self.profiler.reserve_pass_timestamps("LdrUI");
+                        let ldr_start = std::time::Instant::now();
+                        self.encode_ldr_pass(
+                            &mut encoder,
+                            color_load,
+                            false,
+                            &ops[start..end],
+                            ldr_ts,
+                        );
+                        self.profiler.record_cpu_pass("LdrUI", ldr_start.elapsed());
+                    }
                 }
             }
         }
@@ -3533,6 +3654,7 @@ impl RenderEngine {
         self.active_env_probe_face = None;
         self.end_active_render_phase();
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
@@ -3971,6 +4093,7 @@ impl RenderEngine {
                 | PendingOp::DrawPrepass { .. }
                 | PendingOp::EndPrepass
                 | PendingOp::DepthResolve
+                | PendingOp::ExecuteGtao
                 | PendingOp::ExecuteSsr { .. }
                 | PendingOp::BeginPostSsr1x
                 | PendingOp::ClearPostSsr1x { .. }
@@ -4007,22 +4130,22 @@ impl RenderEngine {
             Static(StaticBufferId),
         }
 
-        let Some(ssr) = &self.targets.ssr else {
+        let Some(prepass) = &self.targets.prepass else {
             return;
         };
         let (color_view, resolve_target, color_store) =
-            if let Some((_, msaa_view)) = &ssr.normal_rough_msaa {
+            if let Some((_, msaa_view)) = &prepass.normal_rough_msaa {
                 if closed {
                     (
                         msaa_view,
-                        Some(&ssr.normal_rough_1x_view),
+                        Some(&prepass.normal_rough_1x_view),
                         wgpu::StoreOp::Discard,
                     )
                 } else {
                     (msaa_view, None, wgpu::StoreOp::Store)
                 }
             } else {
-                (&ssr.normal_rough_1x_view, None, wgpu::StoreOp::Store)
+                (&prepass.normal_rough_1x_view, None, wgpu::StoreOp::Store)
             };
         let color_load = if clear {
             wgpu::LoadOp::Clear(wgpu::Color {
@@ -4188,10 +4311,11 @@ impl RenderEngine {
         encoder: &mut wgpu::CommandEncoder,
         ts_token: Option<(usize, u32, u32)>,
     ) {
-        let Some(ssr) = &self.targets.ssr else {
+        let Some(prepass) = &self.targets.prepass else {
             return;
         };
-        let (Some((_, depth_1x_view)), Some(bg)) = (&ssr.scene_depth_1x, &ssr.depth_resolve_bg)
+        let (Some((_, depth_1x_view)), Some(bg)) =
+            (&prepass.scene_depth_1x, &prepass.depth_resolve_bg)
         else {
             return;
         };
@@ -4220,6 +4344,263 @@ impl RenderEngine {
         pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
         pass.set_pipeline(&self.pipeline.depth_resolve_pipeline);
         pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn encode_gtao_passes(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(ao) = &self.targets.ao else {
+            return;
+        };
+        let ao_w = ao.ao_width;
+        let ao_h = ao.ao_height;
+
+        // Pass 4a: Half-res horizon-based GTAO -> ao_raw.
+        let gtao_ts = self.profiler.reserve_pass_timestamps(GTAO_PASS_LABEL);
+        let gtao_start = std::time::Instant::now();
+        {
+            let ao = self.targets.ao.as_ref().expect("ao targets checked");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-gtao-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ao.ao_raw_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.profiler.timestamp_writes(gtao_ts),
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, ao_w as f32, ao_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, ao_w, ao_h);
+            pass.set_pipeline(&self.pipeline.gtao_pipeline);
+            pass.set_bind_group(0, &ao.gtao_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.profiler
+            .record_cpu_pass(GTAO_PASS_LABEL, gtao_start.elapsed());
+
+        // Pass 4b: Horizontal depth-aware bilateral blur -> ao_blur_h.
+        let blur_h_ts = self.profiler.reserve_pass_timestamps(GTAO_PASS_LABEL);
+        let blur_h_start = std::time::Instant::now();
+        {
+            let ao = self.targets.ao.as_ref().expect("ao targets checked");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-gtao-blur-h-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ao.ao_blur_h_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.profiler.timestamp_writes(blur_h_ts),
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, ao_w as f32, ao_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, ao_w, ao_h);
+            pass.set_pipeline(&self.pipeline.gtao_blur_h_pipeline);
+            pass.set_bind_group(0, &ao.gtao_blur_h_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.profiler
+            .record_cpu_pass(GTAO_PASS_LABEL, blur_h_start.elapsed());
+
+        // Pass 4c: Vertical depth-aware bilateral blur -> ao_final.
+        let blur_v_ts = self.profiler.reserve_pass_timestamps(GTAO_PASS_LABEL);
+        let blur_v_start = std::time::Instant::now();
+        {
+            let ao = self.targets.ao.as_ref().expect("ao targets checked");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-gtao-blur-v-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ao.ao_final_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.profiler.timestamp_writes(blur_v_ts),
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, ao_w as f32, ao_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, ao_w, ao_h);
+            pass.set_pipeline(&self.pipeline.gtao_blur_v_pipeline);
+            pass.set_bind_group(0, &ao.gtao_blur_v_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.profiler
+            .record_cpu_pass(GTAO_PASS_LABEL, blur_v_start.elapsed());
+    }
+
+    fn encode_bloom_passes(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(bloom) = &self.targets.bloom else {
+            return;
+        };
+        let mips = bloom.mip_views.len();
+        if mips == 0 {
+            return;
+        }
+        for k in 0..mips {
+            let ts = self.profiler.reserve_pass_timestamps(BLOOM_PASS_LABEL);
+            let cpu_start = std::time::Instant::now();
+            {
+                let bloom = self.targets.bloom.as_ref().expect("bloom targets checked");
+                let (mw, mh) = bloom.mip_dims[k];
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(if k == 0 {
+                        "openkor-bloom-down-0-pass"
+                    } else {
+                        "openkor-bloom-down-mip-pass"
+                    }),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &bloom.mip_views[k],
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: self.profiler.timestamp_writes(ts),
+                    ..Default::default()
+                });
+                pass.set_viewport(0.0, 0.0, mw as f32, mh as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, mw, mh);
+                let pipeline = if k == 0 {
+                    &self.pipeline.bloom_downsample_first_pipeline
+                } else {
+                    &self.pipeline.bloom_downsample_mip_pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bloom.down_bgs[k], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.profiler
+                .record_cpu_pass(BLOOM_PASS_LABEL, cpu_start.elapsed());
+        }
+        if mips >= 2 {
+            for k in (0..=(mips - 2)).rev() {
+                let ts = self.profiler.reserve_pass_timestamps(BLOOM_PASS_LABEL);
+                let cpu_start = std::time::Instant::now();
+                {
+                    let bloom = self.targets.bloom.as_ref().expect("bloom targets checked");
+                    let (mw, mh) = bloom.mip_dims[k];
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("openkor-bloom-up-mip-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &bloom.mip_views[k],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: self.profiler.timestamp_writes(ts),
+                        ..Default::default()
+                    });
+                    pass.set_viewport(0.0, 0.0, mw as f32, mh as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, mw, mh);
+                    pass.set_pipeline(&self.pipeline.bloom_upsample_pipeline);
+                    pass.set_bind_group(0, &bloom.up_bgs[k], &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                self.profiler
+                    .record_cpu_pass(BLOOM_PASS_LABEL, cpu_start.elapsed());
+            }
+        }
+    }
+
+    fn encode_resolve_for_fxaa_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        run_bloom: bool,
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some(fxaa) = &self.targets.fxaa else {
+            return;
+        };
+        let ub_offset = if run_bloom {
+            self.resolve_post_ub_stride * 3
+        } else {
+            self.resolve_post_ub_stride * 2
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-hdr-resolve-for-fxaa"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &fxaa.ldr_luma_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            self.targets.scene_width as f32,
+            self.targets.scene_height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(0, 0, self.targets.scene_width, self.targets.scene_height);
+        pass.set_pipeline(&self.pipeline.resolve_post_pipeline);
+        pass.set_bind_group(0, &self.resolve_post_ub_bg, &[ub_offset]);
+        pass.set_bind_group(1, &self.resolve_post_tex_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn encode_fxaa_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some(fxaa) = &self.targets.fxaa else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-fxaa-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.scene_ldr_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            self.targets.scene_width as f32,
+            self.targets.scene_height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(0, 0, self.targets.scene_width, self.targets.scene_height);
+        pass.set_pipeline(&self.pipeline.fxaa_pipeline);
+        pass.set_bind_group(0, &fxaa.fxaa_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -4363,9 +4744,9 @@ impl RenderEngine {
     ) {
         let depth_view = self
             .targets
-            .ssr
+            .prepass
             .as_ref()
-            .and_then(|s| s.scene_depth_1x.as_ref().map(|(_, v)| v))
+            .and_then(|p| p.scene_depth_1x.as_ref().map(|(_, v)| v))
             .unwrap_or(&self.targets.scene_depth_view);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4401,11 +4782,12 @@ impl RenderEngine {
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
     ) {
-        let (Some((_, msaa_view)), Some(ssr)) = (&self.targets.scene_hdr_msaa, &self.targets.ssr)
+        let (Some((_, msaa_view)), Some(prepass)) =
+            (&self.targets.scene_hdr_msaa, &self.targets.prepass)
         else {
             return;
         };
-        let Some((_, cab_view, _)) = &ssr.cab_1x else {
+        let Some((_, cab_view, _)) = &prepass.cab_1x else {
             return;
         };
         let color_load = if clear {
@@ -4724,10 +5106,10 @@ impl RenderEngine {
         encoder: &mut wgpu::CommandEncoder,
         ts_token: Option<(usize, u32, u32)>,
     ) {
-        let Some(ssr) = &self.targets.ssr else {
+        let Some(prepass) = &self.targets.prepass else {
             return;
         };
-        let Some((_, _, cab_bg)) = &ssr.cab_1x else {
+        let Some((_, _, cab_bg)) = &prepass.cab_1x else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5297,6 +5679,7 @@ impl RenderEngine {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         color_load: wgpu::LoadOp<wgpu::Color>,
+        run_bloom: bool,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
     ) {
@@ -5339,9 +5722,14 @@ impl RenderEngine {
                         self.targets.scene_width,
                         self.targets.scene_height,
                     );
-                    pass.set_pipeline(&self.pipeline.blit_readback_pipeline);
-                    pass.set_bind_group(0, &self.identity_blit_bg, &[0]);
-                    pass.set_bind_group(1, &self.targets.scene_hdr_blit_bg, &[]);
+                    let ub_offset = if run_bloom {
+                        self.resolve_post_ub_stride
+                    } else {
+                        0
+                    };
+                    pass.set_pipeline(&self.pipeline.resolve_post_pipeline);
+                    pass.set_bind_group(0, &self.resolve_post_ub_bg, &[ub_offset]);
+                    pass.set_bind_group(1, &self.resolve_post_tex_bg, &[]);
                     pass.draw(0..3, 0..1);
                     if *discard_hdr
                         && self.render_debug_view == RenderDebugView::ShadowAtlas
@@ -5505,6 +5893,7 @@ impl RenderEngine {
                 | PendingOp::DrawPrepass { .. }
                 | PendingOp::EndPrepass
                 | PendingOp::DepthResolve
+                | PendingOp::ExecuteGtao
                 | PendingOp::ExecuteSsr { .. }
                 | PendingOp::BeginPostSsr1x
                 | PendingOp::ClearPostSsr1x { .. }

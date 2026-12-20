@@ -975,10 +975,11 @@ pub enum RenderDebugView {
     Roughness = 6,
     Normals = 7,
     SSRConfidence = 8,
+    AmbientOcclusion = 9,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> AmbientOcclusion -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -991,7 +992,8 @@ impl RenderDebugView {
             Self::PuddleMask => Self::Roughness,
             Self::Roughness => Self::Normals,
             Self::Normals => Self::SSRConfidence,
-            Self::SSRConfidence => Self::Off,
+            Self::SSRConfidence => Self::AmbientOcclusion,
+            Self::AmbientOcclusion => Self::Off,
         }
     }
 }
@@ -1352,6 +1354,7 @@ mod phase5_type_tests {
             RenderDebugView::Roughness,
             RenderDebugView::Normals,
             RenderDebugView::SSRConfidence,
+            RenderDebugView::AmbientOcclusion,
             RenderDebugView::Off,
         ];
         for exp in expected {

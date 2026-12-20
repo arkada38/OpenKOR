@@ -354,6 +354,9 @@ impl UiOptions {
             clustered_lighting: self.openkor.clustered_lighting,
             shadows: self.openkor.shadows,
             reflections: self.openkor.reflections,
+            bloom: self.openkor.bloom,
+            ao: self.openkor.ao,
+            fxaa: self.openkor.fxaa,
         }
     }
 
@@ -670,6 +673,9 @@ pub enum UiAction {
         clustered_lighting: bool,
         shadows: ShadowQuality,
         reflections: ReflectionQuality,
+        bloom: bool,
+        ao: bool,
+        fxaa: bool,
     },
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),

@@ -43,9 +43,10 @@ fn sample_ssr_bilateral(full_xy: vec2<i32>, center_rough: f32) -> vec4<f32> {
         return textureLoad(t_ssr_curr, clamp(full_xy, vec2<i32>(0), ssr_max), 0);
     }
 
-    // 4-tap validity-weighted bilateral upsample for High Half-Res SSR (filters out matte
+    // 4-tap validity-weighted bilateral upsample for scaled SSR (`div >= 2`: filters out matte
     // neighbors so dark halos never bleed around tires, curbs, or road edges).
-    let f = vec2<f32>(full_xy) * 0.5;
+    let div_i = max(i32(u.ssr_flags.x), 1);
+    let f = vec2<f32>(full_xy) / f32(div_i);
     let h0 = vec2<i32>(floor(f));
     let frac = f - vec2<f32>(h0);
 
@@ -66,7 +67,7 @@ fn sample_ssr_bilateral(full_xy: vec2<i32>, center_rough: f32) -> vec4<f32> {
     var w_sum = 0.0;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let th = clamp(h0 + offsets[k], vec2<i32>(0), ssr_max);
-        let tf = clamp(th * 2, vec2<i32>(0), full_max);
+        let tf = clamp(th * div_i, vec2<i32>(0), full_max);
         let tap_nr = textureLoad(t_normal_rough, tf, 0);
         if (tap_nr.w > 0.0 && tap_nr.z <= SSR_MAX_ROUGHNESS) {
             let rough_w = exp(-abs(tap_nr.z - center_rough) * 10.0);
@@ -98,9 +99,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let full_xy = clamp(vec2<i32>(pos.xy), vec2<i32>(0), full_max);
     let debug_view = u.ssr_flags.z;
 
-    // Pass-5 debug views (LightClusterHeatmap, LinearDepth, ShadowCascades, PuddleMask, Roughness):
-    // discard to avoid unnecessary Rgba16Float ROP read-modify-write bandwidth.
-    if (debug_view == 1u || debug_view == 2u || debug_view == 3u || debug_view == 5u || debug_view == 6u) {
+    // Pass-5 debug views (LightClusterHeatmap, LinearDepth, ShadowCascades, PuddleMask, Roughness,
+    // AmbientOcclusion): discard to avoid unnecessary Rgba16Float ROP read-modify-write bandwidth.
+    if (debug_view != 0u && debug_view != 4u && debug_view != 7u && debug_view != 8u) {
         discard;
     }
 

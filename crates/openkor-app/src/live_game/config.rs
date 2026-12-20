@@ -67,6 +67,12 @@ pub struct LiveGameConfig {
     pub shadows_override: Option<openkor_ui::ShadowQuality>,
     /// Optional tri-state CLI override for reflection quality (`--reflections`; `None` honors `openkor.ini`).
     pub reflections_override: Option<openkor_ui::ReflectionQuality>,
+    /// Optional tri-state CLI override for HDR Bloom (`--bloom`; `None` honors `openkor.ini`).
+    pub bloom_override: Option<bool>,
+    /// Optional tri-state CLI override for Desktop GTAO (`--ao`; `None` honors `openkor.ini`).
+    pub ao_override: Option<bool>,
+    /// Optional tri-state CLI override for 3D-only FXAA (`--fxaa`; `None` honors `openkor.ini`).
+    pub fxaa_override: Option<bool>,
     /// Enables retail `.avi` / `.bne` movie playback (intro, demo, in-game, end-game).
     pub enable_movies: bool,
     /// UDP game port for King Enhanced-compatible multiplayer (`--mp-port`, default `27877`).
@@ -100,6 +106,9 @@ impl Default for LiveGameConfig {
             no_lod_override: None,
             shadows_override: None,
             reflections_override: None,
+            bloom_override: None,
+            ao_override: None,
+            fxaa_override: None,
             enable_movies: true,
             mp_port: DEFAULT_PORT,
             mp_send_rate_hz: DEFAULT_SEND_RATE_HZ,

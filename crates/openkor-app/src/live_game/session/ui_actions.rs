@@ -1265,8 +1265,11 @@ impl LiveGameSession {
             }
             UiAction::SetTimeOfDay { hour } => {
                 if self.is_world_ready() {
+                    let prev_hour = self.host.world.core.weather.dev_hour();
                     self.host.world.core.weather.dev_set_hour(hour);
-                    self.renderer.invalidate_env_probe_cache();
+                    if (prev_hour - hour).abs() > 0.01 {
+                        self.renderer.invalidate_env_probe_cache();
+                    }
                 }
             }
             UiAction::ToggleFreeCam => {
@@ -1456,6 +1459,9 @@ impl LiveGameSession {
                 clustered_lighting,
                 shadows,
                 reflections,
+                bloom,
+                ao,
+                fxaa,
             } => {
                 let norm_msaa = openkor_ui::normalize_msaa_samples(msaa_samples);
                 let clamped_scale = openkor_render::sanitize_render_scale(render_scale);
@@ -1480,6 +1486,9 @@ impl LiveGameSession {
                 self.ui.options.openkor.clustered_lighting = clustered_lighting;
                 self.ui.options.openkor.shadows = shadows;
                 self.ui.options.openkor.reflections = reflections;
+                self.ui.options.openkor.bloom = bloom;
+                self.ui.options.openkor.ao = ao;
+                self.ui.options.openkor.fxaa = fxaa;
                 self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 self.renderer.no_lod = no_lod;
                 self.renderer.draw_distance_scale = clamped_dd;
@@ -1498,6 +1507,7 @@ impl LiveGameSession {
                 self.pending_render_scale_update = Some(clamped_scale);
                 self.pending_shadow_quality_update = Some(render_sq);
                 self.pending_reflection_quality_update = Some(render_rq);
+                self.pending_post_process_update = Some((bloom, ao, fxaa));
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }
@@ -1529,6 +1539,9 @@ impl LiveGameSession {
                     }
                     openkor_ui::RenderDebugView::SSRConfidence => {
                         openkor_render::RenderDebugView::SSRConfidence
+                    }
+                    openkor_ui::RenderDebugView::AmbientOcclusion => {
+                        openkor_render::RenderDebugView::AmbientOcclusion
                     }
                 });
                 if self.was_frozen_backdrop {

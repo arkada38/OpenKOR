@@ -1326,6 +1326,15 @@ impl RenderEngine {
                         binding: 9,
                         resource: wgpu::BindingResource::Sampler(&self.env_linear_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.targets
+                                .ao
+                                .as_ref()
+                                .map_or(&self.dummy_ao_view, |a| &a.ao_final_view),
+                        ),
+                    },
                 ],
             });
             self.buffers.frame_bg = Some(bg);
@@ -1401,6 +1410,10 @@ impl RenderEngine {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: wgpu::BindingResource::Sampler(&self.env_linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&self.dummy_ao_view),
                     },
                 ],
             });

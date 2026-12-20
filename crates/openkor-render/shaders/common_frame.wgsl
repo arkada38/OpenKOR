@@ -7,12 +7,15 @@ const SURFACE_DOUBLE_SIDED: u32 = 4u;     // 1 << 2
 const SURFACE_RECEIVES_SHADOW: u32 = 16u; // 1 << 4
 const SURFACE_WET_SURFACE: u32 = 32u;     // 1 << 5
 const SURFACE_REFLECTIVE: u32 = 64u;      // 1 << 6
+const SURFACE_EMISSIVE: u32 = 128u;       // 1 << 7
 const SURFACE_REFRACTIVE_GLASS: u32 = 256u; // 1 << 8
 const SURFACE_IS_FOLIAGE: u32 = 512u;     // 1 << 9
 const SURFACE_IS_SKY: u32 = 1024u;        // 1 << 10
 const SURFACE_IS_WATER: u32 = 2048u;      // 1 << 11
 const SURFACE_SRGB_ALPHA_BLEND: u32 = 4096u; // 1 << 12
 const SURFACE_CLASS_CAR_PAINT: u32 = 4u;
+const POST_FLAG_AO_ACTIVE: u32 = 1u;
+const POST_FLAG_BLOOM_ACTIVE: u32 = 2u;
 
 const CLUSTER_DIM_X: u32 = 16u;
 const CLUSTER_DIM_Y: u32 = 8u;
@@ -34,9 +37,9 @@ struct FrameUniforms {
     fog_params: vec4<f32>,          // offset 448 (start, end, density, pad)
     ambient_color: vec4<f32>,       // offset 464 (linear sky/global ambient RGB, 1.0)
     frame_meta: vec4<f32>,          // offset 480 (time, wetness, exposure, pad)
-    hud_xform_x: vec4<f32>,         // offset 496 (src_anchor, scale, dst_anchor, pad)
-    hud_xform_y: vec4<f32>,         // offset 512 (src_anchor, scale, dst_anchor, pad)
-    frame_flags: vec4<u32>,         // offset 528 (frame_index, fog_enable, fog_mode, mode | (debug << 8))
+    hud_xform_x: vec4<f32>,         // offset 496 (src_anchor, scale, dst_anchor, inv_hdr_w)
+    hud_xform_y: vec4<f32>,         // offset 512 (src_anchor, scale, dst_anchor, inv_hdr_h)
+    frame_flags: vec4<u32>,         // offset 528 (frame_index, fog_enable, fog_mode, mode | (debug << 8) | (refl << 16) | (post << 24))
     ground_ambient: vec4<f32>,      // offset 544 (linear ground/nadir ambient RGB, 1.0)
     hemi_up: vec4<f32>,             // offset 560 (world-up dir in active shading space)
     cluster_view_rect: vec4<f32>,   // offset 576 (clamped view x, y, w, h in HDR pixels)
@@ -94,6 +97,7 @@ struct SpotShadowUniforms {
 @group(0) @binding(7) var<uniform> spot_shadow: SpotShadowUniforms;
 @group(0) @binding(8) var t_env_cubemap: texture_cube<f32>;
 @group(0) @binding(9) var s_env_linear: sampler;
+@group(0) @binding(10) var t_ao: texture_2d<f32>;
 
 @group(1) @binding(0) var t_tex0: texture_2d<f32>;
 @group(1) @binding(1) var s_tex0: sampler;

@@ -1,0 +1,22 @@
+## ADDED Requirements
+
+### Requirement: Energy-Conserving Multi-Mip HDR Bloom Before Tonemapping
+`RenderEngine` SHALL support `bloom_enabled` (default `false`), lazily allocating a 5-mip `Rgba16Float` pyramid (`1/2..1/32` of `hdr_size()`, zero storage textures) only when enabled, running Karis-weighted 13-tap box-tent downsampling (`threshold = 1.05`, `knee = 0.50`) and additive 9-tap tent upsampling before `ResolveHdrToLdr`, adding `bloom * 0.14` prior to `resolve_linear_shoulder` + sRGB OETF (suppressed on debug views), and aggregating `"Bloom"` in `PassProfiler`.
+
+#### Scenario: High-intensity HDR emissive blooms cleanly while diffuse surfaces below threshold remain unbloomed
+- **WHEN** an offscreen `RenderEngine` enables `bloom_enabled = true`, renders a bright HDR emissive patch (`linear RGB = [6.0, 2.0, 0.4]`) alongside a matte diffuse patch (`linear RGB = [0.6, 0.6, 0.6]`) over a dark background, calls `resolve_hdr_to_ldr()`, and later switches `bloom_enabled = false` or activates a render debug view
+- **THEN** pixels immediately outside the emissive patch receive a smooth, finite, warm bloom halo without NaN or fireflies, pixels around the `<= 1.0` diffuse patch receive zero bloom glow, `"Bloom"` appears as one aggregated row in `PassProfiler`, active F11 render debug views suppress bloom cleanly, and `bloom_enabled = false` frees bloom targets and restores bit-identical unbloomed output with zero `"Bloom"` passes
+
+### Requirement: Desktop Prepass-Fed Half-Res GTAO with Bilateral Blur and Ambient/IBL Attenuation
+`RenderEngine` SHALL expose `desktop_prepass_active() = desktop_ssr_active() || desktop_ao_active()` (Desktop-only), lazily allocating half-res `R8Unorm` GTAO targets when `ao_enabled`, running `gtao.wgsl` + separable bilateral blur after `end_prepass()`/`DepthResolve`, binding `@group(0) @binding(10)` (`1×1` white dummy when off) to attenuate Pass 5 exterior ambient/IBL only, adding `RenderDebugView::AmbientOcclusion`, and aggregating `"GTAO"` in `PassProfiler`.
+
+#### Scenario: Desktop GTAO darkens interior corners and under-chassis crevices without darkening sky, direct light, or 3D cabins
+- **WHEN** an offscreen Desktop `RenderEngine` enables `ao_enabled = true` (both alongside `ReflectionQuality::High` SSR and independently at `ReflectionQuality::Medium` without SSR targets, across `1×` and `4×` MSAA), renders a ground plane beneath a low overhanging box under ambient sky/ground illumination plus a sunlit strip, a sky quad, and a Pass 8 3D cabin quad, and also renders `RenderDebugView::AmbientOcclusion`
+- **THEN** ground pixels directly under the box crevice darken noticeably compared to open ground while preserving a non-black floor (`ao >= 0.28`), sky and Pass 8 3D cabin pixels are unaffected by GTAO, `ReflectionQuality::Medium + ao_enabled` runs Prepass + `"GTAO"` without allocating SSR ping-pong/Hi-Z targets or running `"SSR"`, `RenderDebugView::AmbientOcclusion` renders deterministic grayscale occlusion on geometry while preserving sky, `@group(0)` stays `<= 2` SSBOs/stage with `0` storage textures, and disabling `ao_enabled` frees GTAO targets and restores exact unoccluded output
+
+### Requirement: 3D-Only FXAA Post-AA Fallback When MSAA Is Disabled
+`RenderEngine` SHALL support `fxaa_enabled` (default `false`), activating `fxaa_active = fxaa_enabled && msaa_samples == 1 && render_debug_view == Off`, lazily allocating native-res `fxaa_src_ldr` (`Rgba8Unorm`) only while active, writing sRGB 3D color with Rec.709 luma in `.a` into `fxaa_src_ldr`, running `fxaa.wgsl` into `scene_ldr` strictly before 2D HUD/UI inside `LdrPass`, aggregating `"FXAA"` in `PassProfiler`, and freeing `fxaa_src_ldr` when `msaa > 1` or disabled.
+
+#### Scenario: FXAA smooths 1x MSAA diagonal 3D edges without blurring post-resolve 2D HUD/UI and stays inert at 4x MSAA
+- **WHEN** an offscreen `RenderEngine` renders a high-contrast diagonal 3D edge and a crisp 1 px post-resolve 2D UI bar on `scene_ldr` at `msaa_samples = 1` with `fxaa_enabled = false` vs `true`, and then switches to `msaa_samples = 4` with `fxaa_enabled = true`
+- **THEN** at `1×` MSAA with `fxaa_enabled = true`, diagonal 3D edge pixels exhibit smooth anti-aliased intermediate luminance values compared to `fxaa_enabled = false`, the post-resolve 1 px 2D UI bar stays pixel-sharp with zero blur, `"FXAA"` appears in `PassProfiler`, and at `4×` MSAA `fxaa_src_ldr` is freed and zero `"FXAA"` passes execute

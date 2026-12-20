@@ -7,9 +7,9 @@ use openkor_render::{
     BlendFactor, ClearFlags, ClusteredViewDesc, CompareFunc, CullMode, Draw2DBatchDesc,
     Draw3DState, FillMode, FilterMode, ForwardHemiViewDesc, HudTransform, LightDesc, LightType,
     LogicalViewport, MaterialDesc, OverlayVertex, PixelFormat, PixelViewport, PrimitiveType,
-    Quad2DSource, ReadbackFormat, ReadbackSource, RenderConfig, RenderDebugView, RenderEngine,
-    ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress, TextureColorSpace, TextureId,
-    TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
+    Quad2DSource, ReadbackFormat, ReadbackSource, ReflectionQuality, RenderConfig, RenderDebugView,
+    RenderEngine, ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress, TextureColorSpace,
+    TextureId, TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
 };
 
 // Serialize offscreen GPU tests in-process: Mesa Lavapipe's LLVM JIT is not thread-safe
@@ -6802,5 +6802,948 @@ fn phase5_desktop_prepass_depth_resolve_ssr_cab_msaa_and_debug_views() {
         engine.set_reflection_quality(ReflectionQuality::Off);
         assert!(!engine.has_ssr_targets());
         assert_eq!(engine.env_probe_resolution(), 0);
+    }
+}
+
+#[test]
+fn phase6_bloom_halo_energy_conservation_debug_suppression_and_teardown() {
+    let mut engine = new_test_engine(128, 128);
+    assert!(!engine.bloom_enabled());
+    assert!(!engine.has_bloom_targets());
+
+    let id = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, //
+    ];
+    let near_z = 1.0_f32;
+    let far_z = 100.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj = [
+        1.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        1.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0, //
+    ];
+    let quad = [
+        Vertex3D::new(
+            [-1.2, -1.2, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [1.2, -1.2, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-1.2, 1.2, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [1.2, 1.2, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    let mk_state = |emissive: [f32; 4], diffuse: [f32; 4]| {
+        let mut st = Draw3DState {
+            primitive: PrimitiveType::TriangleStrip,
+            is_rhw: false,
+            has_normal: true,
+            pixel_viewport: PixelViewport::full(128, 128),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            view_matrix: id,
+            proj_matrix: proj,
+            cull_mode: CullMode::None,
+            z_enable: true,
+            z_write_enable: true,
+            lighting_enable: true,
+            color_vertex: false,
+            global_ambient: [0.0, 0.0, 0.0, 1.0],
+            material: MaterialDesc {
+                diffuse,
+                ambient: [0.0; 4],
+                emissive,
+            },
+            ..Default::default()
+        };
+        st.stages[0].color_op = 2;
+        st.stages[0].color_arg1 = 0;
+        st.stages[1].color_op = 1;
+        st
+    };
+
+    let emissive_st = mk_state([6.0, 2.0, 0.4, 1.0], [0.0, 0.0, 0.0, 1.0]);
+    let mut diffuse_st = mk_state([0.0, 0.0, 0.0, 1.0], [0.6, 0.6, 0.6, 1.0]);
+    diffuse_st.light_count = 1;
+    diffuse_st.lights[0] = LightDesc {
+        kind: LightType::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, 1.0],
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 0.0,
+        falloff: 1.0,
+        theta: 0.0,
+        phi: 0.0,
+        grazing_lift: 0.0,
+        ..LightDesc::default()
+    };
+
+    // 1. Baseline with Bloom OFF: neighbor outside center quad stays pure black.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&emissive_st, &quad, None).unwrap();
+    engine.present().unwrap();
+    let baseline = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(px_rgba(&baseline, 128, 80, 64), [0, 0, 0, 255]);
+    assert!(
+        engine
+            .last_pass_timings()
+            .iter()
+            .all(|p| p.label != "Bloom"),
+        "Bloom pass must not run when disabled"
+    );
+
+    // 2. Enable Bloom: emissive > 1.05 radiates warm halo into adjacent black pixels.
+    engine.set_bloom_enabled(true);
+    assert!(engine.bloom_enabled());
+    assert!(engine.has_bloom_targets());
+
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&emissive_st, &quad, None).unwrap();
+    engine.present().unwrap();
+    let bloom_fb = read_rgba(&mut engine, ReadbackSource::Scene);
+    let halo_px = px_rgba(&bloom_fb, 128, 76, 64);
+    assert!(
+        halo_px[0] > 18 && halo_px[0] > halo_px[1] && halo_px[1] > halo_px[2],
+        "emissive HDR quad [6.0, 2.0, 0.4] must emit warm bloom halo outside quad (halo={halo_px:?})"
+    );
+    assert!(
+        engine
+            .last_pass_timings()
+            .iter()
+            .any(|p| p.label == "Bloom"),
+        "PassProfiler must report aggregated Bloom row: {:?}",
+        engine.last_pass_timings()
+    );
+
+    // 3. Mid-tone diffuse (0.6 < 1.05 soft-knee threshold) must produce ZERO bloom halo.
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&diffuse_st, &quad, None).unwrap();
+    engine.present().unwrap();
+    let diff_fb = read_rgba(&mut engine, ReadbackSource::Scene);
+    let center_diff = px_rgba(&diff_fb, 128, 64, 64);
+    let outside_diff = px_rgba(&diff_fb, 128, 76, 64);
+    assert!(
+        center_diff[0] > 150,
+        "diffuse quad center must be lit: {center_diff:?}"
+    );
+    assert_eq!(
+        outside_diff,
+        [0, 0, 0, 255],
+        "sub-threshold diffuse quad must produce zero bloom halo ({outside_diff:?})"
+    );
+
+    // 4. Debug views suppress Bloom cleanly even when bloom_enabled() == true.
+    engine.set_render_debug_view(RenderDebugView::LinearDepth);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&emissive_st, &quad, None).unwrap();
+    engine.present().unwrap();
+    assert!(
+        engine
+            .last_pass_timings()
+            .iter()
+            .all(|p| p.label != "Bloom"),
+        "Bloom must be suppressed while a RenderDebugView is active"
+    );
+    engine.set_render_debug_view(RenderDebugView::Off);
+
+    // 4b. Suspend/resume recovery: `suspend_surface()` frees Bloom targets, and rendering after
+    //     same-size `resize(128, 128)` must lazily recreate Bloom targets and emit the halo again.
+    engine.suspend_surface();
+    assert!(!engine.has_bloom_targets());
+    engine.resize(128, 128);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&emissive_st, &quad, None).unwrap();
+    engine.present().unwrap();
+    assert!(
+        engine.has_bloom_targets(),
+        "Bloom targets must lazily recover after suspend_surface + same-size resize"
+    );
+    let recovered_fb = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        px_rgba(&recovered_fb, 128, 76, 64),
+        halo_px,
+        "recovered Bloom halo after suspend_surface must match pre-suspend halo"
+    );
+
+    // 5. Teardown frees Bloom pyramid and restores bit-identical baseline output.
+    engine.set_bloom_enabled(false);
+    assert!(!engine.bloom_enabled());
+    assert!(!engine.has_bloom_targets());
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&emissive_st, &quad, None).unwrap();
+    engine.present().unwrap();
+    let restored = read_rgba(&mut engine, ReadbackSource::Scene);
+    assert_eq!(
+        restored, baseline,
+        "disabling Bloom must restore bit-identical output"
+    );
+}
+
+#[test]
+fn phase6_gtao_crevice_darkening_standalone_ssr_isolation_odd_size_and_debug_view() {
+    if cfg!(target_os = "android") {
+        return;
+    }
+
+    // Left-handed Z-up look-at matrix matching OpenKOR world space (camera looks +Y, +Z up).
+    let look_at_lh = |eye: [f32; 3], target: [f32; 3], up: [f32; 3]| -> [f32; 16] {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cross = |a: [f32; 3], b: [f32; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let norm = |v: [f32; 3]| {
+            let l = dot(v, v).sqrt().max(1e-6);
+            [v[0] / l, v[1] / l, v[2] / l]
+        };
+        let zaxis = norm(sub(target, eye));
+        let xaxis = norm(cross(up, zaxis));
+        let yaxis = cross(zaxis, xaxis);
+        [
+            xaxis[0],
+            yaxis[0],
+            zaxis[0],
+            0.0,
+            xaxis[1],
+            yaxis[1],
+            zaxis[1],
+            0.0,
+            xaxis[2],
+            yaxis[2],
+            zaxis[2],
+            0.0,
+            -dot(xaxis, eye),
+            -dot(yaxis, eye),
+            -dot(zaxis, eye),
+            1.0,
+        ]
+    };
+
+    let view_4x4 = look_at_lh([0.0, -4.5, 2.8], [0.0, 0.5, 0.2], [0.0, 0.0, 1.0]);
+    let near_z = 0.5_f32;
+    let far_z = 120.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_4x4 = [
+        1.1,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        1.1,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0, //
+    ];
+
+    // Ground plane at Z = 0, plus a vertical wall / overhanging block right behind the crevice.
+    let ground_verts = [
+        Vertex3D::new(
+            [-12.0, -4.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [12.0, -4.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-12.0, 16.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [12.0, 16.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    // Vertical wall rising out of the ground at y = 1.0 (x in [-1.8, 1.8], z in [0.0, 1.6])
+    // creating a strong 90-degree ground-wall contact crevice right along y = 0.6..1.0.
+    let wall_verts = [
+        Vertex3D::new(
+            [-1.8, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [1.8, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-1.8, 1.0, 1.6],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [1.8, 1.0, 1.6],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    // Sky dome patch at top of screen (IS_SKY must stay unaffected by AO).
+    let sky_verts = [
+        Vertex3D::new(
+            [-30.0, 40.0, 15.0],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [30.0, 40.0, 15.0],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-30.0, 40.0, 60.0],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [30.0, 40.0, 60.0],
+            [0.0, -1.0, 0.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+
+    let mk_3d_state = |w: u32, h: u32, is_sky: bool| {
+        let mut st = Draw3DState {
+            primitive: PrimitiveType::TriangleStrip,
+            is_rhw: false,
+            has_normal: true,
+            pixel_viewport: PixelViewport::full(w, h),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, w as f32, h as f32),
+            view_matrix: view_4x4,
+            proj_matrix: proj_4x4,
+            cull_mode: CullMode::None,
+            z_enable: true,
+            z_write_enable: true,
+            lighting_enable: !is_sky,
+            color_vertex: false,
+            global_ambient: [0.0, 0.0, 0.0, 1.0],
+            unlit_tint_rgba: if is_sky {
+                [0.2, 0.5, 0.9, 1.0]
+            } else {
+                [1.0; 4]
+            },
+            material: MaterialDesc {
+                diffuse: [0.8, 0.8, 0.8, 1.0],
+                ambient: [0.8, 0.8, 0.8, 1.0],
+                emissive: [0.0; 4],
+            },
+            ..Default::default()
+        };
+        if is_sky {
+            st.semantic_material.flags |= SurfaceFlags::IS_SKY;
+            st.stages[0].color_op = 2;
+            st.stages[0].color_arg1 = 0;
+        } else {
+            st.stages[0].color_op = 2;
+            st.stages[0].color_arg1 = 0;
+        }
+        st.stages[1].color_op = 1;
+        st
+    };
+
+    for msaa in [1u32, 4u32] {
+        let mut engine = new_test_engine(128, 128);
+        let eff_msaa = engine.set_msaa_samples(msaa);
+        // Standalone GTAO without SSR (`ReflectionQuality::Medium`).
+        engine.set_reflection_quality(ReflectionQuality::Medium);
+
+        let render_scene = |eng: &mut RenderEngine,
+                            w: u32,
+                            h: u32,
+                            ao_on: bool,
+                            debug_view: RenderDebugView,
+                            draw_translucent_quad: bool|
+         -> Vec<u8> {
+            eng.set_ao_enabled(ao_on);
+            eng.set_render_debug_view(debug_view);
+            eng.set_primary_camera_matrices(&view_4x4, &proj_4x4);
+            let ground_st = mk_3d_state(w, h, false);
+            let sky_st = mk_3d_state(w, h, true);
+            let prepass_on = eng.begin_prepass();
+            if prepass_on {
+                eng.draw_3d(&ground_st, &ground_verts, None).unwrap();
+                eng.draw_3d(&ground_st, &wall_verts, None).unwrap();
+                eng.end_prepass();
+                eng.clear(ClearFlags::COLOR, [0.1, 0.2, 0.4, 1.0], 1.0, None);
+            } else {
+                eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.2, 0.4, 1.0], 1.0, None);
+            }
+            eng.begin_clustered_view(&ClusteredViewDesc {
+                view_matrix: view_4x4,
+                proj_matrix: proj_4x4,
+                pixel_viewport: PixelViewport::full(w, h),
+                near_z,
+                far_z,
+                sky_ambient: [0.65, 0.65, 0.65, 1.0],
+                ground_ambient: [0.65, 0.65, 0.65, 1.0],
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &[],
+                local_lights: &[],
+            });
+            eng.draw_3d(&sky_st, &sky_verts, None).unwrap();
+            eng.draw_3d(&ground_st, &ground_verts, None).unwrap();
+            eng.draw_3d(&ground_st, &wall_verts, None).unwrap();
+            if eng.desktop_ssr_active() {
+                eng.execute_ssr_pass();
+            }
+            eng.end_clustered_view();
+
+            if prepass_on {
+                eng.begin_post_ssr_scene_pass();
+            }
+            if draw_translucent_quad {
+                let mut trans_st = mk_3d_state(w, h, false);
+                trans_st.alpha_blend_enable = true;
+                trans_st.src_blend = BlendFactor::SrcAlpha;
+                trans_st.dst_blend = BlendFactor::InvSrcAlpha;
+                trans_st.z_write_enable = false;
+                trans_st.lighting_enable = false;
+                trans_st.unlit_tint_rgba = [0.1, 0.1, 0.1, 0.5];
+                let t_verts = [
+                    Vertex3D::new(
+                        [-1.0, 0.0, 0.6],
+                        [0.0, -1.0, 0.0],
+                        [255, 255, 255, 128],
+                        [0.0, 0.0],
+                        [0.0, 0.0],
+                    ),
+                    Vertex3D::new(
+                        [1.0, 0.0, 0.6],
+                        [0.0, -1.0, 0.0],
+                        [255, 255, 255, 128],
+                        [1.0, 0.0],
+                        [0.0, 0.0],
+                    ),
+                    Vertex3D::new(
+                        [-1.0, 0.0, 1.4],
+                        [0.0, -1.0, 0.0],
+                        [255, 255, 255, 128],
+                        [0.0, 1.0],
+                        [0.0, 0.0],
+                    ),
+                    Vertex3D::new(
+                        [1.0, 0.0, 1.4],
+                        [0.0, -1.0, 0.0],
+                        [255, 255, 255, 128],
+                        [1.0, 1.0],
+                        [0.0, 0.0],
+                    ),
+                ];
+                eng.draw_3d(&trans_st, &t_verts, None).unwrap();
+            }
+            // Pass 8 3D cabin interior (ForwardHemi, depth-cleared as in retail): MUST stay unaffected by GTAO.
+            let cab_msaa = if prepass_on {
+                eng.begin_cab_msaa_pass()
+            } else {
+                false
+            };
+            if !cab_msaa {
+                eng.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
+            }
+            eng.begin_forward_hemi_view(&ForwardHemiViewDesc {
+                sky_ambient: [0.3, 0.7, 0.3, 1.0],
+                ground_ambient: [0.3, 0.7, 0.3, 1.0],
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &[],
+                local_lights: &[],
+            });
+            let mut cab_st = ground_st.clone();
+            cab_st.view_matrix = [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+            ];
+            let cab_corner = [
+                Vertex3D::new(
+                    [2.5, -5.0, 5.0],
+                    [0.0, 0.0, -1.0],
+                    [255; 4],
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                ),
+                Vertex3D::new(
+                    [5.0, -5.0, 5.0],
+                    [0.0, 0.0, -1.0],
+                    [255; 4],
+                    [1.0, 0.0],
+                    [0.0, 0.0],
+                ),
+                Vertex3D::new(
+                    [2.5, -1.5, 5.0],
+                    [0.0, 0.0, -1.0],
+                    [255; 4],
+                    [0.0, 1.0],
+                    [0.0, 0.0],
+                ),
+                Vertex3D::new(
+                    [5.0, -1.5, 5.0],
+                    [0.0, 0.0, -1.0],
+                    [255; 4],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                ),
+            ];
+            eng.draw_3d(&cab_st, &cab_corner, None).unwrap();
+            eng.end_forward_hemi_view();
+            if cab_msaa {
+                eng.end_cab_msaa_pass();
+            } else if prepass_on {
+                eng.end_post_ssr_scene_pass();
+            }
+
+            eng.present().unwrap();
+            read_rgba(eng, ReadbackSource::Scene)
+        };
+
+        let fb_no_ao = render_scene(&mut engine, 128, 128, false, RenderDebugView::Off, false);
+        assert!(!engine.has_prepass_targets());
+        assert!(!engine.has_ao_targets());
+        assert!(!engine.has_ssr_targets());
+
+        let fb_ao = render_scene(&mut engine, 128, 128, true, RenderDebugView::Off, false);
+        assert!(engine.desktop_prepass_active());
+        assert!(engine.desktop_ao_active());
+        assert!(!engine.desktop_ssr_active());
+        assert!(engine.has_prepass_targets());
+        assert!(engine.has_ao_targets());
+        assert!(
+            !engine.has_ssr_targets(),
+            "standalone GTAO at ReflectionQuality::Medium must NOT allocate SSR targets"
+        );
+        assert!(
+            engine.last_pass_timings().iter().any(|p| p.label == "GTAO"),
+            "PassProfiler must report aggregated GTAO row: {:?}",
+            engine.last_pass_timings()
+        );
+
+        // Scan central vertical column x=64 across ground/wall contact region to find maximum darkening.
+        let mut max_darkening = 0i32;
+        let mut min_crevice_luma = 255u8;
+        for y in 40..105u32 {
+            let p0 = px_rgba(&fb_no_ao, 128, 64, y);
+            let p1 = px_rgba(&fb_ao, 128, 64, y);
+            let diff = (p0[0] as i32) - (p1[0] as i32);
+            if diff > max_darkening {
+                max_darkening = diff;
+                min_crevice_luma = p1[0];
+            }
+        }
+        assert!(
+            max_darkening >= 12,
+            "msaa={eff_msaa}: GTAO must measurably darken ground-wall crevice (max_darkening={max_darkening})"
+        );
+        assert!(
+            min_crevice_luma >= 60,
+            "msaa={eff_msaa}: GTAO 0.28 floor must prevent crushing crevice to black (min_crevice_luma={min_crevice_luma})"
+        );
+
+        // Open ground on far left (x=12, y=108), sky (x=64, y=8), and 3D cab (x=112, y=96) stay unaffected.
+        let open_no_ao = px_rgba(&fb_no_ao, 128, 12, 108);
+        let open_ao = px_rgba(&fb_ao, 128, 12, 108);
+        assert!(
+            (open_no_ao[0] as i32 - open_ao[0] as i32).abs() <= 6,
+            "msaa={eff_msaa}: open ground far from occluder must stay near unoccluded ({open_no_ao:?} vs {open_ao:?})"
+        );
+        let sky_no_ao = px_rgba(&fb_no_ao, 128, 64, 8);
+        let sky_ao = px_rgba(&fb_ao, 128, 64, 8);
+        assert_eq!(
+            sky_no_ao, sky_ao,
+            "msaa={eff_msaa}: sky must be unaffected by GTAO"
+        );
+        let cab_no_ao = px_rgba(&fb_no_ao, 128, 112, 96);
+        let cab_ao = px_rgba(&fb_ao, 128, 112, 96);
+        assert_eq!(
+            cab_no_ao, cab_ao,
+            "msaa={eff_msaa}: Pass 8 ForwardHemi 3D cabin must be unaffected by GTAO"
+        );
+
+        // AmbientOcclusion debug view: grayscale crevice darker than open ground + translucent alpha intact.
+        let fb_dbg = render_scene(
+            &mut engine,
+            128,
+            128,
+            true,
+            RenderDebugView::AmbientOcclusion,
+            true,
+        );
+        let dbg_open = px_rgba(&fb_dbg, 128, 12, 108);
+        let mut dbg_min_crevice = 255u8;
+        for y in 40..105u32 {
+            let p = px_rgba(&fb_dbg, 128, 64, y);
+            assert!(
+                (p[0] as i32 - p[1] as i32).abs() <= 2 && (p[1] as i32 - p[2] as i32).abs() <= 2,
+                "msaa={eff_msaa}: AmbientOcclusion debug view must be grayscale ({p:?})"
+            );
+            dbg_min_crevice = dbg_min_crevice.min(p[0]);
+        }
+        assert!(
+            dbg_open[0] > dbg_min_crevice + 18,
+            "msaa={eff_msaa}: AmbientOcclusion debug view must contrast open ({dbg_open:?}) vs crevice ({dbg_min_crevice})"
+        );
+
+        // Combined GTAO + SSR (`ReflectionQuality::High`).
+        engine.set_reflection_quality(ReflectionQuality::High);
+        let _ = render_scene(&mut engine, 128, 128, true, RenderDebugView::Off, false);
+        assert!(
+            engine.has_prepass_targets() && engine.has_ao_targets() && engine.has_ssr_targets()
+        );
+        assert!(engine.last_pass_timings().iter().any(|p| p.label == "GTAO"));
+        assert!(engine.last_pass_timings().iter().any(|p| p.label == "SSR"));
+
+        // Odd render-target dimensions (129x65).
+        engine.set_reflection_quality(ReflectionQuality::Medium);
+        engine.resize(129, 65);
+        let fb_odd_no_ao = render_scene(&mut engine, 129, 65, false, RenderDebugView::Off, false);
+        let fb_odd_ao = render_scene(&mut engine, 129, 65, true, RenderDebugView::Off, false);
+        let mut odd_max_dark = 0i32;
+        for y in 20..56u32 {
+            let p0 = px_rgba(&fb_odd_no_ao, 129, 64, y);
+            let p1 = px_rgba(&fb_odd_ao, 129, 64, y);
+            odd_max_dark = odd_max_dark.max((p0[0] as i32) - (p1[0] as i32));
+        }
+        assert!(
+            odd_max_dark >= 10,
+            "msaa={eff_msaa}: odd-dimension 129x65 GTAO must darken crevice cleanly (odd_max_dark={odd_max_dark})"
+        );
+
+        // Grazing-angle (~80 deg incidence) flat road plane with NO occluder must NOT darken
+        // (regression test against per-slice `clamp(..., 0.0, 1.0)` under-integrating tilted slices).
+        engine.resize(128, 128);
+        let grazing_view = look_at_lh([0.0, -6.0, 1.0], [0.0, 4.0, 0.6], [0.0, 0.0, 1.0]);
+        let render_grazing_road = |eng: &mut RenderEngine, ao_on: bool| -> Vec<u8> {
+            eng.set_ao_enabled(ao_on);
+            eng.set_render_debug_view(RenderDebugView::Off);
+            eng.set_primary_camera_matrices(&grazing_view, &proj_4x4);
+            let mut road_st = mk_3d_state(128, 128, false);
+            road_st.view_matrix = grazing_view;
+            let flat_road = [
+                Vertex3D::new(
+                    [-30.0, -5.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [255; 4],
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                ),
+                Vertex3D::new(
+                    [30.0, -5.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [255; 4],
+                    [1.0, 0.0],
+                    [0.0, 0.0],
+                ),
+                Vertex3D::new(
+                    [-30.0, 40.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [255; 4],
+                    [0.0, 1.0],
+                    [0.0, 0.0],
+                ),
+                Vertex3D::new(
+                    [30.0, 40.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [255; 4],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                ),
+            ];
+            let prepass_on = eng.begin_prepass();
+            if prepass_on {
+                eng.draw_3d(&road_st, &flat_road, None).unwrap();
+                eng.end_prepass();
+                eng.clear(ClearFlags::COLOR, [0.1, 0.2, 0.4, 1.0], 1.0, None);
+            } else {
+                eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.2, 0.4, 1.0], 1.0, None);
+            }
+            eng.begin_clustered_view(&ClusteredViewDesc {
+                view_matrix: grazing_view,
+                proj_matrix: proj_4x4,
+                pixel_viewport: PixelViewport::full(128, 128),
+                near_z,
+                far_z,
+                sky_ambient: [0.65, 0.65, 0.65, 1.0],
+                ground_ambient: [0.65, 0.65, 0.65, 1.0],
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &[],
+                local_lights: &[],
+            });
+            eng.draw_3d(&road_st, &flat_road, None).unwrap();
+            eng.end_clustered_view();
+            eng.present().unwrap();
+            read_rgba(eng, ReadbackSource::Scene)
+        };
+        let graz_no_ao = render_grazing_road(&mut engine, false);
+        let graz_ao = render_grazing_road(&mut engine, true);
+        let g0 = px_rgba(&graz_no_ao, 128, 64, 88);
+        let g1 = px_rgba(&graz_ao, 128, 64, 88);
+        assert!(
+            (g0[0] as i32 - g1[0] as i32).abs() <= 6,
+            "msaa={eff_msaa}: grazing-angle unoccluded flat road must not falsely darken under GTAO ({g0:?} vs {g1:?})"
+        );
+
+        // Full teardown releases Prepass and AO VRAM cleanly.
+        engine.set_ao_enabled(false);
+        assert!(!engine.desktop_prepass_active());
+        assert!(!engine.has_ao_targets());
+        assert!(!engine.has_prepass_targets());
+    }
+}
+
+#[test]
+fn phase6_fxaa_1x_smoothing_ui_sharpness_and_msaa_bypass() {
+    let mut engine = new_test_engine(128, 128);
+    assert_eq!(engine.msaa_samples(), 1);
+    assert!(!engine.fxaa_enabled());
+    assert!(!engine.has_fxaa_target());
+
+    // High-contrast diagonal 3D white triangle covering the lower-left half of the screen.
+    let id = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, //
+    ];
+    let near_z = 1.0_f32;
+    let far_z = 100.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj = [
+        1.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        1.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0, //
+    ];
+    let diag_tri = [
+        Vertex3D::new(
+            [-10.0, -10.0, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [8.0, -10.0, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-10.0, 6.0, 10.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    let mut st = Draw3DState {
+        primitive: PrimitiveType::TriangleList,
+        is_rhw: false,
+        has_normal: false,
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        view_matrix: id,
+        proj_matrix: proj,
+        cull_mode: CullMode::None,
+        z_enable: false,
+        z_write_enable: false,
+        lighting_enable: false,
+        color_vertex: false,
+        unlit_tint_rgba: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    };
+    st.stages[0].color_op = 2;
+    st.stages[0].color_arg1 = 0;
+    st.stages[1].color_op = 1;
+
+    // 1x1 white texture for crisp 1px post-resolve 2D HUD bar at x = 110.
+    let white_px = [255u8, 255, 255, 255];
+    let white_tex = engine
+        .upload_texture(
+            TextureId::INVALID,
+            &[TextureMipLevel {
+                width: 1,
+                height: 1,
+                pitch: 4,
+                data: &white_px,
+            }],
+            TextureUploadDesc {
+                format: PixelFormat::Argb8888,
+                color_key: None,
+                palette: None,
+                generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
+            },
+        )
+        .unwrap();
+    let uv_clamp = [0.0, 0.0, 1.0, 1.0];
+    let ui_bar = [
+        Vertex2D::new([110.0, 16.0], [0.0, 0.0], [255; 4], uv_clamp),
+        Vertex2D::new([111.0, 16.0], [1.0, 0.0], [255; 4], uv_clamp),
+        Vertex2D::new([111.0, 112.0], [1.0, 1.0], [255; 4], uv_clamp),
+        Vertex2D::new([110.0, 16.0], [0.0, 0.0], [255; 4], uv_clamp),
+        Vertex2D::new([111.0, 112.0], [1.0, 1.0], [255; 4], uv_clamp),
+        Vertex2D::new([110.0, 112.0], [0.0, 1.0], [255; 4], uv_clamp),
+    ];
+    let ui_desc = Draw2DBatchDesc {
+        source: Quad2DSource::Texture(white_tex),
+        filter: FilterMode::Nearest,
+        color_key: false,
+        sharp_2d: false,
+        output_box: ScissorRect {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 128,
+        },
+        logical_width: 128,
+        logical_height: 128,
+    };
+
+    let render_fxaa_frame = |eng: &mut RenderEngine| -> Vec<u8> {
+        eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        eng.draw_3d(&st, &diag_tri, None).unwrap();
+        eng.resolve_hdr_to_ldr();
+        eng.draw_2d_quads(&ui_desc, &ui_bar);
+        eng.present().unwrap();
+        read_rgba(eng, ReadbackSource::Scene)
+    };
+
+    let count_intermediate_diag_pixels = |fb: &[u8]| -> usize {
+        let mut count = 0usize;
+        for y in 20..108u32 {
+            for x in 10..95u32 {
+                let r = px_rgba(fb, 128, x, y)[0];
+                if r > 20 && r < 235 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+
+    // 1. FXAA OFF at 1x MSAA: jagged aliased edge (0 intermediate pixels).
+    let fb_off = render_fxaa_frame(&mut engine);
+    assert_eq!(count_intermediate_diag_pixels(&fb_off), 0);
+    assert!(!engine.has_fxaa_target());
+    assert!(engine.last_pass_timings().iter().all(|p| p.label != "FXAA"));
+
+    // 2. FXAA ON at 1x MSAA: diagonal 3D edge smoothed, post-resolve 1px UI bar stays sharp!
+    engine.set_fxaa_enabled(true);
+    assert!(engine.fxaa_active());
+    let fb_on = render_fxaa_frame(&mut engine);
+    let smoothed = count_intermediate_diag_pixels(&fb_on);
+    assert!(
+        smoothed >= 25,
+        "1x MSAA FXAA must smooth diagonal 3D edge (intermediate pixels={smoothed})"
+    );
+    assert!(engine.has_fxaa_target());
+    assert!(
+        engine.last_pass_timings().iter().any(|p| p.label == "FXAA"),
+        "PassProfiler must report FXAA row at 1x MSAA: {:?}",
+        engine.last_pass_timings()
+    );
+    // 1px post-resolve 2D HUD bar at x=110 must remain untouched by FXAA.
+    assert_eq!(px_rgba(&fb_on, 128, 109, 64), [0, 0, 0, 255]);
+    assert_eq!(px_rgba(&fb_on, 128, 110, 64), [255, 255, 255, 255]);
+    assert_eq!(px_rgba(&fb_on, 128, 111, 64), [0, 0, 0, 255]);
+
+    // 3. Switching to 4x MSAA bypasses FXAA and frees fxaa_src_ldr cleanly.
+    let eff_msaa = engine.set_msaa_samples(4);
+    if eff_msaa > 1 {
+        assert!(!engine.fxaa_active());
+        assert!(!engine.has_fxaa_target());
+        let _ = render_fxaa_frame(&mut engine);
+        assert!(!engine.has_fxaa_target());
+        assert!(
+            engine.last_pass_timings().iter().all(|p| p.label != "FXAA"),
+            "FXAA must not run when MSAA > 1"
+        );
     }
 }

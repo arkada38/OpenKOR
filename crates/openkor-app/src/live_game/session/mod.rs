@@ -180,6 +180,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_shadow_quality_update: Option<openkor_render::ShadowQuality>,
     pub(in crate::live_game) pending_reflection_quality_update:
         Option<openkor_render::ReflectionQuality>,
+    /// Pending Phase 6.1 post-process toggles `(bloom, ao, fxaa)` applied on next `render()`.
+    pub(in crate::live_game) pending_post_process_update: Option<(bool, bool, bool)>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
@@ -313,6 +315,21 @@ impl LiveGameSession {
                 .openkor_cli_shadow
                 .override_reflections(&mut ui.options.openkor, reflections);
         }
+        if let Some(bloom) = config.bloom_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_bloom(&mut ui.options.openkor, bloom);
+        }
+        if let Some(ao) = config.ao_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_ao(&mut ui.options.openkor, ao);
+        }
+        if let Some(fxaa) = config.fxaa_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_fxaa(&mut ui.options.openkor, fxaa);
+        }
         ui.dev_menu.sync_from_openkor(&ui.options);
         renderer.no_lod = ui.options.openkor.no_lod;
         renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
@@ -321,6 +338,11 @@ impl LiveGameSession {
         renderer.shadow_quality = init_shadow_quality;
         let init_reflection_quality = map_ui_reflection_quality(ui.options.openkor.reflections);
         renderer.reflection_quality = init_reflection_quality;
+        let init_post_process = (
+            ui.options.openkor.bloom,
+            ui.options.openkor.ao,
+            ui.options.openkor.fxaa,
+        );
         let pacing = PresentationPacing {
             vsync: ui.options.openkor.vsync,
             max_fps: ui.options.openkor.max_fps.min(1000),
@@ -485,6 +507,7 @@ impl LiveGameSession {
             pending_render_scale_update: None,
             pending_shadow_quality_update: Some(init_shadow_quality),
             pending_reflection_quality_update: Some(init_reflection_quality),
+            pending_post_process_update: Some(init_post_process),
             pending_render_debug_view: None,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
@@ -2029,6 +2052,14 @@ impl LiveGameSession {
             engine.set_reflection_quality(req_rq);
             self.renderer.reflection_quality = req_rq;
             self.renderer.invalidate_env_probe_cache();
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        if let Some((bloom, ao, fxaa)) = self.pending_post_process_update.take() {
+            engine.set_bloom_enabled(bloom);
+            engine.set_ao_enabled(ao);
+            engine.set_fxaa_enabled(fxaa);
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }

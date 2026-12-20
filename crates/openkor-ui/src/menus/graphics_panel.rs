@@ -33,7 +33,7 @@ pub(super) const ID_GFX_PRESET_BOX: i32 = 326;
 pub(super) const ID_GFX_ROW_BASE: i32 = 340;
 
 /// Number of scrollable settings rows (ready to grow across Phases 3–7).
-pub const GFX_ROW_COUNT: usize = 12;
+pub const GFX_ROW_COUNT: usize = 15;
 /// Number of simultaneously visible settings rows in the viewport.
 pub const GFX_VISIBLE_ROWS: usize = 7;
 
@@ -346,9 +346,35 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
             "Отражения",
             options.openkor.reflections.label_ru().to_owned(),
         ),
-        7 => ("Спецэффекты", format!("{}%", options.gfx_quality)),
-        8 => ("Детальность", format!("{}%", options.gfx_detail)),
+        7 => (
+            "Свечение (Bloom)",
+            if options.openkor.bloom {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        8 => (
+            "Затенение (AO)",
+            if cfg!(target_os = "android") {
+                "Выкл (ПК)".to_owned()
+            } else if options.openkor.ao {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
         9 => (
+            "FXAA (при MSAA Выкл)",
+            if options.openkor.fxaa {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        10 => ("Спецэффекты", format!("{}%", options.gfx_quality)),
+        11 => ("Детальность", format!("{}%", options.gfx_detail)),
+        12 => (
             "Вертикальная синхр.",
             if options.openkor.vsync {
                 "Вкл".to_owned()
@@ -356,7 +382,7 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
                 "Выкл".to_owned()
             },
         ),
-        10 => ("Лимит FPS", fps_cap_label(options.openkor.max_fps)),
+        13 => ("Лимит FPS", fps_cap_label(options.openkor.max_fps)),
         _ => (
             "Интерполяция кадров",
             if options.openkor.render_interpolation {
@@ -464,29 +490,55 @@ pub(super) fn step_graphics_row(
             actions.push(options.graphics_action());
         }
         7 => {
+            options.openkor.bloom = !options.openkor.bloom;
+            options.openkor.preset = GraphicsPreset::Custom;
+            options.openkor_cli_shadow.bloom = None;
+            options.openkor_cli_shadow.preset = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.graphics_action());
+        }
+        8 => {
+            if !cfg!(target_os = "android") {
+                options.openkor.ao = !options.openkor.ao;
+                options.openkor.preset = GraphicsPreset::Custom;
+                options.openkor_cli_shadow.ao = None;
+                options.openkor_cli_shadow.preset = None;
+                options.save_openkor_ini(vfs);
+                actions.push(options.graphics_action());
+            }
+        }
+        9 => {
+            options.openkor.fxaa = !options.openkor.fxaa;
+            options.openkor.preset = GraphicsPreset::Custom;
+            options.openkor_cli_shadow.fxaa = None;
+            options.openkor_cli_shadow.preset = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.graphics_action());
+        }
+        10 => {
             let delta = if dir >= 0 { 10 } else { -10 };
             options.gfx_quality = (options.gfx_quality + delta).clamp(0, 100);
             actions.push(UiAction::ApplyOptions(options.clone()));
         }
-        8 => {
+        11 => {
             let delta = if dir >= 0 { 10 } else { -10 };
             options.gfx_detail = (options.gfx_detail + delta).clamp(0, 100);
             actions.push(UiAction::ApplyOptions(options.clone()));
         }
-        9 => {
+        12 => {
             options.openkor.vsync = !options.openkor.vsync;
             options.openkor_cli_shadow.vsync = None;
             options.save_openkor_ini(vfs);
             actions.push(options.pacing_action());
         }
-        10 => {
+        13 => {
             options.openkor.max_fps =
                 step_preset_u32(options.openkor.max_fps, &FPS_CAP_PRESETS, dir);
             options.openkor_cli_shadow.max_fps = None;
             options.save_openkor_ini(vfs);
             actions.push(options.pacing_action());
         }
-        11 => {
+        14 => {
             options.openkor.render_interpolation = !options.openkor.render_interpolation;
             options.openkor_cli_shadow.render_interpolation = None;
             options.save_openkor_ini(vfs);

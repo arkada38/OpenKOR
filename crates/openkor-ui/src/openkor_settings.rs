@@ -374,6 +374,9 @@ pub struct OpenKorSettings {
     pub clustered_lighting: bool,
     pub shadows: ShadowQuality,
     pub reflections: ReflectionQuality,
+    pub bloom: bool,
+    pub ao: bool,
+    pub fxaa: bool,
     // [DISPLAY]
     pub vsync: bool,
     pub max_fps: u32,
@@ -395,6 +398,9 @@ impl Default for OpenKorSettings {
             clustered_lighting: false,
             shadows: ShadowQuality::Off,
             reflections: ReflectionQuality::Off,
+            bloom: false,
+            ao: false,
+            fxaa: false,
             vsync: true,
             max_fps: 0,
             render_interpolation: true,
@@ -440,6 +446,9 @@ impl OpenKorSettings {
                 self.clustered_lighting = false;
                 self.shadows = ShadowQuality::Off;
                 self.reflections = ReflectionQuality::Off;
+                self.bloom = false;
+                self.ao = false;
+                self.fxaa = false;
             }
             GraphicsPreset::Low => {
                 self.msaa_samples = 1;
@@ -449,6 +458,9 @@ impl OpenKorSettings {
                 self.clustered_lighting = true;
                 self.shadows = ShadowQuality::Low;
                 self.reflections = ReflectionQuality::Low;
+                self.bloom = true;
+                self.ao = false;
+                self.fxaa = true;
             }
             GraphicsPreset::Medium => {
                 self.msaa_samples = clamp_msaa_to_supported(2, supported_msaa_mask);
@@ -458,6 +470,9 @@ impl OpenKorSettings {
                 self.clustered_lighting = true;
                 self.shadows = ShadowQuality::Medium;
                 self.reflections = ReflectionQuality::Medium;
+                self.bloom = true;
+                self.ao = false;
+                self.fxaa = true;
             }
             GraphicsPreset::High => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
@@ -467,6 +482,9 @@ impl OpenKorSettings {
                 self.clustered_lighting = true;
                 self.shadows = ShadowQuality::High;
                 self.reflections = ReflectionQuality::High;
+                self.bloom = true;
+                self.ao = !cfg!(target_os = "android");
+                self.fxaa = true;
             }
             GraphicsPreset::Ultra => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
@@ -476,6 +494,9 @@ impl OpenKorSettings {
                 self.clustered_lighting = true;
                 self.shadows = ShadowQuality::Ultra;
                 self.reflections = ReflectionQuality::Ultra;
+                self.bloom = true;
+                self.ao = !cfg!(target_os = "android");
+                self.fxaa = true;
             }
             GraphicsPreset::Custom => {}
         }
@@ -502,6 +523,16 @@ impl OpenKorSettings {
             );
             s.shadows = ShadowQuality::default_for_preset(s.preset);
             s.reflections = ReflectionQuality::default_for_preset(s.preset);
+            s.bloom = matches!(
+                s.preset,
+                GraphicsPreset::Low
+                    | GraphicsPreset::Medium
+                    | GraphicsPreset::High
+                    | GraphicsPreset::Ultra
+            );
+            s.ao = !cfg!(target_os = "android")
+                && matches!(s.preset, GraphicsPreset::High | GraphicsPreset::Ultra);
+            s.fxaa = s.bloom;
         }
         if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "msaa") {
             s.msaa_samples = normalize_msaa_samples(v);
@@ -527,6 +558,15 @@ impl OpenKorSettings {
             && let Some(q) = ReflectionQuality::from_ini_str(&v)
         {
             s.reflections = q;
+        }
+        if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "bloom") {
+            s.bloom = v;
+        }
+        if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "ao") {
+            s.ao = v;
+        }
+        if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "fxaa") {
+            s.fxaa = v;
         }
 
         if let Some(v) = parse_bool_field(&doc, "DISPLAY", "vsync") {
@@ -639,6 +679,9 @@ impl OpenKorSettings {
             "reflections={}\r\n",
             self.reflections.as_ini_str()
         ));
+        out.push_str(&format!("bloom={}\r\n", i32::from(self.bloom)));
+        out.push_str(&format!("ao={}\r\n", i32::from(self.ao)));
+        out.push_str(&format!("fxaa={}\r\n", i32::from(self.fxaa)));
         out.push_str("\r\n[DISPLAY]\r\n");
         out.push_str(&format!("vsync={}\r\n", i32::from(self.vsync)));
         out.push_str(&format!("max_fps={}\r\n", self.max_fps.min(1000)));
@@ -685,6 +728,9 @@ pub struct OpenKorCliShadow {
     pub no_lod: Option<bool>,
     pub shadows: Option<ShadowQuality>,
     pub reflections: Option<ReflectionQuality>,
+    pub bloom: Option<bool>,
+    pub ao: Option<bool>,
+    pub fxaa: Option<bool>,
     pub vsync: Option<bool>,
     pub max_fps: Option<u32>,
     pub render_interpolation: Option<bool>,
@@ -773,6 +819,33 @@ impl OpenKorCliShadow {
         }
     }
 
+    /// Applies a CLI `--bloom` override without clobbering disk `bloom` or `preset`.
+    pub fn override_bloom(&mut self, active: &mut OpenKorSettings, bloom: bool) {
+        if active.bloom != bloom {
+            self.preset.get_or_insert(active.preset);
+            self.bloom.get_or_insert(active.bloom);
+            active.bloom = bloom;
+        }
+    }
+
+    /// Applies a CLI `--ao` override without clobbering disk `ao` or `preset`.
+    pub fn override_ao(&mut self, active: &mut OpenKorSettings, ao: bool) {
+        if active.ao != ao {
+            self.preset.get_or_insert(active.preset);
+            self.ao.get_or_insert(active.ao);
+            active.ao = ao;
+        }
+    }
+
+    /// Applies a CLI `--fxaa` override without clobbering disk `fxaa` or `preset`.
+    pub fn override_fxaa(&mut self, active: &mut OpenKorSettings, fxaa: bool) {
+        if active.fxaa != fxaa {
+            self.preset.get_or_insert(active.preset);
+            self.fxaa.get_or_insert(active.fxaa);
+            active.fxaa = fxaa;
+        }
+    }
+
     /// Clears all graphics CLI shadows when the user explicitly selects a [`GraphicsPreset`] in UI.
     pub fn clear_graphics_shadows(&mut self) {
         self.preset = None;
@@ -781,6 +854,9 @@ impl OpenKorCliShadow {
         self.no_lod = None;
         self.shadows = None;
         self.reflections = None;
+        self.bloom = None;
+        self.ao = None;
+        self.fxaa = None;
     }
 
     /// Produces the [`OpenKorSettings`] snapshot to write to `openkor.ini`, preserving any active
@@ -805,6 +881,15 @@ impl OpenKorCliShadow {
         }
         if let Some(rf) = self.reflections {
             out.reflections = rf;
+        }
+        if let Some(bl) = self.bloom {
+            out.bloom = bl;
+        }
+        if let Some(ao) = self.ao {
+            out.ao = ao;
+        }
+        if let Some(fx) = self.fxaa {
+            out.fxaa = fx;
         }
         if let Some(v) = self.vsync {
             out.vsync = v;
@@ -891,10 +976,12 @@ mod tests {
         assert!(s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::Low);
         assert_eq!(s.reflections, ReflectionQuality::Low);
+        assert!(s.bloom && !s.ao && s.fxaa);
         s.apply_preset(GraphicsPreset::Classic, 0b111);
         assert!(!s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::Off);
         assert_eq!(s.reflections, ReflectionQuality::Off);
+        assert!(!s.bloom && !s.ao && !s.fxaa);
 
         s.apply_preset(GraphicsPreset::High, 0b111);
         assert_eq!(s.preset, GraphicsPreset::High);
@@ -905,6 +992,7 @@ mod tests {
         assert!(s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::High);
         assert_eq!(s.reflections, ReflectionQuality::High);
+        assert!(s.bloom && s.ao == !cfg!(target_os = "android") && s.fxaa);
 
         s.apply_preset(GraphicsPreset::Ultra, 0b011); // adapter only supports 1x/2x
         assert_eq!(s.msaa_samples, 2);
@@ -913,23 +1001,30 @@ mod tests {
         assert!(s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::Ultra);
         assert_eq!(s.reflections, ReflectionQuality::Ultra);
+        assert!(s.bloom && s.ao == !cfg!(target_os = "android") && s.fxaa);
 
         let encoded = s.encode_ini();
         assert!(encoded.contains("clustered_lighting=1"));
         assert!(encoded.contains("shadows=ultra"));
         assert!(encoded.contains("reflections=ultra"));
+        assert!(encoded.contains("bloom=1"));
+        assert!(encoded.contains("fxaa=1"));
         let parsed = OpenKorSettings::parse_openkor_ini(encoded.as_bytes());
         assert_eq!(parsed, s);
 
-        // Legacy pre-Phase-5 INI files without `shadows=` / `reflections=` derive cleanly from `preset`.
+        // Legacy pre-Phase-6 INI files without `shadows=` / `reflections=` / `bloom=` / `ao=` / `fxaa=` derive cleanly from `preset`.
         let legacy_custom = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=Custom\r\n");
         assert!(!legacy_custom.clustered_lighting);
         assert_eq!(legacy_custom.shadows, ShadowQuality::Off);
         assert_eq!(legacy_custom.reflections, ReflectionQuality::Off);
+        assert!(!legacy_custom.bloom && !legacy_custom.ao && !legacy_custom.fxaa);
         let legacy_high = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=High\r\n");
         assert!(legacy_high.clustered_lighting);
         assert_eq!(legacy_high.shadows, ShadowQuality::High);
         assert_eq!(legacy_high.reflections, ReflectionQuality::High);
+        assert!(
+            legacy_high.bloom && legacy_high.ao == !cfg!(target_os = "android") && legacy_high.fxaa
+        );
 
         // Malformed integers and unknown future keys must keep safe defaults, never clamp 0.
         let malformed = concat!(
@@ -1012,6 +1107,9 @@ mod tests {
         shadow.override_no_lod(&mut active, false);
         shadow.override_shadows(&mut active, ShadowQuality::Low);
         shadow.override_reflections(&mut active, ReflectionQuality::Low);
+        shadow.override_bloom(&mut active, false);
+        shadow.override_ao(&mut active, false);
+        shadow.override_fxaa(&mut active, false);
 
         assert!(!active.vsync);
         assert_eq!(active.render_scale_pct, 75);
@@ -1019,6 +1117,7 @@ mod tests {
         assert!(!active.no_lod);
         assert_eq!(active.shadows, ShadowQuality::Low);
         assert_eq!(active.reflections, ReflectionQuality::Low);
+        assert!(!active.bloom && !active.ao && !active.fxaa);
         assert_eq!(active.preset, GraphicsPreset::High);
 
         // Changing max_fps in UI must NOT clobber --no-vsync or graphics overrides on disk.
@@ -1036,6 +1135,7 @@ mod tests {
         assert!(disk.no_lod);
         assert_eq!(disk.shadows, ShadowQuality::High);
         assert_eq!(disk.reflections, ReflectionQuality::High);
+        assert!(disk.bloom && disk.ao == !cfg!(target_os = "android") && disk.fxaa);
 
         // Explicitly choosing a preset clears graphics shadows while keeping --no-vsync shadow.
         active.apply_preset(GraphicsPreset::Medium, 0b111);
@@ -1047,6 +1147,7 @@ mod tests {
         assert!(!disk2.no_lod);
         assert_eq!(disk2.shadows, ShadowQuality::Medium);
         assert_eq!(disk2.reflections, ReflectionQuality::Medium);
+        assert!(disk2.bloom && !disk2.ao && disk2.fxaa);
         assert!(disk2.vsync, "unrelated --no-vsync shadow remains intact");
     }
 }

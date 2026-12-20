@@ -1,49 +1,35 @@
 //! Offscreen scene render targets (`FrameTargets`): decoupled HDR/MSAA/depth, native LDR,
-//! `GrabbedScene` snapshot, format-tracked windscreen refraction buffer, and lazy Desktop-only
-//! Prepass + SSR + MSAA-cab targets (`SsrTargets`).
+//! `GrabbedScene` snapshot, format-tracked windscreen refraction buffer, and lazy Desktop
+//! Prepass / GTAO / SSR / Bloom / FXAA targets.
 
 use std::num::NonZeroU64;
 
-use crate::shaders::SSR_UNIFORMS_SIZE;
+use crate::shaders::{GTAO_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE};
 
 use super::init::{
     create_hdr_targets, create_ldr_target, create_scene_depth, create_scene_hdr_msaa,
 };
 use super::resources::create_tex_sampler_bg;
 use super::{
-    REVERSED_Z_FAR, SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, sanitize_render_scale, scaled_hdr_dims,
+    REVERSED_Z_FAR, SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT, sanitize_render_scale,
+    scaled_hdr_dims,
 };
 
-/// Lazily allocated Desktop-only targets for Pass 3 Prepass, Pass 3.5 Depth Resolve,
-/// Pass 6 SSR + bilateral composite, and Pass 8 MSAA 3D cabin compositing.
-pub(crate) struct SsrTargets {
+/// Lazily allocated Desktop-only Prepass targets shared by GTAO and SSR (`normal_rough`,
+/// `scene_depth_1x`, `depth_resolve_bg`, and MSAA 3D cabin composite buffer `cab_1x`).
+pub(crate) struct PrepassTargets {
     pub(crate) hdr_width: u32,
     pub(crate) hdr_height: u32,
     pub(crate) msaa_samples: u32,
-    pub(crate) ssr_width: u32,
-    pub(crate) ssr_height: u32,
-    pub(crate) scale_divisor: u32,
     pub(crate) _normal_rough_1x: wgpu::Texture,
     pub(crate) normal_rough_1x_view: wgpu::TextureView,
     pub(crate) normal_rough_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
     pub(crate) scene_depth_1x: Option<(wgpu::Texture, wgpu::TextureView)>,
-    pub(crate) _depth_hiz: wgpu::Texture,
-    pub(crate) hiz_mip_views: Vec<wgpu::TextureView>,
-    pub(crate) hiz_mip_dims: Vec<(u32, u32)>,
-    pub(crate) hiz_src_bgs: Vec<wgpu::BindGroup>,
-    pub(crate) _ssr_ping: wgpu::Texture,
-    pub(crate) ssr_ping_view: wgpu::TextureView,
-    pub(crate) _ssr_pong: wgpu::Texture,
-    pub(crate) ssr_pong_view: wgpu::TextureView,
     pub(crate) cab_1x: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) depth_resolve_bg: Option<wgpu::BindGroup>,
-    pub(crate) ssr_bgs: [wgpu::BindGroup; 2],
-    pub(crate) ssr_composite_bgs: [wgpu::BindGroup; 2],
-    pub(crate) ssr_curr_index: usize,
-    pub(crate) ssr_history_valid: bool,
 }
 
-impl SsrTargets {
+impl PrepassTargets {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
@@ -51,24 +37,11 @@ impl SsrTargets {
         hdr_width: u32,
         hdr_height: u32,
         msaa_samples: u32,
-        scale_divisor: u32,
-        scene_hdr_view: &wgpu::TextureView,
         scene_depth_view: &wgpu::TextureView,
-        env_cube_view: &wgpu::TextureView,
-        ssr_ub: &wgpu::Buffer,
-        env_linear_sampler: &wgpu::Sampler,
         blit_tex_bgl: &wgpu::BindGroupLayout,
         blit_linear_sampler: &wgpu::Sampler,
         depth_resolve_bgl: &wgpu::BindGroupLayout,
-        depth_hiz_from_depth_bgl: &wgpu::BindGroupLayout,
-        depth_hiz_from_hiz_bgl: &wgpu::BindGroupLayout,
-        ssr_bgl: &wgpu::BindGroupLayout,
-        ssr_composite_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
-        let div = scale_divisor.max(1);
-        let ssr_width = (hdr_width / div).max(1);
-        let ssr_height = (hdr_height / div).max(1);
-
         let normal_rough_1x = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("openkor-normal-rough-1x"),
             size: wgpu::Extent3d {
@@ -128,29 +101,6 @@ impl SsrTargets {
             (tex, view)
         });
 
-        let mk_ssr_tex = |label: &'static str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: ssr_width,
-                    height: ssr_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SCENE_HDR_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            (tex, view)
-        };
-        let (ssr_ping, ssr_ping_view) = mk_ssr_tex("openkor-ssr-ping");
-        let (ssr_pong, ssr_pong_view) = mk_ssr_tex("openkor-ssr-pong");
-
         let cab_1x = (msaa_samples > 1).then(|| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("openkor-cab-1x"),
@@ -190,7 +140,318 @@ impl SsrTargets {
             })
         });
 
-        let resolved_depth_view = scene_depth_1x.as_ref().map_or(scene_depth_view, |(_, v)| v);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("openkor-prepass-targets-init-enc"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-normal-rough-1x-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &normal_rough_1x_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        if let Some((_, depth_1x_view)) = &scene_depth_1x {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-scene-depth-1x-clear"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_1x_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+        }
+        if let Some((_, cab_view, _)) = &cab_1x {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-cab-1x-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cab_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        queue.submit(core::iter::once(encoder.finish()));
+
+        Self {
+            hdr_width,
+            hdr_height,
+            msaa_samples,
+            _normal_rough_1x: normal_rough_1x,
+            normal_rough_1x_view,
+            normal_rough_msaa,
+            scene_depth_1x,
+            cab_1x,
+            depth_resolve_bg,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolved_depth_view<'a>(
+        &'a self,
+        scene_depth_view: &'a wgpu::TextureView,
+    ) -> &'a wgpu::TextureView {
+        self.scene_depth_1x
+            .as_ref()
+            .map_or(scene_depth_view, |(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, hdr_w: u32, hdr_h: u32, msaa: u32) -> bool {
+        self.hdr_width == hdr_w && self.hdr_height == hdr_h && self.msaa_samples == msaa
+    }
+}
+
+/// Lazily allocated Desktop half-res `R8Unorm` GTAO targets (`ao_raw`, `ao_blur_h`, `ao_final`).
+pub(crate) struct AoTargets {
+    pub(crate) hdr_width: u32,
+    pub(crate) hdr_height: u32,
+    pub(crate) msaa_samples: u32,
+    pub(crate) ao_width: u32,
+    pub(crate) ao_height: u32,
+    pub(crate) _ao_raw: wgpu::Texture,
+    pub(crate) ao_raw_view: wgpu::TextureView,
+    pub(crate) _ao_blur_h: wgpu::Texture,
+    pub(crate) ao_blur_h_view: wgpu::TextureView,
+    pub(crate) _ao_final: wgpu::Texture,
+    pub(crate) ao_final_view: wgpu::TextureView,
+    pub(crate) gtao_bg: wgpu::BindGroup,
+    pub(crate) gtao_blur_h_bg: wgpu::BindGroup,
+    pub(crate) gtao_blur_v_bg: wgpu::BindGroup,
+}
+
+impl AoTargets {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hdr_width: u32,
+        hdr_height: u32,
+        msaa_samples: u32,
+        resolved_depth_view: &wgpu::TextureView,
+        normal_rough_1x_view: &wgpu::TextureView,
+        gtao_ub: &wgpu::Buffer,
+        gtao_bgl: &wgpu::BindGroupLayout,
+        gtao_blur_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let half_w = (hdr_width / 2).max(1);
+        let half_h = (hdr_height / 2).max(1);
+        let max_ao = half_w.max(half_h);
+        // Cap GTAO long edge at 640 px (exact half-res at 720p; avoids 7x depth-cache thrashing at 4K/Retina).
+        let (ao_width, ao_height) = if max_ao > 640 {
+            (
+                ((half_w * 640) / max_ao).max(1),
+                ((half_h * 640) / max_ao).max(1),
+            )
+        } else {
+            (half_w, half_h)
+        };
+        let mk_ao_tex = |label: &'static str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: ao_width,
+                    height: ao_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (ao_raw, ao_raw_view) = mk_ao_tex("openkor-gtao-raw");
+        let (ao_blur_h, ao_blur_h_view) = mk_ao_tex("openkor-gtao-blur-h");
+        let (ao_final, ao_final_view) = mk_ao_tex("openkor-gtao-final");
+
+        let gtao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("openkor-gtao-bg"),
+            layout: gtao_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: gtao_ub,
+                        offset: 0,
+                        size: NonZeroU64::new(GTAO_UNIFORMS_SIZE),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(normal_rough_1x_view),
+                },
+            ],
+        });
+        let mk_blur_bg = |label: &'static str, src_view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: gtao_blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: gtao_ub,
+                            offset: 0,
+                            size: NonZeroU64::new(GTAO_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(resolved_depth_view),
+                    },
+                ],
+            })
+        };
+        let gtao_blur_h_bg = mk_blur_bg("openkor-gtao-blur-h-bg", &ao_raw_view);
+        let gtao_blur_v_bg = mk_blur_bg("openkor-gtao-blur-v-bg", &ao_blur_h_view);
+
+        // Clear all three R8Unorm targets to 1.0 (unoccluded) on creation for Vulkan layout safety.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("openkor-gtao-targets-init-enc"),
+        });
+        for view in [&ao_raw_view, &ao_blur_h_view, &ao_final_view] {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-gtao-init-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        queue.submit(core::iter::once(encoder.finish()));
+
+        Self {
+            hdr_width,
+            hdr_height,
+            msaa_samples,
+            ao_width,
+            ao_height,
+            _ao_raw: ao_raw,
+            ao_raw_view,
+            _ao_blur_h: ao_blur_h,
+            ao_blur_h_view,
+            _ao_final: ao_final,
+            ao_final_view,
+            gtao_bg,
+            gtao_blur_h_bg,
+            gtao_blur_v_bg,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, hdr_w: u32, hdr_h: u32, msaa: u32) -> bool {
+        self.hdr_width == hdr_w && self.hdr_height == hdr_h && self.msaa_samples == msaa
+    }
+}
+
+/// Lazily allocated Desktop-only targets for Pass 6 Hi-Z + SSR + bilateral composite.
+pub(crate) struct SsrTargets {
+    pub(crate) hdr_width: u32,
+    pub(crate) hdr_height: u32,
+    pub(crate) msaa_samples: u32,
+    pub(crate) ssr_width: u32,
+    pub(crate) ssr_height: u32,
+    pub(crate) scale_divisor: u32,
+    pub(crate) _depth_hiz: wgpu::Texture,
+    pub(crate) hiz_mip_views: Vec<wgpu::TextureView>,
+    pub(crate) hiz_mip_dims: Vec<(u32, u32)>,
+    pub(crate) hiz_src_bgs: Vec<wgpu::BindGroup>,
+    pub(crate) _ssr_ping: wgpu::Texture,
+    pub(crate) ssr_ping_view: wgpu::TextureView,
+    pub(crate) _ssr_pong: wgpu::Texture,
+    pub(crate) ssr_pong_view: wgpu::TextureView,
+    pub(crate) ssr_bgs: [wgpu::BindGroup; 2],
+    pub(crate) ssr_composite_bgs: [wgpu::BindGroup; 2],
+    pub(crate) ssr_curr_index: usize,
+    pub(crate) ssr_history_valid: bool,
+}
+
+impl SsrTargets {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hdr_width: u32,
+        hdr_height: u32,
+        msaa_samples: u32,
+        scale_divisor: u32,
+        scene_hdr_view: &wgpu::TextureView,
+        resolved_depth_view: &wgpu::TextureView,
+        normal_rough_1x_view: &wgpu::TextureView,
+        env_cube_view: &wgpu::TextureView,
+        ssr_ub: &wgpu::Buffer,
+        env_linear_sampler: &wgpu::Sampler,
+        depth_hiz_from_depth_bgl: &wgpu::BindGroupLayout,
+        depth_hiz_from_hiz_bgl: &wgpu::BindGroupLayout,
+        ssr_bgl: &wgpu::BindGroupLayout,
+        ssr_composite_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let div = scale_divisor.max(1);
+        let ssr_width = (hdr_width / div).max(1);
+        let ssr_height = (hdr_height / div).max(1);
+
+        let mk_ssr_tex = |label: &'static str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: ssr_width,
+                    height: ssr_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (ssr_ping, ssr_ping_view) = mk_ssr_tex("openkor-ssr-ping");
+        let (ssr_pong, ssr_pong_view) = mk_ssr_tex("openkor-ssr-pong");
 
         // Conservative Max-Z Reversed-Z Hi-Z pyramid (`1/2`, `1/4` res, `R32Float`).
         let hiz_w0 = (hdr_width / 2).max(1);
@@ -228,7 +489,7 @@ impl SsrTargets {
         }
         let mut hiz_src_bgs = Vec::with_capacity(hiz_mips as usize);
         hiz_src_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("openkor-depth-hiz-src-0"),
+            label: Some("openkor-depth-hiz-src-0-bg"),
             layout: depth_hiz_from_depth_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -237,7 +498,7 @@ impl SsrTargets {
         }));
         for level in 1..(hiz_mips as usize) {
             hiz_src_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("openkor-depth-hiz-src-mip"),
+                label: Some("openkor-depth-hiz-src-mip-bg"),
                 layout: depth_hiz_from_hiz_bgl,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
@@ -269,7 +530,7 @@ impl SsrTargets {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&normal_rough_1x_view),
+                        resource: wgpu::BindingResource::TextureView(normal_rough_1x_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -314,7 +575,7 @@ impl SsrTargets {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&normal_rough_1x_view),
+                        resource: wgpu::BindingResource::TextureView(normal_rough_1x_view),
                     },
                 ],
             })
@@ -324,68 +585,14 @@ impl SsrTargets {
             mk_comp_bg("openkor-ssr-comp-bg-1", &ssr_pong_view),
         ];
 
-        // Explicitly clear freshly created SSR ping/pong and normal/depth/cab targets to prevent
-        // Vulkan uninitialized-layout or 0.0 * NaN hazards on frame 0.
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("openkor-ssr-targets-init-enc"),
         });
-        for (label, view, clear_color) in [
-            (
-                "openkor-ssr-ping-clear",
-                &ssr_ping_view,
-                wgpu::Color::TRANSPARENT,
-            ),
-            (
-                "openkor-ssr-pong-clear",
-                &ssr_pong_view,
-                wgpu::Color::TRANSPARENT,
-            ),
-            (
-                "openkor-normal-rough-clear",
-                &normal_rough_1x_view,
-                wgpu::Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 1.0,
-                    a: 0.0,
-                },
-            ),
-        ] {
+        for view in [&ssr_ping_view, &ssr_pong_view] {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
+                label: Some("openkor-ssr-init-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-        }
-        if let Some((_, depth_1x_view)) = &scene_depth_1x {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("openkor-scene-depth-1x-clear"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_1x_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-        }
-        if let Some((_, cab_view, _)) = &cab_1x {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("openkor-cab-1x-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: cab_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -422,10 +629,6 @@ impl SsrTargets {
             ssr_width,
             ssr_height,
             scale_divisor: div,
-            _normal_rough_1x: normal_rough_1x,
-            normal_rough_1x_view,
-            normal_rough_msaa,
-            scene_depth_1x,
             _depth_hiz: depth_hiz,
             hiz_mip_views,
             hiz_mip_dims,
@@ -434,8 +637,6 @@ impl SsrTargets {
             ssr_ping_view,
             _ssr_pong: ssr_pong,
             ssr_pong_view,
-            cab_1x,
-            depth_resolve_bg,
             ssr_bgs,
             ssr_composite_bgs,
             ssr_curr_index: 0,
@@ -449,6 +650,192 @@ impl SsrTargets {
             && self.hdr_height == hdr_h
             && self.msaa_samples == msaa
             && self.scale_divisor == div
+    }
+}
+
+/// Lazily allocated 4-mip `Rgba16Float` pyramid for energy-conserving HDR Bloom (all 4 OSes).
+/// Uses separate per-mip textures (avoiding cross-mip same-texture hazard stalls on Metal/Vulkan)
+/// and caps mip-0 long edge at `768` px so Retina/4K displays stay cache-resident.
+pub(crate) struct BloomTargets {
+    pub(crate) hdr_width: u32,
+    pub(crate) hdr_height: u32,
+    pub(crate) _mip_textures: Vec<wgpu::Texture>,
+    pub(crate) mip_views: Vec<wgpu::TextureView>,
+    pub(crate) mip_dims: Vec<(u32, u32)>,
+    /// Bind groups for downsample: `[0]` reads `scene_hdr_view`, `[k]` reads `mip_views[k - 1]`.
+    pub(crate) down_bgs: Vec<wgpu::BindGroup>,
+    /// Bind groups for upsample: `[k]` (`k = 0..mips-1`) reads `mip_views[k + 1]`.
+    pub(crate) up_bgs: Vec<wgpu::BindGroup>,
+}
+
+impl BloomTargets {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        hdr_width: u32,
+        hdr_height: u32,
+        scene_hdr_view: &wgpu::TextureView,
+        blit_tex_bgl: &wgpu::BindGroupLayout,
+        blit_linear_sampler: &wgpu::Sampler,
+    ) -> Self {
+        let half_w = (hdr_width / 2).max(1);
+        let half_h = (hdr_height / 2).max(1);
+        let max_half = half_w.max(half_h);
+        let (w0, h0) = if max_half > 512 {
+            (
+                ((half_w * 512) / max_half).max(1),
+                ((half_h * 512) / max_half).max(1),
+            )
+        } else {
+            (half_w, half_h)
+        };
+        let max_levels = (32 - w0.max(h0).leading_zeros()).max(1);
+        let mips = max_levels.min(4);
+        let mut mip_textures = Vec::with_capacity(mips as usize);
+        let mut mip_views = Vec::with_capacity(mips as usize);
+        let mut mip_dims = Vec::with_capacity(mips as usize);
+        for level in 0..mips {
+            let mw = (w0 >> level).max(1);
+            let mh = (h0 >> level).max(1);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("openkor-bloom-mip-tex"),
+                size: wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            mip_dims.push((mw, mh));
+            mip_textures.push(tex);
+            mip_views.push(view);
+        }
+        let mut down_bgs = Vec::with_capacity(mips as usize);
+        down_bgs.push(create_tex_sampler_bg(
+            device,
+            "openkor-bloom-down-0-bg",
+            blit_tex_bgl,
+            scene_hdr_view,
+            blit_linear_sampler,
+        ));
+        for level in 1..(mips as usize) {
+            down_bgs.push(create_tex_sampler_bg(
+                device,
+                "openkor-bloom-down-mip-bg",
+                blit_tex_bgl,
+                &mip_views[level - 1],
+                blit_linear_sampler,
+            ));
+        }
+        let mut up_bgs = Vec::with_capacity((mips as usize).saturating_sub(1));
+        for level in 0..(mips as usize).saturating_sub(1) {
+            up_bgs.push(create_tex_sampler_bg(
+                device,
+                "openkor-bloom-up-mip-bg",
+                blit_tex_bgl,
+                &mip_views[level + 1],
+                blit_linear_sampler,
+            ));
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("openkor-bloom-init-enc"),
+        });
+        for view in &mip_views {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-bloom-init-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        queue.submit(core::iter::once(encoder.finish()));
+
+        Self {
+            hdr_width,
+            hdr_height,
+            _mip_textures: mip_textures,
+            mip_views,
+            mip_dims,
+            down_bgs,
+            up_bgs,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, hdr_w: u32, hdr_h: u32) -> bool {
+        self.hdr_width == hdr_w && self.hdr_height == hdr_h
+    }
+}
+
+/// Lazily allocated native-resolution LDR+luma intermediate target for 3D-only FXAA when `msaa == 1`.
+pub(crate) struct FxaaTarget {
+    pub(crate) scene_width: u32,
+    pub(crate) scene_height: u32,
+    pub(crate) _ldr_luma: wgpu::Texture,
+    pub(crate) ldr_luma_view: wgpu::TextureView,
+    pub(crate) fxaa_bg: wgpu::BindGroup,
+}
+
+impl FxaaTarget {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        scene_width: u32,
+        scene_height: u32,
+        blit_tex_bgl: &wgpu::BindGroupLayout,
+        blit_linear_sampler: &wgpu::Sampler,
+    ) -> Self {
+        let ldr_luma = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-fxaa-src-ldr"),
+            size: wgpu::Extent3d {
+                width: scene_width,
+                height: scene_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_LDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let ldr_luma_view = ldr_luma.create_view(&wgpu::TextureViewDescriptor::default());
+        let fxaa_bg = create_tex_sampler_bg(
+            device,
+            "openkor-fxaa-src-bg",
+            blit_tex_bgl,
+            &ldr_luma_view,
+            blit_linear_sampler,
+        );
+        Self {
+            scene_width,
+            scene_height,
+            _ldr_luma: ldr_luma,
+            ldr_luma_view,
+            fxaa_bg,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, w: u32, h: u32) -> bool {
+        self.scene_width == w && self.scene_height == h
     }
 }
 
@@ -469,7 +856,11 @@ pub(crate) struct FrameTargets {
     pub(crate) scene_depth_view: wgpu::TextureView,
     pub(crate) scene_hdr_blit_bg: wgpu::BindGroup,
     pub(crate) scene_ldr_blit_bg: wgpu::BindGroup,
+    pub(crate) prepass: Option<PrepassTargets>,
+    pub(crate) ao: Option<AoTargets>,
     pub(crate) ssr: Option<SsrTargets>,
+    pub(crate) bloom: Option<BloomTargets>,
+    pub(crate) fxaa: Option<FxaaTarget>,
     pub(crate) grabbed_scene: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
     pub(crate) grabbed_valid: bool,
     pub(crate) grabbed_blit_bg: Option<wgpu::BindGroup>,
@@ -529,7 +920,11 @@ impl FrameTargets {
             scene_depth_view: hdr_targets.depth_view,
             scene_hdr_blit_bg,
             scene_ldr_blit_bg,
+            prepass: None,
+            ao: None,
             ssr: None,
+            bloom: None,
+            fxaa: None,
             grabbed_scene: None,
             grabbed_valid: false,
             grabbed_blit_bg: None,
@@ -568,7 +963,10 @@ impl FrameTargets {
             &self.scene_hdr_view,
             blit_linear_sampler,
         );
+        self.prepass = None;
+        self.ao = None;
         self.ssr = None;
+        self.bloom = None;
         true
     }
 
@@ -582,7 +980,12 @@ impl FrameTargets {
             create_scene_depth(device, self.hdr_width, self.hdr_height, sample_count);
         self.scene_depth = depth;
         self.scene_depth_view = depth_view;
+        self.prepass = None;
+        self.ao = None;
         self.ssr = None;
+        if sample_count > 1 {
+            self.fxaa = None;
+        }
     }
 
     /// Recreates both native LDR and scaled HDR/MSAA/depth targets after a window resize.
@@ -624,6 +1027,10 @@ impl FrameTargets {
             &self.scene_ldr_view,
             blit_linear_sampler,
         );
+        self.prepass = None;
+        self.ao = None;
         self.ssr = None;
+        self.bloom = None;
+        self.fxaa = None;
     }
 }

@@ -11,10 +11,12 @@ use crate::math::{
 use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
-    FRAME_UNIFORMS_SIZE, GlassRefractMode, MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms,
+    DEFAULT_BLOOM_INTENSITY, FRAME_UNIFORMS_SIZE, GTAO_UNIFORMS_SIZE, GlassRefractMode,
+    MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms, RESOLVE_POST_UNIFORMS_SIZE,
     SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE,
     pack_blit_uniforms_env_mip_downsample, pack_blit_uniforms_hdr_passthrough,
-    pack_blit_uniforms_mode, pack_shadow_uniforms, pack_spot_shadow_uniforms,
+    pack_blit_uniforms_mode, pack_resolve_post_uniforms, pack_shadow_uniforms,
+    pack_spot_shadow_uniforms,
 };
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
@@ -40,7 +42,7 @@ use init::{
 use pipeline::FramePipeline;
 use profiler::PassProfiler;
 use resources::create_tex_sampler_bg;
-use targets::{FrameTargets, SsrTargets};
+use targets::{AoTargets, BloomTargets, FrameTargets, FxaaTarget, PrepassTargets, SsrTargets};
 
 const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SCENE_LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -214,6 +216,7 @@ enum PendingOp {
     },
     EndPrepass,
     DepthResolve,
+    ExecuteGtao,
     ExecuteSsr {
         ssr_index: u8,
         run_raymarch: bool,
@@ -641,12 +644,25 @@ pub struct RenderEngine {
     shadow_ub: wgpu::Buffer,
     spot_shadow_ub: wgpu::Buffer,
     ssr_ub: wgpu::Buffer,
+    gtao_ub: wgpu::Buffer,
+    _dummy_ao_tex: wgpu::Texture,
+    dummy_ao_view: wgpu::TextureView,
+    _dummy_bloom_tex: wgpu::Texture,
+    dummy_bloom_view: wgpu::TextureView,
+    _resolve_post_ub: wgpu::Buffer,
+    resolve_post_ub_bg: wgpu::BindGroup,
+    resolve_post_ub_stride: u32,
+    resolve_post_tex_bg: wgpu::BindGroup,
     shadow_quality: ShadowQuality,
     reflection_quality: ReflectionQuality,
+    bloom_enabled: bool,
+    ao_enabled: bool,
+    fxaa_enabled: bool,
     active_shadow_pass: Option<ActiveShadowPass>,
     active_env_probe_face: Option<ActiveEnvProbeFace>,
     active_render_phase: ActiveRenderPhase,
     prepass_ready_this_frame: bool,
+    ao_ready_this_frame: bool,
     pipeline: FramePipeline,
     profiler: PassProfiler,
 
@@ -696,8 +712,6 @@ pub struct RenderEngine {
     curr_ssr_fog_from_wet: bool,
     last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
     render_debug_view: RenderDebugView,
-    csm_shadow_enabled: bool,
-    spot_shadow_enabled: bool,
     surface_wetness: f32,
     rain_intensity: f32,
     frame_time_secs: f32,
@@ -1009,6 +1023,120 @@ impl RenderEngine {
             }],
         });
 
+        let gtao_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-gtao-ub"),
+            size: GTAO_UNIFORMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_ao_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-dummy-ao-1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            dummy_ao_tex.as_image_copy(),
+            &[255u8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_ao_view = dummy_ao_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let dummy_bloom_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-dummy-bloom-1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            dummy_bloom_tex.as_image_copy(),
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_bloom_view = dummy_bloom_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Static 4-slot aligned uniform buffer for Pass 9 `resolve_post.wgsl`:
+        // slot 0: (bloom=0.0, luma=false), slot 1: (bloom=0.14, luma=false),
+        // slot 2: (bloom=0.0, luma=true),  slot 3: (bloom=0.14, luma=true).
+        let resolve_post_ub_stride = (small_uniform_stride_words * 4) as u32;
+        let resolve_post_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-resolve-post-ub"),
+            size: u64::from(resolve_post_ub_stride) * 4,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for (slot, (bi, luma)) in [
+            (0.0_f32, false),
+            (DEFAULT_BLOOM_INTENSITY, false),
+            (0.0_f32, true),
+            (DEFAULT_BLOOM_INTENSITY, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let words = pack_resolve_post_uniforms(bi, luma);
+            queue.write_buffer(
+                &resolve_post_ub,
+                u64::from(resolve_post_ub_stride) * (slot as u64),
+                bytemuck::cast_slice(&words),
+            );
+        }
+        let resolve_post_ub_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("openkor-resolve-post-ub-bg"),
+            layout: &pipeline.resolve_post_uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &resolve_post_ub,
+                    offset: 0,
+                    size: NonZeroU64::new(RESOLVE_POST_UNIFORMS_SIZE),
+                }),
+            }],
+        });
+        let resolve_post_tex_bg = create_resolve_post_tex_bg(
+            &device,
+            &pipeline.resolve_post_tex_bgl,
+            &targets.scene_hdr_view,
+            &dummy_bloom_view,
+            &blit_linear_sampler,
+        );
+
         let overlay_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("openkor-overlay-nearest"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1052,12 +1180,25 @@ impl RenderEngine {
             shadow_ub,
             spot_shadow_ub,
             ssr_ub,
+            gtao_ub,
+            _dummy_ao_tex: dummy_ao_tex,
+            dummy_ao_view,
+            _dummy_bloom_tex: dummy_bloom_tex,
+            dummy_bloom_view,
+            _resolve_post_ub: resolve_post_ub,
+            resolve_post_ub_bg,
+            resolve_post_ub_stride,
+            resolve_post_tex_bg,
             shadow_quality: ShadowQuality::Off,
             reflection_quality: ReflectionQuality::Off,
+            bloom_enabled: false,
+            ao_enabled: false,
+            fxaa_enabled: false,
             active_shadow_pass: None,
             active_env_probe_face: None,
             active_render_phase: ActiveRenderPhase::Scene,
             prepass_ready_this_frame: false,
+            ao_ready_this_frame: false,
             pipeline,
             profiler,
             hdr_dirty: false,
@@ -1097,8 +1238,6 @@ impl RenderEngine {
             curr_ssr_fog_from_wet: false,
             last_frame_uniform: None,
             render_debug_view: RenderDebugView::Off,
-            csm_shadow_enabled: false,
-            spot_shadow_enabled: false,
             surface_wetness: 0.0,
             rain_intensity: 0.0,
             frame_time_secs: 0.0,
@@ -1167,6 +1306,7 @@ impl RenderEngine {
             self.active_env_probe_face = None;
             self.active_render_phase = ActiveRenderPhase::Scene;
             self.prepass_ready_this_frame = false;
+            self.ao_ready_this_frame = false;
             self.has_prev_camera_pose = false;
             self.flush();
             self.targets.update_render_scale(
@@ -1176,7 +1316,10 @@ impl RenderEngine {
                 clamped,
                 max_dim,
             );
-            self.sync_ssr_targets();
+            self.sync_desktop_and_post_targets();
+            if self.targets.bloom.is_none() {
+                self.rebuild_resolve_post_tex_bg();
+            }
             self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
             self.flush();
             self.hdr_dirty = false;
@@ -1246,7 +1389,6 @@ impl RenderEngine {
         self.shadow_quality = quality;
         if req_layers == 0 || req_res == 0 {
             self.shadow_targets.active = None;
-            self.csm_shadow_enabled = false;
             let default_words = pack_shadow_uniforms(&CsmShadowUniforms::default());
             self.queue
                 .write_buffer(&self.shadow_ub, 0, bytemuck::cast_slice(&default_words));
@@ -1268,7 +1410,6 @@ impl RenderEngine {
             ));
         }
         self.spot_shadow_targets.atlas_needs_full_clear = false;
-        self.spot_shadow_enabled = false;
         let default_spot = pack_spot_shadow_uniforms(&SpotShadowUniforms::default());
         self.queue
             .write_buffer(&self.spot_shadow_ub, 0, bytemuck::cast_slice(&default_spot));
@@ -1294,7 +1435,7 @@ impl RenderEngine {
         self.env_probe_targets.active_resolution()
     }
 
-    /// Returns `true` when optional Desktop Prepass + Screen-Space Reflections are active
+    /// Returns `true` when optional Desktop Screen-Space Reflections are active
     /// (`!cfg!(target_os = "android")` and `ReflectionQuality::High | Ultra`).
     #[inline]
     #[must_use]
@@ -1302,11 +1443,125 @@ impl RenderEngine {
         !cfg!(target_os = "android") && self.reflection_quality.ssr_scale_divisor().is_some()
     }
 
-    /// Returns `true` when lazy Desktop Prepass/SSR offscreen targets are currently allocated.
+    /// Returns `true` when optional Desktop GTAO is active (`!cfg!(target_os = "android") && ao_enabled`).
+    #[inline]
+    #[must_use]
+    pub const fn desktop_ao_active(&self) -> bool {
+        !cfg!(target_os = "android") && self.ao_enabled
+    }
+
+    /// Returns `true` when Desktop Pass 3 Prepass + Depth Resolve are required (`SSR || AO`).
+    #[inline]
+    #[must_use]
+    pub const fn desktop_prepass_active(&self) -> bool {
+        self.desktop_ssr_active() || self.desktop_ao_active()
+    }
+
+    /// Returns `true` when energy-conserving multi-mip HDR Bloom is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn bloom_enabled(&self) -> bool {
+        self.bloom_enabled
+    }
+
+    /// Returns `true` when Desktop GTAO ambient occlusion is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn ao_enabled(&self) -> bool {
+        self.ao_enabled
+    }
+
+    /// Returns `true` when 3D-only FXAA fallback is enabled (activates automatically at `msaa == 1`).
+    #[inline]
+    #[must_use]
+    pub const fn fxaa_enabled(&self) -> bool {
+        self.fxaa_enabled
+    }
+
+    /// Returns `true` when 3D-only FXAA executes on the current frame (`fxaa_enabled && msaa == 1 && debug == Off`).
+    #[inline]
+    #[must_use]
+    pub const fn fxaa_active(&self) -> bool {
+        self.fxaa_enabled
+            && self.targets.msaa_samples == 1
+            && matches!(self.render_debug_view, RenderDebugView::Off)
+    }
+
+    /// Returns `true` when lazy Desktop Prepass targets are currently allocated.
+    #[inline]
+    #[must_use]
+    pub fn has_prepass_targets(&self) -> bool {
+        self.targets.prepass.is_some()
+    }
+
+    /// Returns `true` when lazy Desktop GTAO targets are currently allocated.
+    #[inline]
+    #[must_use]
+    pub fn has_ao_targets(&self) -> bool {
+        self.targets.ao.is_some()
+    }
+
+    /// Returns `true` when lazy Desktop SSR targets are currently allocated.
     #[inline]
     #[must_use]
     pub fn has_ssr_targets(&self) -> bool {
         self.targets.ssr.is_some()
+    }
+
+    /// Returns `true` when lazy HDR Bloom pyramid targets are currently allocated.
+    #[inline]
+    #[must_use]
+    pub fn has_bloom_targets(&self) -> bool {
+        self.targets.bloom.is_some()
+    }
+
+    /// Returns `true` when the lazy 3D-only FXAA intermediate LDR target is currently allocated.
+    #[inline]
+    #[must_use]
+    pub fn has_fxaa_target(&self) -> bool {
+        self.targets.fxaa.is_some()
+    }
+
+    /// Enables or disables energy-conserving multi-mip HDR Bloom (all 4 OSes; lazy VRAM).
+    pub fn set_bloom_enabled(&mut self, enabled: bool) {
+        if self.bloom_enabled == enabled && (enabled == self.targets.bloom.is_some()) {
+            return;
+        }
+        self.flush();
+        self.bloom_enabled = enabled;
+        self.sync_bloom_targets();
+    }
+
+    /// Enables or disables Desktop Prepass-fed GTAO (auto-inactive on Android; lazy VRAM).
+    pub fn set_ao_enabled(&mut self, enabled: bool) {
+        let effective = !cfg!(target_os = "android") && enabled;
+        let curr_eff = self.desktop_ao_active();
+        if self.ao_enabled == effective && curr_eff == self.targets.ao.is_some() {
+            return;
+        }
+        self.active_env_probe_face = None;
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
+        self.flush();
+        self.ao_enabled = effective;
+        self.sync_desktop_and_post_targets();
+    }
+
+    /// Enables or disables the 3D-only FXAA fallback when `msaa == 1` (all 4 OSes; lazy VRAM).
+    pub fn set_fxaa_enabled(&mut self, enabled: bool) {
+        if self.fxaa_enabled == enabled {
+            if !enabled && self.targets.fxaa.is_some() {
+                self.flush();
+                self.targets.fxaa = None;
+            }
+            return;
+        }
+        self.flush();
+        self.fxaa_enabled = enabled;
+        if !enabled || self.targets.msaa_samples > 1 {
+            self.targets.fxaa = None;
+        }
     }
 
     /// Returns the active SSR target dimensions `(ssr_width, ssr_height)` when allocated.
@@ -1319,48 +1574,184 @@ impl RenderEngine {
             .map(|s| (s.ssr_width, s.ssr_height))
     }
 
-    /// Lazily ensures or drops Desktop-only `SsrTargets` to match `(desktop_ssr_active, hdr_size, msaa, divisor)`.
-    pub(super) fn sync_ssr_targets(&mut self) {
-        if !self.desktop_ssr_active() {
-            self.targets.ssr = None;
+    pub(super) fn rebuild_resolve_post_tex_bg(&mut self) {
+        let bloom_view = self
+            .targets
+            .bloom
+            .as_ref()
+            .map_or(&self.dummy_bloom_view, |b| &b.mip_views[0]);
+        self.resolve_post_tex_bg = create_resolve_post_tex_bg(
+            &self.device,
+            &self.pipeline.resolve_post_tex_bgl,
+            &self.targets.scene_hdr_view,
+            bloom_view,
+            &self.blit_linear_sampler,
+        );
+    }
+
+    pub(super) fn sync_bloom_targets(&mut self) {
+        if !self.bloom_enabled {
+            if self.targets.bloom.take().is_some() {
+                self.rebuild_resolve_post_tex_bg();
+            }
             return;
         }
-        let Some(div) = self.reflection_quality.ssr_scale_divisor() else {
-            self.targets.ssr = None;
-            return;
-        };
         let hdr_w = self.targets.hdr_width;
         let hdr_h = self.targets.hdr_height;
-        let msaa = self.targets.msaa_samples;
         if self
             .targets
-            .ssr
+            .bloom
             .as_ref()
-            .is_some_and(|s| s.matches(hdr_w, hdr_h, msaa, div))
+            .is_some_and(|b| b.matches(hdr_w, hdr_h))
         {
             return;
         }
-        self.targets.ssr = Some(SsrTargets::new(
+        self.targets.bloom = Some(BloomTargets::new(
             &self.device,
             &self.queue,
             hdr_w,
             hdr_h,
-            msaa,
-            div,
             &self.targets.scene_hdr_view,
-            &self.targets.scene_depth_view,
-            self.env_probe_targets.sampling_view(),
-            &self.ssr_ub,
-            &self.env_linear_sampler,
             &self.pipeline.blit_tex_bgl,
             &self.blit_linear_sampler,
-            &self.pipeline.depth_resolve_bgl,
-            &self.pipeline.depth_hiz_from_depth_bgl,
-            &self.pipeline.depth_hiz_from_hiz_bgl,
-            &self.pipeline.ssr_bgl,
-            &self.pipeline.ssr_composite_bgl,
         ));
-        self.depth_1x_valid = false;
+        self.rebuild_resolve_post_tex_bg();
+    }
+
+    pub(super) fn ensure_fxaa_target(&mut self) {
+        let sw = self.targets.scene_width;
+        let sh = self.targets.scene_height;
+        if self
+            .targets
+            .fxaa
+            .as_ref()
+            .is_some_and(|f| f.matches(sw, sh))
+        {
+            return;
+        }
+        self.targets.fxaa = Some(FxaaTarget::new(
+            &self.device,
+            sw,
+            sh,
+            &self.pipeline.blit_tex_bgl,
+            &self.blit_linear_sampler,
+        ));
+    }
+
+    /// Lazily ensures or drops Desktop Prepass, GTAO, SSR, and Bloom targets consistently.
+    pub(super) fn sync_desktop_and_post_targets(&mut self) {
+        let hdr_w = self.targets.hdr_width;
+        let hdr_h = self.targets.hdr_height;
+        let msaa = self.targets.msaa_samples;
+
+        // 1. PrepassTargets (`normal_rough`, `scene_depth_1x`, `cab_1x`) shared by GTAO & SSR.
+        if !self.desktop_prepass_active() {
+            if self.targets.ao.take().is_some() {
+                self.buffers.frame_bg = None;
+            }
+            self.targets.ssr = None;
+            self.targets.prepass = None;
+            self.depth_1x_valid = false;
+        } else {
+            let prepass_rebuilt = !self
+                .targets
+                .prepass
+                .as_ref()
+                .is_some_and(|p| p.matches(hdr_w, hdr_h, msaa));
+            if prepass_rebuilt {
+                self.targets.prepass = Some(PrepassTargets::new(
+                    &self.device,
+                    &self.queue,
+                    hdr_w,
+                    hdr_h,
+                    msaa,
+                    &self.targets.scene_depth_view,
+                    &self.pipeline.blit_tex_bgl,
+                    &self.blit_linear_sampler,
+                    &self.pipeline.depth_resolve_bgl,
+                ));
+                self.targets.ao = None;
+                self.targets.ssr = None;
+                self.buffers.frame_bg = None;
+                self.depth_1x_valid = false;
+            }
+
+            // 2. AoTargets (Desktop GTAO, keyed on `(hdr_w, hdr_h, msaa)`).
+            if !self.desktop_ao_active() {
+                if self.targets.ao.take().is_some() {
+                    self.buffers.frame_bg = None;
+                }
+            } else if !self
+                .targets
+                .ao
+                .as_ref()
+                .is_some_and(|a| a.matches(hdr_w, hdr_h, msaa))
+            {
+                let prepass = self.targets.prepass.as_ref().expect("prepass allocated");
+                let resolved_depth = prepass.resolved_depth_view(&self.targets.scene_depth_view);
+                self.targets.ao = Some(AoTargets::new(
+                    &self.device,
+                    &self.queue,
+                    hdr_w,
+                    hdr_h,
+                    msaa,
+                    resolved_depth,
+                    &prepass.normal_rough_1x_view,
+                    &self.gtao_ub,
+                    &self.pipeline.gtao_bgl,
+                    &self.pipeline.gtao_blur_bgl,
+                ));
+                self.buffers.frame_bg = None;
+            }
+
+            // 3. SsrTargets (`depth_hiz`, `ssr_ping/pong`).
+            // Keep SSR raymarch resolution bounded on HiDPI/4K targets (`> 2200` px: `Ultra`
+            // caps around ~1150 px wide, `High` around ~860 px wide) while keeping 720p/1080p exact.
+            if !self.desktop_ssr_active() {
+                self.targets.ssr = None;
+            } else if let Some(base_div) = self.reflection_quality.ssr_scale_divisor() {
+                let max_hdr = hdr_w.max(hdr_h);
+                let div = if max_hdr > 2200 {
+                    let target_max = if base_div <= 1 { 1280 } else { 960 };
+                    max_hdr.div_ceil(target_max).max(base_div)
+                } else {
+                    base_div
+                };
+                if !self
+                    .targets
+                    .ssr
+                    .as_ref()
+                    .is_some_and(|s| s.matches(hdr_w, hdr_h, msaa, div))
+                {
+                    let prepass = self.targets.prepass.as_ref().expect("prepass allocated");
+                    let resolved_depth =
+                        prepass.resolved_depth_view(&self.targets.scene_depth_view);
+                    self.targets.ssr = Some(SsrTargets::new(
+                        &self.device,
+                        &self.queue,
+                        hdr_w,
+                        hdr_h,
+                        msaa,
+                        div,
+                        &self.targets.scene_hdr_view,
+                        resolved_depth,
+                        &prepass.normal_rough_1x_view,
+                        self.env_probe_targets.sampling_view(),
+                        &self.ssr_ub,
+                        &self.env_linear_sampler,
+                        &self.pipeline.depth_hiz_from_depth_bgl,
+                        &self.pipeline.depth_hiz_from_hiz_bgl,
+                        &self.pipeline.ssr_bgl,
+                        &self.pipeline.ssr_composite_bgl,
+                    ));
+                }
+            } else {
+                self.targets.ssr = None;
+            }
+        }
+
+        // 4. BloomTargets (rebuilds `resolve_post_tex_bg` only when Bloom targets change).
+        self.sync_bloom_targets();
     }
 
     /// Invalidates SSR temporal reprojection history (call on teleports, camera cuts, or session resets).
@@ -1399,6 +1790,7 @@ impl RenderEngine {
         self.active_env_probe_face = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.flush();
         self.reflection_quality = quality;
         if need_cube_rebuild {
@@ -1415,10 +1807,10 @@ impl RenderEngine {
             }
             self.buffers.frame_bg = None;
             self.buffers.env_probe_frame_bg = None;
-            // Cubemap view changed; drop SSR bind groups so `sync_ssr_targets` rebinds to it.
+            // Cubemap view changed; drop SSR bind groups so `sync_desktop_and_post_targets` rebinds.
             self.targets.ssr = None;
         }
-        self.sync_ssr_targets();
+        self.sync_desktop_and_post_targets();
     }
 
     /// Updates presentation-only surface wetness (`0..=1`), rain intensity (`0..=1`), and wrapped
@@ -1450,7 +1842,7 @@ impl RenderEngine {
             self.targets.msaa_samples,
             self.shadow_quality != ShadowQuality::Off,
             self.reflection_quality.is_enabled(),
-            self.desktop_ssr_active(),
+            self.desktop_prepass_active(),
         )
     }
 
@@ -1518,10 +1910,11 @@ impl RenderEngine {
         self.active_env_probe_face = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.flush();
         self.targets.recreate_msaa(&self.device, target);
         self.pipeline.rebuild_for_msaa(&self.device, target);
-        self.sync_ssr_targets();
+        self.sync_desktop_and_post_targets();
 
         // Initialize fresh `scene_depth` to Reversed-Z far (`0.0`). When transitioning to MSAA > 1x,
         // seed `scene_hdr_msaa` from existing single-sample `scene_hdr` (without resolving back
@@ -1784,7 +2177,9 @@ impl RenderEngine {
         let w = width.clamp(1, max_dim);
         let h = height.clamp(1, max_dim);
 
+        let mut was_paused = false;
         if let Some(s) = self.surface.as_mut() {
+            was_paused = s.paused;
             let needs_reconfig = s.paused || s.config.width != w || s.config.height != h;
             s.paused = false;
             if needs_reconfig {
@@ -1795,6 +2190,9 @@ impl RenderEngine {
         }
 
         if w == self.targets.scene_width && h == self.targets.scene_height {
+            if was_paused {
+                self.sync_desktop_and_post_targets();
+            }
             return;
         }
 
@@ -1802,6 +2200,7 @@ impl RenderEngine {
         self.active_env_probe_face = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.has_prev_camera_pose = false;
         self.flush();
         self.targets.resize(
@@ -1812,7 +2211,10 @@ impl RenderEngine {
             h,
             max_dim,
         );
-        self.sync_ssr_targets();
+        self.sync_desktop_and_post_targets();
+        if self.targets.bloom.is_none() {
+            self.rebuild_resolve_post_tex_bg();
+        }
         self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
         self.clear_ldr([0.0, 0.0, 0.0, 1.0]);
         self.flush();
@@ -1826,9 +2228,16 @@ impl RenderEngine {
         self.active_env_probe_face = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
         self.has_prev_camera_pose = false;
         self.flush();
+        self.targets.prepass = None;
+        self.targets.ao = None;
         self.targets.ssr = None;
+        self.targets.bloom = None;
+        self.targets.fxaa = None;
+        self.buffers.frame_bg = None;
+        self.rebuild_resolve_post_tex_bg();
         self.surface = None;
     }
 
@@ -1860,10 +2269,37 @@ impl RenderEngine {
         });
         if !paused {
             self.resize(w, h);
-            self.sync_ssr_targets();
+            self.sync_desktop_and_post_targets();
         }
         Ok(())
     }
+}
+
+fn create_resolve_post_tex_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    scene_hdr_view: &wgpu::TextureView,
+    bloom_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("openkor-resolve-post-tex-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(scene_hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(bloom_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 fn create_dummy_shadow_targets(device: &wgpu::Device, queue: &wgpu::Queue) -> ShadowTargets {

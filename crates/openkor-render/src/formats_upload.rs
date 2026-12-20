@@ -2,7 +2,8 @@
 //! `.plm`, `.fon`, `.sft`, `BACKFILES`) and deterministic `BTreeMap`-backed
 //! [`SceneAssetBank`] with shared `COMMON.RES` palette inheritance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use openkor_formats::font::{FonFont, SftFont};
 use openkor_formats::msk::{MskImage, parse_msk};
@@ -300,6 +301,8 @@ struct ClusterResPack {
     tex_alpha_kind: Vec<TextureAlphaKind>,
     semantic_materials: Vec<SemanticMaterial>,
     mask_dims: Vec<Option<(i32, i32)>>,
+    prewarm_keys: Vec<(usize, Option<u16>)>,
+    prewarm_cursor: usize,
 }
 
 const STATIC_SLAB_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -533,6 +536,20 @@ impl SceneAssetBank {
         let semantic_materials =
             classify_pack_materials(&res, &tex_alpha_kind, &self.material_overrides);
 
+        let effective_pal = own_palette.unwrap_or(self.base_palette);
+        let mut prewarm_set: BTreeSet<(usize, Option<u16>)> = BTreeSet::new();
+        for m in &res.materials {
+            if (m.spec.flags & 1) != 0 && m.spec.tex_idx >= 0 {
+                let tidx = m.spec.tex_idx as usize;
+                if tidx < tex_count {
+                    let ckey = ((m.spec.flags & 2) != 0)
+                        .then(|| effective_pal.rgb565_at((m.spec.color & 255) as u8));
+                    prewarm_set.insert((tidx, ckey));
+                }
+            }
+        }
+        let prewarm_keys: Vec<(usize, Option<u16>)> = prewarm_set.into_iter().collect();
+
         self.clusters.insert(
             cluster,
             ClusterResPack {
@@ -544,6 +561,8 @@ impl SceneAssetBank {
                 tex_alpha_kind,
                 semantic_materials,
                 mask_dims,
+                prewarm_keys,
+                prewarm_cursor: 0,
             },
         );
     }
@@ -660,6 +679,61 @@ impl SceneAssetBank {
         )?;
         self.textures.insert(key, id);
         Ok(id)
+    }
+
+    /// Incrementally decodes and uploads uncached textures across mounted clusters within a strict
+    /// per-frame count and time budget so room transitions and weather/time switches avoid texture
+    /// upload hitches.
+    pub fn prewarm_textures_budgeted(
+        &mut self,
+        engine: &mut RenderEngine,
+        vfs: Option<&dyn Vfs>,
+        max_textures: usize,
+        max_budget: Duration,
+    ) -> usize {
+        if max_textures == 0
+            || self
+                .clusters
+                .values()
+                .all(|p| p.prewarm_cursor >= p.prewarm_keys.len())
+        {
+            return 0;
+        }
+        let start = Instant::now();
+        let mut uploaded = 0usize;
+        let cluster_ids: Vec<ClusterId> = self.clusters.keys().copied().collect();
+        'outer: for cid in cluster_ids {
+            loop {
+                let next_item = {
+                    let Some(pack) = self.clusters.get_mut(&cid) else {
+                        break;
+                    };
+                    let mut chosen = None;
+                    while pack.prewarm_cursor < pack.prewarm_keys.len() {
+                        let (tex_idx, ckey) = pack.prewarm_keys[pack.prewarm_cursor];
+                        pack.prewarm_cursor += 1;
+                        if !self.textures.contains_key(&(cid, tex_idx, ckey)) {
+                            chosen = Some((tex_idx, ckey));
+                            break;
+                        }
+                    }
+                    chosen
+                };
+                let Some((tex_idx, ckey)) = next_item else {
+                    break;
+                };
+                if self
+                    .get_or_upload_texture(engine, cid, tex_idx, ckey, vfs)
+                    .is_ok()
+                {
+                    uploaded += 1;
+                }
+                if uploaded >= max_textures || start.elapsed() >= max_budget {
+                    break 'outer;
+                }
+            }
+        }
+        uploaded
     }
 
     /// Lazily decodes and uploads `MASKFILES[mask_idx]` using the cluster/shared palette.

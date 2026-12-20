@@ -153,15 +153,23 @@ impl EnvProbeFramePlan {
     }
 }
 
+/// Stationary frame threshold before throttling steady-state `EnvProbe` updates to 1 rotating face
+/// every `ENV_PROBE_IDLE_CADENCE` frames (saves GPU/CPU heat when parked at 120 Hz).
+const ENV_PROBE_IDLE_THRESHOLD: u32 = 8;
+const ENV_PROBE_IDLE_CADENCE: u32 = 4;
+
 /// Deterministic scheduler for the single dynamic player-centered environment cubemap probe.
 #[derive(Debug, Clone, Default)]
 pub struct EnvProbeCache {
     next_bg_slot: usize,
     ground_countdown: u32,
+    stationary_frames: u32,
     initialized: bool,
     last_quality: ReflectionQuality,
     last_resolution: u32,
     last_origin: Option<Vec3>,
+    last_cam_fwd: Option<Vec3>,
+    last_ambient: Option<[f64; 3]>,
     last_is_night: Option<bool>,
     last_stillness: Option<f32>,
 }
@@ -177,7 +185,10 @@ impl EnvProbeCache {
         self.initialized = false;
         self.next_bg_slot = 0;
         self.ground_countdown = 0;
+        self.stationary_frames = 0;
         self.last_origin = None;
+        self.last_cam_fwd = None;
+        self.last_ambient = None;
         self.last_is_night = None;
         self.last_stillness = None;
     }
@@ -238,87 +249,123 @@ impl EnvProbeCache {
                 .is_some_and(|s| (stillness_safe - s).abs() > ENV_PROBE_STILLNESS_JUMP);
         let quality_changed = quality != self.last_quality || resolution != self.last_resolution;
 
+        let horiz_len = (f64::from(cam_fwd.x) * f64::from(cam_fwd.x)
+            + f64::from(cam_fwd.y) * f64::from(cam_fwd.y))
+        .sqrt();
+        let (fx, fy) = if horiz_len > 1e-4 && horiz_len.is_finite() {
+            (
+                f64::from(cam_fwd.x) / horiz_len,
+                f64::from(cam_fwd.y) / horiz_len,
+            )
+        } else {
+            (0.0, 1.0)
+        };
+        let cam_fwd_norm = Vec3::new(fx as f32, fy as f32, 0.0);
+
+        let moved = self.last_origin.is_none_or(|prev| {
+            let d2 = (origin_safe - prev).length_sq();
+            !d2.is_finite() || d2 > 0.05 * 0.05
+        });
+        let rotated = self.last_cam_fwd.is_none_or(|prev| {
+            let dot = f64::from(prev.x) * fx + f64::from(prev.y) * fy;
+            !dot.is_finite() || dot < 0.9999
+        });
+        let ambient_shifted = self.last_ambient.is_none_or(|prev| {
+            (prev[0] - ambient[0]).abs() > 0.005
+                || (prev[1] - ambient[1]).abs() > 0.005
+                || (prev[2] - ambient[2]).abs() > 0.005
+        });
+
         let sync_all = !self.initialized || quality_changed || teleported || weather_jumped;
         let faces: Vec<usize> = if sync_all {
             self.next_bg_slot = 0;
             self.ground_countdown = 12;
+            self.stationary_frames = 0;
             (0..ENV_PROBE_FACE_COUNT).collect()
         } else {
             // Useful sky + horizon faces (excludes `-Z_ws` straight-down ground face `3`).
             const UPPER_FACES: [usize; 5] = [0, 1, 2, 4, 5];
             const HORIZ_FACES: [usize; 4] = [0, 1, 4, 5];
-            let horiz_len = (f64::from(cam_fwd.x) * f64::from(cam_fwd.x)
-                + f64::from(cam_fwd.y) * f64::from(cam_fwd.y))
-            .sqrt();
-            let (fx, fy) = if horiz_len > 1e-4 && horiz_len.is_finite() {
-                (
-                    f64::from(cam_fwd.x) / horiz_len,
-                    f64::from(cam_fwd.y) / horiz_len,
-                )
-            } else {
-                (0.0, 1.0)
-            };
 
-            let mut out = Vec::with_capacity(3);
-            match quality {
-                ReflectionQuality::Off => {}
-                ReflectionQuality::Low => {
+            if moved || rotated || ambient_shifted {
+                self.stationary_frames = 0;
+            } else {
+                self.stationary_frames = self.stationary_frames.saturating_add(1);
+            }
+
+            if self.stationary_frames >= ENV_PROBE_IDLE_THRESHOLD {
+                if self
+                    .stationary_frames
+                    .is_multiple_of(ENV_PROBE_IDLE_CADENCE)
+                {
                     let f = UPPER_FACES[self.next_bg_slot % UPPER_FACES.len()];
                     self.next_bg_slot = (self.next_bg_slot + 1) % UPPER_FACES.len();
-                    out.push(f);
+                    vec![f]
+                } else {
+                    Vec::new()
                 }
-                ReflectionQuality::Medium => {
-                    // Primary forward horizontal face every frame + 1 rotating background face.
-                    let mut best_face = 4usize;
-                    let mut best_dot = f64::NEG_INFINITY;
-                    for &hf in &HORIZ_FACES {
-                        let (_, fwd, _) = env_probe_face_basis(hf);
-                        let d = f64::from(fwd.x) * fx + f64::from(fwd.y) * fy;
-                        if d > best_dot {
-                            best_dot = d;
-                            best_face = hf;
+            } else {
+                let mut out = Vec::with_capacity(3);
+                match quality {
+                    ReflectionQuality::Off => {}
+                    ReflectionQuality::Low => {
+                        let f = UPPER_FACES[self.next_bg_slot % UPPER_FACES.len()];
+                        self.next_bg_slot = (self.next_bg_slot + 1) % UPPER_FACES.len();
+                        out.push(f);
+                    }
+                    ReflectionQuality::Medium => {
+                        // Primary forward horizontal face every frame + 1 rotating background face.
+                        let mut best_face = 4usize;
+                        let mut best_dot = f64::NEG_INFINITY;
+                        for &hf in &HORIZ_FACES {
+                            let (_, fwd, _) = env_probe_face_basis(hf);
+                            let d = f64::from(fwd.x) * fx + f64::from(fwd.y) * fy;
+                            if d > best_dot {
+                                best_dot = d;
+                                best_face = hf;
+                            }
                         }
-                    }
-                    out.push(best_face);
-                    let bg_pool: Vec<usize> = UPPER_FACES
-                        .into_iter()
-                        .filter(|&f| f != best_face)
-                        .collect();
-                    let bg = bg_pool[self.next_bg_slot % bg_pool.len()];
-                    self.next_bg_slot = (self.next_bg_slot + 1) % bg_pool.len();
-                    out.push(bg);
-                }
-                ReflectionQuality::High | ReflectionQuality::Ultra => {
-                    // Forward horizontal faces (`1` axis-aligned or `2` diagonal at 45°) every
-                    // frame so road-puddle reflections ahead update at full framerate, plus `1`
-                    // rotating sky/side/back (and periodic ground) face.
-                    let mut scored: [(f64, usize); 4] = [0; 4].map(|_| (0.0, 0));
-                    for (i, &hf) in HORIZ_FACES.iter().enumerate() {
-                        let (_, fwd, _) = env_probe_face_basis(hf);
-                        let d = f64::from(fwd.x) * fx + f64::from(fwd.y) * fy;
-                        scored[i] = (d, hf);
-                    }
-                    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    out.push(scored[0].1);
-                    if scored[1].0 > 0.25 {
-                        out.push(scored[1].1);
-                    }
-                    if self.ground_countdown == 0 {
-                        self.ground_countdown = 12;
-                        out.push(3);
-                    } else {
-                        self.ground_countdown -= 1;
+                        out.push(best_face);
                         let bg_pool: Vec<usize> = UPPER_FACES
                             .into_iter()
-                            .filter(|f| !out.contains(f))
+                            .filter(|&f| f != best_face)
                             .collect();
                         let bg = bg_pool[self.next_bg_slot % bg_pool.len()];
                         self.next_bg_slot = (self.next_bg_slot + 1) % bg_pool.len();
                         out.push(bg);
                     }
+                    ReflectionQuality::High | ReflectionQuality::Ultra => {
+                        // Forward horizontal faces (`1` axis-aligned or `2` diagonal at 45°) every
+                        // frame so road-puddle reflections ahead update at full framerate, plus `1`
+                        // rotating sky/side/back (and periodic ground) face.
+                        let mut scored: [(f64, usize); 4] = [0; 4].map(|_| (0.0, 0));
+                        for (i, &hf) in HORIZ_FACES.iter().enumerate() {
+                            let (_, fwd, _) = env_probe_face_basis(hf);
+                            let d = f64::from(fwd.x) * fx + f64::from(fwd.y) * fy;
+                            scored[i] = (d, hf);
+                        }
+                        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        out.push(scored[0].1);
+                        if scored[1].0 > 0.25 {
+                            out.push(scored[1].1);
+                        }
+                        if self.ground_countdown == 0 {
+                            self.ground_countdown = 12;
+                            out.push(3);
+                        } else {
+                            self.ground_countdown -= 1;
+                            let bg_pool: Vec<usize> = UPPER_FACES
+                                .into_iter()
+                                .filter(|f| !out.contains(f))
+                                .collect();
+                            let bg = bg_pool[self.next_bg_slot % bg_pool.len()];
+                            self.next_bg_slot = (self.next_bg_slot + 1) % bg_pool.len();
+                            out.push(bg);
+                        }
+                    }
                 }
+                out
             }
-            out
         };
 
         let mut tasks = Vec::with_capacity(faces.len());
@@ -343,6 +390,8 @@ impl EnvProbeCache {
         self.last_quality = quality;
         self.last_resolution = resolution;
         self.last_origin = Some(origin_safe);
+        self.last_cam_fwd = Some(cam_fwd_norm);
+        self.last_ambient = Some(ambient);
         self.last_is_night = Some(is_night);
         self.last_stillness = Some(stillness_safe);
 
@@ -557,5 +606,69 @@ mod tests {
             low_cycle.push(p.tasks[0].face);
         }
         assert_eq!(low_cycle, vec![0, 1, 2, 4, 5]);
+
+        // Stationary camera throttling: after `ENV_PROBE_IDLE_THRESHOLD` identical stationary
+        // frames, cadence drops to 1 rotating face every `ENV_PROBE_IDLE_CADENCE` frames and
+        // wakes immediately on movement.
+        let mut idle_cache = EnvProbeCache::new();
+        let pos = Vec3::new(10.0, 20.0, 2.0);
+        let p_init = idle_cache.plan_frame(
+            ReflectionQuality::High,
+            2048,
+            pos,
+            fwd_y,
+            false,
+            0.0,
+            100.0,
+            600.0,
+            8,
+            amb,
+        );
+        assert_eq!(p_init.tasks.len(), 6);
+        let mut idle_zero_frames = 0usize;
+        let mut idle_one_frames = 0usize;
+        for _ in 0..(ENV_PROBE_IDLE_THRESHOLD + ENV_PROBE_IDLE_CADENCE * 2) {
+            let p = idle_cache.plan_frame(
+                ReflectionQuality::High,
+                2048,
+                pos,
+                fwd_y,
+                false,
+                0.0,
+                100.0,
+                600.0,
+                8,
+                amb,
+            );
+            if p.tasks.is_empty() {
+                idle_zero_frames += 1;
+            } else if p.tasks.len() == 1 {
+                idle_one_frames += 1;
+            }
+        }
+        assert!(
+            idle_zero_frames >= 4,
+            "stationary camera must skip idle frames"
+        );
+        assert!(
+            idle_one_frames >= 2,
+            "stationary camera must still trickle 1 rotating face"
+        );
+        let p_wake = idle_cache.plan_frame(
+            ReflectionQuality::High,
+            2048,
+            Vec3::new(10.0, 20.5, 2.0),
+            fwd_y,
+            false,
+            0.0,
+            100.0,
+            600.0,
+            8,
+            amb,
+        );
+        assert!(
+            p_wake.tasks.len() >= 2,
+            "moving camera must resume full EnvProbe cadence immediately"
+        );
     }
 }

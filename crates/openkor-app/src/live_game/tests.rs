@@ -2191,6 +2191,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_render_scale_update: None,
         pending_shadow_quality_update: None,
         pending_reflection_quality_update: None,
+        pending_post_process_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -3718,6 +3719,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_render_scale_update: None,
         pending_shadow_quality_update: None,
         pending_reflection_quality_update: None,
+        pending_post_process_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -5237,6 +5239,7 @@ fn test_live_session(
         pending_render_scale_update: None,
         pending_shadow_quality_update: None,
         pending_reflection_quality_update: None,
+        pending_post_process_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -6908,6 +6911,9 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Ultra,
         reflections: openkor_ui::ReflectionQuality::Ultra,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     assert!(live.needs_scene_grab);
     assert!((live.renderer.draw_distance_scale - 1.5).abs() < 1e-4);
@@ -6949,6 +6955,9 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Low,
         reflections: openkor_ui::ReflectionQuality::Low,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     let _ = live.render(&mut engine, 1.0).expect("render at 0.50x");
     assert_eq!(engine.hdr_size(), (640, 360));
@@ -7320,6 +7329,9 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::High,
         reflections: openkor_ui::ReflectionQuality::High,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     assert!(live.renderer.clustered_lighting);
 
@@ -7375,6 +7387,9 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             openkor_ui::RenderDebugView::SSRConfidence => {
                 openkor_render::RenderDebugView::SSRConfidence
             }
+            openkor_ui::RenderDebugView::AmbientOcclusion => {
+                openkor_render::RenderDebugView::AmbientOcclusion
+            }
         };
         assert_eq!(engine.render_debug_view(), expected_engine_dbg);
 
@@ -7397,6 +7412,9 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
             reflections: openkor_ui::ReflectionQuality::Off,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7565,6 +7583,9 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
             reflections: openkor_ui::ReflectionQuality::Off,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7604,6 +7625,9 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Ultra,
         reflections: openkor_ui::ReflectionQuality::Ultra,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7699,6 +7723,9 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             clustered_lighting: true,
             shadows: openkor_ui::ShadowQuality::High,
             reflections: openkor_ui::ReflectionQuality::High,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::ShadowAtlas),
     ]);
@@ -7750,6 +7777,9 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Low,
         reflections: openkor_ui::ReflectionQuality::Low,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7783,6 +7813,9 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         clustered_lighting: false,
         shadows: openkor_ui::ShadowQuality::High,
         reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7813,6 +7846,9 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
             reflections: openkor_ui::ReflectionQuality::Off,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7972,6 +8008,9 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
             reflections: openkor_ui::ReflectionQuality::Medium,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -8004,6 +8043,9 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
         clustered_lighting: false,
         shadows: openkor_ui::ShadowQuality::Off,
         reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -8123,6 +8165,9 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             openkor_ui::RenderDebugView::SSRConfidence => {
                 openkor_render::RenderDebugView::SSRConfidence
             }
+            openkor_ui::RenderDebugView::AmbientOcclusion => {
+                openkor_render::RenderDebugView::AmbientOcclusion
+            }
             _ => openkor_render::RenderDebugView::Off,
         };
         assert_eq!(engine.render_debug_view(), exp_dbg);
@@ -8144,6 +8189,9 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
             reflections: openkor_ui::ReflectionQuality::Ultra,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -8180,6 +8228,9 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Medium,
         reflections: openkor_ui::ReflectionQuality::Medium,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -8216,6 +8267,9 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
         clustered_lighting: false,
         shadows: openkor_ui::ShadowQuality::Off,
         reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -8246,6 +8300,9 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             clustered_lighting: true,
             shadows: openkor_ui::ShadowQuality::High,
             reflections: openkor_ui::ReflectionQuality::Ultra,
+            bloom: false,
+            ao: false,
+            fxaa: false,
         },
         UiAction::DevSetWeatherIntensity {
             level: 1.0,
@@ -8288,5 +8345,151 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
     assert!(
         ssr_wet_pixels > 50_000 && ssr_hit_pixels > 2_000,
         "Retail rain roads must enter Prepass & produce real on-screen SSR hits (wet={ssr_wet_pixels}, hits={ssr_hit_pixels})"
+    );
+}
+
+#[test]
+fn phase6_live_postprocess_bloom_gtao_fxaa_cli_and_oracle_invariance() {
+    use openkor_render::RenderConfig;
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+    }) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    // Boot with CLI overrides `--bloom on --ao on --fxaa on --reflections medium` (standalone GTAO without SSR, 1x MSAA -> FXAA active!).
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            enable_movies: false,
+            msaa_samples_override: Some(1),
+            reflections_override: Some(openkor_ui::ReflectionQuality::Medium),
+            bloom_override: Some(true),
+            ao_override: Some(true),
+            fxaa_override: Some(true),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 6.1 live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open headless baseline session");
+
+    // 1. Standalone Desktop GTAO (`reflections = Medium`, `ao = on`) + Bloom + 1x FXAA!
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches1 = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 6.1 standalone AO + Bloom + FXAA render");
+    assert!(batches1 > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(engine.bloom_enabled() && engine.has_bloom_targets());
+    assert!(engine.fxaa_enabled() && engine.fxaa_active() && engine.has_fxaa_target());
+    assert!(!engine.desktop_ssr_active() && !engine.has_ssr_targets());
+    if !cfg!(target_os = "android") {
+        assert!(engine.desktop_ao_active() && engine.desktop_prepass_active());
+        assert!(engine.has_prepass_targets() && engine.has_ao_targets());
+    }
+    let labels1: Vec<&str> = live
+        .renderer
+        .last_pass_timings
+        .iter()
+        .map(|p| p.label.as_str())
+        .collect();
+    assert!(
+        labels1.contains(&"Bloom") && labels1.contains(&"FXAA"),
+        "expected Bloom & FXAA pass timings at 1x MSAA, got {labels1:?}"
+    );
+    if !cfg!(target_os = "android") {
+        assert!(
+            labels1.contains(&"Prepass") && labels1.contains(&"GTAO") && !labels1.contains(&"SSR"),
+            "standalone AO at Medium reflections must run Prepass+GTAO without SSR, got {labels1:?}"
+        );
+    }
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Phase 6.1 standalone AO + Bloom + FXAA must remain 100% Oracle bit-exact"
+    );
+
+    // 2. AmbientOcclusion F11 debug view: suppresses Bloom & FXAA while keeping GTAO active.
+    live.execute_ui_actions(vec![UiAction::SetRenderDebugView(
+        openkor_ui::RenderDebugView::AmbientOcclusion,
+    )]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    live.render(&mut engine, 1.0)
+        .expect("Phase 6.1 AmbientOcclusion debug render");
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert_eq!(
+        engine.render_debug_view(),
+        openkor_render::RenderDebugView::AmbientOcclusion
+    );
+    let labels_dbg: Vec<&str> = live
+        .renderer
+        .last_pass_timings
+        .iter()
+        .map(|p| p.label.as_str())
+        .collect();
+    assert!(
+        !labels_dbg.contains(&"Bloom") && !labels_dbg.contains(&"FXAA"),
+        "AmbientOcclusion debug view must suppress Bloom and FXAA, got {labels_dbg:?}"
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 3. Switch to Classic preset: disables Bloom/AO/FXAA and frees all post-process & Prepass targets cleanly.
+    live.execute_ui_actions(vec![
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Classic,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: false,
+            shadows: openkor_ui::ShadowQuality::Off,
+            reflections: openkor_ui::ReflectionQuality::Off,
+            bloom: false,
+            ao: false,
+            fxaa: false,
+        },
+    ]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    live.render(&mut engine, 1.0)
+        .expect("Phase 6.1 Classic teardown render");
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(!engine.bloom_enabled() && !engine.has_bloom_targets());
+    assert!(!engine.ao_enabled() && !engine.has_ao_targets());
+    assert!(!engine.fxaa_enabled() && !engine.has_fxaa_target());
+    assert!(!engine.has_prepass_targets() && !engine.has_ssr_targets());
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
     );
 }

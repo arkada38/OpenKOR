@@ -1916,8 +1916,8 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
     assert_eq!(opts.openkor.draw_distance_pct, 150);
     assert!(vfs.stat(OPENKOR_INI_PATH).is_ok());
 
-    // Move down through all 12 rows (scrolling past visible 7) to row 11 (Interpolation) and toggle.
-    for _ in 0..12 {
+    // Move down through all 15 rows (scrolling past visible 7) to row 14 (Interpolation) and toggle.
+    for _ in 0..15 {
         let _ = screen.handle_nav(
             Some(UiKey::Down),
             0,
@@ -1935,8 +1935,8 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
     assert!(matches!(
         screen,
         UiScreen::GraphicsOptions {
-            selected: 12,
-            scroll: 5,
+            selected: 15,
+            scroll: 8,
             ..
         }
     ));
@@ -2050,7 +2050,7 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
     );
     let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
-    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 5, .. }));
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 8, .. }));
     let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
     assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
 
@@ -2123,6 +2123,122 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
             preset: GraphicsPreset::Custom,
             shadows: crate::ShadowQuality::Medium,
             reflections: crate::ReflectionQuality::Medium,
+            ..
+        }]
+    ));
+    // Scroll down by 3 using the down button so rows 7 (Bloom), 8 (AO), 9 (FXAA) are visible at slots 4, 5, 6 and toggle them.
+    let _ = esc.handle_pointer_release(
+        r6_right.x + r6_right.w * 0.5,
+        r6_right.y + r6_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    let sd_x = layout.sb_down.x + layout.sb_down.w * 0.5;
+    let sd_y = layout.sb_down.y + layout.sb_down.h * 0.5;
+    for _ in 0..3 {
+        let _ = esc.handle_pointer_press(sd_x, sd_y, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs);
+        let _ = esc.handle_pointer_release(
+            sd_x, sd_y, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof,
+            &mut k, &mut ak,
+        );
+    }
+    assert!(opts.openkor.bloom && !opts.openkor.ao && opts.openkor.fxaa);
+    let (_, _, _, r7_right) = layout.row_rects(4); // row 7 (Bloom)
+    let r7_acts = esc.handle_pointer_press(
+        r7_right.x + r7_right.w * 0.5,
+        r7_right.y + r7_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert!(!opts.openkor.bloom);
+    assert!(matches!(
+        r7_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            bloom: false,
+            ao: false,
+            fxaa: true,
+            ..
+        }]
+    ));
+    let _ = esc.handle_pointer_release(
+        r7_right.x + r7_right.w * 0.5,
+        r7_right.y + r7_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    let (_, _, _, r8_right) = layout.row_rects(5); // row 8 (AO)
+    let r8_acts = esc.handle_pointer_press(
+        r8_right.x + r8_right.w * 0.5,
+        r8_right.y + r8_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.ao, !cfg!(target_os = "android"));
+    if !cfg!(target_os = "android") {
+        assert!(matches!(
+            r8_acts.as_slice(),
+            [UiAction::SetOpenKorGraphics {
+                bloom: false,
+                ao: true,
+                fxaa: true,
+                ..
+            }]
+        ));
+    } else {
+        assert!(r8_acts.is_empty());
+    }
+    let _ = esc.handle_pointer_release(
+        r8_right.x + r8_right.w * 0.5,
+        r8_right.y + r8_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+    let (_, _, _, r9_right) = layout.row_rects(6); // row 9 (FXAA)
+    let r9_acts = esc.handle_pointer_press(
+        r9_right.x + r9_right.w * 0.5,
+        r9_right.y + r9_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert!(!opts.openkor.fxaa);
+    assert!(matches!(
+        r9_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            bloom: false,
+            fxaa: false,
             ..
         }]
     ));
