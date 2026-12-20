@@ -20,9 +20,10 @@ use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::SpotShadowUniforms;
 use crate::types::{
     ClearFlags, ClusteredViewDesc, CullMode, Draw2DBatchDesc, Draw3DState, FilterMode,
-    ForwardHemiViewDesc, InstanceTransform, MAX_SHADER_LIGHTS, OverlayVertex, PassStoreStats,
-    PixelFormat, PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect,
-    ShadowDrawDesc, StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
+    ForwardHemiViewDesc, InstanceTransform, MAX_SHADER_LIGHTS, OverlayVertex, PBR_MAP_EMISSIVE,
+    PBR_MAP_METALLIC, PBR_MAP_NORMAL, PBR_MAP_ROUGHNESS, PassStoreStats, PixelFormat,
+    PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect, ShadowDrawDesc,
+    StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
@@ -63,6 +64,18 @@ fn record_3d_draw_stats(stats: &mut PassStoreStats, instance_count: u32) {
 }
 
 impl RenderEngine {
+    /// Returns `true` when the active render phase will sample mod sidecar PBR maps
+    /// (`Prepass` or a modern `Clustered`/`ForwardHemi` view outside `EnvProbe`).
+    #[inline]
+    #[must_use]
+    pub fn pbr_sidecars_active(&self) -> bool {
+        if self.active_env_probe_face.is_some() {
+            return false;
+        }
+        self.active_lighting_view.is_some()
+            || matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. })
+    }
+
     /// Returns `true` if `draw_3d*` calls in the current render phase copy `Draw3DState::lights`
     /// per draw (`false` during `Prepass` and while a Clustered/ForwardHemi lighting view is
     /// active, except for `IS_SKY` draws outside `Prepass`).
@@ -829,12 +842,7 @@ impl RenderEngine {
             TexAddress::Clamp,
             false,
         );
-        let key = TexBindGroupKey {
-            t0: target,
-            s0: s0_key,
-            t1: TexBindTarget::White,
-            s1: s1_key,
-        };
+        let key = TexBindGroupKey::basic(target, s0_key, TexBindTarget::White, s1_key);
         self.ensure_tex_bind_group(key);
         (true, Some(key))
     }
@@ -1295,16 +1303,49 @@ impl RenderEngine {
             TexAddress::Clamp,
             false,
         );
+        let (pbr_n_target, has_pbr_n) = if (state.pbr_maps.mask & PBR_MAP_NORMAL) != 0 && s0_active
+        {
+            let (tgt, ok, _, _) = self.resolve_stage_texture(state.pbr_maps.normal);
+            if ok {
+                (tgt, true)
+            } else {
+                (TexBindTarget::FlatNormal, false)
+            }
+        } else {
+            (TexBindTarget::FlatNormal, false)
+        };
+        let (pbr_rm_target, has_pbr_rm) =
+            if (state.pbr_maps.mask & PBR_MAP_ROUGHNESS) != 0 && s0_active {
+                let (tgt, ok, _, _) = self.resolve_stage_texture(state.pbr_maps.roughness_metallic);
+                if ok {
+                    (tgt, true)
+                } else {
+                    (TexBindTarget::White, false)
+                }
+            } else {
+                (TexBindTarget::White, false)
+            };
+        let prepass_pbr_mask: u8 = (if has_pbr_n { PBR_MAP_NORMAL } else { 0 })
+            | (if has_pbr_rm { PBR_MAP_ROUGHNESS } else { 0 });
         let tex_bg_key = TexBindGroupKey {
             t0: t0_target,
             s0: s0_key,
             t1: TexBindTarget::White,
             s1: s1_key,
+            t_pbr_normal: pbr_n_target,
+            t_pbr_rm: pbr_rm_target,
+            t_pbr_emissive: TexBindTarget::Black,
         };
         self.ensure_tex_bind_group(tex_bg_key);
         self.ensure_active_render_phase_staged();
         if s0_active {
             self.mark_texture_used_in_epoch(state.stages[0].texture);
+        }
+        if has_pbr_n {
+            self.mark_texture_used_in_epoch(state.pbr_maps.normal);
+        }
+        if has_pbr_rm {
+            self.mark_texture_used_in_epoch(state.pbr_maps.roughness_metallic);
         }
 
         let mut lighting_pack = FrameLightingPack::classic(RenderDebugView::Off);
@@ -1364,6 +1405,7 @@ impl RenderEngine {
             false,
             tex0_keyed,
             base_key.alpha_to_coverage,
+            prepass_pbr_mask,
         );
         let prepass_key = PrepassPipelineKey::from_scene_key(base_key.with_shader_spec(
             packed_mat.may_discard(),
@@ -1372,6 +1414,7 @@ impl RenderEngine {
             false,
             false,
             false,
+            prepass_pbr_mask != 0,
         ));
         self.ensure_prepass_pipeline(prepass_key);
         let mat_uniform_offset = if let Some((last_mat, last_off)) = &self.last_mat_uniform
@@ -1444,16 +1487,67 @@ impl RenderEngine {
             s1.address_v,
             allow_aniso,
         );
+        let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
+        let in_env_probe = self.active_env_probe_face.is_some();
+        let pbr_eligible = !in_env_probe
+            && !is_sky
+            && !state.is_rhw
+            && s0_active
+            && self.active_lighting_view.is_some()
+            && !state.pbr_maps.is_empty();
+        let (pbr_n_target, has_pbr_n) =
+            if pbr_eligible && (state.pbr_maps.mask & PBR_MAP_NORMAL) != 0 {
+                let (tgt, ok, _, _) = self.resolve_stage_texture(state.pbr_maps.normal);
+                if ok {
+                    (tgt, true)
+                } else {
+                    (TexBindTarget::FlatNormal, false)
+                }
+            } else {
+                (TexBindTarget::FlatNormal, false)
+            };
+        let (pbr_rm_target, has_pbr_rm) = if pbr_eligible
+            && (state.pbr_maps.mask & (PBR_MAP_ROUGHNESS | PBR_MAP_METALLIC)) != 0
+        {
+            let (tgt, ok, _, _) = self.resolve_stage_texture(state.pbr_maps.roughness_metallic);
+            if ok {
+                (tgt, true)
+            } else {
+                (TexBindTarget::White, false)
+            }
+        } else {
+            (TexBindTarget::White, false)
+        };
+        let (pbr_em_target, has_pbr_em) =
+            if pbr_eligible && (state.pbr_maps.mask & PBR_MAP_EMISSIVE) != 0 {
+                let (tgt, ok, _, _) = self.resolve_stage_texture(state.pbr_maps.emissive);
+                if ok {
+                    (tgt, true)
+                } else {
+                    (TexBindTarget::Black, false)
+                }
+            } else {
+                (TexBindTarget::Black, false)
+            };
+        let effective_pbr_mask: u8 = (if has_pbr_n { PBR_MAP_NORMAL } else { 0 })
+            | (if has_pbr_rm {
+                state.pbr_maps.mask & (PBR_MAP_ROUGHNESS | PBR_MAP_METALLIC)
+            } else {
+                0
+            })
+            | (if has_pbr_em { PBR_MAP_EMISSIVE } else { 0 });
+
         let tex_bg_key = TexBindGroupKey {
             t0: t0_target,
             s0: s0_key,
             t1: t1_target,
             s1: s1_key,
+            t_pbr_normal: pbr_n_target,
+            t_pbr_rm: pbr_rm_target,
+            t_pbr_emissive: pbr_em_target,
         };
         self.ensure_tex_bind_group(tex_bg_key);
-        let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
         self.ensure_active_lighting_view_staged(state.is_rhw, is_sky);
-        let in_env_probe = self.active_env_probe_face.is_some();
         let in_post_ssr_1x = !in_env_probe
             && matches!(
                 self.active_render_phase,
@@ -1473,6 +1567,15 @@ impl RenderEngine {
         }
         if s1_active {
             self.mark_texture_used_in_epoch(state.stages[1].texture);
+        }
+        if has_pbr_n {
+            self.mark_texture_used_in_epoch(state.pbr_maps.normal);
+        }
+        if has_pbr_rm {
+            self.mark_texture_used_in_epoch(state.pbr_maps.roughness_metallic);
+        }
+        if has_pbr_em {
+            self.mark_texture_used_in_epoch(state.pbr_maps.emissive);
         }
 
         // In `CabMsaa`, force `alpha_to_coverage = false` (falling back to `MAY_DISCARD` +
@@ -1700,12 +1803,18 @@ impl RenderEngine {
         }
 
         // 4. MaterialUniforms (@group(2) @binding(1), 176 B <= 256 B).
+        let final_pbr_mask = if lighting_pack.lighting_mode == 0 {
+            0
+        } else {
+            effective_pbr_mask
+        };
         let packed_mat = PackedMaterialUniforms::from_draw_3d(
             state,
             has_tex0,
             has_tex1,
             tex0_keyed,
             base_pipeline_key.alpha_to_coverage,
+            final_pbr_mask,
         );
         let debug_view_on =
             !in_env_probe && !matches!(self.render_debug_view, RenderDebugView::Off);
@@ -1750,6 +1859,7 @@ impl RenderEngine {
             has_stage1,
             debug_view_on,
             reflections_on,
+            final_pbr_mask != 0,
         );
         // Pass 5 depth-equal optimization: preserve `PackedMaterialUniforms` and `decal_depth_bias`
         // from unmodified `Draw3DState`, and ONLY disable depth writes on non-blended originally
@@ -2436,12 +2546,7 @@ impl RenderEngine {
             TexAddress::Clamp,
             false,
         );
-        let tex_bg_key = TexBindGroupKey {
-            t0: t0_target,
-            s0: s0_key,
-            t1: TexBindTarget::White,
-            s1: s1_key,
-        };
+        let tex_bg_key = TexBindGroupKey::basic(t0_target, s0_key, TexBindTarget::White, s1_key);
         self.ensure_tex_bind_group(tex_bg_key);
         if let Quad2DSource::Texture(id) = desc.source {
             self.mark_texture_used_in_epoch(id);

@@ -594,13 +594,27 @@ impl LiveGameSession {
                 self.renderer.init_terrain_renderer_if_needed(&self.host);
             }
             GpuLoadStep::WarmupGpuScene => {
-                let _ = engine.warmup_core_pipelines();
+                let classic_mode = !self.renderer.clustered_lighting;
+                let initial_opts = openkor_render::WarmupOptions {
+                    classic_mode,
+                    warm_pbr_maps: !classic_mode && self.renderer.assets.has_pbr_sidecars(),
+                };
+                let _ = engine.warmup_core_pipelines_with(initial_opts);
                 let batches = self.renderer.render_warmup(
                     engine,
                     &mut self.host,
                     Some(&mut self.windscreen),
                     self.ui_renderer.as_mut(),
                 )?;
+                if !classic_mode
+                    && !initial_opts.warm_pbr_maps
+                    && self.renderer.assets.has_pbr_sidecars()
+                {
+                    let _ = engine.warmup_core_pipelines_with(openkor_render::WarmupOptions {
+                        classic_mode: false,
+                        warm_pbr_maps: true,
+                    });
+                }
                 engine.resolve_hdr_to_ldr();
                 self.renderer.last_draw_calls = batches as u32;
             }

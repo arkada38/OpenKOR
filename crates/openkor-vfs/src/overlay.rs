@@ -41,6 +41,14 @@ impl Vfs for OverlayVfs {
         Err(VfsError::NotFound(path.to_owned()))
     }
 
+    fn read_all_layers(&self, path: &str) -> Result<Vec<Vec<u8>>, VfsError> {
+        let mut out = self.base.read_all_layers(path)?;
+        for layer in self.overlays.iter().rev() {
+            out.extend(layer.read_all_layers(path)?);
+        }
+        Ok(out)
+    }
+
     fn open_read(&self, path: &str) -> Result<Box<dyn VfsReadSeek>, VfsError> {
         for layer in self.read_layers() {
             match layer.open_read(path) {
@@ -285,5 +293,55 @@ mod tests {
         assert!(!mod_dir.join("Driver.pl1").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_all_layers_returns_bottom_to_top_flattens_nested_and_propagates_errors() {
+        let base = Arc::new(MemoryVfs::new());
+        base.write("materials.ini", b"base-ini").unwrap();
+        base.write("only_base.txt", b"b").unwrap();
+
+        let mod1 = Arc::new(MemoryVfs::new());
+        mod1.write("MATERIALS.INI", b"mod1-ini").unwrap();
+
+        let mod2 = Arc::new(MemoryVfs::new());
+        // mod2 intentionally omits materials.ini
+
+        let mod3 = Arc::new(MemoryVfs::new());
+        mod3.write("Materials.Ini", b"mod3-ini").unwrap();
+
+        // Single overlay stack: index 0 is highest priority (mod3 > mod2 > mod1 > base).
+        let stack = OverlayVfs::new(vec![mod3.clone(), mod2.clone(), mod1.clone()], base.clone());
+        assert_eq!(
+            stack.read_all_layers("materials.ini").unwrap(),
+            vec![
+                b"base-ini".to_vec(),
+                b"mod1-ini".to_vec(),
+                b"mod3-ini".to_vec(),
+            ]
+        );
+        assert_eq!(
+            stack.read_all_layers("only_base.txt").unwrap(),
+            vec![b"b".to_vec()]
+        );
+        assert!(stack.read_all_layers("missing.ini").unwrap().is_empty());
+
+        // Nested OverlayVfs flattens cleanly in exact bottom-to-top precedence order.
+        let inner = Arc::new(OverlayVfs::new(vec![mod1], base));
+        let outer = OverlayVfs::new(vec![mod3, mod2], inner);
+        assert_eq!(
+            outer.read_all_layers("materials.ini").unwrap(),
+            vec![
+                b"base-ini".to_vec(),
+                b"mod1-ini".to_vec(),
+                b"mod3-ini".to_vec(),
+            ]
+        );
+
+        // Non-NotFound errors propagate immediately.
+        assert!(matches!(
+            outer.read_all_layers("../escape.ini"),
+            Err(VfsError::InvalidPath(_))
+        ));
     }
 }

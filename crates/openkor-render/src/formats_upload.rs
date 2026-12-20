@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use openkor_formats::font::{FonFont, SftFont};
 use openkor_formats::msk::{MskImage, parse_msk};
 use openkor_formats::plm::Palette256;
+use openkor_formats::png::{PngImage, decode_png_rgba8};
 use openkor_formats::scene_res::{SceneResFile, parse_scene_res};
 use openkor_formats::txr::{
     TxrImage, TxrPixelFormat, dilate_transparent_edges_rgba8, parse_txr, probe_txr_meta,
@@ -16,12 +17,13 @@ use openkor_scene::{
     ClusterId, MaterialCaps, NodeId, SceneGraph, SceneVertex3D, StaticMeshKey, TextureSlotMeta,
     collect_cluster_static_mesh_keys, compile_static_mesh_into,
 };
-use openkor_vfs::Vfs;
+use openkor_vfs::{Vfs, VfsError};
 
 use crate::engine::RenderEngine;
 use crate::semantic_material::{MaterialOverrides, SemanticMaterial, classify_retail_material};
 use crate::shaders::VERTEX_3D_STRIDE;
 use crate::types::{
+    PBR_MAP_EMISSIVE, PBR_MAP_METALLIC, PBR_MAP_NORMAL, PBR_MAP_ROUGHNESS, PbrTextureMaps,
     RenderError, Rgba8MipLevel, StaticBufferId, TextureColorSpace, TextureId, Vertex3D,
 };
 
@@ -331,6 +333,11 @@ pub struct SceneAssetBank {
     material_overrides: MaterialOverrides,
     clusters: BTreeMap<ClusterId, ClusterResPack>,
     textures: BTreeMap<(ClusterId, usize, Option<u16>), TextureId>,
+    pbr_sidecars: BTreeMap<(ClusterId, usize), PbrTextureMaps>,
+    pbr_sidecar_count: usize,
+    /// Per-directory lowercased `.png` filename index populated once via `Vfs::list_dir`
+    /// so missing sidecars never trigger repeated `HostFs` directory scans.
+    pbr_dir_pngs: BTreeMap<String, BTreeSet<String>>,
     masks: BTreeMap<(ClusterId, usize), MaskTexture>,
     backdrops: BTreeMap<(ClusterId, usize), BackdropTexture>,
     static_slabs: BTreeMap<(ClusterId, bool), ClusterStaticSlab>,
@@ -351,6 +358,9 @@ impl SceneAssetBank {
             material_overrides: MaterialOverrides::new(),
             clusters: BTreeMap::new(),
             textures: BTreeMap::new(),
+            pbr_sidecars: BTreeMap::new(),
+            pbr_sidecar_count: 0,
+            pbr_dir_pngs: BTreeMap::new(),
             masks: BTreeMap::new(),
             backdrops: BTreeMap::new(),
             static_slabs: BTreeMap::new(),
@@ -681,6 +691,203 @@ impl SceneAssetBank {
         Ok(id)
     }
 
+    /// Returns `true` if at least one active cluster texture slot has discovered or overridden
+    /// mod sidecar PBR maps (`*_normal.png`, `*_roughness.png`, `*_metallic.png`, `*_emissive.png`).
+    #[inline]
+    #[must_use]
+    pub const fn has_pbr_sidecars(&self) -> bool {
+        self.pbr_sidecar_count > 0
+    }
+
+    /// Lazily discovers, decodes, packs, and uploads optional mod sidecar PBR PNG maps
+    /// (`*_normal.png`, `*_roughness.png`, `*_metallic.png`, `*_emissive.png`) for
+    /// `(cluster, tex_idx)` via `Vfs` (Deviation DEV-042).
+    ///
+    /// Negative-caches absent sidecars strictly when `vfs.is_some()` and `cluster` is registered so
+    /// repeated draws never re-probe `Vfs` while `vfs = None` lookups never poison discovery.
+    pub fn get_or_upload_pbr_sidecars(
+        &mut self,
+        engine: &mut RenderEngine,
+        cluster: ClusterId,
+        tex_idx: usize,
+        vfs: Option<&dyn Vfs>,
+    ) -> PbrTextureMaps {
+        let key = (cluster, tex_idx);
+        if let Some(&cached) = self.pbr_sidecars.get(&key) {
+            return cached;
+        }
+        let Some(fs) = vfs else {
+            return PbrTextureMaps::default();
+        };
+        let Some((base_dir, entry_name)) = self.clusters.get(&cluster).and_then(|pack| {
+            pack.res
+                .texture_files
+                .get(tex_idx)
+                .map(|entry| (pack.base_dir.clone(), entry.name.clone()))
+        }) else {
+            return PbrTextureMaps::default();
+        };
+
+        let stem = sidecar_texture_stem(&entry_name);
+        if stem.is_empty() {
+            self.pbr_sidecars.insert(key, PbrTextureMaps::default());
+            return PbrTextureMaps::default();
+        }
+
+        let normal_img = self.load_sidecar_png(fs, &base_dir, &stem, "_normal");
+        let rough_img = self.load_sidecar_png(fs, &base_dir, &stem, "_roughness");
+        let metal_img = self.load_sidecar_png(fs, &base_dir, &stem, "_metallic");
+        let emissive_img = self.load_sidecar_png(fs, &base_dir, &stem, "_emissive");
+
+        let mut maps = PbrTextureMaps::default();
+        let max_dim = engine.adapter_info().max_texture_dimension_2d;
+
+        if let Some(img) = normal_img {
+            match engine.upload_rgba8_mips_with_space(
+                TextureId::INVALID,
+                &[Rgba8MipLevel {
+                    width: img.width,
+                    height: img.height,
+                    data: &img.rgba,
+                }],
+                false,
+                true,
+                TextureColorSpace::Linear,
+            ) {
+                Ok(id) => {
+                    maps.normal = id;
+                    maps.mask |= PBR_MAP_NORMAL;
+                }
+                Err(err) => {
+                    log::warn!("openkor-render: failed uploading '{stem}_normal.png': {err}");
+                }
+            }
+        }
+
+        if rough_img.is_some() || metal_img.is_some() {
+            let (rm_w, rm_h, rm_rgba) =
+                pack_roughness_metallic(rough_img.as_ref(), metal_img.as_ref(), max_dim);
+            match engine.upload_rgba8_mips_with_space(
+                TextureId::INVALID,
+                &[Rgba8MipLevel {
+                    width: rm_w,
+                    height: rm_h,
+                    data: &rm_rgba,
+                }],
+                false,
+                true,
+                TextureColorSpace::Linear,
+            ) {
+                Ok(id) => {
+                    maps.roughness_metallic = id;
+                    if rough_img.is_some() {
+                        maps.mask |= PBR_MAP_ROUGHNESS;
+                    }
+                    if metal_img.is_some() {
+                        maps.mask |= PBR_MAP_METALLIC;
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "openkor-render: failed uploading packed roughness/metallic for '{stem}': {err}"
+                    );
+                }
+            }
+        }
+
+        if let Some(img) = emissive_img {
+            match engine.upload_rgba8_mips_with_space(
+                TextureId::INVALID,
+                &[Rgba8MipLevel {
+                    width: img.width,
+                    height: img.height,
+                    data: &img.rgba,
+                }],
+                false,
+                true,
+                TextureColorSpace::Srgb,
+            ) {
+                Ok(id) => {
+                    maps.emissive = id;
+                    maps.mask |= PBR_MAP_EMISSIVE;
+                }
+                Err(err) => {
+                    log::warn!("openkor-render: failed uploading '{stem}_emissive.png': {err}");
+                }
+            }
+        }
+
+        if !maps.is_empty() {
+            self.pbr_sidecar_count += 1;
+        }
+        self.pbr_sidecars.insert(key, maps);
+        maps
+    }
+
+    fn dir_has_png(&mut self, vfs: &dyn Vfs, path: &str) -> bool {
+        let (dir_raw, file_raw) = match path.rfind('/') {
+            Some(idx) => (&path[..idx], &path[idx + 1..]),
+            None => ("", path),
+        };
+        let dir_key = dir_raw.to_ascii_lowercase();
+        let file_key = file_raw.to_ascii_lowercase();
+        let entries = self.pbr_dir_pngs.entry(dir_key).or_insert_with(|| {
+            let mut pngs = BTreeSet::new();
+            let list_path = if dir_raw.is_empty() { "." } else { dir_raw };
+            if let Ok(list) = vfs.list_dir(list_path) {
+                for e in list {
+                    if !e.is_dir {
+                        let lower = e.name.to_ascii_lowercase();
+                        if lower.ends_with(".png") {
+                            pngs.insert(lower);
+                        }
+                    }
+                }
+            }
+            pngs
+        });
+        entries.contains(&file_key)
+    }
+
+    fn load_sidecar_png(
+        &mut self,
+        vfs: &dyn Vfs,
+        base_dir: &str,
+        stem: &str,
+        suffix: &str,
+    ) -> Option<PngImage> {
+        let rel = format!("{stem}{suffix}.png");
+        let candidates: [Option<String>; 2] = if !base_dir.is_empty() {
+            [Some(join_asset_path(base_dir, &rel)), Some(rel)]
+        } else {
+            [Some(rel), None]
+        };
+        for path in candidates.into_iter().flatten() {
+            if !self.dir_has_png(vfs, &path) {
+                continue;
+            }
+            match vfs.read(&path) {
+                Ok(bytes) => match decode_png_rgba8(&bytes) {
+                    Ok(img) => return Some(img),
+                    Err(err) => {
+                        log::warn!(
+                            "openkor-render: ignoring corrupt sidecar PBR PNG '{path}': {err}"
+                        );
+                        return None;
+                    }
+                },
+                Err(VfsError::NotFound(_)) => continue,
+                Err(err) => {
+                    log::warn!(
+                        "openkor-render: skipping unreadable sidecar PBR PNG '{path}': {err}"
+                    );
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     /// Incrementally decodes and uploads uncached textures across mounted clusters within a strict
     /// per-frame count and time budget so room transitions and weather/time switches avoid texture
     /// upload hitches.
@@ -979,10 +1186,19 @@ impl SceneAssetBank {
         self.backdrops.insert((cluster, back_idx), backdrop);
     }
 
-    /// Number of currently cached GPU textures across all clusters.
+    /// Number of currently cached GPU textures across all clusters (including active PBR sidecars).
     #[must_use]
     pub fn cached_texture_count(&self) -> usize {
-        self.textures.len() + self.masks.len() + self.backdrops.len()
+        let pbr_gpu_count: usize = self
+            .pbr_sidecars
+            .values()
+            .map(|m| {
+                usize::from(m.normal.is_valid())
+                    + usize::from(m.roughness_metallic.is_valid())
+                    + usize::from(m.emissive.is_valid())
+            })
+            .sum();
+        self.textures.len() + pbr_gpu_count + self.masks.len() + self.backdrops.len()
     }
 
     /// Number of currently cached GPU static slab buffers across all clusters.
@@ -1194,6 +1410,20 @@ impl SceneAssetBank {
                 engine.destroy_texture(id);
             }
         }
+        let pbr_keys: Vec<_> = self
+            .pbr_sidecars
+            .keys()
+            .copied()
+            .filter(|(c, _)| *c == cluster)
+            .collect();
+        for k in pbr_keys {
+            if let Some(maps) = self.pbr_sidecars.remove(&k) {
+                if !maps.is_empty() {
+                    self.pbr_sidecar_count = self.pbr_sidecar_count.saturating_sub(1);
+                }
+                destroy_pbr_maps(engine, maps);
+            }
+        }
         let mask_keys: Vec<_> = self
             .masks
             .keys()
@@ -1231,6 +1461,11 @@ impl SceneAssetBank {
         for id in std::mem::take(&mut self.textures).into_values() {
             engine.destroy_texture(id);
         }
+        for maps in std::mem::take(&mut self.pbr_sidecars).into_values() {
+            destroy_pbr_maps(engine, maps);
+        }
+        self.pbr_sidecar_count = 0;
+        self.pbr_dir_pngs.clear();
         for m in std::mem::take(&mut self.masks).into_values() {
             engine.destroy_texture(m.texture);
         }
@@ -1373,6 +1608,101 @@ fn join_asset_path(base_dir: &str, name: &str) -> String {
     } else {
         format!("{}/{trimmed}", base_dir.trim_end_matches(['/', '\\']))
     }
+}
+
+fn destroy_pbr_maps(engine: &mut RenderEngine, maps: PbrTextureMaps) {
+    if maps.normal.is_valid() {
+        engine.destroy_texture(maps.normal);
+    }
+    if maps.roughness_metallic.is_valid() {
+        engine.destroy_texture(maps.roughness_metallic);
+    }
+    if maps.emissive.is_valid() {
+        engine.destroy_texture(maps.emissive);
+    }
+}
+
+/// Normalizes a `.res` texture entry name (`txr\road01.txr`) to a forward-slash stem
+/// (`txr/road01`), stripping a file extension only when `.` occurs after the last `/`.
+fn sidecar_texture_stem(entry_name: &str) -> String {
+    let mut norm = entry_name.replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./").or_else(|| norm.strip_prefix('/')) {
+        norm = stripped.to_owned();
+    }
+    let last_slash = norm.rfind('/');
+    if let Some(dot_idx) = norm.rfind('.')
+        && last_slash.is_none_or(|slash| dot_idx > slash)
+    {
+        norm.truncate(dot_idx);
+    }
+    norm
+}
+
+fn sample_channel_bilinear(img: &PngImage, x_norm: f32, y_norm: f32) -> u8 {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 {
+        return 255;
+    }
+    let fx = (x_norm * (w as f32) - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (y_norm * (h as f32) - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - (x0 as f32);
+    let ty = fy - (y0 as f32);
+    let p00 = f32::from(img.rgba[(y0 * w + x0) * 4]);
+    let p10 = f32::from(img.rgba[(y0 * w + x1) * 4]);
+    let p01 = f32::from(img.rgba[(y1 * w + x0) * 4]);
+    let p11 = f32::from(img.rgba[(y1 * w + x1) * 4]);
+    let top = p00 + (p10 - p00) * tx;
+    let bot = p01 + (p11 - p01) * tx;
+    (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8
+}
+
+/// Packs optional `*_roughness.png` (`R`) and `*_metallic.png` (`G`) into one tightly packed
+/// linear `RGBA8` texture (`B = 255`, `A = 255`), bilinearly resampling mismatched dimensions.
+fn pack_roughness_metallic(
+    rough: Option<&PngImage>,
+    metal: Option<&PngImage>,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    let cap = max_dim.max(1);
+    let target_w = rough
+        .map_or(1, |r| r.width)
+        .max(metal.map_or(1, |m| m.width))
+        .min(cap);
+    let target_h = rough
+        .map_or(1, |r| r.height)
+        .max(metal.map_or(1, |m| m.height))
+        .min(cap);
+    let w = target_w as usize;
+    let h = target_h as usize;
+    let mut out = vec![255u8; w * h * 4];
+    let exact_r = rough.is_some_and(|r| r.width == target_w && r.height == target_h);
+    let exact_m = metal.is_some_and(|m| m.width == target_w && m.height == target_h);
+
+    for y in 0..h {
+        let yn = (y as f32 + 0.5) / (h as f32);
+        for x in 0..w {
+            let xn = (x as f32 + 0.5) / (w as f32);
+            let idx = (y * w + x) * 4;
+            let r_val = match rough {
+                Some(r) if exact_r => r.rgba[idx],
+                Some(r) => sample_channel_bilinear(r, xn, yn),
+                None => 255,
+            };
+            let m_val = match metal {
+                Some(m) if exact_m => m.rgba[idx],
+                Some(m) => sample_channel_bilinear(m, xn, yn),
+                None => 255,
+            };
+            out[idx] = r_val;
+            out[idx + 1] = m_val;
+        }
+    }
+    (target_w, target_h, out)
 }
 
 #[cfg(test)]
@@ -1615,6 +1945,36 @@ mod tests {
         assert_eq!(
             probe_texture_alpha_kind(&rle_cutout, TxrPixelFormat::Argb8888),
             TextureAlphaKind::OpaqueCutout
+        );
+    }
+
+    #[test]
+    fn sidecar_stem_and_roughness_metallic_packing_handle_dotted_dirs_and_mismatched_dims() {
+        assert_eq!(sidecar_texture_stem(r"txr\road01.txr"), "txr/road01");
+        assert_eq!(sidecar_texture_stem("./v1.0/road01"), "v1.0/road01");
+        assert_eq!(sidecar_texture_stem("/v1.0/road01.TGA"), "v1.0/road01");
+        assert_eq!(sidecar_texture_stem(""), "");
+
+        // 2x2 roughness (0, 100 / 200, 255) + 1x1 metallic (64) -> packed 2x2 RGBA8.
+        let rough = PngImage {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 255, 100, 100, 100, 255, 200, 200, 200, 255, 255, 255, 255, 255,
+            ],
+        };
+        let metal = PngImage {
+            width: 1,
+            height: 1,
+            rgba: vec![64, 64, 64, 255],
+        };
+        let (w, h, packed) = pack_roughness_metallic(Some(&rough), Some(&metal), 1024);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            packed,
+            vec![
+                0, 64, 255, 255, 100, 64, 255, 255, 200, 64, 255, 255, 255, 64, 255, 255
+            ]
         );
     }
 }

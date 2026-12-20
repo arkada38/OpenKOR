@@ -74,6 +74,16 @@ impl<T: std::io::Read + std::io::Seek + Send> VfsReadSeek for T {}
 /// Platform-agnostic, case-insensitive virtual filesystem interface.
 pub trait Vfs: Send + Sync {
     fn read(&self, path: &str) -> Result<Vec<u8>, VfsError>;
+    /// Reads every existing copy of `path` across stacked layers in bottom-to-top precedence order
+    /// (`base` first, highest-priority overlay last), skipping `VfsError::NotFound` layers and
+    /// propagating non-`NotFound` errors (`InvalidPath`, `Io`) immediately.
+    fn read_all_layers(&self, path: &str) -> Result<Vec<Vec<u8>>, VfsError> {
+        match self.read(path) {
+            Ok(bytes) => Ok(vec![bytes]),
+            Err(VfsError::NotFound(_)) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
     fn open_read(&self, path: &str) -> Result<Box<dyn VfsReadSeek>, VfsError> {
         Ok(Box::new(std::io::Cursor::new(self.read(path)?)))
     }

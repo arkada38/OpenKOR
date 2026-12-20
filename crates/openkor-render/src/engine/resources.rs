@@ -1011,6 +1011,9 @@ impl RenderEngine {
         self.tex_bind_groups.retain(|k, _| {
             !matches!(k.t0, TexBindTarget::User(tid, _) if tid == id)
                 && !matches!(k.t1, TexBindTarget::User(tid, _) if tid == id)
+                && !matches!(k.t_pbr_normal, TexBindTarget::User(tid, _) if tid == id)
+                && !matches!(k.t_pbr_rm, TexBindTarget::User(tid, _) if tid == id)
+                && !matches!(k.t_pbr_emissive, TexBindTarget::User(tid, _) if tid == id)
         });
     }
 
@@ -1059,6 +1062,9 @@ impl RenderEngine {
 
         let v0 = self.view_for_target(key.t0);
         let v1 = self.view_for_target(key.t1);
+        let v_pbr_n = self.view_for_target(key.t_pbr_normal);
+        let v_pbr_rm = self.view_for_target(key.t_pbr_rm);
+        let v_pbr_em = self.view_for_target(key.t_pbr_emissive);
         let s0 = self.samplers.get(&key.s0).expect("s0 cached");
         let s1 = self.samplers.get(&key.s1).expect("s1 cached");
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1081,6 +1087,18 @@ impl RenderEngine {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(s1),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(v_pbr_n),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(v_pbr_rm),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(v_pbr_em),
+                },
             ],
         });
         self.tex_bind_groups.insert(key, bg);
@@ -1089,6 +1107,8 @@ impl RenderEngine {
     fn view_for_target(&self, target: TexBindTarget) -> &wgpu::TextureView {
         match target {
             TexBindTarget::White => &self.white_view,
+            TexBindTarget::FlatNormal => &self.flat_normal_view,
+            TexBindTarget::Black => &self.black_view,
             TexBindTarget::GrabbedScene(_) => self
                 .targets
                 .grabbed_scene

@@ -265,7 +265,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 7 — Future-Proofing: Bandwidth Optimization, GPU Instancing, PBR Modding & Platform Tuning
+### Phase 7 — Future-Proofing: Bandwidth Optimization, GPU Instancing, PBR Modding & Platform Tuning *(Done)*
 
 *Unlock modern performance ceilings and long-term community extensibility. Delivered in three sequential shippable OpenSpec milestones (7.1 HiDPI / 4K MSAA Bandwidth, Pass Fusion & Platform Profiling, 7.2 GPU Instancing & Batch Consolidation, and 7.3 PBR Mod Overlays, Loading PSO Pre-Warming & Expanded Golden Regression Suite).*
 
@@ -278,7 +278,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 - **Milestone 7.2 — GPU Instancing & Batch Consolidation *(Done)***
   - Hardware GPU instancing via `@group(2)` / shadow `@group(1)` `objects: array<ObjectInstance>` (`draw_3d_static_instanced`, `draw_3d_instanced`, `draw_shadow_3d_static_instanced`) with `MaterialUniforms` staging and `@group(2)` bind-group deduplication across all 3D pass encoders, plus deterministic multi-room, EnvProbe, shadow, and multi-vehicle static instancing and dynamic `TriangleList` consolidation in `SceneSubmitter` — cutting dense-scene 3D and shadow draw calls dramatically across Desktop and Android with zero shader changes.
 
-- **Milestone 7.3 — PBR Texture & Material Overlays for Mods, Loading PSO Pre-Warming & Expanded Golden Regression Suite**
+- **Milestone 7.3 — PBR Texture & Material Overlays for Mods, Loading PSO Pre-Warming & Expanded Golden Regression Suite *(Done)***
   - Extend `SceneAssetBank` and `openkor-vfs` (`--mod-dir`) to auto-discover optional sidecar PBR maps (`*_normal.png`, `*_roughness.png`, `*_metallic.png`, `*_emissive.png`) alongside retail `.txr`/`.res` slots and merge mod `materials.ini` overrides — letting community texture packs upgrade visuals without code changes.
   - Complete safe loading-screen shader/PSO pre-warming and expand the Phase 0 offscreen `wgpu` golden test suite (with an explicit color-space and `scene_ldr` readback parity policy for `rust-render/spec.md`) to cover daytime shadows, nighttime headlights/offscreen streetlamps, rain puddles/SSR, bridge water shadows, and cabin/mirror views.
 

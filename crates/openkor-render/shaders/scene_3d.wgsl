@@ -10,6 +10,7 @@ override HAS_STAGE1: bool = false;
 override DEBUG_VIEW_ON: bool = false;
 override REFLECTIONS_ON: bool = false;
 override FORCE_OPAQUE_ALPHA: bool = false;
+override HAS_PBR_MAPS: bool = false;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -439,7 +440,8 @@ fn sample_csm_shadow(
 fn sample_spot_shadow_raw(
     slot_idx: u32,
     world_pos: vec3<f32>,
-    world_norm: vec3<f32>,
+    geom_norm: vec3<f32>,
+    ndotl_raw: f32,
     clip_xy: vec2<f32>,
     is_foliage_or_ds: bool,
 ) -> f32 {
@@ -455,9 +457,14 @@ fn sample_spot_shadow_raw(
     if (clip0.w <= 1e-4) {
         return 1.0;
     }
-    let n_bias_texels = select(1.25, 0.5, is_foliage_or_ds);
-    let n_bias = clamp(clip0.w * slot.bias_params.x * n_bias_texels, 0.015, 0.35);
-    let clip = slot.light_view_proj * vec4<f32>(world_pos + world_norm * n_bias, 1.0);
+    // Scale normal + depth bias smoothly with grazing slope (`1 - NdotL`) and PCF kernel reach
+    // so shallow-angle headlights never self-shadow ("staircase" bands) across flat/curved asphalt
+    // while upright blockers (vehicles, poles, walls) keep crisp grounded shadows.
+    let slope = clamp(1.0 - max(ndotl_raw, 0.0), 0.15, 1.0);
+    let pcf_reach = max(slot.bias_params.z * 0.75, 0.75);
+    let n_bias_texels = select(1.0 + (pcf_reach + 0.6) * slope, 0.6, is_foliage_or_ds);
+    let n_bias = clamp(clip0.w * slot.bias_params.x * n_bias_texels, 0.02, 0.45);
+    let clip = slot.light_view_proj * vec4<f32>(world_pos + geom_norm * n_bias, 1.0);
     if (clip.w <= 1e-4) {
         return 1.0;
     }
@@ -472,7 +479,7 @@ fn sample_spot_shadow_raw(
     let margin = (slot.bias_params.z + 0.5) * slot.bias_params.w;
     let uv_tile = clamp(uv_raw, vec2<f32>(margin), vec2<f32>(1.0 - margin));
     let uv_atlas = slot.uv_rect.xy + uv_tile * slot.uv_rect.zw;
-    let cmp_depth = clamp(ndc.z - slot.bias_params.y, 0.0, 1.0);
+    let cmp_depth = clamp(ndc.z - slot.bias_params.y * (1.0 + 2.0 * slope), 0.0, 1.0);
     let texel_atlas = slot.bias_params.w * slot.uv_rect.zw;
 
     var vis = 1.0;
@@ -550,6 +557,7 @@ fn eval_single_light(
     l: GpuLight,
     world_pos: vec3<f32>,
     world_norm: vec3<f32>,
+    geom_norm: vec3<f32>,
     view_dir: vec3<f32>,
     clip_xy: vec2<f32>,
     mat_diff: vec3<f32>,
@@ -660,7 +668,8 @@ fn eval_single_light(
             raw_vis = sample_spot_shadow_raw(
                 u32(slot_i),
                 world_pos,
-                world_norm,
+                geom_norm,
+                dot(geom_norm, l_vec),
                 clip_xy,
                 is_foliage_or_ds,
             );
@@ -745,6 +754,7 @@ fn eval_per_pixel_lights(
     t0_rgb: vec3<f32>,
     world_pos: vec3<f32>,
     world_norm: vec3<f32>,
+    geom_norm: vec3<f32>,
     view_dir: vec3<f32>,
     eff_roughness: f32,
     metallic: f32,
@@ -801,6 +811,7 @@ fn eval_per_pixel_lights(
                 l,
                 world_pos,
                 world_norm,
+                geom_norm,
                 view_dir,
                 clip_xy,
                 mat_diff.rgb,
@@ -859,6 +870,7 @@ fn eval_per_pixel_lights(
             l,
             world_pos,
             world_norm,
+            geom_norm,
             view_dir,
             clip_xy,
             mat_diff.rgb,
@@ -892,6 +904,7 @@ fn eval_per_pixel_lights(
                 l,
                 world_pos,
                 world_norm,
+                geom_norm,
                 view_dir,
                 clip_xy,
                 mat_diff.rgb,
@@ -918,6 +931,7 @@ fn eval_per_pixel_lights(
                 lights[local_off + i],
                 world_pos,
                 world_norm,
+                geom_norm,
                 view_dir,
                 clip_xy,
                 mat_diff.rgb,
@@ -968,6 +982,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let has_tex1 = mat.flags2.y;
     let t0 = select(vec4<f32>(1.0), t0_raw, has_tex0 != 0u);
 
+    let n_len_base = length(in.world_norm);
+    var base_world_norm = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        in.world_norm / n_len_base,
+        n_len_base > 1e-6,
+    );
+    let pbr_mask = (mat.flags2.z >> 20u) & 0xFu;
+    var pbr_rm_sample = vec4<f32>(1.0);
+    var pbr_emissive_sample = vec3<f32>(0.0);
+    if (HAS_PBR_MAPS) {
+        // Deviation DEV-042: sample optional mod sidecar PBR maps and evaluate screen-space
+        // cotangent frame in strictly uniform control flow BEFORE any fragment discard.
+        let pbr_n_sample = textureSample(t_pbr_normal, s_tex0, in.uv0);
+        pbr_rm_sample = textureSample(t_pbr_rm, s_tex0, in.uv0);
+        pbr_emissive_sample = textureSample(t_pbr_emissive, s_tex0, in.uv0).rgb;
+        let tbn = cotangent_frame(base_world_norm, in.world_pos, in.uv0);
+        if ((pbr_mask & 1u) != 0u) {
+            let n_ts_raw = pbr_n_sample.xyz * 2.0 - vec3<f32>(1.0);
+            let n_ts_len = length(n_ts_raw);
+            let n_ts = select(vec3<f32>(0.0, 0.0, 1.0), n_ts_raw / n_ts_len, n_ts_len > 1e-4);
+            let pert = tbn * n_ts;
+            let p_len = length(pert);
+            if (p_len > 1e-6) {
+                base_world_norm = pert / p_len;
+            }
+        }
+    }
+
     // Early discard of fully transparent cutout / lit alpha-blend pixels BEFORE per-pixel lighting
     // and shadow PCF. Compile-time gated by `MAY_DISCARD` so opaque draws retain full TBDR HSR/Early-Z.
     if (MAY_DISCARD && !ALPHA_TO_COVERAGE) {
@@ -994,14 +1036,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let can_receive_spot = (SHADOW_MODE & 2u) != 0u && base_receives_shadow && spot_shadow.spot_meta.z != 0u;
     let view_z = select(0.0, frag_view_z(in.world_pos), SHADING_MODE == 2u || DEBUG_VIEW_ON);
 
-    let n_len_base = length(in.world_norm);
-    let base_world_norm = select(
-        vec3<f32>(0.0, 0.0, 1.0),
-        in.world_norm / n_len_base,
-        n_len_base > 1e-6,
-    );
-    let base_roughness = clamp(mat.pbr_params.x, 0.04, 1.0);
-    let metallic = clamp(mat.pbr_params.y, 0.0, 1.0);
+    var base_roughness = clamp(mat.pbr_params.x, 0.04, 1.0);
+    var metallic = clamp(mat.pbr_params.y, 0.0, 1.0);
+    if (HAS_PBR_MAPS) {
+        if ((pbr_mask & 2u) != 0u) {
+            base_roughness = clamp(pbr_rm_sample.r, 0.04, 1.0);
+        }
+        if ((pbr_mask & 4u) != 0u) {
+            metallic = clamp(pbr_rm_sample.g, 0.0, 1.0);
+        }
+    }
     let clearcoat = clamp(mat.pbr_params.z, 0.0, 1.0);
     let refl_flags = (frame.frame_flags.w >> 16u) & 0xFFu;
     let post_flags = (frame.frame_flags.w >> 24u) & 0xFFu;
@@ -1052,6 +1096,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             t0.rgb,
             in.world_pos,
             wet_eval.eff_normal,
+            base_world_norm,
             view_dir,
             wet_eval.eff_roughness,
             metallic,
@@ -1109,7 +1154,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if ((refl_flags & 1u) != 0u) {
             let surface_class = (mat.flags2.z >> 24u) & 0xFFu;
             let is_glass = (mat.flags2.w & SURFACE_REFRACTIVE_GLASS) != 0u;
-            let is_reflective = (mat.flags2.w & SURFACE_REFLECTIVE) != 0u;
+            let is_pbr_metallic = HAS_PBR_MAPS && ((pbr_mask & 4u) != 0u) && metallic > 0.25;
+            let is_reflective = ((mat.flags2.w & SURFACE_REFLECTIVE) != 0u) || is_pbr_metallic;
             let is_ssr_road = ssr_active
                 && (mat.flags0.z != 0u)
                 && !is_water
@@ -1190,8 +1236,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         cur = vec4<f32>(cur.rgb + lit_spec, cur.a);
     }
+    let has_pbr_emissive = HAS_PBR_MAPS && ((pbr_mask & 8u) != 0u);
+    if (has_pbr_emissive && mat.flags0.x == 0u && !is_sky) {
+        let em_gain = clamp(max(mat.pbr_params.w, 1.0), 1.0, 8.0);
+        cur = vec4<f32>(cur.rgb + pbr_emissive_sample * em_gain, cur.a);
+    }
     if (
         (post_flags & POST_FLAG_BLOOM_ACTIVE) != 0u
+            && !has_pbr_emissive
             && mat.flags0.x == 0u
             && !is_sky
             && (mat.flags2.w & SURFACE_EMISSIVE) != 0u

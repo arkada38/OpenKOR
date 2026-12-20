@@ -1167,6 +1167,51 @@ impl StageState {
     }
 }
 
+/// Sidecar PBR texture channel presence bitmask (`Draw3DState::pbr_maps.mask` & WGSL `flags2.z >> 20`).
+pub const PBR_MAP_NORMAL: u8 = 1 << 0;
+pub const PBR_MAP_ROUGHNESS: u8 = 1 << 1;
+pub const PBR_MAP_METALLIC: u8 = 1 << 2;
+pub const PBR_MAP_EMISSIVE: u8 = 1 << 3;
+
+/// Optional mod sidecar PBR texture handles bound alongside stage-0 albedo (`@group(1)` bindings 4..6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PbrTextureMaps {
+    pub normal: TextureId,
+    pub roughness_metallic: TextureId,
+    pub emissive: TextureId,
+    /// Bitmask of active channels (`PBR_MAP_NORMAL | PBR_MAP_ROUGHNESS | PBR_MAP_METALLIC | PBR_MAP_EMISSIVE`).
+    pub mask: u8,
+}
+
+impl Default for PbrTextureMaps {
+    fn default() -> Self {
+        Self {
+            normal: TextureId::INVALID,
+            roughness_metallic: TextureId::INVALID,
+            emissive: TextureId::INVALID,
+            mask: 0,
+        }
+    }
+}
+
+impl PbrTextureMaps {
+    /// Returns `true` when no sidecar PBR map channel is active.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.mask == 0
+    }
+}
+
+/// Options controlling loading-screen PSO pre-warming in [`crate::RenderEngine::warmup_core_pipelines_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarmupOptions {
+    /// `true` when Classic per-draw lighting (`shading_mode = 1`) is active instead of Clustered Forward+.
+    pub classic_mode: bool,
+    /// `true` when mod sidecar PBR maps are present and `HAS_PBR_MAPS = true` PSO variants should be warmed.
+    pub warm_pbr_maps: bool,
+}
+
 /// Complete per-draw state for submitting a 3D or `XYZRHW` D3D7 draw call.
 #[derive(Debug, Clone)]
 pub struct Draw3DState {
@@ -1226,6 +1271,8 @@ pub struct Draw3DState {
     /// Opt-in MSAA alpha-to-coverage for `OpaqueCutout` foliage/fences (active strictly when
     /// `msaa_samples > 1`; automatically degrades to fragment `discard` at `1x`).
     pub alpha_to_coverage: bool,
+    /// Optional mod sidecar PBR maps (`*_normal.png`, packed `*_roughness.png`/`*_metallic.png`, `*_emissive.png`).
+    pub pbr_maps: PbrTextureMaps,
     pub stages: [StageState; MAX_TEXTURE_STAGES],
 }
 
@@ -1276,6 +1323,7 @@ impl Default for Draw3DState {
             unlit_tint_rgba: [1.0, 1.0, 1.0, 1.0],
             semantic_material: crate::semantic_material::SemanticMaterial::default(),
             alpha_to_coverage: false,
+            pbr_maps: PbrTextureMaps::default(),
             stages: [StageState::default_stage(0), StageState::default_stage(1)],
         }
     }

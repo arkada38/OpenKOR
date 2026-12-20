@@ -455,3 +455,10 @@ Host match launch SHALL seed `peer_slots` from `NetSession::peer_lobby_slots()`,
 #### Scenario: Dense retail world frame reduces 3D draw calls via instancing and dynamic consolidation with Oracle parity
 - **WHEN** `LiveGameSession` renders a retail world frame (across `High` Clustered + CSM + Desktop SSR/GTAO and `Classic` modes, cab and chase views) on an offscreen `RenderEngine` alongside an unrendered headless `LiveGameSession`
 - **THEN** `engine.last_flush_stats().instanced_draw_calls_3d > 0`, `engine.last_flush_stats().instances_drawn_3d > engine.last_flush_stats().draw_calls_3d`, `session.last_scene_submit_stats()` reports `instanced_batches > 0` or `dynamic_batches_merged > 0` with `batches_submitted` strictly fewer than accounted raw scene batches, and every `oracle_frame_snapshot` matches headless stepping bit-for-bit
+
+### Requirement: Live Mod PBR Overlay Wiring, Mode-Aware Loading Warmup, and Oracle Invariance
+`LiveWorldRenderer` and `LiveGameSession` SHALL pass active graphics mode (`Classic` vs modern) and mod PBR-sidecar presence into loading-screen PSO pre-warming (`GpuLoadStep::WarmupGpuScene`), merge stacked `--mod-dir` `materials.ini` files and resolve sidecar PBR PNG maps through `Vfs` without altering simulation state or `openkor-oracle` parity.
+
+#### Scenario: Stacked --mod-dir PBR overrides and mode-aware loading warmup preserve Oracle v2 determinism
+- **WHEN** `LiveGameSession` initializes with stacked `--mod-dir` overlays containing layered `materials.ini` overrides and sidecar `*_normal.png` / `*_roughness.png` / `*_metallic.png` / `*_emissive.png` maps and executes `GpuLoadStep::WarmupGpuScene` under both `Classic` and modern presets
+- **THEN** `WarmupGpuScene` pre-warms the active preset's PSOs (including `ForwardHemi` cabin PSOs and PBR variants when sidecars are active), stacked `materials.ini` rules merge in `--mod-dir` order, sidecar PBR maps apply strictly as presentation overlays, and headless/live `openkor-oracle` simulation state remains bit-exact unchanged

@@ -15,7 +15,7 @@ use crate::shaders::{
     prepass_wgsl, resolve_blit_wgsl, resolve_post_wgsl, scene_3d_wgsl, shadow_depth_wgsl,
     spot_atlas_preview_wgsl, ssr_composite_wgsl, ssr_wgsl, ui_2d_wgsl,
 };
-use crate::types::CompareFunc;
+use crate::types::{CompareFunc, WarmupOptions};
 
 use super::init::{
     VERTEX_3D_BUFFER_LAYOUT, create_blit_pipeline, create_clear_pipeline, create_overlay_pipeline,
@@ -272,6 +272,36 @@ impl FramePipeline {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -1799,6 +1829,7 @@ impl FramePipeline {
         let frag_constants = [
             ("ALPHA_TO_COVERAGE", if eff_a2c { 1.0 } else { 0.0 }),
             ("MAY_DISCARD", if eff_may_discard { 1.0 } else { 0.0 }),
+            ("HAS_PBR_MAPS", if key.has_pbr_maps { 1.0 } else { 0.0 }),
         ];
         let pl = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("openkor-prepass-pso"),
@@ -1968,6 +1999,7 @@ impl FramePipeline {
                 "FORCE_OPAQUE_ALPHA",
                 if force_opaque_alpha { 1.0 } else { 0.0 },
             ),
+            ("HAS_PBR_MAPS", if key.has_pbr_maps { 1.0 } else { 0.0 }),
         ];
 
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2051,8 +2083,9 @@ impl FramePipeline {
     }
 
     /// Pre-compiles the core set of 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
-    /// `IS_DECAL`, `Translucent`, additive FX, sky/uncurled) during the loading screen to avoid
-    /// first-frame shader compilation hitches (strictly zero `unsafe` pipeline caches).
+    /// `IS_DECAL`, `Translucent`, additive FX, `ForwardHemi` 3D cabin, `EnvProbe`, `PostSsr1x`,
+    /// sky, and opt-in `HAS_PBR_MAPS`) during the loading screen to avoid first-frame shader
+    /// compilation hitches (strictly zero `unsafe` pipeline caches).
     ///
     /// Returns the total number of cached 3D scene pipelines after warmup.
     #[allow(clippy::too_many_arguments)]
@@ -2064,251 +2097,411 @@ impl FramePipeline {
         reflections_enabled: bool,
         desktop_prepass_active: bool,
         desktop_ssr_active: bool,
+        opts: WarmupOptions,
     ) -> usize {
         let le = CompareFunc::LessEqual as u8;
         let always = CompareFunc::Always as u8;
-        let world_shadow_mode: u8 = if shadows_enabled { 3 } else { 0 };
-        let mut keys = Vec::with_capacity(48);
+        let world_shading_mode: u8 = if opts.classic_mode { 1 } else { 2 };
+        let world_shadow_mode: u8 = if !shadows_enabled {
+            0
+        } else if opts.classic_mode {
+            1
+        } else {
+            3
+        };
+        let mut keys = Vec::with_capacity(64);
+        let mut post_ssr_1x_keys = Vec::with_capacity(28);
+
+        let mk_key = |topology: GpuTopology,
+                      cull_mode: u8,
+                      z_write_enable: bool,
+                      z_func: u8,
+                      decal_depth_bias: bool,
+                      alpha_to_coverage: bool,
+                      blend: Option<(NormBlendFactor, NormBlendFactor)>,
+                      may_discard: bool,
+                      shading_mode: u8,
+                      shadow_mode: u8,
+                      has_stage1: bool,
+                      reflections_on: bool,
+                      has_pbr_maps: bool|
+         -> ScenePipelineKey {
+            let (blend_enable, src_blend, dst_blend) = match blend {
+                Some((s, d)) => (true, s, d),
+                None => (false, NormBlendFactor::One, NormBlendFactor::Zero),
+            };
+            ScenePipelineKey {
+                topology,
+                strip_indexed: false,
+                cull_mode,
+                wireframe: false,
+                z_write_enable,
+                z_func,
+                decal_depth_bias,
+                alpha_to_coverage,
+                blend_enable,
+                src_blend,
+                dst_blend,
+                may_discard,
+                shading_mode,
+                shadow_mode,
+                has_stage1,
+                debug_view_on: false,
+                reflections_on,
+                has_pbr_maps,
+            }
+        };
 
         // 1. Opaque world / vehicle / terrain / mirror triangles (None / Back / Front culling),
-        //    plus multi-textured `has_stage1 = true` road/building meshes.
+        //    plus multi-textured `has_stage1 = true` road/building meshes (including mirrored cull=2).
         for cull in [0u8, 1u8, 2u8] {
             for topology in [GpuTopology::TriangleList, GpuTopology::TriangleStrip] {
-                keys.push(ScenePipelineKey {
+                keys.push(mk_key(
                     topology,
-                    strip_indexed: false,
-                    cull_mode: cull,
-                    wireframe: false,
-                    z_write_enable: true,
-                    z_func: le,
-                    decal_depth_bias: false,
-                    alpha_to_coverage: false,
-                    blend_enable: false,
-                    src_blend: NormBlendFactor::One,
-                    dst_blend: NormBlendFactor::Zero,
-                    may_discard: false,
-                    shading_mode: 2,
-                    shadow_mode: world_shadow_mode,
-                    has_stage1: false,
-                    debug_view_on: false,
-                    reflections_on: reflections_enabled,
-                });
+                    cull,
+                    true,
+                    le,
+                    false,
+                    false,
+                    None,
+                    false,
+                    world_shading_mode,
+                    world_shadow_mode,
+                    false,
+                    reflections_enabled,
+                    false,
+                ));
             }
+            keys.push(mk_key(
+                GpuTopology::TriangleList,
+                cull,
+                true,
+                le,
+                false,
+                false,
+                None,
+                false,
+                world_shading_mode,
+                world_shadow_mode,
+                true,
+                reflections_enabled,
+                false,
+            ));
         }
         for cull in [0u8, 1u8] {
-            keys.push(ScenePipelineKey {
-                topology: GpuTopology::TriangleList,
-                strip_indexed: false,
-                cull_mode: cull,
-                wireframe: false,
-                z_write_enable: true,
-                z_func: le,
-                decal_depth_bias: false,
-                alpha_to_coverage: false,
-                blend_enable: false,
-                src_blend: NormBlendFactor::One,
-                dst_blend: NormBlendFactor::Zero,
-                may_discard: false,
-                shading_mode: 2,
-                shadow_mode: world_shadow_mode,
-                has_stage1: true,
-                debug_view_on: false,
-                reflections_on: reflections_enabled,
-            });
+            keys.push(mk_key(
+                GpuTopology::TriangleList,
+                cull,
+                true,
+                le,
+                false,
+                false,
+                None,
+                true,
+                world_shading_mode,
+                world_shadow_mode,
+                true,
+                reflections_enabled,
+                false,
+            ));
         }
 
         // 2. Cutout foliage / fences / color-key billboards (discard for all MSAA + A2C when MSAA > 1x).
         for cull in [0u8, 1u8, 2u8] {
-            keys.push(ScenePipelineKey {
-                topology: GpuTopology::TriangleList,
-                strip_indexed: false,
-                cull_mode: cull,
-                wireframe: false,
-                z_write_enable: true,
-                z_func: le,
-                decal_depth_bias: false,
-                alpha_to_coverage: false,
-                blend_enable: false,
-                src_blend: NormBlendFactor::One,
-                dst_blend: NormBlendFactor::Zero,
-                may_discard: true,
-                shading_mode: 2,
-                shadow_mode: world_shadow_mode,
-                has_stage1: false,
-                debug_view_on: false,
-                reflections_on: reflections_enabled,
-            });
+            keys.push(mk_key(
+                GpuTopology::TriangleList,
+                cull,
+                true,
+                le,
+                false,
+                false,
+                None,
+                true,
+                world_shading_mode,
+                world_shadow_mode,
+                false,
+                reflections_enabled,
+                false,
+            ));
             if msaa_samples > 1 {
-                keys.push(ScenePipelineKey {
-                    topology: GpuTopology::TriangleList,
-                    strip_indexed: false,
-                    cull_mode: cull,
-                    wireframe: false,
-                    z_write_enable: true,
-                    z_func: le,
-                    decal_depth_bias: false,
-                    alpha_to_coverage: true,
-                    blend_enable: false,
-                    src_blend: NormBlendFactor::One,
-                    dst_blend: NormBlendFactor::Zero,
-                    may_discard: false,
-                    shading_mode: 2,
-                    shadow_mode: world_shadow_mode,
-                    has_stage1: false,
-                    debug_view_on: false,
-                    reflections_on: reflections_enabled,
-                });
+                keys.push(mk_key(
+                    GpuTopology::TriangleList,
+                    cull,
+                    true,
+                    le,
+                    false,
+                    true,
+                    None,
+                    false,
+                    world_shading_mode,
+                    world_shadow_mode,
+                    false,
+                    reflections_enabled,
+                    false,
+                ));
             }
         }
 
         // 3. Road / shadow decals (`IS_DECAL` depth bias, unlit & lit alpha-blended).
+        let alpha_blend = Some((NormBlendFactor::SrcAlpha, NormBlendFactor::OneMinusSrcAlpha));
         for cull in [0u8, 1u8] {
-            keys.push(ScenePipelineKey {
-                topology: GpuTopology::TriangleList,
-                strip_indexed: false,
-                cull_mode: cull,
-                wireframe: false,
-                z_write_enable: false,
-                z_func: le,
-                decal_depth_bias: true,
-                alpha_to_coverage: false,
-                blend_enable: true,
-                src_blend: NormBlendFactor::SrcAlpha,
-                dst_blend: NormBlendFactor::OneMinusSrcAlpha,
-                may_discard: false,
-                shading_mode: 0,
-                shadow_mode: 0,
-                has_stage1: false,
-                debug_view_on: false,
-                reflections_on: false,
-            });
-            keys.push(ScenePipelineKey {
-                topology: GpuTopology::TriangleList,
-                strip_indexed: false,
-                cull_mode: cull,
-                wireframe: false,
-                z_write_enable: false,
-                z_func: le,
-                decal_depth_bias: true,
-                alpha_to_coverage: false,
-                blend_enable: true,
-                src_blend: NormBlendFactor::SrcAlpha,
-                dst_blend: NormBlendFactor::OneMinusSrcAlpha,
-                may_discard: false,
-                shading_mode: 2,
-                shadow_mode: world_shadow_mode,
-                has_stage1: false,
-                debug_view_on: false,
-                reflections_on: reflections_enabled,
-            });
+            let k_unlit = mk_key(
+                GpuTopology::TriangleList,
+                cull,
+                false,
+                le,
+                true,
+                false,
+                alpha_blend,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false,
+            );
+            let k_lit = mk_key(
+                GpuTopology::TriangleList,
+                cull,
+                false,
+                le,
+                true,
+                false,
+                alpha_blend,
+                false,
+                world_shading_mode,
+                world_shadow_mode,
+                false,
+                reflections_enabled,
+                false,
+            );
+            keys.push(k_unlit);
+            keys.push(k_lit);
+            post_ssr_1x_keys.push(k_unlit);
+            post_ssr_1x_keys.push(k_lit);
         }
 
         // 4. Translucent glass / water / precipitation / headlight cones / flares.
-        let mut post_ssr_1x_keys = Vec::with_capacity(16);
         for (src, dst) in [
             (NormBlendFactor::SrcAlpha, NormBlendFactor::OneMinusSrcAlpha),
             (NormBlendFactor::SrcAlpha, NormBlendFactor::One),
             (NormBlendFactor::One, NormBlendFactor::One),
         ] {
             for cull in [0u8, 1u8] {
-                let k = ScenePipelineKey {
-                    topology: GpuTopology::TriangleList,
-                    strip_indexed: false,
-                    cull_mode: cull,
-                    wireframe: false,
-                    z_write_enable: false,
-                    z_func: le,
-                    decal_depth_bias: false,
-                    alpha_to_coverage: false,
-                    blend_enable: true,
-                    src_blend: src,
-                    dst_blend: dst,
-                    may_discard: false,
-                    shading_mode: 0,
-                    shadow_mode: 0,
-                    has_stage1: false,
-                    debug_view_on: false,
-                    reflections_on: false,
-                };
+                let k = mk_key(
+                    GpuTopology::TriangleList,
+                    cull,
+                    false,
+                    le,
+                    false,
+                    false,
+                    Some((src, dst)),
+                    false,
+                    0,
+                    0,
+                    false,
+                    false,
+                    false,
+                );
                 keys.push(k);
                 post_ssr_1x_keys.push(k);
             }
         }
-        if reflections_enabled {
-            for cull in [0u8, 1u8] {
-                let k = ScenePipelineKey {
-                    topology: GpuTopology::TriangleList,
-                    strip_indexed: false,
-                    cull_mode: cull,
-                    wireframe: false,
-                    z_write_enable: false,
-                    z_func: le,
-                    decal_depth_bias: false,
-                    alpha_to_coverage: false,
-                    blend_enable: true,
-                    src_blend: NormBlendFactor::SrcAlpha,
-                    dst_blend: NormBlendFactor::OneMinusSrcAlpha,
-                    may_discard: false,
-                    shading_mode: 2,
-                    shadow_mode: world_shadow_mode,
-                    has_stage1: false,
-                    debug_view_on: false,
-                    reflections_on: true,
-                };
+        // Lit translucent glass / windscreen (`may_discard = false` and `true` for `early_alpha_mode = 2`).
+        for cull in [0u8, 1u8] {
+            for may_discard in [false, true] {
+                let k = mk_key(
+                    GpuTopology::TriangleList,
+                    cull,
+                    false,
+                    le,
+                    false,
+                    false,
+                    alpha_blend,
+                    may_discard,
+                    world_shading_mode,
+                    world_shadow_mode,
+                    false,
+                    reflections_enabled,
+                    false,
+                );
                 keys.push(k);
                 post_ssr_1x_keys.push(k);
             }
-            // Water (`is_water`, `shading_mode = 0`, `shadow_mode = 1` when shadows enabled).
-            if shadows_enabled {
-                let k_water = ScenePipelineKey {
-                    topology: GpuTopology::TriangleList,
-                    strip_indexed: false,
-                    cull_mode: 0,
-                    wireframe: false,
-                    z_write_enable: false,
-                    z_func: le,
-                    decal_depth_bias: false,
-                    alpha_to_coverage: false,
-                    blend_enable: true,
-                    src_blend: NormBlendFactor::SrcAlpha,
-                    dst_blend: NormBlendFactor::OneMinusSrcAlpha,
-                    may_discard: false,
-                    shading_mode: 0,
-                    shadow_mode: 1,
-                    has_stage1: true,
-                    debug_view_on: false,
-                    reflections_on: true,
-                };
-                keys.push(k_water);
-                post_ssr_1x_keys.push(k_water);
+        }
+        if reflections_enabled && shadows_enabled {
+            // Water (`is_water`, `shading_mode = 0`, `shadow_mode = 1`).
+            let k_water = mk_key(
+                GpuTopology::TriangleList,
+                0,
+                false,
+                le,
+                false,
+                false,
+                alpha_blend,
+                false,
+                0,
+                1,
+                true,
+                true,
+                false,
+            );
+            keys.push(k_water);
+            post_ssr_1x_keys.push(k_water);
+        }
+
+        // 5. 3D Cabin Interior (`ForwardHemi`, `shading_mode = 3`, `shadow_mode = 0`, `reflections_on = false`).
+        if !opts.classic_mode {
+            for cull in [0u8, 1u8, 2u8] {
+                keys.push(mk_key(
+                    GpuTopology::TriangleList,
+                    cull,
+                    true,
+                    le,
+                    false,
+                    false,
+                    None,
+                    false,
+                    3,
+                    0,
+                    false,
+                    false,
+                    false,
+                ));
+            }
+            for cull in [0u8, 1u8] {
+                keys.push(mk_key(
+                    GpuTopology::TriangleList,
+                    cull,
+                    true,
+                    le,
+                    false,
+                    false,
+                    None,
+                    false,
+                    3,
+                    0,
+                    true,
+                    false,
+                    false,
+                ));
+                keys.push(mk_key(
+                    GpuTopology::TriangleList,
+                    cull,
+                    true,
+                    le,
+                    false,
+                    false,
+                    None,
+                    true,
+                    3,
+                    0,
+                    false,
+                    false,
+                    false,
+                ));
+                // `CabMsaa` forces `alpha_to_coverage = false`; warm cabin A2C only when SSR is inactive.
+                if msaa_samples > 1 && !desktop_ssr_active {
+                    keys.push(mk_key(
+                        GpuTopology::TriangleList,
+                        cull,
+                        true,
+                        le,
+                        false,
+                        true,
+                        None,
+                        false,
+                        3,
+                        0,
+                        false,
+                        false,
+                        false,
+                    ));
+                }
+                for may_discard in [false, true] {
+                    keys.push(mk_key(
+                        GpuTopology::TriangleList,
+                        cull,
+                        false,
+                        le,
+                        false,
+                        false,
+                        alpha_blend,
+                        may_discard,
+                        3,
+                        0,
+                        false,
+                        false,
+                        false,
+                    ));
+                }
+            }
+            // Opt-in `HAS_PBR_MAPS = true` core opaque world + cabin PSOs (skipped for vanilla retail).
+            if opts.warm_pbr_maps {
+                for cull in [0u8, 1u8, 2u8] {
+                    keys.push(mk_key(
+                        GpuTopology::TriangleList,
+                        cull,
+                        true,
+                        le,
+                        false,
+                        false,
+                        None,
+                        false,
+                        2,
+                        world_shadow_mode,
+                        false,
+                        reflections_enabled,
+                        true,
+                    ));
+                }
+                for cull in [0u8, 1u8] {
+                    keys.push(mk_key(
+                        GpuTopology::TriangleList,
+                        cull,
+                        true,
+                        le,
+                        false,
+                        false,
+                        None,
+                        false,
+                        3,
+                        0,
+                        false,
+                        false,
+                        true,
+                    ));
+                }
             }
         }
 
-        // 5. Sky dome / lens flare (no depth write, depth Always).
-        let sky_key = ScenePipelineKey {
-            topology: GpuTopology::TriangleList,
-            strip_indexed: false,
-            cull_mode: 0,
-            wireframe: false,
-            z_write_enable: false,
-            z_func: always,
-            decal_depth_bias: false,
-            alpha_to_coverage: false,
-            blend_enable: false,
-            src_blend: NormBlendFactor::One,
-            dst_blend: NormBlendFactor::Zero,
-            may_discard: false,
-            shading_mode: 0,
-            shadow_mode: 0,
-            has_stage1: false,
-            debug_view_on: false,
-            reflections_on: false,
-        };
+        // 6. Sky dome / lens flare (no depth write, depth Always).
+        let sky_key = mk_key(
+            GpuTopology::TriangleList,
+            0,
+            false,
+            always,
+            false,
+            false,
+            None,
+            false,
+            0,
+            0,
+            false,
+            false,
+            false,
+        );
         keys.push(sky_key);
 
         for key in keys {
             self.ensure_scene_pipeline(device, key, msaa_samples);
-            if desktop_prepass_active && !key.blend_enable && key.z_write_enable {
+            // Skip `cull_mode == 2` (mirrors) and `shading_mode == 3` (cabin) which never run Pass 3 Prepass.
+            if desktop_prepass_active
+                && !key.blend_enable
+                && key.z_write_enable
+                && key.shading_mode != 3
+                && key.cull_mode != 2
+            {
                 let mut z_ro = key;
                 z_ro.z_write_enable = false;
                 self.ensure_scene_pipeline(device, z_ro, msaa_samples);
@@ -2320,33 +2513,29 @@ impl FramePipeline {
             }
         }
 
-        // 6. Warm up core `1x` pipelines used by `EnvProbe` cubemap faces and `PostSsr1x`
-        //    translucent/weather/headlight-cone draws so rain, night, and room entries never stall.
+        // 7. Warm up `1x` pipelines used by `EnvProbe` cubemap faces (`ForwardHemi` shading_mode=3)
+        //    and `PostSsr1x` translucent/mirror/1x-cabin draws so rain, night, and mirrors never stall.
         if reflections_enabled {
             self.ensure_env_probe_pipeline(device, sky_key);
             for cull in [0u8, 1u8] {
                 for may_discard in [false, true] {
                     self.ensure_env_probe_pipeline(
                         device,
-                        ScenePipelineKey {
-                            topology: GpuTopology::TriangleList,
-                            strip_indexed: false,
-                            cull_mode: cull,
-                            wireframe: false,
-                            z_write_enable: true,
-                            z_func: le,
-                            decal_depth_bias: false,
-                            alpha_to_coverage: false,
-                            blend_enable: false,
-                            src_blend: NormBlendFactor::One,
-                            dst_blend: NormBlendFactor::Zero,
+                        mk_key(
+                            GpuTopology::TriangleList,
+                            cull,
+                            true,
+                            le,
+                            false,
+                            false,
+                            None,
                             may_discard,
-                            shading_mode: 2,
-                            shadow_mode: 0,
-                            has_stage1: false,
-                            debug_view_on: false,
-                            reflections_on: false,
-                        },
+                            3,
+                            0,
+                            false,
+                            false,
+                            false,
+                        ),
                     );
                 }
             }
@@ -2354,6 +2543,70 @@ impl FramePipeline {
         if desktop_ssr_active {
             for k in post_ssr_1x_keys {
                 self.ensure_env_probe_pipeline(device, k);
+            }
+            for cull in [0u8, 1u8, 2u8] {
+                for may_discard in [false, true] {
+                    self.ensure_env_probe_pipeline(
+                        device,
+                        mk_key(
+                            GpuTopology::TriangleList,
+                            cull,
+                            true,
+                            le,
+                            false,
+                            false,
+                            None,
+                            may_discard,
+                            world_shading_mode,
+                            world_shadow_mode,
+                            false,
+                            reflections_enabled,
+                            false,
+                        ),
+                    );
+                }
+            }
+            if msaa_samples == 1 && !opts.classic_mode {
+                for cull in [0u8, 1u8] {
+                    for may_discard in [false, true] {
+                        self.ensure_env_probe_pipeline(
+                            device,
+                            mk_key(
+                                GpuTopology::TriangleList,
+                                cull,
+                                true,
+                                le,
+                                false,
+                                false,
+                                None,
+                                may_discard,
+                                3,
+                                0,
+                                false,
+                                false,
+                                false,
+                            ),
+                        );
+                        self.ensure_env_probe_pipeline(
+                            device,
+                            mk_key(
+                                GpuTopology::TriangleList,
+                                cull,
+                                false,
+                                le,
+                                false,
+                                false,
+                                alpha_blend,
+                                may_discard,
+                                3,
+                                0,
+                                false,
+                                false,
+                                false,
+                            ),
+                        );
+                    }
+                }
             }
         }
         self.scene_pipelines.len()
@@ -2381,9 +2634,9 @@ fn create_shadow_pipeline(
     };
     let bias = if perspective {
         wgpu::DepthBiasState {
-            constant: 1,
-            slope_scale: 1.5,
-            clamp: 0.0005,
+            constant: 2,
+            slope_scale: 2.5,
+            clamp: 0.008,
         }
     } else {
         wgpu::DepthBiasState {

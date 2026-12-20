@@ -9446,3 +9446,225 @@ fn phase7_2_gpu_instancing_draw_reduction_and_oracle_parity() {
         "Classic preset must preserve bit-exact Oracle parity"
     );
 }
+
+#[test]
+fn phase7_3_stacked_mod_pbr_overlays_mode_aware_warmup_and_oracle_invariance() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use openkor_formats::png::encode_rgb_png;
+    use openkor_formats::scene_res::{
+        MaterialEntry, MaterialSpec, SceneResFile, SceneResMode, TextureFileEntry,
+    };
+    use openkor_render::{
+        PBR_MAP_EMISSIVE, PBR_MAP_METALLIC, PBR_MAP_NORMAL, PBR_MAP_ROUGHNESS, RenderConfig,
+        RenderEngine, SceneAssetBank, SurfaceClass, WarmupOptions,
+    };
+    use openkor_scene::ClusterId;
+    use openkor_vfs::{MemoryVfs, OverlayVfs, Vfs};
+
+    // 1. Stacked OverlayVfs (`mod2 > mod1 > base`) merging `materials.ini` bottom-to-top and
+    //    auto-discovering sidecar PBR PNGs across base + mod layers.
+    let base = Arc::new(MemoryVfs::new());
+    base.write(
+        "materials.ini",
+        b"[road_pbr]\nroughness = 0.90\n\n[trim_pbr]\nroughness = 0.85\nemissive = false\n",
+    )
+    .unwrap();
+    let mod1 = Arc::new(MemoryVfs::new());
+    mod1.write(
+        "MATERIALS.INI",
+        b"[road_pbr]\nclearcoat = 0.25\n\n[trim_pbr]\nclass = chrome\n",
+    )
+    .unwrap();
+    let mod2 = Arc::new(MemoryVfs::new());
+    mod2.create_dir_all("ENV/txr").unwrap();
+    let flat_n = encode_rgb_png(2, 2, &[128, 128, 255, 255].repeat(4)).unwrap();
+    let rough = encode_rgb_png(2, 2, &[64, 64, 64, 255].repeat(4)).unwrap();
+    let metal = encode_rgb_png(1, 1, &[220, 220, 220, 255]).unwrap();
+    let emis = encode_rgb_png(2, 2, &[255, 160, 40, 255].repeat(4)).unwrap();
+    mod2.write("ENV/txr/road_pbr_normal.png", &flat_n).unwrap();
+    mod2.write("ENV/txr/road_pbr_roughness.png", &rough)
+        .unwrap();
+    mod2.write("ENV/txr/road_pbr_metallic.png", &metal).unwrap();
+    mod2.write("ENV/txr/road_pbr_emissive.png", &emis).unwrap();
+    // Corrupt sidecar on slot 1 must warn and fall back cleanly without failing.
+    mod2.write("ENV/txr/trim_pbr_normal.png", b"corrupt-png-bytes")
+        .unwrap();
+
+    let layered = OverlayVfs::new(vec![mod2, mod1], base);
+
+    let res = SceneResFile {
+        mode: SceneResMode::Text,
+        colors: Vec::new(),
+        effects: Vec::new(),
+        palette_files: Vec::new(),
+        sound_files: Vec::new(),
+        sounds: Vec::new(),
+        back_files: Vec::new(),
+        mask_files: Vec::new(),
+        texture_files: vec![
+            TextureFileEntry {
+                name: r"txr\road_pbr.txr".into(),
+                noload: false,
+                bumpcoord: false,
+                memfix: false,
+                extra_param: 0,
+                payload: None,
+            },
+            TextureFileEntry {
+                name: r"txr\trim_pbr.txr".into(),
+                noload: false,
+                bumpcoord: false,
+                memfix: false,
+                extra_param: 0,
+                payload: None,
+            },
+        ],
+        materials: vec![
+            MaterialEntry {
+                name: "road_pbr".into(),
+                raw_spec: String::new(),
+                spec: MaterialSpec {
+                    tex_idx: 0,
+                    ..MaterialSpec::default()
+                },
+            },
+            MaterialEntry {
+                name: "trim_pbr".into(),
+                raw_spec: String::new(),
+                spec: MaterialSpec {
+                    tex_idx: 1,
+                    ..MaterialSpec::default()
+                },
+            },
+        ],
+    };
+
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 160,
+        height: 120,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        auto_render_scale: false,
+    }) else {
+        return;
+    };
+
+    let cid = ClusterId(0);
+    let mut bank = SceneAssetBank::new();
+    bank.register_cluster_res(cid, res, Vec::new(), "ENV", Some(&layered), true);
+    bank.load_material_overrides_from_vfs(&layered, "materials.ini");
+
+    let road = bank.semantic_material(cid, 0);
+    assert!((road.roughness - 0.90).abs() < 1e-5);
+    assert!((road.clearcoat - 0.25).abs() < 1e-5);
+    let trim = bank.semantic_material(cid, 1);
+    assert_eq!(trim.class, SurfaceClass::Chrome);
+    assert!((trim.roughness - 0.20).abs() < 1e-5);
+
+    // Calling with vfs = None first must NOT poison negative cache.
+    assert!(
+        bank.get_or_upload_pbr_sidecars(&mut engine, cid, 0, None)
+            .is_empty()
+    );
+    assert!(!bank.has_pbr_sidecars());
+
+    let pbr = bank.get_or_upload_pbr_sidecars(&mut engine, cid, 0, Some(&layered));
+    assert_eq!(
+        pbr.mask,
+        PBR_MAP_NORMAL | PBR_MAP_ROUGHNESS | PBR_MAP_METALLIC | PBR_MAP_EMISSIVE
+    );
+    assert!(pbr.normal.is_valid() && pbr.roughness_metallic.is_valid() && pbr.emissive.is_valid());
+    assert!(bank.has_pbr_sidecars());
+    assert_eq!(bank.cached_texture_count(), 3);
+
+    // Corrupt sidecar falls back cleanly to empty mask.
+    let corrupt_pbr = bank.get_or_upload_pbr_sidecars(&mut engine, cid, 1, Some(&layered));
+    assert!(corrupt_pbr.is_empty());
+
+    // Cluster unload destroys every sidecar GPU texture cleanly (zero leaks).
+    bank.unload_cluster(&mut engine, cid);
+    assert!(!bank.has_pbr_sidecars());
+    assert_eq!(bank.cached_texture_count(), 0);
+
+    // 2. Mode-aware PSO warmup (`Classic` vs Modern vs `warm_pbr_maps = true`, strictly idempotent).
+    let n_classic = engine.warmup_core_pipelines_with(WarmupOptions {
+        classic_mode: true,
+        warm_pbr_maps: false,
+    });
+    assert!(n_classic > 0);
+    assert_eq!(
+        engine.warmup_core_pipelines_with(WarmupOptions {
+            classic_mode: true,
+            warm_pbr_maps: false,
+        }),
+        n_classic,
+        "Classic warmup must be strictly idempotent"
+    );
+
+    engine.set_shadow_quality(openkor_render::ShadowQuality::High);
+    engine.set_reflection_quality(openkor_render::ReflectionQuality::High);
+    let n_modern = engine.warmup_core_pipelines_with(WarmupOptions {
+        classic_mode: false,
+        warm_pbr_maps: false,
+    });
+    assert!(n_modern > n_classic);
+    assert_eq!(
+        engine.warmup_core_pipelines_with(WarmupOptions {
+            classic_mode: false,
+            warm_pbr_maps: false,
+        }),
+        n_modern,
+        "Modern warmup must be strictly idempotent"
+    );
+    let n_pbr = engine.warmup_core_pipelines_with(WarmupOptions {
+        classic_mode: false,
+        warm_pbr_maps: true,
+    });
+    assert!(
+        n_pbr > n_modern,
+        "warm_pbr_maps = true must compile opt-in PBR PSO variants"
+    );
+    assert_eq!(
+        engine.warmup_core_pipelines_with(WarmupOptions {
+            classic_mode: false,
+            warm_pbr_maps: true,
+        }),
+        n_pbr,
+        "PBR warmup must be strictly idempotent"
+    );
+
+    // 3. Retail bit-exact Oracle v2 invariance when retail game data is present alongside a mod dir.
+    let Some(game_dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let tmp_mod = std::env::temp_dir().join(format!("openkor_p73_mod_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_mod);
+    std::fs::create_dir_all(&tmp_mod).unwrap();
+    std::fs::write(
+        tmp_mod.join("materials.ini"),
+        b"[mat_road*]\nroughness = 0.72\n",
+    )
+    .unwrap();
+    let vfs_mod = crate::build_layered_host_vfs(&game_dir, std::slice::from_ref(&tmp_mod))
+        .expect("layered mod VFS");
+    let vfs_base: Arc<dyn openkor_vfs::Vfs> = Arc::new(openkor_vfs::HostFs::with_root(&game_dir));
+    let cfg = LiveGameConfig {
+        silent_audio: true,
+        music_enabled: false,
+        enable_movies: false,
+        ..LiveGameConfig::default()
+    };
+    let mut live_mod = LiveGameSession::open(vfs_mod, cfg.clone()).expect("mod session");
+    let mut headless = LiveGameSession::open(vfs_base, cfg).expect("base session");
+    live_mod.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let _ = live_mod.render(&mut engine, 1.0).expect("mod render");
+    assert_eq!(
+        live_mod.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Mod PBR/materials.ini overlay must preserve bit-exact Oracle v2 invariance"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_mod);
+}

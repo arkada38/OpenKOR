@@ -163,6 +163,41 @@ pub struct MaterialOverrideRule {
 }
 
 impl MaterialOverrideRule {
+    /// Merges a higher-priority override rule onto `self` (used when stacking multiple `materials.ini`
+    /// layers bottom-to-top). When `higher` replaces `class`, lower-layer scalar overrides and
+    /// conflicting class-implied `flags_clear` bits are reset before applying `higher`'s own fields.
+    pub fn merge_from(&mut self, higher: &Self) {
+        if let Some(cls) = higher.class {
+            self.class = Some(cls);
+            self.roughness = None;
+            self.metallic = None;
+            self.clearcoat = None;
+            self.emissive_gain = None;
+            let class_implied = match cls {
+                SurfaceClass::Decal => SurfaceFlags::IS_DECAL,
+                SurfaceClass::Emissive => SurfaceFlags::EMISSIVE,
+                SurfaceClass::Foliage => SurfaceFlags::IS_FOLIAGE,
+                SurfaceClass::Water => SurfaceFlags::IS_WATER,
+                _ => SurfaceFlags::NONE,
+            };
+            self.flags_clear &= !class_implied;
+        }
+        if higher.roughness.is_some() {
+            self.roughness = higher.roughness;
+        }
+        if higher.metallic.is_some() {
+            self.metallic = higher.metallic;
+        }
+        if higher.clearcoat.is_some() {
+            self.clearcoat = higher.clearcoat;
+        }
+        if higher.emissive_gain.is_some() {
+            self.emissive_gain = higher.emissive_gain;
+        }
+        self.flags_clear = (self.flags_clear & !higher.flags_set) | higher.flags_clear;
+        self.flags_set = (self.flags_set & !higher.flags_clear) | higher.flags_set;
+    }
+
     fn apply_to(&self, mat: &mut SemanticMaterial) {
         if let Some(cls) = self.class {
             mat.class = cls;
@@ -221,14 +256,40 @@ impl MaterialOverrides {
         self.exact.is_empty() && self.prefixes.is_empty()
     }
 
-    /// Loads `materials.ini` from `vfs` (automatically honoring `--mod-dir` overlays).
-    /// Returns an empty table when the file is absent.
+    /// Merges all rules from a higher-priority [`MaterialOverrides`] table onto `self`.
+    pub fn merge_from(&mut self, higher: &Self) {
+        for (name, rule) in &higher.exact {
+            self.exact
+                .entry(name.clone())
+                .and_modify(|existing| existing.merge_from(rule))
+                .or_insert_with(|| rule.clone());
+        }
+        for (prefix, rule) in &higher.prefixes {
+            self.prefixes
+                .entry(prefix.clone())
+                .and_modify(|existing| existing.merge_from(rule))
+                .or_insert_with(|| rule.clone());
+        }
+    }
+
+    /// Loads and deterministically merges `materials.ini` across all stacked `vfs` layers in
+    /// bottom-to-top precedence order (`base` -> lowest `--mod-dir` -> highest `--mod-dir`).
+    /// Returns an empty table when absent from all layers or on VFS error.
     #[must_use]
     pub fn load_from_vfs(vfs: &dyn Vfs, path: &str) -> Self {
-        match IniDocument::read_from_vfs(vfs, path) {
-            Ok(doc) => Self::from_ini_doc(&doc),
-            Err(_) => Self::default(),
+        let layers = match vfs.read_all_layers(path) {
+            Ok(layers) => layers,
+            Err(err) => {
+                log::warn!("materials.ini read_all_layers({path}) failed: {err}");
+                return Self::default();
+            }
+        };
+        let mut merged = Self::default();
+        for bytes in layers {
+            let parsed = Self::parse_ini(&bytes);
+            merged.merge_from(&parsed);
         }
+        merged
     }
 
     /// Parses raw `materials.ini` bytes safely; malformed entries warn and fall back cleanly.
@@ -884,5 +945,55 @@ is_foliage = false
         assert_ne!(pond.flags & SurfaceFlags::IS_WATER, 0);
         let non_water = classify_retail_material("not_water", None, &opaque_spec, None, &water_ov);
         assert_eq!(non_water.flags & SurfaceFlags::IS_WATER, 0);
+    }
+
+    #[test]
+    fn stacked_materials_ini_merges_bottom_to_top_and_resets_lower_class_conflicts() {
+        use openkor_vfs::{MemoryVfs, OverlayVfs};
+        use std::sync::Arc;
+
+        let base = Arc::new(MemoryVfs::new());
+        base.write(
+            "materials.ini",
+            b"[mat_truck]\nroughness = 0.35\nreflective = true\n\n[mat_sign]\nroughness = 0.80\nemissive = false\n",
+        )
+        .unwrap();
+
+        let mod1 = Arc::new(MemoryVfs::new());
+        mod1.write(
+            "MATERIALS.INI",
+            b"[mat_truck]\nclearcoat = 0.50\n\n[mat_sign]\nclass = emissive\n",
+        )
+        .unwrap();
+
+        let mod2 = Arc::new(MemoryVfs::new());
+        mod2.write(
+            "Materials.Ini",
+            b"[mat_truck]\nreflective = false\n\n[mat_extra*]\nclass = chrome\nroughness = 0.15\n",
+        )
+        .unwrap();
+
+        // mod2 > mod1 > base
+        let vfs = OverlayVfs::new(vec![mod2, mod1], base);
+        let ov = MaterialOverrides::load_from_vfs(&vfs, "materials.ini");
+        let spec = MaterialSpec::default();
+
+        // mat_truck preserves base roughness (0.35), inherits mod1 clearcoat (0.50), clears reflective from mod2.
+        let truck = classify_retail_material("mat_truck", None, &spec, None, &ov);
+        assert!((truck.roughness - 0.35).abs() < 1e-6);
+        assert!((truck.clearcoat - 0.50).abs() < 1e-6);
+        assert_eq!(truck.flags & SurfaceFlags::REFLECTIVE, 0);
+
+        // mat_sign had base roughness=0.80 & emissive=false; mod1 changed class=emissive ->
+        // lower scalar (0.80) and conflicting flags_clear (EMISSIVE) must reset to Emissive defaults (0.40, EMISSIVE set).
+        let sign = classify_retail_material("mat_sign", None, &spec, None, &ov);
+        assert_eq!(sign.class, SurfaceClass::Emissive);
+        assert!((sign.roughness - 0.40).abs() < 1e-6);
+        assert_ne!(sign.flags & SurfaceFlags::EMISSIVE, 0);
+
+        // Prefix rule from mod2 applies cleanly.
+        let extra = classify_retail_material("mat_extra_bumper", None, &spec, None, &ov);
+        assert_eq!(extra.class, SurfaceClass::Chrome);
+        assert!((extra.roughness - 0.15).abs() < 1e-6);
     }
 }

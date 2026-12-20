@@ -27,8 +27,9 @@ use crate::shadows::light_horizontal_right;
 use crate::types::{
     BlendFactor, ClearFlags, CompareFunc, CullMode, Draw2DBatchDesc, Draw3DState, FillMode,
     FilterMode, HudTransform, InstanceTransform, LightDesc, LightType, LogicalViewport,
-    MAX_SHADER_LIGHTS, MaterialDesc, PixelViewport, PrimitiveType, Quad2DSource, RenderError,
-    ScissorRect, ShadowDrawDesc, StageState, TexAddress, TextureId, Vertex2D, Vertex3D,
+    MAX_SHADER_LIGHTS, MaterialDesc, PbrTextureMaps, PixelViewport, PrimitiveType, Quad2DSource,
+    RenderError, ScissorRect, ShadowDrawDesc, StageState, TexAddress, TextureId, Vertex2D,
+    Vertex3D,
 };
 
 /// Maximum vertices packed into a single world-space merged dynamic `TriangleList` draw.
@@ -327,6 +328,7 @@ impl LightDescKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Draw3DGroupKey {
     stages: [StageStateKey; crate::types::MAX_TEXTURE_STAGES],
+    pbr_maps: PbrTextureMaps,
     semantic_material: SemanticMaterialKey,
     material: MaterialDescKey,
     tex_factor: [u32; 4],
@@ -415,6 +417,7 @@ impl Draw3DGroupKey {
             unlit_tint_rgba: _,
             semantic_material,
             alpha_to_coverage,
+            pbr_maps,
             stages,
         } = state;
 
@@ -438,6 +441,7 @@ impl Draw3DGroupKey {
                 StageStateKey::from_stage(&stages[0]),
                 StageStateKey::from_stage(&stages[1]),
             ],
+            pbr_maps: *pbr_maps,
             semantic_material: SemanticMaterialKey::from_mat(semantic_material),
             material: MaterialDescKey::from_desc(material),
             tex_factor: canonical_f32_array(*tex_factor),
@@ -2594,6 +2598,16 @@ pub(crate) fn apply_compiled_material_to_draw_state(
     st.z_write_enable = mat.z_write_enable;
     st.z_func = map_compare(mat.z_func);
     st.tex_factor = unpack_d3d_argb(mat.texture_factor);
+    st.pbr_maps = if engine.pbr_sidecars_active() {
+        match mat.stages[0].source {
+            StageTextureSource::ClusterTexture { tex_idx, .. } => {
+                assets.get_or_upload_pbr_sidecars(engine, cluster, tex_idx, vfs)
+            }
+            _ => PbrTextureMaps::default(),
+        }
+    } else {
+        PbrTextureMaps::default()
+    };
     for s in 0..2 {
         let src = &mat.stages[s];
         let tex_id = resolve_stage_texture(engine, assets, graph, cluster, src.source, vfs);

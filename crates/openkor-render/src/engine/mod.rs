@@ -23,7 +23,7 @@ use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atla
 use crate::types::{
     AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, ReflectionQuality,
     RenderConfig, RenderDebugView, RenderError, ScissorRect, ShadowQuality, StageState,
-    StaticBufferId, TextureId, resolve_auto_render_scale, sanitize_render_scale,
+    StaticBufferId, TextureId, WarmupOptions, resolve_auto_render_scale, sanitize_render_scale,
 };
 
 mod init;
@@ -101,6 +101,8 @@ struct GpuTexture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TexBindTarget {
     White,
+    FlatNormal,
+    Black,
     GrabbedScene(u64),
     User(TextureId, u64),
 }
@@ -111,6 +113,24 @@ struct TexBindGroupKey {
     s0: SamplerKey,
     t1: TexBindTarget,
     s1: SamplerKey,
+    t_pbr_normal: TexBindTarget,
+    t_pbr_rm: TexBindTarget,
+    t_pbr_emissive: TexBindTarget,
+}
+
+impl TexBindGroupKey {
+    #[inline]
+    const fn basic(t0: TexBindTarget, s0: SamplerKey, t1: TexBindTarget, s1: SamplerKey) -> Self {
+        Self {
+            t0,
+            s0,
+            t1,
+            s1,
+            t_pbr_normal: TexBindTarget::FlatNormal,
+            t_pbr_rm: TexBindTarget::White,
+            t_pbr_emissive: TexBindTarget::Black,
+        }
+    }
 }
 
 struct StaticBufferSlot {
@@ -689,6 +709,8 @@ pub struct RenderEngine {
     readback_target: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
 
     white_view: wgpu::TextureView,
+    flat_normal_view: wgpu::TextureView,
+    black_view: wgpu::TextureView,
 
     fb_2d_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, wgpu::BindGroup)>,
     fb_2d_used_epoch: u64,
@@ -863,42 +885,47 @@ impl RenderEngine {
         let small_uniform_stride_words =
             (align_up_u64(CLEAR_UNIFORMS_SIZE, min_align) / 4) as usize;
 
-        // 1x1 white fallback texture for unbound texture stages
-        let white_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("openkor-white-1x1"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SCENE_LDR_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &white_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        // 1x1 placeholder fallback textures for unbound texture and PBR sidecar slots
+        let create_1x1_rgba8 = |label: &str, pixel: [u8; 4]| -> wgpu::TextureView {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_LDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixel,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let white_view = create_1x1_rgba8("openkor-white-1x1", [255, 255, 255, 255]);
+        let flat_normal_view = create_1x1_rgba8("openkor-flat-normal-1x1", [128, 128, 255, 255]);
+        let black_view = create_1x1_rgba8("openkor-black-1x1", [0, 0, 0, 255]);
 
         let pipeline = FramePipeline::new(
             &device,
@@ -1226,6 +1253,8 @@ impl RenderEngine {
             next_view_gen: 1,
             readback_target: None,
             white_view,
+            flat_normal_view,
+            black_view,
             fb_2d_tex: None,
             fb_2d_used_epoch: 0,
             overlay_atlas,
@@ -1914,9 +1943,17 @@ impl RenderEngine {
     }
 
     /// Pre-compiles core 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
-    /// `IS_DECAL`, `Translucent`, additive FX, sky) during loading to prevent first-frame hitches.
+    /// `IS_DECAL`, `Translucent`, additive FX, sky, `ForwardHemi` cabin, `EnvProbe`, `PostSsr1x`)
+    /// during loading to prevent first-frame hitches.
     /// Returns the total cached 3D scene pipeline count after warmup.
     pub fn warmup_core_pipelines(&mut self) -> usize {
+        self.warmup_core_pipelines_with(WarmupOptions::default())
+    }
+
+    /// Mode-aware loading-screen PSO pre-warming supporting `Classic` vs `ClusteredForward` +
+    /// `ForwardHemi` cabin and opt-in `HAS_PBR_MAPS` variants when mod sidecars are loaded.
+    /// Returns the total cached 3D scene pipeline count after warmup.
+    pub fn warmup_core_pipelines_with(&mut self, opts: WarmupOptions) -> usize {
         self.pipeline.warmup_core_pipelines(
             &self.device,
             self.targets.msaa_samples,
@@ -1924,6 +1961,7 @@ impl RenderEngine {
             self.reflection_quality.is_enabled(),
             self.desktop_prepass_active(),
             self.desktop_ssr_active(),
+            opts,
         )
     }
 

@@ -104,6 +104,9 @@ struct SpotShadowUniforms {
 @group(1) @binding(1) var s_tex0: sampler;
 @group(1) @binding(2) var t_tex1: texture_2d<f32>;
 @group(1) @binding(3) var s_tex1: sampler;
+@group(1) @binding(4) var t_pbr_normal: texture_2d<f32>;
+@group(1) @binding(5) var t_pbr_rm: texture_2d<f32>;
+@group(1) @binding(6) var t_pbr_emissive: texture_2d<f32>;
 
 @group(2) @binding(0) var<storage, read> objects: array<ObjectInstance>;
 @group(2) @binding(1) var<uniform> mat: MaterialUniforms;

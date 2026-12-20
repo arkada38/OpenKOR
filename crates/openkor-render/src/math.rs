@@ -367,6 +367,8 @@ pub struct ScenePipelineKey {
     pub debug_view_on: bool,
     /// `true` only when Phase 5 dynamic cubemap / wet-road / GGX reflections are enabled for this draw.
     pub reflections_on: bool,
+    /// `true` only when mod sidecar PBR maps (`*_normal`/`*_roughness`/`*_metallic`/`*_emissive`) are active.
+    pub has_pbr_maps: bool,
 }
 
 impl ScenePipelineKey {
@@ -436,12 +438,14 @@ impl ScenePipelineKey {
             has_stage1: false,
             debug_view_on: false,
             reflections_on: false,
+            has_pbr_maps: false,
         }
     }
 
     /// Attaches compile-time WGSL fragment specialization flags for pipeline dead-code elimination.
     #[inline]
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub const fn with_shader_spec(
         mut self,
         may_discard: bool,
@@ -450,6 +454,7 @@ impl ScenePipelineKey {
         has_stage1: bool,
         debug_view_on: bool,
         reflections_on: bool,
+        has_pbr_maps: bool,
     ) -> Self {
         self.may_discard = may_discard && !self.alpha_to_coverage;
         self.shading_mode = shading_mode;
@@ -457,6 +462,7 @@ impl ScenePipelineKey {
         self.has_stage1 = has_stage1;
         self.debug_view_on = debug_view_on;
         self.reflections_on = reflections_on;
+        self.has_pbr_maps = has_pbr_maps;
         self
     }
 }
@@ -471,6 +477,7 @@ pub struct PrepassPipelineKey {
     pub z_func: u8,
     pub alpha_to_coverage: bool,
     pub may_discard: bool,
+    pub has_pbr_maps: bool,
 }
 
 impl PrepassPipelineKey {
@@ -486,6 +493,7 @@ impl PrepassPipelineKey {
             z_func: key.z_func,
             alpha_to_coverage: key.alpha_to_coverage,
             may_discard: key.may_discard && !key.alpha_to_coverage,
+            has_pbr_maps: key.has_pbr_maps,
         }
     }
 }

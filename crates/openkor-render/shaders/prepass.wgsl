@@ -7,6 +7,7 @@
 
 override ALPHA_TO_COVERAGE: bool = false;
 override MAY_DISCARD: bool = false;
+override HAS_PBR_MAPS: bool = false;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -160,6 +161,31 @@ fn pass_prepass_alpha_func(fn_id: u32, a: f32, ref_a: f32) -> bool {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let n_len = length(in.world_norm);
+    var base_norm = select(vec3<f32>(0.0, 0.0, 1.0), in.world_norm / n_len, n_len > 1e-6);
+    var base_roughness = clamp(mat.pbr_params.x, 0.04, 1.0);
+    if (HAS_PBR_MAPS) {
+        // Sample mod sidecar PBR normal/roughness and compute cotangent frame in strictly uniform
+        // control flow BEFORE any cutout discard so Pass 3 and Pass 5 stay identical.
+        let pbr_mask = (mat.flags2.z >> 20u) & 0xFu;
+        let pbr_n_sample = textureSample(t_pbr_normal, s_tex0, in.uv0);
+        let pbr_rm_sample = textureSample(t_pbr_rm, s_tex0, in.uv0);
+        let tbn = cotangent_frame(base_norm, in.world_pos, in.uv0);
+        if ((pbr_mask & 1u) != 0u) {
+            let n_ts_raw = pbr_n_sample.xyz * 2.0 - vec3<f32>(1.0);
+            let n_ts_len = length(n_ts_raw);
+            let n_ts = select(vec3<f32>(0.0, 0.0, 1.0), n_ts_raw / n_ts_len, n_ts_len > 1e-4);
+            let pert = tbn * n_ts;
+            let p_len = length(pert);
+            if (p_len > 1e-6) {
+                base_norm = pert / p_len;
+            }
+        }
+        if ((pbr_mask & 2u) != 0u) {
+            base_roughness = clamp(pbr_rm_sample.r, 0.04, 1.0);
+        }
+    }
+
     var cov = 1.0;
     if (ALPHA_TO_COVERAGE || MAY_DISCARD) {
         let t0_raw = textureSample(t_tex0, s_tex0, in.uv0);
@@ -206,9 +232,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let n_len = length(in.world_norm);
-    let base_norm = select(vec3<f32>(0.0, 0.0, 1.0), in.world_norm / n_len, n_len > 1e-6);
-    let base_roughness = clamp(mat.pbr_params.x, 0.04, 1.0);
     let refl_flags = (frame.frame_flags.w >> 16u) & 0xFFu;
     let is_sky = (mat.flags2.w & SURFACE_IS_SKY) != 0u;
 

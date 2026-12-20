@@ -167,6 +167,7 @@ pub fn scene_3d_wgsl() -> String {
 #[must_use]
 pub fn prepass_wgsl() -> String {
     compose_wgsl(&[
+        COMMON_COTANGENT_WGSL,
         COMMON_LIGHTS_WGSL,
         COMMON_FRAME_WGSL,
         COMMON_WET_WGSL,
@@ -1070,8 +1071,8 @@ pub struct PackedMaterialUniforms {
 }
 
 impl PackedMaterialUniforms {
-    /// Packs per-draw material, combiner, semantic PBR, and alpha-test state from [`Draw3DState`],
-    /// converting sRGB material/tex_factor colors to linear light.
+    /// Packs per-draw material, combiner, semantic PBR, sidecar PBR map mask, and alpha-test state
+    /// from [`Draw3DState`], converting sRGB material/tex_factor colors to linear light.
     #[must_use]
     pub fn from_draw_3d(
         state: &Draw3DState,
@@ -1079,6 +1080,7 @@ impl PackedMaterialUniforms {
         has_tex1: bool,
         tex0_has_color_key: bool,
         eff_a2c: bool,
+        effective_pbr_mask: u8,
     ) -> Self {
         let mut words = [0u32; MATERIAL_UNIFORMS_WORDS];
         let mut cur = 0usize;
@@ -1264,6 +1266,7 @@ impl PackedMaterialUniforms {
         let alpha_packed = (alpha_test & 0xFF)
             | ((alpha_func & 0xFF) << 8)
             | ((early_alpha_mode & 0x3) << 16)
+            | ((u32::from(effective_pbr_mask) & 0xF) << 20)
             | (u32::from(sem.class as u8) << 24);
         push_u4(
             &mut words,
@@ -1650,12 +1653,17 @@ mod tests {
         assert_eq!(cull[25], 12);
         assert_eq!(cull[26], 196_608);
 
-        let mat = PackedMaterialUniforms::from_draw_3d(&st, true, false, false, false);
+        let mat = PackedMaterialUniforms::from_draw_3d(&st, true, false, false, false, 0b1011);
         assert!((f32::from_bits(mat.words[19]) - (128.0 / 255.0)).abs() < 1e-6);
         assert_eq!(mat.words[32], 1); // is_rhw
         assert_eq!(mat.words[40], 1); // has_tex0
         assert_eq!(mat.words[42] & 0xFF, 1); // alpha_test
         assert_eq!((mat.words[42] >> 8) & 0xFF, 5); // GREATER
+        assert_eq!((mat.words[42] >> 20) & 0xF, 0b1011); // pbr_map_mask (bits 20..24)
+        assert_eq!(
+            (mat.words[42] >> 24) & 0xFF,
+            st.semantic_material.class as u32
+        ); // sem.class preserved
 
         let ui = pack_ui_2d_uniforms(800, 600, true, true, true, true);
         assert_eq!(f32::from_bits(ui[0]), 800.0);
@@ -1942,7 +1950,8 @@ mod tests {
 
         // 1. Opaque draw: early_alpha_mode = 0, may_discard = false (TBDR HSR/Early-Z enabled).
         let st_opaque = base_state();
-        let pm_opaque = PackedMaterialUniforms::from_draw_3d(&st_opaque, true, false, false, false);
+        let pm_opaque =
+            PackedMaterialUniforms::from_draw_3d(&st_opaque, true, false, false, false, 0);
         assert_eq!((pm_opaque.words[42] >> 16) & 0x3, 0);
         assert!(!pm_opaque.may_discard());
 
@@ -1951,12 +1960,12 @@ mod tests {
         st_cutout.alpha_test_enable = true;
         st_cutout.alpha_func = crate::CompareFunc::Greater;
         st_cutout.alpha_ref = 16;
-        let pm_cut = PackedMaterialUniforms::from_draw_3d(&st_cutout, true, false, false, false);
+        let pm_cut = PackedMaterialUniforms::from_draw_3d(&st_cutout, true, false, false, false, 0);
         assert_eq!((pm_cut.words[42] >> 16) & 0x3, 1);
         assert!(pm_cut.may_discard());
 
         // 3. Same cutout under MSAA A2C: early_alpha_mode = 0 (never discards under A2C).
-        let pm_a2c = PackedMaterialUniforms::from_draw_3d(&st_cutout, true, false, false, true);
+        let pm_a2c = PackedMaterialUniforms::from_draw_3d(&st_cutout, true, false, false, true, 0);
         assert_eq!((pm_a2c.words[42] >> 16) & 0x3, 0);
 
         // 4. Lit non-Z-write SrcAlpha/InvSrcAlpha (e.g. windscreen glass.txr): mode 2, may_discard = true.
@@ -1965,21 +1974,23 @@ mod tests {
         st_glass.src_blend = BlendFactor::SrcAlpha;
         st_glass.dst_blend = BlendFactor::InvSrcAlpha;
         st_glass.z_write_enable = false;
-        let pm_glass = PackedMaterialUniforms::from_draw_3d(&st_glass, true, false, false, false);
+        let pm_glass =
+            PackedMaterialUniforms::from_draw_3d(&st_glass, true, false, false, false, 0);
         assert_eq!((pm_glass.words[42] >> 16) & 0x3, 2);
         assert!(pm_glass.may_discard());
 
         // 5. Unlit SrcAlpha/InvSrcAlpha (rain/spray): mode 0, may_discard = false (keeps Early-Z).
         let mut st_unlit_fx = st_glass.clone();
         st_unlit_fx.lighting_enable = false;
-        let pm_fx = PackedMaterialUniforms::from_draw_3d(&st_unlit_fx, true, false, false, false);
+        let pm_fx =
+            PackedMaterialUniforms::from_draw_3d(&st_unlit_fx, true, false, false, false, 0);
         assert_eq!((pm_fx.words[42] >> 16) & 0x3, 0);
         assert!(!pm_fx.may_discard());
 
         // 6. COMPLEMENT texture alpha (0x12) must NOT trigger early_alpha_mode.
         let mut st_comp = st_glass.clone();
         st_comp.stages[0].alpha_arg1 = 0x12; // TEXTURE | COMPLEMENT
-        let pm_comp = PackedMaterialUniforms::from_draw_3d(&st_comp, true, false, false, false);
+        let pm_comp = PackedMaterialUniforms::from_draw_3d(&st_comp, true, false, false, false, 0);
         assert_eq!((pm_comp.words[42] >> 16) & 0x3, 0);
         assert!(!pm_comp.may_discard());
 
@@ -1987,7 +1998,7 @@ mod tests {
         let mut st_s1_add = st_glass;
         st_s1_add.stages[1].color_op = 4;
         st_s1_add.stages[1].alpha_op = 7; // ADD
-        let pm_s1 = PackedMaterialUniforms::from_draw_3d(&st_s1_add, true, true, false, false);
+        let pm_s1 = PackedMaterialUniforms::from_draw_3d(&st_s1_add, true, true, false, false, 0);
         assert_eq!((pm_s1.words[42] >> 16) & 0x3, 0);
         assert!(!pm_s1.may_discard());
     }
