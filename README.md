@@ -17,11 +17,12 @@ It replaces the original 32-bit Windows Direct3D 7 / DirectSound / DirectInput /
 ## Key Features
 
 - **100% Pure Rust**: 18 modular crates under `crates/openkor-*`; 17 strictly `#![forbid(unsafe_code)]` plus a thin `openkor-android` `cdylib` entry shell under `#![deny(unsafe_code)]` (zero `unsafe` blocks/functions, zero `extern "C"`).
-- **Modern Graphics (`wgpu` + WGSL)**: Metal, Vulkan, and DirectX 12 backends; native desktop resolution, widescreen Hor+ camera/HUD, optional MSAA (`--msaa 1|2|4`), and fixed-timestep 60 Hz simulation with unlocked render FPS & interpolation.
+- **Modern Graphics (`wgpu` + WGSL)**: Metal, Vulkan, and DirectX 12 backends (no legacy GLES); unified **Clustered Forward+ HDR** pipeline with a built-in **Classic** preset, Reversed-Z depth, sun/moon CSM + headlight/spotlight shadow atlas, dynamic `EnvProbe` cubemap reflections, rain puddles & Desktop Half/Full-Res SSR, HDR Bloom, Desktop GTAO, MSAA (`1×`/`2×`/`4×`) & 3D-only FXAA, HiDPI `Auto` render scale, GPU instancing, atmospheric fog, widescreen Hor+ camera/HUD, and fixed-timestep 60 Hz simulation with full `120–240+ Hz` interpolation.
+- **Modding & PBR Overlays**: Layered `--mod-dir` VFS overlays with stacked `materials.ini` rules and optional sidecar PBR PNG maps (`*_normal.png`, `*_roughness.png`, `*_metallic.png`, `*_emissive.png`) alongside retail `.txr`/`.res` textures.
 - **Audio & Video**: Pure-Rust audio playback (`cpal` + `symphonia`) and pure-Rust `.avi`/`.bne` movie decoders (Cinepak / Indeo 5).
-- **Retail Compatibility**: Case-insensitive virtual filesystem (`openkor-vfs`) supporting Linux `ext4` and Android scoped storage, CP1251 ↔ UTF-8 boundary codecs, and binary-compatible `.b3d`, `.res`, `.txr`, `.msk`, `.pl1`, `.tr`, and `TRUCK.INI` handling.
+- **Retail Compatibility**: Case-insensitive virtual filesystem (`openkor-vfs`) supporting Linux `ext4` and Android scoped storage, CP1251 ↔ UTF-8 boundary codecs, and binary-compatible `.b3d`, `.res`, `.txr`, `.msk`, `.pl1`, `.tr`, and `TRUCK.INI` handling (OpenKOR settings live separately in `openkor.ini`).
 - **Multiplayer**: Pure-Rust ENet 1.3.18 wire-compatible UDP transport and LAN discovery (`openkor-net`), replacing legacy DirectPlay 4A.
-- **Intentional Enhancements**: Documented in [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) (widescreen UI, unlocked FPS interpolation, ABS/gearbox/traffic fixes, PNG screenshots, optional MSAA, ENet multiplayer).
+- **Intentional Enhancements**: Documented in [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) (modern graphics pipeline, widescreen UI, anti-aliased map, unlocked FPS interpolation, ABS/gearbox/traffic fixes, PNG screenshots, ENet multiplayer).
 
 ---
 
@@ -57,11 +58,13 @@ cargo build --release -p openkor-app --bin openkor --bin openkor-headless
 cargo run --release -p openkor-app --bin openkor -- --game-dir /path/to/king_of_the_road
 ```
 
-Useful runtime flags:
+Useful runtime flags (graphics presets and options can also be configured in-game via **Options → Graphics** and persisted in `openkor.ini`):
 - `--game-dir <path>` — path to the retail game directory (auto-detected from `$OPENKOR_GAME_DIR`, `.`, the executable/`OpenKOR.app` directory, or `../game`)
-- `--mod-dir <path>` — mount one or more read-only mod overlay directories (repeatable; later entries take priority)
-- `--msaa <1|2|4>` — enable multisample anti-aliasing (default: `1`)
-- `--vsync` / `--no-vsync`, `--max-fps <N>`, `--lockstep` — frame pacing and interpolation controls
+- `--mod-dir <path>` — mount one or more read-only mod overlay directories (repeatable; later entries take priority, merging `materials.ini` and optional sidecar PBR PNG maps)
+- `--msaa <1|2|4>`, `--render-scale <0.50..1.50>`, `--no-lod` / `--lod` — anti-aliasing, internal 3D render scale, and LOD overrides
+- `--shadows <off|low|medium|high|ultra>`, `--reflections <off|low|medium|high|ultra>` — dynamic shadow (CSM + headlight/spot atlas) and reflection (EnvProbe + wet roads/SSR) quality
+- `--bloom <on|off>`, `--ao <on|off>`, `--fxaa <on|off>` — HDR Bloom, Desktop GTAO, and 1× 3D FXAA overrides
+- `--vsync` / `--no-vsync`, `--max-fps <N>`, `--no-interp`, `--lockstep` — frame pacing and interpolation controls
 - `--fullscreen` / `--windowed`, `--width <W> --height <H>` — window configuration
 - `--no-movies`, `--no-music`, `--silent-audio` — media toggles
 

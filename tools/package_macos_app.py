@@ -11,7 +11,7 @@ Usage:
   # Package a pre-built cross-target binary (e.g. in CI):
   python3 tools/package_macos_app.py \
       --binary target/aarch64-apple-darwin/release/openkor \
-      --version 0.1.0 \
+      --version 0.2.0 \
       --out-dir dist/pkg
 """
 
@@ -53,7 +53,7 @@ def normalize_version(raw: str) -> str:
     cleaned = raw.strip()
     if cleaned.startswith(("v", "V")) and len(cleaned) > 1 and cleaned[1].isdigit():
         cleaned = cleaned[1:]
-    return cleaned or "0.1.0"
+    return cleaned or "0.2.0"
 
 
 def build_icns(source_png: Path, dest_icns: Path) -> None:
@@ -164,8 +164,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--version",
-        default="0.1.0",
-        help="Bundle version string (default: 0.1.0).",
+        default="0.2.0",
+        help="Bundle version string (default: 0.2.0).",
     )
     args = parser.parse_args()
 

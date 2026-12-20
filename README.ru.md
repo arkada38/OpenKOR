@@ -17,11 +17,12 @@
 ## Основные возможности
 
 - **100% чистый Rust**: 18 модульных крейтов `crates/openkor-*`; 17 строго под `#![forbid(unsafe_code)]` и тонкая точка входа `openkor-android` (`cdylib`) под `#![deny(unsafe_code)]` (ноль `unsafe`-блоков/функций, ноль `extern "C"`).
-- **Современная графика (`wgpu` + WGSL)**: бэкенды Metal, Vulkan и DirectX 12; нативное разрешение экрана, широкоформатный обзор Hor+ и HUD, опциональное сглаживание MSAA (`--msaa 1|2|4`), фиксированный шаг симуляции 60 Гц с разблокированным FPS и интерполяцией кадров.
+- **Современная графика (`wgpu` + WGSL)**: бэкенды Metal, Vulkan и DirectX 12 (без устаревшего GLES); единый пайплайн **Clustered Forward+ HDR** со встроенным пресетом **Classic**, Reversed-Z буфером глубины, динамическими тенями (CSM солнца/луны + атлас теней фар и фонарей), динамическим кубическим `EnvProbe`, мокрым асфальтом/лужами и Desktop Half/Full-Res SSR, HDR Bloom, Desktop GTAO, MSAA (`1×`/`2×`/`4×`) и 3D-FXAA, HiDPI авто-масштабом рендера, GPU instancing, атмосферным туманом, широкоформатным обзором Hor+ и фиксированной 60 Гц симуляцией с полной `120–240+ Гц` интерполяцией.
+- **Моддинг и PBR-оверлеи**: многослойные каталоги модов `--mod-dir` поверх VFS со слиянием правил `materials.ini` и автоподхватом PBR-карт (`*_normal.png`, `*_roughness.png`, `*_metallic.png`, `*_emissive.png`) рядом с оригинальными `.txr`/`.res`.
 - **Звук и видео**: воспроизведение аудио на чистом Rust (`cpal` + `symphonia`) и встроенные Rust-декодеры видеороликов `.avi`/`.bne` (Cinepak / Indeo 5).
-- **Совместимость с оригиналом**: регистронезависимая виртуальная ФС (`openkor-vfs`) для Linux `ext4` и Android scoped storage, граница CP1251 ↔ UTF-8, бинарно-совместимая работа с `.b3d`, `.res`, `.txr`, `.msk`, `.pl1`, `.tr` и `TRUCK.INI`.
+- **Совместимость с оригиналом**: регистронезависимая виртуальная ФС (`openkor-vfs`) для Linux `ext4` и Android scoped storage, граница CP1251 ↔ UTF-8, бинарно-совместимая работа с `.b3d`, `.res`, `.txr`, `.msk`, `.pl1`, `.tr` и `TRUCK.INI` (настройки OpenKOR хранятся отдельно в `openkor.ini`).
 - **Сетевая игра**: чистая Rust-реализация транспорта ENet 1.3.18 поверх UDP и LAN-обнаружения (`openkor-net`) вместо устаревшего DirectPlay 4A.
-- **Улучшения и исправления**: задокументированы в [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) (широкоформатный интерфейс, разблокированный FPS, исправления ABS/КПП/трафика, PNG-скриншоты, MSAA, сетевой режим).
+- **Улучшения и исправления**: задокументированы в [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) (современный рендер, широкоформатный интерфейс, сглаженная карта, разблокированный FPS, исправления ABS/КПП/трафика, PNG-скриншоты, сетевой режим).
 
 ---
 
@@ -57,11 +58,13 @@ cargo build --release -p openkor-app --bin openkor --bin openkor-headless
 cargo run --release -p openkor-app --bin openkor -- --game-dir /path/to/king_of_the_road
 ```
 
-Полезные флаги запуска:
+Полезные флаги запуска (пресеты и параметры графики также доступны в игре в меню **Настройки → Графика** и сохраняются в `openkor.ini`):
 - `--game-dir <path>` — путь к папке с файлами игры (автопоиск: `$OPENKOR_GAME_DIR`, `.`, папка с исполняемым файлом или `OpenKOR.app`, иначе `../game`)
-- `--mod-dir <path>` — подключение read-only каталогов с модами поверх базовых файлов (можно указывать несколько раз)
-- `--msaa <1|2|4>` — мультисемплинг MSAA (по умолчанию `1`)
-- `--vsync` / `--no-vsync`, `--max-fps <N>`, `--lockstep` — управление кадровой частотой и интерполяцией
+- `--mod-dir <path>` — подключение read-only каталогов с модами поверх базовых файлов (можно указывать несколько раз; поддерживает слияние `materials.ini` и PBR-карты PNG)
+- `--msaa <1|2|4>`, `--render-scale <0.50..1.50>`, `--no-lod` / `--lod` — мультисемплинг MSAA, внутренний масштаб 3D-рендера и управление LOD
+- `--shadows <off|low|medium|high|ultra>`, `--reflections <off|low|medium|high|ultra>` — качество динамических теней (CSM + фары/фонари) и отражений (EnvProbe + мокрый асфальт/SSR)
+- `--bloom <on|off>`, `--ao <on|off>`, `--fxaa <on|off>` — управление HDR Bloom, Desktop GTAO и 1× 3D FXAA
+- `--vsync` / `--no-vsync`, `--max-fps <N>`, `--no-interp`, `--lockstep` — управление кадровой частотой и интерполяцией
 - `--fullscreen` / `--windowed`, `--width <W> --height <H>` — параметры окна
 - `--no-movies`, `--no-music`, `--silent-audio` — отключение роликов и звука
 
