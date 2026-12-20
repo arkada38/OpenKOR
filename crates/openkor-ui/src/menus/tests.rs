@@ -2050,7 +2050,7 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
     );
     let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
-    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 8, .. }));
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 13, .. }));
     let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
     assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
 
@@ -2242,6 +2242,206 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
             ..
         }]
     ));
+    let _ = esc.handle_pointer_release(
+        r9_right.x + r9_right.w * 0.5,
+        r9_right.y + r9_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+        &mess,
+        &mut drv,
+        &mut prof,
+        &mut k,
+        &mut ak,
+    );
+
+    // Scroll all the way to the bottom (`scroll = 13`) so rows 15..=19 are visible at slots 2..=6.
+    for _ in 0..10 {
+        let _ = esc.handle_pointer_press(sd_x, sd_y, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs);
+        let _ = esc.handle_pointer_release(
+            sd_x, sd_y, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof,
+            &mut k, &mut ak,
+        );
+    }
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 13, .. }));
+    assert!(opts.openkor.atmospheric_fog && opts.openkor.tire_smoke);
+    assert!(!opts.openkor.unified_zoom);
+    assert_eq!(opts.openkor.map_line_width_pct, 100);
+    assert_eq!(opts.openkor.map_icon_scale_pct, 100);
+
+    // Row 15 (slot 2): "Атмосферный туман" toggles atmospheric_fog -> Custom.
+    let (_, _, _, r15_right) = layout.row_rects(2);
+    let r15_acts = esc.handle_pointer_press(
+        r15_right.x + r15_right.w * 0.5,
+        r15_right.y + r15_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert!(!opts.openkor.atmospheric_fog);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::Custom);
+    assert!(matches!(
+        r15_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            atmospheric_fog: false,
+            tire_smoke: true,
+            ..
+        }]
+    ));
+
+    // Row 16 (slot 3): "Дым от шин" toggles tire_smoke -> Custom.
+    let (_, _, _, r16_right) = layout.row_rects(3);
+    let r16_acts = esc.handle_pointer_press(
+        r16_right.x + r16_right.w * 0.5,
+        r16_right.y + r16_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert!(!opts.openkor.tire_smoke);
+    assert!(matches!(
+        r16_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            atmospheric_fog: false,
+            tire_smoke: false,
+            ..
+        }]
+    ));
+
+    // Switch preset back to High so we verify rows 17..=19 preserve preset.
+    let _ = esc.handle_pointer_press(prx, pry, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs);
+    opts.openkor.preset = GraphicsPreset::High;
+
+    // Row 17 (slot 4): "Единый зум (Home/End)" toggles unified_zoom while preserving preset.
+    let (_, _, _, r17_right) = layout.row_rects(4);
+    let r17_acts = esc.handle_pointer_press(
+        r17_right.x + r17_right.w * 0.5,
+        r17_right.y + r17_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert!(opts.openkor.unified_zoom);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::High);
+    assert!(matches!(
+        r17_acts.as_slice(),
+        [UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: true,
+            zoom_xpyramid_centi: 160,
+            map_line_width_pct: 100,
+            map_icon_scale_pct: 100,
+        }]
+    ));
+
+    // Row 18 (slot 5): "Толщина дорог карты" steps 100% -> 125% while preserving preset.
+    let (_, _, _, r18_right) = layout.row_rects(5);
+    let r18_acts = esc.handle_pointer_press(
+        r18_right.x + r18_right.w * 0.5,
+        r18_right.y + r18_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.map_line_width_pct, 125);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::High);
+    assert!(matches!(
+        r18_acts.as_slice(),
+        [UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: true,
+            map_line_width_pct: 125,
+            map_icon_scale_pct: 100,
+            ..
+        }]
+    ));
+
+    // Row 19 (slot 6): "Масштаб иконок карты" steps 100% -> 125% while preserving preset.
+    let (_, _, _, r19_right) = layout.row_rects(6);
+    let r19_acts = esc.handle_pointer_press(
+        r19_right.x + r19_right.w * 0.5,
+        r19_right.y + r19_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.map_icon_scale_pct, 125);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::High);
+    assert!(matches!(
+        r19_acts.as_slice(),
+        [UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: true,
+            map_line_width_pct: 125,
+            map_icon_scale_pct: 125,
+            ..
+        }]
+    ));
+
+    // Front-end GraphicsOptions reset (`c\def`) and `CMD_CANCEL` rollback must emit polish actions cleanly.
+    let mut fe = UiScreen::GraphicsOptions {
+        selected: 0,
+        scroll: 0,
+        saved_res: opts.gfx_res_flag,
+        saved_quality: opts.gfx_quality,
+        saved_detail: opts.gfx_detail,
+        saved_openkor: Box::new(opts.openkor),
+        saved_cli_shadow: Box::new(opts.openkor_cli_shadow),
+    };
+    let fe_layout = super::graphics_panel::GraphicsPanelLayout::compute(
+        super::graphics_panel::GraphicsPanelMode::FrontEnd,
+        800.0,
+        600.0,
+    );
+    let def_btn = fe_layout.def_btn.unwrap();
+    let dx = def_btn.rect.x + def_btn.rect.w * 0.5;
+    let dy = def_btn.rect.y + def_btn.rect.h * 0.5;
+    let _ = fe.handle_pointer_press(dx, dy, 800.0, 600.0, &mut ptr, &mut opts, &vfs);
+    let def_acts = fe.handle_pointer_release(
+        dx, dy, 800.0, 600.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof, &mut k,
+        &mut ak,
+    );
+    assert!(!opts.openkor.unified_zoom);
+    assert_eq!(opts.openkor.map_line_width_pct, 100);
+    assert_eq!(opts.openkor.map_icon_scale_pct, 100);
+    assert!(def_acts.iter().any(|a| matches!(
+        a,
+        UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: false,
+            zoom_xpyramid_centi: 160,
+            map_line_width_pct: 100,
+            map_icon_scale_pct: 100,
+        }
+    )));
+    let canc_btn = fe_layout.canc_btn.unwrap();
+    let cx = canc_btn.rect.x + canc_btn.rect.w * 0.5;
+    let cy = canc_btn.rect.y + canc_btn.rect.h * 0.5;
+    let _ = fe.handle_pointer_press(cx, cy, 800.0, 600.0, &mut ptr, &mut opts, &vfs);
+    let canc_acts = fe.handle_pointer_release(
+        cx, cy, 800.0, 600.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof, &mut k,
+        &mut ak,
+    );
+    assert!(opts.openkor.unified_zoom);
+    assert_eq!(opts.openkor.map_line_width_pct, 125);
+    assert_eq!(opts.openkor.map_icon_scale_pct, 125);
+    assert!(canc_acts.iter().any(|a| matches!(
+        a,
+        UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: true,
+            map_line_width_pct: 125,
+            map_icon_scale_pct: 125,
+            ..
+        }
+    )));
     assert!(vfs.stat("TRUCK.INI").is_err());
     let _ = esc.handle_pointer_release(
         tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts, &vfs, &mess, &mut drv, &mut prof, &mut k,

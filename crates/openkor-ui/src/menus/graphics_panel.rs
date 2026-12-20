@@ -7,7 +7,8 @@ use openkor_vfs::Vfs;
 use crate::draw_list::{TextAlign, UiColor, UiDrawList, UiFontId, UiImageRef, UiPackId, UiRect};
 use crate::input::{UiAction, UiOptions};
 use crate::openkor_settings::{
-    DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS, GraphicsPreset, RENDER_SCALE_PRESETS_PCT,
+    DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS, GraphicsPreset, MAP_ICON_SCALE_PRESETS_PCT,
+    MAP_LINE_WIDTH_PRESETS_PCT, RENDER_SCALE_PRESETS_PCT, ZOOM_XPYRAMID_CENTI_DEFAULT,
     fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
 };
 use crate::widgets::RetailButtonSpec;
@@ -32,8 +33,8 @@ pub(super) const ID_GFX_PRESET_BOX: i32 = 326;
 /// Row left/right/body IDs: `340 + row * 3 + {0: body, 1: left, 2: right}`.
 pub(super) const ID_GFX_ROW_BASE: i32 = 340;
 
-/// Number of scrollable settings rows (ready to grow across Phases 3–7).
-pub const GFX_ROW_COUNT: usize = 15;
+/// Number of scrollable settings rows (`0..=19`).
+pub const GFX_ROW_COUNT: usize = 20;
 /// Number of simultaneously visible settings rows in the viewport.
 pub const GFX_VISIBLE_ROWS: usize = 7;
 
@@ -383,13 +384,45 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
             },
         ),
         13 => ("Лимит FPS", fps_cap_label(options.openkor.max_fps)),
-        _ => (
+        14 => (
             "Интерполяция кадров",
             if options.openkor.render_interpolation {
                 "Вкл".to_owned()
             } else {
                 "Выкл".to_owned()
             },
+        ),
+        15 => (
+            "Атмосферный туман",
+            if options.openkor.atmospheric_fog {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        16 => (
+            "Дым от шин",
+            if options.openkor.tire_smoke {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        17 => (
+            "Единый зум (Home/End)",
+            if options.openkor.unified_zoom {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        18 => (
+            "Толщина дорог карты",
+            format!("{}%", options.openkor.map_line_width_pct),
+        ),
+        _ => (
+            "Масштаб иконок карты",
+            format!("{}%", options.openkor.map_icon_scale_pct),
         ),
     }
 }
@@ -544,6 +577,43 @@ pub(super) fn step_graphics_row(
             options.save_openkor_ini(vfs);
             actions.push(options.pacing_action());
         }
+        15 => {
+            options.openkor.atmospheric_fog = !options.openkor.atmospheric_fog;
+            options.openkor.preset = GraphicsPreset::Custom;
+            options.openkor_cli_shadow.preset = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.graphics_action());
+        }
+        16 => {
+            options.openkor.tire_smoke = !options.openkor.tire_smoke;
+            options.openkor.preset = GraphicsPreset::Custom;
+            options.openkor_cli_shadow.preset = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.graphics_action());
+        }
+        17 => {
+            options.openkor.unified_zoom = !options.openkor.unified_zoom;
+            options.save_openkor_ini(vfs);
+            actions.push(options.display_hud_polish_action());
+        }
+        18 => {
+            options.openkor.map_line_width_pct = step_preset_u32(
+                options.openkor.map_line_width_pct,
+                &MAP_LINE_WIDTH_PRESETS_PCT,
+                dir,
+            );
+            options.save_openkor_ini(vfs);
+            actions.push(options.display_hud_polish_action());
+        }
+        19 => {
+            options.openkor.map_icon_scale_pct = step_preset_u32(
+                options.openkor.map_icon_scale_pct,
+                &MAP_ICON_SCALE_PRESETS_PCT,
+                dir,
+            );
+            options.save_openkor_ini(vfs);
+            actions.push(options.display_hud_polish_action());
+        }
         _ => {}
     }
 }
@@ -560,6 +630,10 @@ pub(super) fn reset_graphics_defaults(
     options.openkor.vsync = true;
     options.openkor.max_fps = 0;
     options.openkor.render_interpolation = true;
+    options.openkor.unified_zoom = false;
+    options.openkor.zoom_xpyramid_centi = ZOOM_XPYRAMID_CENTI_DEFAULT;
+    options.openkor.map_line_width_pct = 100;
+    options.openkor.map_icon_scale_pct = 100;
     options.openkor_cli_shadow.clear_graphics_shadows();
     options.openkor_cli_shadow.vsync = None;
     options.openkor_cli_shadow.max_fps = None;
@@ -569,6 +643,7 @@ pub(super) fn reset_graphics_defaults(
     options.save_openkor_ini(vfs);
     actions.push(options.graphics_action());
     actions.push(options.pacing_action());
+    actions.push(options.display_hud_polish_action());
     actions.push(UiAction::ApplyOptions(options.clone()));
 }
 

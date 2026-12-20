@@ -2185,6 +2185,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         playing_replay: None,
         pending_replay_edges: 0,
         cab_fov_dirty: false,
+        openkor_zoom_dirty: false,
         pacing: PresentationPacing::default(),
         pending_pacing_update: None,
         pending_msaa_update: None,
@@ -2192,6 +2193,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_shadow_quality_update: None,
         pending_reflection_quality_update: None,
         pending_post_process_update: None,
+        pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -2833,11 +2835,14 @@ fn side_mirror_projection_handles_close_cab_anchors_and_rects() {
 fn vehicle_particle_pool_bounds_capacity_and_clears_on_reset() {
     let mut r = LiveWorldRenderer::new(true);
     for i in 0..(MAX_VEHICLE_PARTICLES + 40) {
+        let p = Vec3::new(i as f32, 0.0, 0.0);
         r.push_vehicle_particle(VehicleParticle {
             kind: VehicleParticleKind::ExhaustSmoke,
-            pos: Vec3::new(i as f32, 0.0, 0.0),
+            pos: p,
+            prev_pos: p,
             vel: Vec3::ZERO,
             age: 0.0,
+            prev_age: 0.0,
             ttl: 1.0,
             size0: 0.5,
             size1: 4.0,
@@ -2845,6 +2850,7 @@ fn vehicle_particle_pool_bounds_capacity_and_clears_on_reset() {
             alpha1: 0.18,
             drag: 3.0,
             swirl_rad: 0.0,
+            prev_swirl_rad: 0.0,
             swirl_speed: 0.0,
             tint: [1.0, 1.0, 1.0],
             variant: (i & 3) as u8,
@@ -3713,6 +3719,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         playing_replay: None,
         pending_replay_edges: 0,
         cab_fov_dirty: false,
+        openkor_zoom_dirty: false,
         pacing: PresentationPacing::default(),
         pending_pacing_update: None,
         pending_msaa_update: None,
@@ -3720,6 +3727,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_shadow_quality_update: None,
         pending_reflection_quality_update: None,
         pending_post_process_update: None,
+        pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -4114,14 +4122,16 @@ fn stage4d5_packet_b_skidmark_corner_projection_and_tree_spring_sway() {
 
 #[test]
 fn stage4d6_windscreen_masks_explosions_dust_and_offroad_beep() {
-    // 1. Retail `Gfx_MarkPixel` full-alpha (`0xF`) stamping: stationary drop = 2×2 round bead,
-    //    running streak = 1×1 rivulet, no cross arms, no evaporation during rain, wiper clears.
+    // 1. Phase 6.2 (`DEV-040`) soft rounded 3×4 teardrop bead (`15` core, `10` rim, `6` tail),
+    //    running streak = 1×1 rivulet, no evaporation during rain, wiper clears cleanly.
     let mut ws = WindscreenRainState::new();
     ws.mark_droplet(64, 64, true);
-    assert_eq!(ws.wet_pixel_count(), 4);
+    assert_eq!(ws.wet_pixel_count(), 8);
     assert_eq!(ws.alpha_buf[64 * WindscreenRainState::SURF_SIZE + 64], 15);
-    assert_eq!(ws.alpha_buf[65 * WindscreenRainState::SURF_SIZE + 65], 15);
-    // Wiping across (64, 64) clears stamped pixels.
+    assert_eq!(ws.alpha_buf[65 * WindscreenRainState::SURF_SIZE + 64], 15);
+    assert_eq!(ws.alpha_buf[63 * WindscreenRainState::SURF_SIZE + 64], 10);
+    assert_eq!(ws.alpha_buf[66 * WindscreenRainState::SURF_SIZE + 64], 6);
+    // Wiping across (64, 64) clears stamped core pixels.
     ws.clear_blade_line(58, 64, 70, 64);
     assert_eq!(ws.alpha_buf[64 * WindscreenRainState::SURF_SIZE + 64], 0);
 
@@ -4149,11 +4159,14 @@ fn stage4d6_windscreen_masks_explosions_dust_and_offroad_beep() {
     r.push_gas_pump_explosion(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
     assert_eq!(r.burning_debris.len(), 5);
     r.vehicle_particles.clear();
+    let p_dust = Vec3::new(1.0, 2.0, 0.5);
     r.push_vehicle_particle(VehicleParticle {
         kind: VehicleParticleKind::WheelDust,
-        pos: Vec3::new(1.0, 2.0, 0.5),
+        pos: p_dust,
+        prev_pos: p_dust,
         vel: Vec3::ZERO,
         age: 0.0,
+        prev_age: 0.0,
         ttl: 2.0,
         size0: 2.0,
         size1: 4.0,
@@ -4161,6 +4174,7 @@ fn stage4d6_windscreen_masks_explosions_dust_and_offroad_beep() {
         alpha1: 0.2,
         drag: 0.0,
         swirl_rad: 0.0,
+        prev_swirl_rad: 0.0,
         swirl_speed: 0.4,
         tint: retail_dust_color_tint(1.0, 0),
         variant: 0,
@@ -4231,11 +4245,14 @@ fn wheel_dust_continuous_rate_fifo_eviction_and_rain_gate() {
     // 3. Oldest-dust FIFO eviction keeps emitting continuously past `MAX_ACTIVE_WHEEL_DUST`
     //    without evicting non-dust particles.
     let mut r = LiveWorldRenderer::new(false);
+    let p_ex = Vec3::new(-9.0, 0.0, 1.0);
     r.push_vehicle_particle(VehicleParticle {
         kind: VehicleParticleKind::ExhaustSmoke,
-        pos: Vec3::new(-9.0, 0.0, 1.0),
+        pos: p_ex,
+        prev_pos: p_ex,
         vel: Vec3::ZERO,
         age: 0.0,
+        prev_age: 0.0,
         ttl: 1.0,
         size0: 0.5,
         size1: 2.0,
@@ -4243,18 +4260,22 @@ fn wheel_dust_continuous_rate_fifo_eviction_and_rain_gate() {
         alpha1: 0.2,
         drag: 0.0,
         swirl_rad: 0.0,
+        prev_swirl_rad: 0.0,
         swirl_speed: 0.0,
         tint: [1.0, 1.0, 1.0],
         variant: 0,
     });
     let mut active = 0usize;
     for i in 0..(MAX_ACTIVE_WHEEL_DUST + 25) {
+        let p_wd = Vec3::new(i as f32, 0.0, 0.5);
         r.push_wheel_dust_particle(
             VehicleParticle {
                 kind: VehicleParticleKind::WheelDust,
-                pos: Vec3::new(i as f32, 0.0, 0.5),
+                pos: p_wd,
+                prev_pos: p_wd,
                 vel: Vec3::ZERO,
                 age: 0.0,
+                prev_age: 0.0,
                 ttl: 3.0,
                 size0: 2.0,
                 size1: 4.0,
@@ -4262,6 +4283,7 @@ fn wheel_dust_continuous_rate_fifo_eviction_and_rain_gate() {
                 alpha1: 0.2,
                 drag: 0.7,
                 swirl_rad: 0.0,
+                prev_swirl_rad: 0.0,
                 swirl_speed: 0.4,
                 tint: [1.0, 1.0, 1.0],
                 variant: 0,
@@ -4306,21 +4328,27 @@ fn wheel_dust_continuous_rate_fifo_eviction_and_rain_gate() {
     // 4. Full shared queue (`MAX_VEHICLE_PARTICLES`) with interleaved `push_vehicle_particle`
     //    evicting front `WheelDust` keeps `active` synchronized and never exceeds capacity.
     let mut r2 = LiveWorldRenderer::new(false);
-    let mk = |kind: VehicleParticleKind, x: f32| VehicleParticle {
-        kind,
-        pos: Vec3::new(x, 0.0, 0.5),
-        vel: Vec3::ZERO,
-        age: 0.0,
-        ttl: 3.0,
-        size0: 2.0,
-        size1: 4.0,
-        alpha0: 1.0,
-        alpha1: 0.2,
-        drag: 0.7,
-        swirl_rad: 0.0,
-        swirl_speed: 0.4,
-        tint: [1.0, 1.0, 1.0],
-        variant: 0,
+    let mk = |kind: VehicleParticleKind, x: f32| {
+        let p = Vec3::new(x, 0.0, 0.5);
+        VehicleParticle {
+            kind,
+            pos: p,
+            prev_pos: p,
+            vel: Vec3::ZERO,
+            age: 0.0,
+            prev_age: 0.0,
+            ttl: 3.0,
+            size0: 2.0,
+            size1: 4.0,
+            alpha0: 1.0,
+            alpha1: 0.2,
+            drag: 0.7,
+            swirl_rad: 0.0,
+            prev_swirl_rad: 0.0,
+            swirl_speed: 0.4,
+            tint: [1.0, 1.0, 1.0],
+            variant: 0,
+        }
     };
     let mut active2 = 0usize;
     for i in 0..MAX_ACTIVE_WHEEL_DUST {
@@ -5233,6 +5261,7 @@ fn test_live_session(
         playing_replay: None,
         pending_replay_edges: 0,
         cab_fov_dirty: false,
+        openkor_zoom_dirty: false,
         pacing: PresentationPacing::default(),
         pending_pacing_update: None,
         pending_msaa_update: None,
@@ -5240,6 +5269,7 @@ fn test_live_session(
         pending_shadow_quality_update: None,
         pending_reflection_quality_update: None,
         pending_post_process_update: None,
+        pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -6914,6 +6944,8 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     assert!(live.needs_scene_grab);
     assert!((live.renderer.draw_distance_scale - 1.5).abs() < 1e-4);
@@ -6958,6 +6990,8 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     let _ = live.render(&mut engine, 1.0).expect("render at 0.50x");
     assert_eq!(engine.hdr_size(), (640, 360));
@@ -7332,6 +7366,8 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     assert!(live.renderer.clustered_lighting);
 
@@ -7415,6 +7451,8 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7586,6 +7624,8 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7628,6 +7668,8 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7726,6 +7768,8 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::ShadowAtlas),
     ]);
@@ -7780,6 +7824,8 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7816,6 +7862,8 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7849,6 +7897,8 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -8011,6 +8061,8 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -8046,6 +8098,8 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -8192,6 +8246,8 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -8231,6 +8287,8 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -8270,6 +8328,8 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
         bloom: false,
         ao: false,
         fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -8303,6 +8363,8 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
         UiAction::DevSetWeatherIntensity {
             level: 1.0,
@@ -8476,6 +8538,8 @@ fn phase6_live_postprocess_bloom_gtao_fxaa_cli_and_oracle_invariance() {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
         },
     ]);
     live.step_one_fixed_frame();
@@ -8491,5 +8555,525 @@ fn phase6_live_postprocess_bloom_gtao_fxaa_cli_and_oracle_invariance() {
     assert_eq!(
         live.host.oracle_frame_snapshot(0, false),
         headless.host.oracle_frame_snapshot(0, false),
+    );
+}
+
+#[test]
+fn unified_zoom_clamps_persists_openkor_ini_widens_side_mirrors_and_preserves_truck_ini() {
+    use openkor_vfs::MemoryVfs;
+
+    let vfs = Arc::new(MemoryVfs::new());
+    let host = NativeWorldHost::new(Arc::clone(&vfs) as Arc<dyn Vfs>);
+    let ui = UiController::new(false, "Driver.pl1");
+    let mut live = test_live_session(host, ui, LiveGameConfig::default(), true);
+    live.host.world.core.player_view.camera_mode_1400 = 0;
+
+    // 1. Enable unified_zoom via UiAction::SetOpenKorDisplayHudPolish.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorDisplayHudPolish {
+        unified_zoom: true,
+        zoom_xpyramid_centi: 110,
+        map_line_width_pct: 150,
+        map_icon_scale_pct: 125,
+    }]);
+    assert!(live.renderer.unified_zoom);
+    assert!((live.renderer.zoom_xpyramid - 1.10).abs() < 1e-4);
+    let snap = live.build_hud_snapshot();
+    assert_eq!(snap.map_line_width_pct, 150);
+    assert_eq!(snap.map_icon_scale_pct, 125);
+
+    // 2. Hold Home (action 24) in cab view: accumulates continuous f32 down to 1.00 (below retail 1.2)
+    //    without stalling on u32 centi rounding and without touching TRUCK.INI.
+    let vk_home = live
+        .host
+        .env
+        .input
+        .resolve_vk_for_action(24)
+        .expect("Home binding");
+    let vk_end = live
+        .host
+        .env
+        .input
+        .resolve_vk_for_action(25)
+        .expect("End binding");
+    live.host.env.input.set_key(usize::from(vk_home), true);
+    for _ in 0..40 {
+        live.step_one_fixed_frame();
+    }
+    live.host.env.input.set_key(usize::from(vk_home), false);
+    assert!(
+        (live.renderer.zoom_xpyramid - 1.00).abs() < 1e-4,
+        "unified zoom must clamp smoothly to 1.00, got {}",
+        live.renderer.zoom_xpyramid
+    );
+    assert_eq!(live.ui.options.openkor.zoom_xpyramid_centi, 100);
+    assert!(live.openkor_zoom_dirty);
+    assert!(!live.cab_fov_dirty);
+
+    // 3. Flush dirty zoom -> persists openkor.ini (`zoom_xpyramid=1.00`), never writes TRUCK.INI.
+    live.flush_cab_fov_if_dirty();
+    assert!(!live.openkor_zoom_dirty);
+    assert!(vfs.stat("TRUCK.INI").is_err());
+    let ini_bytes = vfs
+        .read(openkor_ui::OPENKOR_INI_PATH)
+        .expect("openkor.ini persisted");
+    let parsed = openkor_ui::OpenKorSettings::parse_openkor_ini(&ini_bytes);
+    assert!(parsed.unified_zoom);
+    assert_eq!(parsed.zoom_xpyramid_centi, 100);
+    assert_eq!(parsed.map_line_width_pct, 150);
+    assert_eq!(parsed.map_icon_scale_pct, 125);
+
+    // 4. Hold End (action 25) -> climbs continuously above retail 2.0 up to 2.40.
+    live.renderer.zoom_xpyramid = 2.30;
+    live.host.env.input.set_key(usize::from(vk_end), true);
+    for _ in 0..40 {
+        live.step_one_fixed_frame();
+    }
+    live.host.env.input.set_key(usize::from(vk_end), false);
+    assert!(
+        (live.renderer.zoom_xpyramid - 2.40).abs() < 1e-4,
+        "unified zoom must reach 2.40, got {}",
+        live.renderer.zoom_xpyramid
+    );
+    assert_eq!(live.ui.options.openkor.zoom_xpyramid_centi, 240);
+
+    // 5. Side mirror rects scale monotonically across widened `1.00..=2.40` range
+    //    (smaller xpyr = zoomed-in telephoto -> larger mirror; larger xpyr = wide FOV -> smaller mirror).
+    let (r_tele, _, _, _) =
+        retail_side_mirror_rects(1280, 720, 260.0, 360.0, true, 1.0, 0.0).expect("xpyr=1.0");
+    let (r_mid, _, _, _) =
+        retail_side_mirror_rects(1280, 720, 260.0, 360.0, true, 1.6, 0.0).expect("xpyr=1.6");
+    let (r_wide, _, _, _) =
+        retail_side_mirror_rects(1280, 720, 260.0, 360.0, true, 2.4, 0.0).expect("xpyr=2.4");
+    assert!(
+        r_tele.h > r_mid.h && r_mid.h > r_wide.h,
+        "side mirror bezel must scale smoothly across 1.0..=2.4: tele={} mid={} wide={}",
+        r_tele.h,
+        r_mid.h,
+        r_wide.h
+    );
+}
+
+#[test]
+fn particle_interp_blends_monotonically_and_snaps_on_spawn_and_clear() {
+    use openkor_vfs::MemoryVfs;
+    use openkor_world::native_host::{DebrisBurstVisualEvent, WheelSprayVisualEvent};
+
+    let mut r = LiveWorldRenderer::new(false);
+    let p0 = Vec3::new(10.0, 20.0, 1.0);
+    r.push_vehicle_particle(VehicleParticle {
+        kind: VehicleParticleKind::ExhaustSmoke,
+        pos: p0,
+        prev_pos: p0,
+        vel: Vec3::new(6.0, 0.0, 1.2),
+        age: 0.0,
+        prev_age: 0.0,
+        ttl: 1.5,
+        size0: 0.5,
+        size1: 3.0,
+        alpha0: 0.9,
+        alpha1: 0.1,
+        drag: 0.0,
+        swirl_rad: 0.2,
+        prev_swirl_rad: 0.2,
+        swirl_speed: 3.0,
+        tint: [1.0, 1.0, 1.0],
+        variant: 0,
+    });
+    r.push_wheel_spray(WheelSprayVisualEvent {
+        pos: Vec3::new(5.0, 5.0, 1.0),
+        dir: Vec3::new(0.0, 1.0, 0.8),
+        span: 14.0,
+        alt: false,
+    });
+    r.push_debris_burst(DebrisBurstVisualEvent {
+        pos: Vec3::new(2.0, 3.0, 1.5),
+        normal: Vec3::new(0.0, 0.0, 1.0),
+        vel: Vec3::new(4.0, 0.0, 2.0),
+        size: 0.3,
+        count: 2,
+        speed: 3.0,
+        kind: 0,
+    });
+
+    // Freshly spawned particles snap (`prev == curr`) -> zero backward jump at alpha = 0.0.
+    assert_eq!(r.vehicle_particles[0].prev_pos, r.vehicle_particles[0].pos);
+    assert_eq!(r.spray_drops[0].prev_pos, r.spray_drops[0].pos);
+    assert_eq!(r.debris_chunks[0].prev_pos, r.debris_chunks[0].pos);
+    assert_eq!(
+        r.debris_chunks[0].prev_spin_angle,
+        r.debris_chunks[0].spin_angle
+    );
+
+    // Step one 60 Hz tick: `prev_*` captures start-of-tick and `curr_*` advances monotonically.
+    let host = NativeWorldHost::new(Arc::new(MemoryVfs::new()));
+    let dt = 1.0 / 60.0;
+    r.step_vehicle_particles(&host, dt, Vec3::ZERO);
+    r.step_bullet_fx(1.0, dt);
+
+    let vp = r.vehicle_particles[0];
+    let lerp_v = |a: Vec3, b: Vec3, t: f32| a + (b - a) * t;
+    let lerp_f = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x0 = lerp_v(vp.prev_pos, vp.pos, 0.0).x;
+    let x5 = lerp_v(vp.prev_pos, vp.pos, 0.5).x;
+    let x1 = lerp_v(vp.prev_pos, vp.pos, 1.0).x;
+    assert!(
+        x0 < x5 && x5 < x1,
+        "vehicle particle X must advance monotonically: {x0} {x5} {x1}"
+    );
+    assert!(
+        lerp_f(vp.prev_age, vp.age, 0.0) < lerp_f(vp.prev_age, vp.age, 0.5)
+            && lerp_f(vp.prev_age, vp.age, 0.5) < lerp_f(vp.prev_age, vp.age, 1.0)
+    );
+    assert!(
+        lerp_f(vp.prev_swirl_rad, vp.swirl_rad, 0.0) < lerp_f(vp.prev_swirl_rad, vp.swirl_rad, 0.5)
+            && lerp_f(vp.prev_swirl_rad, vp.swirl_rad, 0.5)
+                < lerp_f(vp.prev_swirl_rad, vp.swirl_rad, 1.0)
+    );
+
+    let sp = r.spray_drops[0];
+    assert_ne!(sp.prev_pos, sp.pos);
+    let db = r.debris_chunks[0];
+    assert_ne!(db.prev_pos, db.pos);
+    assert_ne!(db.prev_spin_angle, db.spin_angle);
+
+    // `clear_interp_poses()` snaps all 3 pools cleanly (`prev == curr`).
+    r.clear_interp_poses();
+    assert_eq!(r.vehicle_particles[0].prev_pos, r.vehicle_particles[0].pos);
+    assert_eq!(r.vehicle_particles[0].prev_age, r.vehicle_particles[0].age);
+    assert_eq!(
+        r.vehicle_particles[0].prev_swirl_rad,
+        r.vehicle_particles[0].swirl_rad
+    );
+    assert_eq!(r.spray_drops[0].prev_pos, r.spray_drops[0].pos);
+    assert_eq!(r.debris_chunks[0].prev_pos, r.debris_chunks[0].pos);
+    assert_eq!(
+        r.debris_chunks[0].prev_spin_angle,
+        r.debris_chunks[0].spin_angle
+    );
+}
+
+#[test]
+fn tire_smoke_emits_only_on_dry_asphalt_slip_when_enabled() {
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open retail session for tire smoke test");
+    live.step_one_fixed_frame();
+
+    let pcar = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        .expect("player car");
+    let cam_pos = live
+        .host
+        .world
+        .core
+        .vehicles
+        .get(pcar)
+        .map_or(Vec3::ZERO, |v| {
+            live.host
+                .world
+                .core
+                .fleet
+                .get(v.body)
+                .map_or(Vec3::ZERO, |b| {
+                    let m = &b.item.saved_mat_3336.m;
+                    Vec3::new(m[9], m[10], m[11])
+                })
+        });
+
+    // Helper: set dry-asphalt slip state on player vehicle and step 3 ticks.
+    let run_case = |live: &mut LiveGameSession,
+                    enabled: bool,
+                    quality: i16,
+                    wetness: f32,
+                    skid_surf: f32,
+                    skid_slip: f32|
+     -> usize {
+        live.renderer.vehicle_particles.clear();
+        live.renderer.tire_smoke_enabled = enabled;
+        live.renderer.quality_level = quality;
+        live.renderer.surface_wetness.wetness = wetness;
+        if let Some(v) = live.host.world.core.vehicles.get_mut(pcar) {
+            v.skid_21032 = skid_surf;
+            v.skid_21036 = skid_slip;
+        }
+        for _ in 0..3 {
+            live.renderer
+                .step_vehicle_particles(&live.host, 1.0 / 60.0, cam_pos);
+        }
+        live.renderer
+            .vehicle_particles
+            .iter()
+            .filter(|p| p.kind == VehicleParticleKind::BrakeSmoke)
+            .count()
+    };
+
+    assert_eq!(
+        run_case(&mut live, false, 100, 0.0, 1.0, 0.85),
+        0,
+        "off when disabled"
+    );
+    assert_eq!(
+        run_case(&mut live, true, 100, 0.65, 1.0, 0.85),
+        0,
+        "suppressed on wet road"
+    );
+    assert_eq!(
+        run_case(&mut live, true, 100, 0.0, 2.0, 0.85),
+        0,
+        "suppressed on dirt"
+    );
+    assert_eq!(
+        run_case(&mut live, true, 100, 0.0, 1.0, 0.20),
+        0,
+        "suppressed below slip threshold"
+    );
+    assert_eq!(
+        run_case(&mut live, true, 0, 0.0, 1.0, 0.85),
+        0,
+        "suppressed when vapor_smoke quality is off"
+    );
+    let emitted = run_case(&mut live, true, 100, 0.0, 1.0, 0.85);
+    assert!(
+        emitted > 0 && emitted <= 16,
+        "dry asphalt slip with tire_smoke enabled must emit bounded BrakeSmoke puffs, got {emitted}"
+    );
+}
+
+#[test]
+fn windscreen_teardrop_beads_shade_height_gradient_and_clear_under_wipers() {
+    let mut ws = WindscreenRainState::new();
+    ws.mark_droplet(64, 64, true);
+    ws.rebuild_rgba_from_alpha();
+
+    let px = |ws: &WindscreenRainState, x: usize, y: usize| -> [u8; 4] {
+        let off = (y * WindscreenRainState::SURF_SIZE + x) * 4;
+        let b = ws.rgba_buf();
+        [b[off], b[off + 1], b[off + 2], b[off + 3]]
+    };
+
+    // Dry background has alpha = 0 and neutral RGB [186, 190, 194].
+    assert_eq!(px(&ws, 10, 10), [186, 190, 194, 0]);
+
+    // Upper-left edge (63, 64) / (64, 63) has bright specular meniscus catchlight (> neutral 190).
+    let ul = px(&ws, 63, 64);
+    assert!(
+        ul[3] > 0 && ul[0] > 195 && ul[2] > 205,
+        "upper-left meniscus must brighten: {ul:?}"
+    );
+
+    // Lower-right edge (65, 65) / tail (64, 66) has refractive shadow rim (< neutral 186).
+    let lr = px(&ws, 65, 65);
+    assert!(
+        lr[3] > 0 && lr[0] < 182,
+        "lower-right rim must darken: {lr:?}"
+    );
+
+    // Wiper sweep clears the full 3×4 bead cleanly back to alpha = 0.
+    ws.clear_blade_line(58, 63, 70, 63);
+    ws.clear_blade_line(58, 65, 70, 65);
+    ws.rebuild_rgba_from_alpha();
+    assert_eq!(ws.wet_pixel_count(), 0);
+    assert_eq!(px(&ws, 64, 64)[3], 0);
+}
+
+#[test]
+fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
+    use openkor_render::RenderConfig;
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+    }) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 6.2 live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 6.2 headless session");
+
+    // 1. Enable full Phase 6.2 presentation stack + unified zoom + custom map scale on live only.
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::High,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.5,
+            clustered_lighting: true,
+            shadows: openkor_ui::ShadowQuality::High,
+            reflections: openkor_ui::ReflectionQuality::High,
+            bloom: true,
+            ao: !cfg!(target_os = "android"),
+            fxaa: true,
+            atmospheric_fog: true,
+            tire_smoke: true,
+        },
+        UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: true,
+            zoom_xpyramid_centi: 125,
+            map_line_width_pct: 150,
+            map_icon_scale_pct: 125,
+        },
+    ]);
+    assert!(live.renderer.atmospheric_fog_enabled);
+    assert!(live.renderer.tire_smoke_enabled);
+    assert!(live.renderer.unified_zoom);
+    let snap = live.build_hud_snapshot();
+    assert_eq!(snap.map_line_width_pct, 150);
+    assert_eq!(snap.map_icon_scale_pct, 125);
+
+    // 2. Rainy night across cab (mode 0) and chase (mode 1) views + sub-tick interpolation (0.0, 0.5, 1.0).
+    live.host.world.core.weather.dev_set_hour(23.0);
+    headless.host.world.core.weather.dev_set_hour(23.0);
+    live.execute_ui_actions(vec![UiAction::DevSetWeatherIntensity {
+        level: 1.0,
+        zone: 0,
+    }]);
+    headless.execute_ui_actions(vec![UiAction::DevSetWeatherIntensity {
+        level: 1.0,
+        zone: 0,
+    }]);
+
+    for step in 0..4 {
+        let mode = if step < 2 { 0 } else { 1 };
+        live.host.world.core.player_view.camera_mode_1400 = mode;
+        headless.host.world.core.player_view.camera_mode_1400 = mode;
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        for &alpha in &[0.0_f32, 0.5, 1.0] {
+            let batches = live
+                .render(&mut engine, alpha)
+                .expect("Phase 6.2 rainy night sub-tick render");
+            assert!(batches > 0);
+            let _ = engine.present();
+        }
+        assert!(engine.atmospheric_fog_enabled());
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "Phase 6.2 atmosphere/zoom/interp/windscreen must stay Oracle bit-exact on step {step}"
+        );
+    }
+
+    // 2b. Tunnel/canopy trigger (`roof_cover_active = true`) suppresses outdoor streetlamp mist cones
+    //     cleanly while keeping Oracle state identical to headless.
+    live.host.env.roof_cover_active = true;
+    headless.host.env.roof_cover_active = true;
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_roof = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 6.2 under-roof rainy night render");
+    assert!(batches_roof > 0);
+    let _ = engine.present();
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "under-roof rainy night render must remain Oracle bit-exact"
+    );
+    live.host.env.roof_cover_active = false;
+    headless.host.env.roof_cover_active = false;
+
+    // 3. Toggling atmospheric_fog OFF invalidates EnvProbe cache & SSR history while keeping reflections active.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Custom,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.5,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::High,
+        reflections: openkor_ui::ReflectionQuality::High,
+        bloom: true,
+        ao: !cfg!(target_os = "android"),
+        fxaa: true,
+        atmospheric_fog: false,
+        tire_smoke: true,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_fog_off = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 6.2 fog-off env probe invalidation render");
+    assert!(batches_fog_off > 0);
+    let _ = engine.present();
+    assert!(!engine.atmospheric_fog_enabled());
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 4. Switch back to Classic preset -> disables atmospheric_fog_enabled cleanly while preserving Oracle parity.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Classic,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::Off,
+        reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_classic = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 6.2 Classic teardown render");
+    assert!(batches_classic > 0);
+    let _ = engine.present();
+    assert!(!engine.atmospheric_fog_enabled());
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Phase 6.2 Classic toggle must remain Oracle bit-exact"
     );
 }

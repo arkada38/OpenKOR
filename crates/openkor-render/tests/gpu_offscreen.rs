@@ -7747,3 +7747,233 @@ fn phase6_fxaa_1x_smoothing_ui_sharpness_and_msaa_bypass() {
         );
     }
 }
+
+#[test]
+fn phase6_2_atmospheric_fog_altitude_horizon_sky_and_glass_droplet_modulation() {
+    let mut engine = new_test_engine(128, 128);
+    // Perspective camera at (0, 0, 0) looking along +Z (D3D7 view space = identity, so world == view).
+    let near_z = 1.0_f32;
+    let far_z = 500.0_f32;
+    let q = far_z / (far_z - near_z);
+    let proj_mat: [f32; 16] = [
+        1.0,
+        0.0,
+        0.0,
+        0.0, //
+        0.0,
+        1.0,
+        0.0,
+        0.0, //
+        0.0,
+        0.0,
+        q,
+        1.0, //
+        0.0,
+        0.0,
+        -q * near_z,
+        0.0,
+    ];
+    // View matrix mapping world (X=right, Y=forward, Z=up) -> view (X=right, Y=up, Z=forward).
+    let view_mat: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, // col 0: world X -> view X
+        0.0, 0.0, 1.0, 0.0, // col 1: world Y -> view Z (forward)
+        0.0, 1.0, 0.0, 0.0, // col 2: world Z -> view Y (up)
+        0.0, 0.0, 0.0, 1.0,
+    ];
+
+    // Helper: dark unlit quad centered at NDC-projected world box.
+    let mk_quad = |x0: f32, x1: f32, y: f32, z0: f32, z1: f32, col: [u8; 4]| -> [Vertex3D; 6] {
+        let v = |x: f32, z: f32, u: f32, vv: f32| Vertex3D {
+            pos: [x, y, z],
+            normal: [0.0, -1.0, 0.0],
+            color: col,
+            uv0: [u, vv],
+            uv1: [u, vv],
+        };
+        [
+            v(x0, z0, 0.0, 0.0),
+            v(x1, z0, 1.0, 0.0),
+            v(x1, z1, 1.0, 1.0),
+            v(x0, z0, 0.0, 0.0),
+            v(x1, z1, 1.0, 1.0),
+            v(x0, z1, 0.0, 1.0),
+        ]
+    };
+
+    // Mid-range valley (z ≈ 0, y = 100 m) in left half, mid-range mountain (z ≈ 320 m, y = 100 m —
+    // wait: place camera at z = 0 looking forward along +Y; to put both at equal 3D distance 120 m,
+    // use two separate renders with camera moved to z=0 vs z=320 so both fill the viewport center!).
+    let base_fog_state = |cam_z: f32, fog_color: [f32; 4]| -> Draw3DState {
+        let mut st = Draw3DState {
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            view_matrix: [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, -cam_z, 0.0, 1.0,
+            ],
+            proj_matrix: proj_mat,
+            z_enable: true,
+            z_write_enable: true,
+            cull_mode: CullMode::None,
+            lighting_enable: false,
+            color_vertex: true,
+            fog_enable: true,
+            fog_mode: 3, // linear
+            fog_start: 40.0,
+            fog_end: 200.0,
+            fog_color,
+            global_ambient: [0.2, 0.4, 0.9, 1.0],
+            ..Draw3DState::default()
+        };
+        st.stages[0].color_op = 2;
+        st.stages[0].color_arg1 = 0;
+        st.stages[1].color_op = 1;
+        st
+    };
+
+    let render_single = |eng: &mut RenderEngine, st: &Draw3DState, verts: &[Vertex3D]| -> [u8; 4] {
+        eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        eng.draw_3d(st, verts, None).unwrap();
+        eng.resolve_hdr_to_ldr();
+        eng.present().unwrap();
+        let fb = read_rgba(eng, ReadbackSource::Scene);
+        px_rgba(&fb, 128, 64, 64)
+    };
+
+    let fog_col = [0.8, 0.8, 0.8, 1.0];
+    let dark_quad_valley = mk_quad(-150.0, 150.0, 110.0, -150.0, 150.0, [20, 20, 20, 255]);
+    let dark_quad_mtn = mk_quad(-150.0, 150.0, 110.0, 170.0, 470.0, [20, 20, 20, 255]);
+    let dark_quad_far_mtn = mk_quad(-300.0, 300.0, 230.0, 20.0, 620.0, [20, 20, 20, 255]);
+
+    // 1. Classic baseline (`atmospheric_fog_enabled == false`): valley and mountain at equal distance
+    //    have identical vertex-fog brightness.
+    assert!(!engine.atmospheric_fog_enabled());
+    let valley_classic = render_single(
+        &mut engine,
+        &base_fog_state(0.0, fog_col),
+        &dark_quad_valley,
+    );
+    let mtn_classic = render_single(&mut engine, &base_fog_state(320.0, fog_col), &dark_quad_mtn);
+    assert_eq!(valley_classic, mtn_classic);
+
+    // 2. Atmospheric fog ON: mountain at z=320 m shows noticeably less fog than valley at z=0 m
+    //    (darker green/red channels because less bright fog mixes onto dark quad), yet far-horizon
+    //    mountain beyond `fog_end` converges cleanly to exact `fog_color` with zero pop-in or tint seam.
+    engine.set_atmospheric_fog_enabled(true);
+    let valley_atmos = render_single(
+        &mut engine,
+        &base_fog_state(0.0, fog_col),
+        &dark_quad_valley,
+    );
+    let mtn_atmos = render_single(&mut engine, &base_fog_state(320.0, fog_col), &dark_quad_mtn);
+    assert!(
+        mtn_atmos[0] + 10 < valley_atmos[0],
+        "high-elevation mountain must have less mid-range fog than valley: mtn={mtn_atmos:?} valley={valley_atmos:?}"
+    );
+    let far_mtn_atmos = render_single(
+        &mut engine,
+        &base_fog_state(320.0, fog_col),
+        &dark_quad_far_mtn,
+    );
+    let far_mtn_classic = {
+        engine.set_atmospheric_fog_enabled(false);
+        let px = render_single(
+            &mut engine,
+            &base_fog_state(320.0, fog_col),
+            &dark_quad_far_mtn,
+        );
+        engine.set_atmospheric_fog_enabled(true);
+        px
+    };
+    assert!(
+        (i32::from(far_mtn_atmos[0]) - i32::from(far_mtn_classic[0])).abs() <= 2
+            && (i32::from(far_mtn_atmos[2]) - i32::from(far_mtn_classic[2])).abs() <= 2,
+        "far-horizon mountain must converge to exact fog_color without sky seam: atmos={far_mtn_atmos:?} classic={far_mtn_classic:?}"
+    );
+
+    // 3. `IS_SKY` quad stays completely unaffected by atmospheric fog even with `fog_enable = true`.
+    let mut sky_st = base_fog_state(0.0, fog_col);
+    sky_st.semantic_material.flags |= openkor_render::SurfaceFlags::IS_SKY;
+    let sky_quad = mk_quad(-300.0, 300.0, 230.0, -300.0, 300.0, [20, 40, 200, 255]);
+    let sky_px = render_single(&mut engine, &sky_st, &sky_quad);
+    assert!(
+        sky_px[0] < 35 && sky_px[2] > 180,
+        "IS_SKY must stay unaffected by atmospheric fog: {sky_px:?}"
+    );
+
+    // 4. `SURFACE_REFRACTIVE_GLASS` Stage 1 `SelectArg1` (2) modulates `t1.rgb` by `t0.rgb * 2.0`,
+    //    while Stage 1 `Modulate` (4) room-lightmap glass remains unmodified.
+    let bright_t0 = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[openkor_render::Rgba8MipLevel {
+                width: 2,
+                height: 2,
+                data: &[240, 240, 240, 255].repeat(4),
+            }],
+            false,
+            false,
+            openkor_render::TextureColorSpace::Srgb,
+        )
+        .unwrap();
+    let mid_t1 = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[openkor_render::Rgba8MipLevel {
+                width: 2,
+                height: 2,
+                data: &[128, 128, 128, 255].repeat(4),
+            }],
+            false,
+            false,
+            openkor_render::TextureColorSpace::Srgb,
+        )
+        .unwrap();
+    let mut glass_st = Draw3DState {
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        view_matrix: view_mat,
+        proj_matrix: proj_mat,
+        cull_mode: CullMode::None,
+        lighting_enable: false,
+        fog_enable: false,
+        ..Draw3DState::default()
+    };
+    glass_st.semantic_material.flags |= openkor_render::SurfaceFlags::REFRACTIVE_GLASS;
+    glass_st.stages[0].texture = bright_t0;
+    glass_st.stages[0].color_op = 4; // Modulate
+    glass_st.stages[0].color_arg1 = 2; // Texture
+    glass_st.stages[0].color_arg2 = 0; // Diffuse
+    glass_st.stages[1].texture = mid_t1;
+    glass_st.stages[1].color_op = 2; // SelectArg1 (cabin windshield glass_env)
+    glass_st.stages[1].color_arg1 = 2; // Texture
+    glass_st.stages[1].color_arg2 = 1; // Current
+    let near_quad = mk_quad(-50.0, 50.0, 10.0, -50.0, 50.0, [255, 255, 255, 255]);
+
+    let px_select_atmos = render_single(&mut engine, &glass_st, &near_quad);
+    engine.set_atmospheric_fog_enabled(false);
+    let px_select_classic = render_single(&mut engine, &glass_st, &near_quad);
+    assert!(
+        px_select_atmos[0] > px_select_classic[0] + 25,
+        "SelectArg1 cabin refractive glass must brighten under bright specular t0 bead: atmos={px_select_atmos:?} classic={px_select_classic:?}"
+    );
+
+    // Stage 1 Modulate (world room-lightmap window) must stay identical with atmospheric fog ON vs OFF.
+    glass_st.stages[1].color_op = 4; // Modulate
+    let px_mod_classic = render_single(&mut engine, &glass_st, &near_quad);
+    engine.set_atmospheric_fog_enabled(true);
+    let px_mod_atmos = render_single(&mut engine, &glass_st, &near_quad);
+    assert_eq!(
+        px_mod_atmos, px_mod_classic,
+        "Stage 1 Modulate world windows must never be double-modulated by droplet shader"
+    );
+
+    // 5. Turning atmospheric fog back OFF restores bit-identical Classic valley fog.
+    engine.set_atmospheric_fog_enabled(false);
+    let valley_restored = render_single(
+        &mut engine,
+        &base_fog_state(0.0, fog_col),
+        &dark_quad_valley,
+    );
+    assert_eq!(valley_restored, valley_classic);
+}

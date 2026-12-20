@@ -1421,6 +1421,7 @@ impl VehicleVisuals {
         mode: openkor_scene::GlowConeMode,
         cam_right: Vec3,
         cam_up: Vec3,
+        cam_pos: Option<Vec3>,
         tint: [f32; 3],
         intensity: f32,
         max_len: Option<f32>,
@@ -1451,6 +1452,13 @@ impl VehicleVisuals {
             let frac = (i as f32 + 0.5) / slice_count as f32;
             let dist = span_near + (span_far - span_near) * frac;
             let center = origin + dir_n * dist;
+            let cam_fade = cam_pos.map_or(1.0_f32, |cp| {
+                let d = (center - cp).length() as f32;
+                ((d - 1.5) / 2.0).clamp(0.0, 1.0)
+            });
+            if cam_fade <= 0.01 {
+                continue;
+            }
             let half = match mode {
                 openkor_scene::GlowConeMode::NarrowLong => 0.18 + frac * 0.68,
                 openkor_scene::GlowConeMode::Wide | openkor_scene::GlowConeMode::WideAlt => {
@@ -1489,7 +1497,7 @@ impl VehicleVisuals {
                 tint[0],
                 tint[1],
                 tint[2],
-                (alpha_w * intensity).clamp(0.0, 1.0),
+                (alpha_w * intensity * cam_fade).clamp(0.0, 1.0),
             ];
             for (pt, uv) in [
                 (pts[0], [0.0, 1.0]),
@@ -1510,6 +1518,135 @@ impl VehicleVisuals {
             emitted = true;
         }
         emitted
+    }
+
+    /// Appends bounded, camera-aligned additive volumetric mist cones (`mat_l_noiseHEAD`,
+    /// `SrcAlpha / One`) for the nearest `<= 16` eligible downward outdoor streetlamps within
+    /// `85 m` during rainy/foggy nights (Deviation DEV-040).
+    ///
+    /// Returns the number of streetlamps that emitted cone geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_streetlamp_glow_cone_quads(
+        lamps: &[LightDesc],
+        cam_pos: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        intensity: f32,
+        out: &mut Vec<Vertex3D>,
+    ) -> usize {
+        const MAX_LAMPS: usize = 16;
+        const MAX_DIST_M: f32 = 85.0;
+        const FADE_START_M: f32 = 60.0;
+        const SLICE_COUNT: usize = 4;
+
+        let intensity = intensity.clamp(0.0, 1.0);
+        if intensity <= 0.05 || lamps.is_empty() {
+            return 0;
+        }
+        let max_dist_sq = f64::from(MAX_DIST_M * MAX_DIST_M);
+
+        let mut candidates: Vec<(f64, usize, Vec3, Vec3, [f32; 3])> = Vec::new();
+        for (idx, l) in lamps.iter().enumerate() {
+            if l.range < 8.0 {
+                continue;
+            }
+            let lum = l.diffuse[0].max(l.diffuse[1]).max(l.diffuse[2]);
+            if !lum.is_finite() || lum <= 0.05 {
+                continue;
+            }
+            let axis = match l.kind {
+                LightType::Spot => {
+                    let d = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
+                    if d.length_sq() <= 1e-4 {
+                        continue;
+                    }
+                    let dn = d.normalized();
+                    // Strictly exclude upward-facing spotlights (e.g. building uplights).
+                    if dn.z >= -0.25 {
+                        continue;
+                    }
+                    dn
+                }
+                LightType::Point => Vec3::new(0.0, 0.0, -1.0),
+                LightType::Directional => continue,
+            };
+            let pos = Vec3::new(l.position[0], l.position[1], l.position[2]);
+            let dist_sq = (pos - cam_pos).length_sq();
+            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+                continue;
+            }
+            let inv_lum = 1.0 / lum;
+            let tint = [
+                (l.diffuse[0] * inv_lum).clamp(0.0, 1.0),
+                (l.diffuse[1] * inv_lum).clamp(0.0, 1.0),
+                (l.diffuse[2] * inv_lum).clamp(0.0, 1.0),
+            ];
+            candidates.push((dist_sq, idx, pos, axis, tint));
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let count = candidates.len().min(MAX_LAMPS);
+        out.reserve(count * SLICE_COUNT * 6);
+
+        let mut emitted_lamps = 0usize;
+        for &(dist_sq, _, origin, axis, tint) in &candidates[..count] {
+            let lamp_dist = dist_sq.sqrt() as f32;
+            let far_fade =
+                1.0 - ((lamp_dist - FADE_START_M) / (MAX_DIST_M - FADE_START_M)).clamp(0.0, 1.0);
+            if far_fade <= 0.01 {
+                continue;
+            }
+            let mut lamp_emitted = false;
+            for s in 0..SLICE_COUNT {
+                let frac = (s as f32 + 0.5) / SLICE_COUNT as f32;
+                let step_d = 0.4 + frac * 4.4;
+                let center = origin + axis * step_d;
+                let cam_d = (center - cam_pos).length() as f32;
+                let near_cam_fade = ((cam_d - 1.5) / 2.5).clamp(0.0, 1.0);
+                if near_cam_fade <= 0.01 {
+                    continue;
+                }
+                let half = 0.55 + frac * 1.65;
+                let r = cam_right * half;
+                let u = cam_up * half;
+                let pts = [
+                    center - r - u,
+                    center + r - u,
+                    center + r + u,
+                    center - r + u,
+                ];
+                let env_fade = (1.0 - frac * 0.72) * (frac * 3.0).clamp(0.45, 1.0);
+                let alpha =
+                    (0.14 * env_fade * far_fade * near_cam_fade * intensity).clamp(0.0, 0.14);
+                if alpha <= 0.004 {
+                    continue;
+                }
+                let col = [tint[0], tint[1], tint[2], alpha];
+                for (pt, uv) in [
+                    (pts[0], [0.0, 1.0]),
+                    (pts[1], [1.0, 1.0]),
+                    (pts[2], [1.0, 0.0]),
+                    (pts[0], [0.0, 1.0]),
+                    (pts[2], [1.0, 0.0]),
+                    (pts[3], [0.0, 0.0]),
+                ] {
+                    out.push(Vertex3D::from_f32_color(
+                        [pt.x, pt.y, pt.z],
+                        [0.0, 0.0, 1.0],
+                        col,
+                        uv,
+                        uv,
+                    ));
+                }
+                lamp_emitted = true;
+            }
+            if lamp_emitted {
+                emitted_lamps += 1;
+            }
+        }
+        emitted_lamps
     }
 
     /// Appends retail Layer 1 road-projected headlight light cones (`Fx_Beam` / `Car_LampShadows`,

@@ -168,6 +168,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_replay_edges: u16,
     /// Set when Cab-view `Home`/`End` adjusts `cab_xpyramid`, flushed to `TRUCK.INI` on exit/menu.
     pub(in crate::live_game) cab_fov_dirty: bool,
+    /// Deviation DEV-040: set when `unified_zoom` `Home`/`End` adjusts `zoom_xpyramid`, flushed to `openkor.ini`.
+    pub(in crate::live_game) openkor_zoom_dirty: bool,
     /// Active presentation pacing (VSync, FPS cap, render interpolation).
     pub(in crate::live_game) pacing: PresentationPacing,
     /// Pending presentation pacing update emitted by `dev_menu` Tab 5 for `openkor`.
@@ -182,6 +184,8 @@ pub struct LiveGameSession {
         Option<openkor_render::ReflectionQuality>,
     /// Pending Phase 6.1 post-process toggles `(bloom, ao, fxaa)` applied on next `render()`.
     pub(in crate::live_game) pending_post_process_update: Option<(bool, bool, bool)>,
+    /// Pending Phase 6.2 atmospheric height/horizon fog toggle applied on next `render()`.
+    pub(in crate::live_game) pending_atmospheric_fog_update: Option<bool>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
@@ -343,6 +347,11 @@ impl LiveGameSession {
             ui.options.openkor.ao,
             ui.options.openkor.fxaa,
         );
+        let init_atmospheric_fog = ui.options.openkor.atmospheric_fog;
+        renderer.atmospheric_fog_enabled = init_atmospheric_fog;
+        renderer.tire_smoke_enabled = ui.options.openkor.tire_smoke;
+        renderer.unified_zoom = ui.options.openkor.unified_zoom;
+        renderer.zoom_xpyramid = ui.options.openkor.zoom_xpyramid();
         let pacing = PresentationPacing {
             vsync: ui.options.openkor.vsync,
             max_fps: ui.options.openkor.max_fps.min(1000),
@@ -501,6 +510,7 @@ impl LiveGameSession {
             playing_replay: None,
             pending_replay_edges: 0,
             cab_fov_dirty: false,
+            openkor_zoom_dirty: false,
             pacing,
             pending_pacing_update: None,
             pending_msaa_update: None,
@@ -508,6 +518,7 @@ impl LiveGameSession {
             pending_shadow_quality_update: Some(init_shadow_quality),
             pending_reflection_quality_update: Some(init_reflection_quality),
             pending_post_process_update: Some(init_post_process),
+            pending_atmospheric_fog_update: Some(init_atmospheric_fog),
             pending_render_debug_view: None,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
@@ -1043,10 +1054,14 @@ impl LiveGameSession {
         }
     }
 
-    /// Flushes Cab-view `Home`/`End` FOV (`xpyramid`) changes to `TRUCK.INI` when dirty.
-    fn flush_cab_fov_if_dirty(&mut self) {
+    /// Flushes Cab-view `Home`/`End` FOV (`xpyramid`) changes to `TRUCK.INI` and opt-in
+    /// `unified_zoom` changes to `openkor.ini` when dirty.
+    pub(in crate::live_game) fn flush_cab_fov_if_dirty(&mut self) {
         if std::mem::take(&mut self.cab_fov_dirty) {
             self.save_persisted_truck_ini(&self.ui.options, &self.ui.active_driver);
+        }
+        if std::mem::take(&mut self.openkor_zoom_dirty) {
+            self.ui.options.save_openkor_ini(self.host.env.vfs.as_ref());
         }
     }
 
@@ -1716,7 +1731,9 @@ impl LiveGameSession {
             self.rebuild_map_cache();
         }
 
-        // Retail Cab-view `Home` (`action 24`) / `End` (`action 25`) FOV adjustment (`xpyramid`, `1.2..=2.0`).
+        // Retail Cab-view `Home` (`action 24`) / `End` (`action 25`) FOV adjustment (`xpyramid`, `1.2..=2.0`),
+        // or Deviation DEV-040 opt-in `unified_zoom` (`1.00..=2.40` accumulated continuously in `f32`
+        // and persisted strictly to `openkor.ini`, leaving `TRUCK.INI` and chase dolly untouched).
         if !self.free_cam.active
             && self.host.world.core.player_view.camera_mode_1400 == 0
             && !self.ui.captures_gameplay_input()
@@ -1725,16 +1742,30 @@ impl LiveGameSession {
             let zoom_out = self.host.env.input.action_pressed(25) != 0;
             if zoom_in != zoom_out {
                 let delta = (self.config.fixed_dt_secs as f32) * 0.25;
-                let next = if zoom_in {
-                    self.ui.options.cab_xpyramid - delta
+                if self.renderer.unified_zoom {
+                    let next = if zoom_in {
+                        self.renderer.zoom_xpyramid - delta
+                    } else {
+                        self.renderer.zoom_xpyramid + delta
+                    }
+                    .clamp(1.0, 2.4);
+                    if (next - self.renderer.zoom_xpyramid).abs() > 1e-5 {
+                        self.renderer.zoom_xpyramid = next;
+                        self.ui.options.openkor.set_zoom_xpyramid(next);
+                        self.openkor_zoom_dirty = true;
+                    }
                 } else {
-                    self.ui.options.cab_xpyramid + delta
-                }
-                .clamp(1.2, 2.0);
-                if (next - self.ui.options.cab_xpyramid).abs() > 1e-5 {
-                    self.ui.options.cab_xpyramid = next;
-                    self.renderer.cab_xpyramid = next;
-                    self.cab_fov_dirty = true;
+                    let next = if zoom_in {
+                        self.ui.options.cab_xpyramid - delta
+                    } else {
+                        self.ui.options.cab_xpyramid + delta
+                    }
+                    .clamp(1.2, 2.0);
+                    if (next - self.ui.options.cab_xpyramid).abs() > 1e-5 {
+                        self.ui.options.cab_xpyramid = next;
+                        self.renderer.cab_xpyramid = next;
+                        self.cab_fov_dirty = true;
+                    }
                 }
             }
         }
@@ -2060,6 +2091,16 @@ impl LiveGameSession {
             engine.set_bloom_enabled(bloom);
             engine.set_ao_enabled(ao);
             engine.set_fxaa_enabled(fxaa);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        if let Some(atmos_fog) = self.pending_atmospheric_fog_update.take() {
+            if engine.atmospheric_fog_enabled() != atmos_fog {
+                self.renderer.invalidate_env_probe_cache();
+            }
+            engine.set_atmospheric_fog_enabled(atmos_fog);
+            self.renderer.atmospheric_fog_enabled = atmos_fog;
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }

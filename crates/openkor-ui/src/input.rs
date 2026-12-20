@@ -357,6 +357,20 @@ impl UiOptions {
             bloom: self.openkor.bloom,
             ao: self.openkor.ao,
             fxaa: self.openkor.fxaa,
+            atmospheric_fog: self.openkor.atmospheric_fog,
+            tire_smoke: self.openkor.tire_smoke,
+        }
+    }
+
+    /// Builds a [`UiAction::SetOpenKorDisplayHudPolish`] reflecting the active unified zoom and
+    /// map/minimap scaling preferences.
+    #[must_use]
+    pub fn display_hud_polish_action(&self) -> UiAction {
+        UiAction::SetOpenKorDisplayHudPolish {
+            unified_zoom: self.openkor.unified_zoom,
+            zoom_xpyramid_centi: self.openkor.zoom_xpyramid_centi,
+            map_line_width_pct: self.openkor.map_line_width_pct,
+            map_icon_scale_pct: self.openkor.map_icon_scale_pct,
         }
     }
 
@@ -676,6 +690,15 @@ pub enum UiAction {
         bloom: bool,
         ao: bool,
         fxaa: bool,
+        atmospheric_fog: bool,
+        tire_smoke: bool,
+    },
+    /// Update OpenKOR Phase 6.2 display/HUD polish settings (`[DISPLAY]` unified zoom and `[HUD]` map scale).
+    SetOpenKorDisplayHudPolish {
+        unified_zoom: bool,
+        zoom_xpyramid_centi: u32,
+        map_line_width_pct: u32,
+        map_icon_scale_pct: u32,
     },
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),

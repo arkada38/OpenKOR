@@ -8,10 +8,10 @@ use crate::semantic_material::SurfaceFlags;
 use crate::shaders::{
     CLUSTER_DIM_X, CLUSTER_DIM_Y, CLUSTER_DIM_Z, CLUSTER_VIEW_WORDS, FrameLightingPack,
     GPU_LIGHT_WORDS, MAX_CLUSTERED_VIEWS_PER_FLUSH, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS,
-    POST_FLAG_AO_ACTIVE, POST_FLAG_BLOOM_ACTIVE, PackedFrameUniforms, PackedMaterialUniforms,
-    REFLECTION_FLAG_SSR_ACTIVE, SsrUniformParams, VERTEX_2D_WORDS, VERTEX_3D_WORDS,
-    pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms, pack_gtao_uniforms,
-    pack_overlay_uniforms, pack_shadow_pass_uniforms, pack_shadow_uniforms,
+    POST_FLAG_AO_ACTIVE, POST_FLAG_ATMOS_FOG, POST_FLAG_BLOOM_ACTIVE, PackedFrameUniforms,
+    PackedMaterialUniforms, REFLECTION_FLAG_SSR_ACTIVE, SsrUniformParams, VERTEX_2D_WORDS,
+    VERTEX_3D_WORDS, pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms,
+    pack_gtao_uniforms, pack_overlay_uniforms, pack_shadow_pass_uniforms, pack_shadow_uniforms,
     pack_spot_shadow_uniforms, pack_ssr_uniforms, pack_ui_2d_uniforms, push_gpu_light,
     push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
     reverse_z_proj_matrix,
@@ -605,6 +605,7 @@ impl RenderEngine {
                 debug_view: self.render_debug_view,
                 frame_index: self.frame_index,
                 fog_params: self.curr_ssr_fog_params,
+                atmospheric_fog: self.atmospheric_fog_enabled,
             });
             self.queue
                 .write_buffer(&self.ssr_ub, 0, bytemuck::cast_slice(&packed));
@@ -1555,6 +1556,11 @@ impl RenderEngine {
             if self.bloom_enabled && self.render_debug_view == RenderDebugView::Off {
                 lighting_pack.post_flags |= POST_FLAG_BLOOM_ACTIVE;
             }
+        }
+        // Enable per-pixel atmospheric height/horizon fog across both main world and EnvProbe
+        // cubemap faces so reflections match horizon fog cleanly (off in Classic mode).
+        if self.atmospheric_fog_enabled {
+            lighting_pack.post_flags |= POST_FLAG_ATMOS_FOG;
         }
 
         let (packed_frame, view_proj) = PackedFrameUniforms::from_draw_3d(

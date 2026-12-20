@@ -857,12 +857,9 @@ impl UiRenderer {
                     thickness,
                     color,
                 } => {
-                    let key = (
-                        Quad2DSource::Solid,
-                        color.a < 255,
-                        FilterMode::Nearest,
-                        false,
-                    );
+                    // Always enable alpha blending so the 1 px outer anti-aliased fringes of
+                    // `push_line_quad` blend smoothly even for opaque map road colors (`a == 255`).
+                    let key = (Quad2DSource::Solid, true, FilterMode::Nearest, false);
                     if batch_source != Some(key) {
                         flush_batch(
                             engine,
@@ -1399,20 +1396,31 @@ fn push_line_quad(
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = dx.hypot(dy);
-    if len < 1e-4 {
+    if !len.is_finite() || len < 1e-4 {
         return;
     }
-    let half = thickness * 0.5;
-    let nx = -dy / len * half;
-    let ny = dx / len * half;
+    let ux = -dy / len;
+    let uy = dx / len;
+    let core_half = (thickness - 0.5).max(0.5) * 0.5;
+    let outer_half = core_half + 1.0;
     let rgba = color.to_f32_rgba();
-    let v =
-        |x: f32, y: f32| Vertex2D::from_f32_color([x, y], [0.0, 0.0], rgba, [0.0, 0.0, 1.0, 1.0]);
-    let p0 = v(x0 + nx, y0 + ny);
-    let p1 = v(x1 + nx, y1 + ny);
-    let p2 = v(x0 - nx, y0 - ny);
-    let p3 = v(x1 - nx, y1 - ny);
-    out.extend_from_slice(&[p0, p1, p2, p1, p3, p2]);
+    let edge_rgba = [rgba[0], rgba[1], rgba[2], 0.0];
+    let v = |x: f32, y: f32, c: [f32; 4]| {
+        Vertex2D::from_f32_color([x, y], [0.0, 0.0], c, [0.0, 0.0, 1.0, 1.0])
+    };
+    let c0_p = v(x0 + ux * core_half, y0 + uy * core_half, rgba);
+    let c1_p = v(x1 + ux * core_half, y1 + uy * core_half, rgba);
+    let c0_m = v(x0 - ux * core_half, y0 - uy * core_half, rgba);
+    let c1_m = v(x1 - ux * core_half, y1 - uy * core_half, rgba);
+    let o0_p = v(x0 + ux * outer_half, y0 + uy * outer_half, edge_rgba);
+    let o1_p = v(x1 + ux * outer_half, y1 + uy * outer_half, edge_rgba);
+    let o0_m = v(x0 - ux * outer_half, y0 - uy * outer_half, edge_rgba);
+    let o1_m = v(x1 - ux * outer_half, y1 - uy * outer_half, edge_rgba);
+    // 3 parallel strips (18 vertices): positive AA fringe, solid core, negative AA fringe.
+    out.extend_from_slice(&[
+        o0_p, o1_p, c0_p, o1_p, c1_p, c0_p, c0_p, c1_p, c0_m, c1_p, c1_m, c0_m, c0_m, c1_m, o0_m,
+        c1_m, o1_m, o0_m,
+    ]);
 }
 
 /// Uploads a compact built-in 16×6 (`128x48`) RGBA8 fallback bitmap font for printable ASCII
@@ -2680,5 +2688,91 @@ mod tests {
             );
         }
         ui_renderer.clear_gpu_assets(&mut engine);
+    }
+
+    #[test]
+    fn ui_line_aa_emits_three_strips_and_smooths_opaque_diagonals() {
+        // 1. Unit geometry checks: 18 vertices (3 strips), degenerate skip, finite coordinates.
+        let mut verts = Vec::new();
+        push_line_quad(
+            &mut verts,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            1.5,
+            UiColor::MAP_ROAD_GREEN,
+        );
+        assert!(verts.is_empty(), "zero-length line must be skipped");
+        push_line_quad(
+            &mut verts,
+            8.0,
+            8.0,
+            120.0,
+            90.0,
+            1.25,
+            UiColor::MAP_ROAD_GREEN,
+        );
+        assert_eq!(verts.len(), 18, "3-strip AA line must emit 18 vertices");
+        assert!(
+            verts.iter().any(|v| v.color[3] == 0) && verts.iter().any(|v| v.color[3] == 255),
+            "AA fringes must taper to 0 alpha while core stays opaque"
+        );
+
+        // 2. Offscreen GPU render: opaque diagonal road line (`a = 255`) blends smooth edge pixels
+        //    while axis-aligned `rect_outline` stays crisp.
+        let mut engine = RenderEngine::new_offscreen(crate::RenderConfig {
+            width: 128,
+            height: 128,
+            ..crate::RenderConfig::default()
+        })
+        .expect("offscreen engine");
+        let mut ui = UiRenderer::new(&mut engine).expect("ui renderer");
+        let mut dl = openkor_ui::UiDrawList::new(
+            openkor_ui::LogicalCanvas::FullViewport {
+                width: 128.0,
+                height: 128.0,
+            },
+            false,
+        );
+        dl.line(12.0, 16.0, 112.0, 88.0, 1.25, UiColor::MAP_ROAD_GREEN);
+        dl.rect_outline(
+            openkor_ui::UiRect::new(4.0, 100.0, 40.0, 20.0),
+            2.0,
+            UiColor::MAP_BORDER_BLUE,
+        );
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.resolve_hdr_to_ldr();
+        ui.submit(&mut engine, &dl);
+        engine.flush();
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        engine
+            .readback(
+                ReadbackSource::Scene,
+                None,
+                &mut rgba,
+                128,
+                128,
+                128 * 4,
+                ReadbackFormat::Rgba8,
+            )
+            .expect("readback");
+        let mut intermediate_green = 0usize;
+        for y in 12..94usize {
+            for x in 10..116usize {
+                let g = rgba[(y * 128 + x) * 4 + 1];
+                if g > 12 && g < 240 {
+                    intermediate_green += 1;
+                }
+            }
+        }
+        assert!(
+            intermediate_green >= 30,
+            "opaque diagonal UiDrawCmd::Line must produce smooth anti-aliased edge pixels, got {intermediate_green}"
+        );
+        // Top edge of RectOutline at y=100, x=20 must stay pure crisp blue with zero green bleed.
+        let r_off = (100 * 128 + 20) * 4;
+        assert!(rgba[r_off + 2] >= 240 && rgba[r_off] == 0);
+        ui.clear_gpu_assets(&mut engine);
     }
 }

@@ -64,10 +64,12 @@ pub use menus::{
 pub use mess::{MessEntry, MessTable};
 pub use openkor_settings::{
     DRAW_DISTANCE_PCT_MAX, DRAW_DISTANCE_PCT_MIN, DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS,
-    GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, RENDER_SCALE_PCT_MAX,
-    RENDER_SCALE_PCT_MIN, RENDER_SCALE_PRESETS_PCT, ReflectionQuality, ShadowQuality,
-    clamp_msaa_to_supported, fps_cap_label, msaa_label, normalize_msaa_samples, step_preset_u32,
-    step_supported_msaa,
+    GraphicsPreset, MAP_ICON_SCALE_PCT_MAX, MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PRESETS_PCT,
+    MAP_LINE_WIDTH_PCT_MAX, MAP_LINE_WIDTH_PCT_MIN, MAP_LINE_WIDTH_PRESETS_PCT, OPENKOR_INI_PATH,
+    OpenKorCliShadow, OpenKorSettings, RENDER_SCALE_PCT_MAX, RENDER_SCALE_PCT_MIN,
+    RENDER_SCALE_PRESETS_PCT, ReflectionQuality, ShadowQuality, ZOOM_XPYRAMID_CENTI_DEFAULT,
+    ZOOM_XPYRAMID_CENTI_MAX, ZOOM_XPYRAMID_CENTI_MIN, clamp_msaa_to_supported, fps_cap_label,
+    msaa_label, normalize_msaa_samples, step_preset_u32, step_supported_msaa,
 };
 pub use widgets::{
     ButtonAssetExt, CursorContext, HeldListScroll, HeldSliderArrow, ListPressResult,

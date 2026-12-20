@@ -154,18 +154,21 @@ pub(in crate::live_game) struct SkidmarkQuadFx {
 #[derive(Debug, Clone, Copy)]
 pub(in crate::live_game) struct DebrisChunkFx {
     pub(in crate::live_game) pos: Vec3,
+    pub(in crate::live_game) prev_pos: Vec3,
     pub(in crate::live_game) vel: Vec3,
     pub(in crate::live_game) size: f32,
     pub(in crate::live_game) age: f32,
     pub(in crate::live_game) ttl: f32,
     pub(in crate::live_game) frame: u8,
     pub(in crate::live_game) spin_angle: f32,
+    pub(in crate::live_game) prev_spin_angle: f32,
     pub(in crate::live_game) spin_speed: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::live_game) struct SprayDropFx {
     pub(in crate::live_game) pos: Vec3,
+    pub(in crate::live_game) prev_pos: Vec3,
     pub(in crate::live_game) vel: Vec3,
     pub(in crate::live_game) age: f32,
     pub(in crate::live_game) ttl: f32,
@@ -199,8 +202,10 @@ pub(in crate::live_game) struct TrailWheelState {
 pub(in crate::live_game) struct VehicleParticle {
     pub(in crate::live_game) kind: VehicleParticleKind,
     pub(in crate::live_game) pos: Vec3,
+    pub(in crate::live_game) prev_pos: Vec3,
     pub(in crate::live_game) vel: Vec3,
     pub(in crate::live_game) age: f32,
+    pub(in crate::live_game) prev_age: f32,
     pub(in crate::live_game) ttl: f32,
     pub(in crate::live_game) size0: f32,
     pub(in crate::live_game) size1: f32,
@@ -208,6 +213,7 @@ pub(in crate::live_game) struct VehicleParticle {
     pub(in crate::live_game) alpha1: f32,
     pub(in crate::live_game) drag: f32,
     pub(in crate::live_game) swirl_rad: f32,
+    pub(in crate::live_game) prev_swirl_rad: f32,
     pub(in crate::live_game) swirl_speed: f32,
     pub(in crate::live_game) tint: [f32; 3],
     pub(in crate::live_game) variant: u8,
@@ -308,15 +314,18 @@ impl LiveWorldRenderer {
             let is_flame = i % 2 == 0;
             let swirl_rad = Self::next_fx_unit(&mut self.bullet_fx_rng) * core::f32::consts::TAU;
             let swirl_speed = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 3.0;
+            let spawn_pos = pos + up_n * 0.5;
             self.push_vehicle_particle(VehicleParticle {
                 kind: if is_flame {
                     VehicleParticleKind::VehicleFlame
                 } else {
                     VehicleParticleKind::VehicleFireSmoke
                 },
-                pos: pos + up_n * 0.5,
+                pos: spawn_pos,
+                prev_pos: spawn_pos,
                 vel: Vec3::new(ang.cos() * rad_spd, ang.sin() * rad_spd, 0.0) + up_n * up_spd,
                 age: 0.0,
+                prev_age: 0.0,
                 ttl: if is_flame { 1.0 } else { 2.2 },
                 size0: if is_flame { 1.0 } else { 1.5 },
                 size1: if is_flame { 4.2 } else { 7.5 },
@@ -324,6 +333,7 @@ impl LiveWorldRenderer {
                 alpha1: 0.12,
                 drag: 2.2,
                 swirl_rad,
+                prev_swirl_rad: swirl_rad,
                 swirl_speed,
                 tint: [1.0, 1.0, 1.0],
                 variant: u8::from(i % 3 == 0),
@@ -650,12 +660,14 @@ impl LiveWorldRenderer {
             }
             self.debris_chunks.push_back(DebrisChunkFx {
                 pos: ev.pos,
+                prev_pos: ev.pos,
                 vel: v,
                 size: base_sz * w_jitter,
                 age: 0.0,
                 ttl: 3.0,
                 frame,
                 spin_angle,
+                prev_spin_angle: spin_angle,
                 spin_speed,
             });
         }
@@ -728,6 +740,7 @@ impl LiveWorldRenderer {
                 }
                 self.spray_drops.push_back(SprayDropFx {
                     pos,
+                    prev_pos: pos,
                     vel: Vec3::new(vel.x, vel.y, vel.z - 9.0 * stagger),
                     age: stagger,
                     ttl: (ttl + stagger).min(2.2),
@@ -793,8 +806,10 @@ impl LiveWorldRenderer {
         self.push_vehicle_particle(VehicleParticle {
             kind: VehicleParticleKind::RainSpray,
             pos: q,
+            prev_pos: q,
             vel: ev.vel - ev.dir,
             age: 0.0,
+            prev_age: 0.0,
             ttl: 0.80,
             size0: sz * 1.293_103,
             size1: sz * 5.172_414,
@@ -802,6 +817,7 @@ impl LiveWorldRenderer {
             alpha1: 0.24,
             drag: 15.0,
             swirl_rad: ang,
+            prev_swirl_rad: ang,
             swirl_speed: 3.8,
             tint: mist_tint,
             variant: 3,
@@ -809,8 +825,10 @@ impl LiveWorldRenderer {
         self.push_vehicle_particle(VehicleParticle {
             kind: VehicleParticleKind::RainSpray,
             pos: r,
+            prev_pos: r,
             vel: ev.vel,
             age: 0.0,
+            prev_age: 0.0,
             ttl: 0.30,
             size0: sz * 4.310_345,
             size1: sz * 4.310_345,
@@ -818,6 +836,7 @@ impl LiveWorldRenderer {
             alpha1: 0.20,
             drag: 0.0,
             swirl_rad: ang + 1.5,
+            prev_swirl_rad: ang + 1.5,
             swirl_speed: -4.5,
             tint: mist_tint,
             variant: 3,
@@ -874,6 +893,8 @@ impl LiveWorldRenderer {
                 Self::next_fx_rng(rng_state)
             });
         for d in &mut self.debris_chunks {
+            d.prev_pos = d.pos;
+            d.prev_spin_angle = d.spin_angle;
             d.age += dt;
             d.vel.z -= 9.81 * dt;
             d.pos += d.vel * dt;
@@ -881,6 +902,7 @@ impl LiveWorldRenderer {
         }
         self.debris_chunks.retain(|d| d.age < d.ttl);
         for sp in &mut self.spray_drops {
+            sp.prev_pos = sp.pos;
             sp.age += dt;
             sp.vel.z -= 9.0 * dt;
             sp.pos += sp.vel * dt;
@@ -961,6 +983,9 @@ impl LiveWorldRenderer {
         let dt = dt.clamp(0.0, 0.1);
         self.particle_tick = self.particle_tick.wrapping_add(1);
         for p in &mut self.vehicle_particles {
+            p.prev_pos = p.pos;
+            p.prev_age = p.age;
+            p.prev_swirl_rad = p.swirl_rad;
             p.age += dt;
             p.pos += p.vel * dt;
             if p.kind == VehicleParticleKind::RainSpray {
@@ -1024,15 +1049,18 @@ impl LiveWorldRenderer {
                         let swirl_rad =
                             Self::next_fx_unit(&mut self.bullet_fx_rng) * core::f32::consts::TAU;
                         let swirl_speed = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 2.5;
+                        let spawn_pos = b.pos + Vec3::new(rx * 0.6, ry * 0.6, 0.0);
                         self.push_vehicle_particle(VehicleParticle {
                             kind: if is_flame {
                                 VehicleParticleKind::VehicleFlame
                             } else {
                                 VehicleParticleKind::VehicleFireSmoke
                             },
-                            pos: b.pos + Vec3::new(rx * 0.6, ry * 0.6, 0.0),
+                            pos: spawn_pos,
+                            prev_pos: spawn_pos,
                             vel: Vec3::new(rx, ry, 0.0) + b.up * (3.0 + (i as f32) * 0.8),
                             age: 0.0,
+                            prev_age: 0.0,
                             ttl: if is_flame { 0.85 } else { 1.85 },
                             size0: if is_flame { 1.1 } else { 1.4 },
                             size1: if is_flame { 3.8 } else { 6.5 },
@@ -1040,6 +1068,7 @@ impl LiveWorldRenderer {
                             alpha1: 0.12,
                             drag: 1.8,
                             swirl_rad,
+                            prev_swirl_rad: swirl_rad,
                             swirl_speed,
                             tint: [1.0, 1.0, 1.0],
                             variant: u8::from(i == 2),
@@ -1065,15 +1094,18 @@ impl LiveWorldRenderer {
                     let swirl_speed = (Self::next_fx_unit(&mut self.bullet_fx_rng) - 0.5) * 2.2;
                     let is_flame =
                         f.with_sparks || Self::next_fx_unit(&mut self.bullet_fx_rng) < 0.65;
+                    let spawn_pos = f.pos + Vec3::new(rx * 0.45, ry * 0.45, 0.0);
                     self.push_vehicle_particle(VehicleParticle {
                         kind: if is_flame {
                             VehicleParticleKind::VehicleFlame
                         } else {
                             VehicleParticleKind::VehicleFireSmoke
                         },
-                        pos: f.pos + Vec3::new(rx * 0.45, ry * 0.45, 0.0),
+                        pos: spawn_pos,
+                        prev_pos: spawn_pos,
                         vel: Vec3::new(rx * 0.7, ry * 0.7, 0.0) + f.up * (3.2 * fade),
                         age: 0.0,
+                        prev_age: 0.0,
                         ttl: if is_flame { 0.95 } else { 2.2 },
                         size0: if is_flame { 0.85 * fade } else { 1.1 * fade },
                         size1: if is_flame { 2.5 * fade } else { 4.8 * fade },
@@ -1081,6 +1113,7 @@ impl LiveWorldRenderer {
                         alpha1: 0.08,
                         drag: 1.5,
                         swirl_rad,
+                        prev_swirl_rad: swirl_rad,
                         swirl_speed,
                         tint: [1.0, 1.0, 1.0],
                         variant: u8::from(!f.with_sparks),
@@ -1116,8 +1149,10 @@ impl LiveWorldRenderer {
                                 VehicleParticleKind::VehicleFireSmoke
                             },
                             pos: e.pos,
+                            prev_pos: e.pos,
                             vel: Vec3::new(0.0, 0.0, 0.8),
                             age: 0.0,
+                            prev_age: 0.0,
                             ttl: if is_flame { 0.35 } else { 0.70 },
                             size0: 0.25,
                             size1: if is_flame { 0.95 } else { 1.45 },
@@ -1125,6 +1160,7 @@ impl LiveWorldRenderer {
                             alpha1: 0.05,
                             drag: 1.5,
                             swirl_rad,
+                            prev_swirl_rad: swirl_rad,
                             swirl_speed: 1.2,
                             tint: [1.0, 1.0, 1.0],
                             variant: 0,
@@ -1162,9 +1198,11 @@ impl LiveWorldRenderer {
                                     VehicleParticleKind::VehicleFireSmoke
                                 },
                                 pos: origin,
+                                prev_pos: origin,
                                 vel: Vec3::new(ang.cos() * rad, ang.sin() * rad, 0.0)
                                     + up_axis * (4.0 + (k as f32) * 1.1),
                                 age: 0.0,
+                                prev_age: 0.0,
                                 ttl: if is_flame { 0.55 } else { 1.10 },
                                 size0: if is_flame { 0.45 } else { 0.70 },
                                 size1: if is_flame { 2.0 } else { 3.4 },
@@ -1172,6 +1210,7 @@ impl LiveWorldRenderer {
                                 alpha1: 0.10,
                                 drag: 2.5,
                                 swirl_rad: ang,
+                                prev_swirl_rad: ang,
                                 swirl_speed: 2.0,
                                 tint: [1.0, 1.0, 1.0],
                                 variant: u8::from(k == 1),
@@ -1201,6 +1240,10 @@ impl LiveWorldRenderer {
         let dust_allowed = wheel_dust_allowed(weather_wave, stillness);
         let dust_spawn_prob = wheel_dust_spawn_prob(dt);
         let mist_tint = Self::rain_mist_tint(host.env.last_weather.as_ref());
+        let fx_q = EffectsQualityTable::from_settings(self.quality_level, self.detail_level);
+        // Deviation DEV-040: opt-in dry-asphalt wheel-slip tire smoke gate (`wetness < 0.45`).
+        let allow_dry_tire_smoke =
+            self.tire_smoke_enabled && fx_q.vapor_smoke && self.surface_wetness.wetness < 0.45;
         // Retail `Fx_Scale75()` (`Weather_GetWorldBrightness() * 0.75`): `w.sky.brightness`
         // combines sun + ambient + env_amb so noon stays bright (`1.0`) while dusk/night darken.
         let daylight_bright = host
@@ -1288,8 +1331,10 @@ impl LiveWorldRenderer {
                     self.push_vehicle_particle(VehicleParticle {
                         kind: VehicleParticleKind::ExhaustSmoke,
                         pos: world_pos,
+                        prev_pos: world_pos,
                         vel: init_vel,
                         age: 0.0,
+                        prev_age: 0.0,
                         ttl: 0.75,
                         size0: 0.50,
                         size1: 4.00,
@@ -1297,6 +1342,7 @@ impl LiveWorldRenderer {
                         alpha1: 0.20,
                         drag: 3.0,
                         swirl_rad: 0.0,
+                        prev_swirl_rad: 0.0,
                         swirl_speed: 0.0,
                         tint: [1.0, 1.0, 1.0],
                         variant: 0,
@@ -1377,8 +1423,10 @@ impl LiveWorldRenderer {
                                     VehicleParticleKind::VehicleFireSmoke
                                 },
                                 pos: eng_world,
+                                prev_pos: eng_world,
                                 vel: bvel,
                                 age: 0.0,
+                                prev_age: 0.0,
                                 ttl: if is_flame { 0.75 } else { 1.50 },
                                 size0: if is_flame { 0.6 } else { 1.0 },
                                 size1: if is_flame { 2.8 } else { 5.0 },
@@ -1386,6 +1434,7 @@ impl LiveWorldRenderer {
                                 alpha1: 0.20,
                                 drag: 3.0,
                                 swirl_rad: burst_swirl_rad,
+                                prev_swirl_rad: burst_swirl_rad,
                                 swirl_speed: burst_swirl_speed,
                                 tint: [1.0, 1.0, 1.0],
                                 variant: u8::from(burst_i % 3 == 0),
@@ -1438,8 +1487,10 @@ impl LiveWorldRenderer {
                             self.push_vehicle_particle(VehicleParticle {
                                 kind: VehicleParticleKind::VehicleFireSmoke,
                                 pos: wpos,
+                                prev_pos: wpos,
                                 vel: v_emit,
                                 age: 0.0,
+                                prev_age: 0.0,
                                 ttl: 1.50,
                                 size0: 1.0,
                                 size1: 5.0,
@@ -1447,6 +1498,7 @@ impl LiveWorldRenderer {
                                 alpha1: 0.20,
                                 drag: 3.0,
                                 swirl_rad: ang0,
+                                prev_swirl_rad: ang0,
                                 swirl_speed: spin,
                                 tint: [1.0, 1.0, 1.0],
                                 variant: u8::from(use_vapor),
@@ -1455,8 +1507,10 @@ impl LiveWorldRenderer {
                                 self.push_vehicle_particle(VehicleParticle {
                                     kind: VehicleParticleKind::VehicleFlame,
                                     pos: wpos,
+                                    prev_pos: wpos,
                                     vel: Vec3::new(v_emit.x, v_emit.y, v_emit.z * 0.8),
                                     age: 0.0,
+                                    prev_age: 0.0,
                                     ttl: 0.75,
                                     size0: 0.5,
                                     size1: 2.5,
@@ -1464,6 +1518,7 @@ impl LiveWorldRenderer {
                                     alpha1: 0.20,
                                     drag: 3.0,
                                     swirl_rad: ang0,
+                                    prev_swirl_rad: ang0,
                                     swirl_speed: -spin,
                                     tint: [1.0, 1.0, 1.0],
                                     variant: 0,
@@ -1480,6 +1535,12 @@ impl LiveWorldRenderer {
             //    `Effect_NewVapor` / `Effect59d4a0` + `Smoke_Step` + `Worobj_59d760`), wet-road
             //    rain spray (`Fx_CrashBurst` `mvapor03`), and dirt-road dust (`Fx_WheelDust`).
             let brake_smoke = (ls.net_flags_10164 & 0x18000) != 0;
+            let dry_asphalt_skid = allow_dry_tire_smoke
+                && v.skid_21036.is_finite()
+                && v.skid_21032.is_finite()
+                && v.skid_21036 > 0.35
+                && v.skid_21032 > 0.5
+                && v.skid_21032 <= 1.5;
             let wheel_count = usize::try_from(v.wheel_count_10424).unwrap_or(4).min(8);
             let driven = usize::try_from(v.driven_wheels_10428)
                 .unwrap_or(wheel_count)
@@ -1558,8 +1619,10 @@ impl LiveWorldRenderer {
                     self.push_vehicle_particle(VehicleParticle {
                         kind: VehicleParticleKind::BrakeSmoke,
                         pos: ground_pt,
+                        prev_pos: ground_pt,
                         vel: Vec3::ZERO,
                         age: 0.0,
+                        prev_age: 0.0,
                         ttl: 1.28,
                         size0: 0.0,
                         size1: sc * 4.0,
@@ -1567,8 +1630,49 @@ impl LiveWorldRenderer {
                         alpha1: 0.2,
                         drag: 0.0,
                         swirl_rad: 0.0,
+                        prev_swirl_rad: 0.0,
                         swirl_speed: 0.0,
                         tint: [1.0, 1.0, 1.0],
+                        variant: 0,
+                    });
+                }
+
+                // 2a-bis. Deviation DEV-040: opt-in dry-asphalt wheel-slip tire smoke
+                //         (`0.5 < skid_21032 <= 1.5`, `skid_21036 > 0.35`, `wetness < 0.45`),
+                //         throttled per wheel (every 3 ticks) and bounded by `MAX_VEHICLE_PARTICLES`.
+                if dry_asphalt_skid
+                    && !(brake_smoke && wi < 2 && speed >= 0.5)
+                    && (self
+                        .particle_tick
+                        .wrapping_add(car_idx)
+                        .wrapping_add(wi as u32))
+                    .is_multiple_of(3)
+                {
+                    let slip_k = ((v.skid_21036 - 0.35) / 0.65).clamp(0.0, 1.0);
+                    let ang0 = Self::next_fx_unit(&mut self.bullet_fx_rng) * core::f32::consts::TAU;
+                    let smoke_tint = [
+                        0.84 * daylight_bright,
+                        0.85 * daylight_bright,
+                        0.87 * daylight_bright,
+                    ];
+                    let side_vel = right_axis * (side_sign * 0.25);
+                    self.push_vehicle_particle(VehicleParticle {
+                        kind: VehicleParticleKind::BrakeSmoke,
+                        pos: contact_pos,
+                        prev_pos: contact_pos,
+                        vel: Vec3::new(side_vel.x, side_vel.y, side_vel.z + 0.35),
+                        age: 0.0,
+                        prev_age: 0.0,
+                        ttl: 0.95,
+                        size0: 0.28,
+                        size1: 1.6 + 0.8 * slip_k,
+                        alpha0: 0.22 + 0.12 * slip_k,
+                        alpha1: 0.02,
+                        drag: 1.6,
+                        swirl_rad: ang0,
+                        prev_swirl_rad: ang0,
+                        swirl_speed: side_sign * 1.4,
+                        tint: smoke_tint,
                         variant: 0,
                     });
                 }
@@ -1603,8 +1707,10 @@ impl LiveWorldRenderer {
                         self.push_vehicle_particle(VehicleParticle {
                             kind: VehicleParticleKind::RainSpray,
                             pos: base_pos,
+                            prev_pos: base_pos,
                             vel: vel - spray_dir,
                             age: 0.0,
+                            prev_age: 0.0,
                             ttl: 0.80,
                             size0: 1.293_103 * wheel_r,
                             size1: 5.172_414 * wheel_r,
@@ -1612,17 +1718,21 @@ impl LiveWorldRenderer {
                             alpha1: alpha_a,
                             drag: 15.0,
                             swirl_rad: ang0,
+                            prev_swirl_rad: ang0,
                             swirl_speed: side_sign * 3.8,
                             tint: mist_tint,
                             variant: 3,
                         });
                         // Retail `Effect59cea0`: `0.3 s`, `drag = 0.0` (travels with tire), constant `0.20`.
                         if is_player_or_tr {
+                            let p2 = base_pos + spray_dir * 0.15;
                             self.push_vehicle_particle(VehicleParticle {
                                 kind: VehicleParticleKind::RainSpray,
-                                pos: base_pos + spray_dir * 0.15,
+                                pos: p2,
+                                prev_pos: p2,
                                 vel,
                                 age: 0.0,
+                                prev_age: 0.0,
                                 ttl: 0.30,
                                 size0: 4.310_345 * wheel_r,
                                 size1: 4.310_345 * wheel_r,
@@ -1630,6 +1740,7 @@ impl LiveWorldRenderer {
                                 alpha1: alpha_b,
                                 drag: 0.0,
                                 swirl_rad: ang0 + 1.5,
+                                prev_swirl_rad: ang0 + 1.5,
                                 swirl_speed: -side_sign * 4.5,
                                 tint: mist_tint,
                                 variant: 3,
@@ -1672,8 +1783,10 @@ impl LiveWorldRenderer {
                         VehicleParticle {
                             kind: VehicleParticleKind::WheelDust,
                             pos: contact_pos,
+                            prev_pos: contact_pos,
                             vel: right_axis * (side_sign * side_spd),
                             age: 0.0,
+                            prev_age: 0.0,
                             ttl: 3.0,
                             size0: h0,
                             size1: h1,
@@ -1681,6 +1794,7 @@ impl LiveWorldRenderer {
                             alpha1: 0.20,
                             drag: 0.0,
                             swirl_rad: dust_swirl_rad,
+                            prev_swirl_rad: dust_swirl_rad,
                             swirl_speed: side_sign * 0.4,
                             tint: dust_tint,
                             variant: 0,
@@ -1695,6 +1809,7 @@ impl LiveWorldRenderer {
     /// Renders 3D sparks, helicopter gunfire tracers, ground bullet dust, and vehicle particles
     /// (exhaust smoke, rain wheel spray, braking white tire smoke, dirt-road wheel dust) into
     /// `emit_ctx` (shared by main world pass and every mirror sub-viewport).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::live_game) fn render_fx_overlay(
         &mut self,
         engine: &mut RenderEngine,
@@ -1703,7 +1818,9 @@ impl LiveWorldRenderer {
         emit_ctx: &WorldEmitterCamera<'_>,
         vfs: &dyn Vfs,
         skip_near_exhaust: bool,
+        eff_alpha: f32,
     ) -> Result<usize, RenderError> {
+        let interp_t = eff_alpha.clamp(0.0, 1.0);
         self.scratch_fx_lines.clear();
         let append_sparks =
             |pool: &SparksPool, segs: &mut Vec<SparkLineSegment>, out: &mut Vec<Vertex3D>| {
@@ -1977,13 +2094,16 @@ impl LiveWorldRenderer {
                         continue;
                     }
                     let half = d.size * 0.5;
-                    let (sa, ca) = d.spin_angle.sin_cos();
+                    let interp_pos = d.prev_pos + (d.pos - d.prev_pos) * interp_t;
+                    let interp_spin =
+                        d.prev_spin_angle + (d.spin_angle - d.prev_spin_angle) * interp_t;
+                    let (sa, ca) = interp_spin.sin_cos();
                     let rx = (cam_right * ca + cam_up * sa) * half;
                     let ry = (cam_up * ca - cam_right * sa) * half;
-                    let p00 = d.pos - rx - ry;
-                    let p10 = d.pos + rx - ry;
-                    let p11 = d.pos + rx + ry;
-                    let p01 = d.pos - rx + ry;
+                    let p00 = interp_pos - rx - ry;
+                    let p10 = interp_pos + rx - ry;
+                    let p11 = interp_pos + rx + ry;
+                    let p01 = interp_pos - rx + ry;
                     for (pt, uv) in [
                         (p00, [0.0, 1.0]),
                         (p10, [1.0, 1.0]),
@@ -2041,14 +2161,15 @@ impl LiveWorldRenderer {
             self.scratch_dust_quads.clear();
             self.scratch_dust_quads.reserve(self.spray_drops.len() * 6);
             for sp in &self.spray_drops {
-                let dist = (sp.pos - cam_pos).length() as f32;
+                let interp_pos = sp.prev_pos + (sp.pos - sp.prev_pos) * interp_t;
+                let dist = (interp_pos - cam_pos).length() as f32;
                 let half = (dist * 0.00125).clamp(0.007, 0.028);
                 let r = cam_right * half;
                 let u = cam_up * half;
-                let p00 = sp.pos - r - u;
-                let p10 = sp.pos + r - u;
-                let p11 = sp.pos + r + u;
-                let p01 = sp.pos - r + u;
+                let p00 = interp_pos - r - u;
+                let p10 = interp_pos + r - u;
+                let p11 = interp_pos + r + u;
+                let p01 = interp_pos - r + u;
                 let col = [
                     sp.color[0] * day_shade,
                     sp.color[1] * day_shade,
@@ -2156,11 +2277,15 @@ impl LiveWorldRenderer {
                 }
                 // Retail `Sprite_DrawStrip` (`renderer.cpp:5690-5693`): skip sprites behind or
                 // within `1.0 m` of the active camera (including `near_z = 0.20` cab mirrors).
-                let depth = p.pos.x * vm[1] + p.pos.y * vm[4] + p.pos.z * vm[7] + vm[10];
+                let interp_pos = p.prev_pos + (p.pos - p.prev_pos) * interp_t;
+                let interp_age = p.prev_age + (p.age - p.prev_age) * interp_t;
+                let interp_swirl = p.prev_swirl_rad + (p.swirl_rad - p.prev_swirl_rad) * interp_t;
+                let depth =
+                    interp_pos.x * vm[1] + interp_pos.y * vm[4] + interp_pos.z * vm[7] + vm[10];
                 if !(depth > 1.0 && depth < far_z) {
                     continue;
                 }
-                let t = (p.age / p.ttl.max(1e-3)).clamp(0.0, 1.0);
+                let t = (interp_age / p.ttl.max(1e-3)).clamp(0.0, 1.0);
                 let slot = match p.kind {
                     VehicleParticleKind::ExhaustSmoke => ((t * 4.0).floor() as usize).min(3),
                     VehicleParticleKind::RainSpray => 4 + 3,
@@ -2174,12 +2299,12 @@ impl LiveWorldRenderer {
                 };
                 if skip_near_exhaust
                     && p.kind == VehicleParticleKind::ExhaustSmoke
-                    && (p.pos - cam_pos).length_sq() < 1.2 * 1.2
+                    && (interp_pos - cam_pos).length_sq() < 1.2 * 1.2
                 {
                     continue;
                 }
                 let fade_in = match p.kind {
-                    VehicleParticleKind::WheelDust => wheel_dust_alpha_scale(p.age, depth),
+                    VehicleParticleKind::WheelDust => wheel_dust_alpha_scale(interp_age, depth),
                     VehicleParticleKind::VehicleFireSmoke | VehicleParticleKind::VehicleFlame => {
                         (t / 0.08).min(1.0)
                     }
@@ -2204,15 +2329,15 @@ impl LiveWorldRenderer {
                 let col = [p.tint[0], p.tint[1], p.tint[2], a];
                 let r = cam_right * half_w;
                 let u = cam_up * half_h;
-                let p00 = p.pos - r - u;
-                let p10 = p.pos + r - u;
-                let p11 = p.pos + r + u;
-                let p01 = p.pos - r + u;
+                let p00 = interp_pos - r - u;
+                let p10 = interp_pos + r - u;
+                let p11 = interp_pos + r + u;
+                let p01 = interp_pos - r + u;
                 // Retail `SmokePuff_Step` keeps `dust_00..03` upright (their mass sits in the
                 // lower half of the texture); only swirling smoke/spray rotates UVs.
                 let (ca, sa) =
-                    if p.kind != VehicleParticleKind::WheelDust && p.swirl_rad.abs() > 1e-4 {
-                        (p.swirl_rad.cos(), p.swirl_rad.sin())
+                    if p.kind != VehicleParticleKind::WheelDust && interp_swirl.abs() > 1e-4 {
+                        (interp_swirl.cos(), interp_swirl.sin())
                     } else {
                         (1.0, 0.0)
                     };

@@ -139,6 +139,7 @@ impl LiveGameSession {
                 | UiAction::SetPresentationPacing { .. }
                 | UiAction::SetMsaaSamples(_)
                 | UiAction::SetOpenKorGraphics { .. }
+                | UiAction::SetOpenKorDisplayHudPolish { .. }
                 | UiAction::SetRenderDebugView(_)
                 | UiAction::DevRunScenarioFile { .. }
                 | UiAction::DevStopScenario => self.exec_dev_action(act),
@@ -1462,6 +1463,8 @@ impl LiveGameSession {
                 bloom,
                 ao,
                 fxaa,
+                atmospheric_fog,
+                tire_smoke,
             } => {
                 let norm_msaa = openkor_ui::normalize_msaa_samples(msaa_samples);
                 let clamped_scale = openkor_render::sanitize_render_scale(render_scale);
@@ -1489,10 +1492,14 @@ impl LiveGameSession {
                 self.ui.options.openkor.bloom = bloom;
                 self.ui.options.openkor.ao = ao;
                 self.ui.options.openkor.fxaa = fxaa;
+                self.ui.options.openkor.atmospheric_fog = atmospheric_fog;
+                self.ui.options.openkor.tire_smoke = tire_smoke;
                 self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 self.renderer.no_lod = no_lod;
                 self.renderer.draw_distance_scale = clamped_dd;
                 self.renderer.clustered_lighting = clustered_lighting;
+                self.renderer.atmospheric_fog_enabled = atmospheric_fog;
+                self.renderer.tire_smoke_enabled = tire_smoke;
                 let render_sq = super::map_ui_shadow_quality(shadows);
                 if self.renderer.shadow_quality != render_sq {
                     self.renderer.invalidate_shadow_caches();
@@ -1508,6 +1515,35 @@ impl LiveGameSession {
                 self.pending_shadow_quality_update = Some(render_sq);
                 self.pending_reflection_quality_update = Some(render_rq);
                 self.pending_post_process_update = Some((bloom, ao, fxaa));
+                self.pending_atmospheric_fog_update = Some(atmospheric_fog);
+                if self.was_frozen_backdrop {
+                    self.needs_scene_grab = true;
+                }
+            }
+            UiAction::SetOpenKorDisplayHudPolish {
+                unified_zoom,
+                zoom_xpyramid_centi,
+                map_line_width_pct,
+                map_icon_scale_pct,
+            } => {
+                let clamped_zoom = zoom_xpyramid_centi.clamp(
+                    openkor_ui::ZOOM_XPYRAMID_CENTI_MIN,
+                    openkor_ui::ZOOM_XPYRAMID_CENTI_MAX,
+                );
+                let clamped_line = map_line_width_pct.clamp(
+                    openkor_ui::MAP_LINE_WIDTH_PCT_MIN,
+                    openkor_ui::MAP_LINE_WIDTH_PCT_MAX,
+                );
+                let clamped_icon = map_icon_scale_pct.clamp(
+                    openkor_ui::MAP_ICON_SCALE_PCT_MIN,
+                    openkor_ui::MAP_ICON_SCALE_PCT_MAX,
+                );
+                self.ui.options.openkor.unified_zoom = unified_zoom;
+                self.ui.options.openkor.zoom_xpyramid_centi = clamped_zoom;
+                self.ui.options.openkor.map_line_width_pct = clamped_line;
+                self.ui.options.openkor.map_icon_scale_pct = clamped_icon;
+                self.renderer.unified_zoom = unified_zoom;
+                self.renderer.zoom_xpyramid = self.ui.options.openkor.zoom_xpyramid();
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }

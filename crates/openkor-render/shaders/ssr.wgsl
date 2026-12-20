@@ -95,20 +95,45 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let puddle_mask = eval_puddle_mask(world_pos, u.cam_world_pos.xyz, wetness);
     var refl_w = compute_wet_road_refl_weight(nr.z, wetness, puddle_mask, ndotv);
 
-    // Attenuate SSR reflection by the exact Pass-5 distance fog factor so wet roads fade cleanly
-    // into horizon fog instead of glowing brighter than heavy rain haze.
+    // Attenuate SSR reflection by the matching Pass-5 distance/atmospheric fog factor so wet roads
+    // fade cleanly into horizon fog instead of glowing brighter than heavy rain haze.
     let fog_mode = u32(u.fog_params.w + 0.5);
+    let atmos_fog = (u.ssr_flags.y >> 16u) != 0u;
     if (fog_mode != 0u) {
-        let eye_dist = abs((u.view * vec4<f32>(world_pos, 1.0)).z);
         var fog_factor = 1.0;
-        if (fog_mode == 1u) {
-            fog_factor = clamp(exp(-u.fog_params.z * eye_dist), 0.0, 1.0);
-        } else if (fog_mode == 2u) {
-            let fd = u.fog_params.z * eye_dist;
-            fog_factor = clamp(exp(-(fd * fd)), 0.0, 1.0);
+        if (atmos_fog) {
+            let eye_dist = cam_dist;
+            let fog_start = u.fog_params.x;
+            let fog_end = max(u.fog_params.y, fog_start + 0.001);
+            let dist_norm = clamp((eye_dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+            let rel_z = max(world_pos.z - u.cam_world_pos.z, 0.0);
+            let alt_above = max(world_pos.z - 180.0, 0.0);
+            let height_scale = clamp(
+                exp(-rel_z * 0.0045) * clamp(1.0 - alt_above * 0.0018, 0.45, 1.0),
+                0.35,
+                1.0,
+            );
+            let eff_height = mix(height_scale, 1.0, smoothstep(0.65, 1.0, dist_norm));
+            if (fog_mode == 1u) {
+                fog_factor = clamp(exp(-u.fog_params.z * eye_dist * eff_height), 0.0, 1.0);
+            } else if (fog_mode == 2u) {
+                let fd = u.fog_params.z * eye_dist * eff_height;
+                fog_factor = clamp(exp(-(fd * fd)), 0.0, 1.0);
+            } else {
+                let base_fog = smoothstep(fog_start, fog_end, eye_dist);
+                fog_factor = 1.0 - clamp(base_fog * eff_height, 0.0, 1.0);
+            }
         } else {
-            let span = max(u.fog_params.y - u.fog_params.x, 0.001);
-            fog_factor = clamp((u.fog_params.y - eye_dist) / span, 0.0, 1.0);
+            let eye_dist = abs((u.view * vec4<f32>(world_pos, 1.0)).z);
+            if (fog_mode == 1u) {
+                fog_factor = clamp(exp(-u.fog_params.z * eye_dist), 0.0, 1.0);
+            } else if (fog_mode == 2u) {
+                let fd = u.fog_params.z * eye_dist;
+                fog_factor = clamp(exp(-(fd * fd)), 0.0, 1.0);
+            } else {
+                let span = max(u.fog_params.y - u.fog_params.x, 0.001);
+                fog_factor = clamp((u.fog_params.y - eye_dist) / span, 0.0, 1.0);
+            }
         }
         refl_w = refl_w * fog_factor;
     }
@@ -136,7 +161,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let clip_0 = u.proj * vec4<f32>(origin_vs, 1.0);
     let clip_d = u.proj * vec4<f32>(dir_vs, 0.0);
 
-    let base_max_steps = clamp(u.ssr_flags.y, 16u, 64u);
+    let base_max_steps = clamp(u.ssr_flags.y & 0xFFFFu, 16u, 64u);
     let is_ultra = div <= 1;
     // Outside standing puddles on rough damp asphalt (`puddle_mask < 0.05 && nr.z > 0.22`),
     // reflections are heavily blurred/temporally smoothed so fewer steps suffice.

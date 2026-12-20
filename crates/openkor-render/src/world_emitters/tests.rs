@@ -1159,6 +1159,7 @@ fn stage4d5_packet_b_headlight_layers_sky_mirror_cab_daylight_and_effects_table(
         openkor_scene::GlowConeMode::NarrowLong,
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
+        None,
         [1.0, 0.97, 0.88],
         0.9,
         None,
@@ -1176,6 +1177,7 @@ fn stage4d5_packet_b_headlight_layers_sky_mirror_cab_daylight_and_effects_table(
         openkor_scene::GlowConeMode::Wide,
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
+        None,
         [1.0, 0.18, 0.12],
         0.8,
         None,
@@ -1262,6 +1264,7 @@ fn stage4d5_packet_b_headlight_layers_sky_mirror_cab_daylight_and_effects_table(
                 openkor_scene::GlowConeMode::Wide,
                 Vec3::new(1.0, 0.0, 0.0),
                 Vec3::new(0.0, 0.0, 1.0),
+                None,
                 [1.0, 0.97, 0.88],
                 0.9,
                 None,
@@ -1904,5 +1907,165 @@ fn dynamic_reflections_suppress_legacy_mat_refl_road_planar_reflect() {
     assert_eq!(
         mat_on.reflect, 0.0,
         "legacy mat_refl_road planar reflect must be suppressed when dynamic reflections are active"
+    );
+}
+
+#[test]
+fn streetlamp_glow_cone_emitter_caps_filters_sorts_and_fades_near_camera() {
+    use crate::{LightDesc, LightType, Vertex3D};
+    let cam_pos = Vec3::new(0.0, 0.0, 2.0);
+    let cam_right = Vec3::new(1.0, 0.0, 0.0);
+    let cam_up = Vec3::new(0.0, 0.0, 1.0);
+
+    let mut lamps = Vec::new();
+    // 20 downward streetlamps at 10..105 m (16 within 85 m, 4 beyond 85 m).
+    for i in 0..20usize {
+        lamps.push(LightDesc {
+            kind: LightType::Spot,
+            position: [0.0, 10.0 + (i as f32) * 5.0, 8.0],
+            direction: [0.0, 0.0, -1.0],
+            diffuse: [1.0, 0.9, 0.7, 1.0],
+            ambient: [0.0; 4],
+            attenuation: [1.0, 0.05, 0.0],
+            range: 30.0,
+            falloff: 1.0,
+            theta: 0.4,
+            phi: 1.0,
+            grazing_lift: 0.0,
+            shadow_slot: -1,
+            shadow_strength: 0.0,
+        });
+    }
+    // 2 upward spotlights (must be excluded).
+    for i in 0..2usize {
+        lamps.push(LightDesc {
+            kind: LightType::Spot,
+            position: [2.0, 12.0 + (i as f32) * 4.0, 1.0],
+            direction: [0.0, 0.0, 1.0],
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0; 4],
+            attenuation: [1.0, 0.05, 0.0],
+            range: 25.0,
+            falloff: 1.0,
+            theta: 0.4,
+            phi: 1.0,
+            grazing_lift: 0.0,
+            shadow_slot: -1,
+            shadow_strength: 0.0,
+        });
+    }
+    // 2 eligible point streetlamps close to camera.
+    for i in 0..2usize {
+        lamps.push(LightDesc {
+            kind: LightType::Point,
+            position: [5.0, 8.0 + (i as f32) * 3.0, 8.0],
+            direction: [0.0, 0.0, 0.0],
+            diffuse: [0.9, 0.95, 1.0, 1.0],
+            ambient: [0.0; 4],
+            attenuation: [1.0, 0.05, 0.0],
+            range: 25.0,
+            falloff: 1.0,
+            theta: 0.0,
+            phi: 0.0,
+            grazing_lift: 0.0,
+            shadow_slot: -1,
+            shadow_strength: 0.0,
+        });
+    }
+
+    // Clear dry day (`intensity = 0.0`) emits zero vertices.
+    let mut verts_clear = Vec::new();
+    let count_clear = VehicleVisuals::append_streetlamp_glow_cone_quads(
+        &lamps,
+        cam_pos,
+        cam_right,
+        cam_up,
+        0.0,
+        &mut verts_clear,
+    );
+    assert_eq!(count_clear, 0);
+    assert!(verts_clear.is_empty());
+
+    // Rainy night caps at <= 16 nearest eligible lamps within 85 m, deterministically sorted.
+    let mut verts_a = Vec::new();
+    let mut verts_b = Vec::new();
+    let count_a = VehicleVisuals::append_streetlamp_glow_cone_quads(
+        &lamps,
+        cam_pos,
+        cam_right,
+        cam_up,
+        0.85,
+        &mut verts_a,
+    );
+    let count_b = VehicleVisuals::append_streetlamp_glow_cone_quads(
+        &lamps,
+        cam_pos,
+        cam_right,
+        cam_up,
+        0.85,
+        &mut verts_b,
+    );
+    assert_eq!(count_a, 16);
+    assert_eq!(count_a, count_b);
+    assert_eq!(verts_a, verts_b);
+    assert!(verts_a.len() <= 16 * 4 * 6);
+
+    // Upward-only spotlight list emits 0 cones.
+    let upward_only = &lamps[20..22];
+    let mut verts_up = Vec::new();
+    assert_eq!(
+        VehicleVisuals::append_streetlamp_glow_cone_quads(
+            upward_only,
+            cam_pos,
+            cam_right,
+            cam_up,
+            0.9,
+            &mut verts_up,
+        ),
+        0
+    );
+    assert!(verts_up.is_empty());
+
+    // Near-camera vehicle cone fades smoothly when camera sits right inside the cone.
+    let mut tbl = openkor_scene::VehGlowTable::new();
+    let mut far_v = Vec::new();
+    let mut near_v = Vec::new();
+    assert!(VehicleVisuals::append_veh_glow_cone_quads(
+        &mut tbl,
+        1,
+        0,
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        openkor_scene::GlowConeMode::NarrowLong,
+        cam_right,
+        cam_up,
+        Some(Vec3::new(0.0, 50.0, 1.0)),
+        [1.0, 0.97, 0.88],
+        0.9,
+        None,
+        &mut far_v,
+    ));
+    tbl.clear();
+    let _ = VehicleVisuals::append_veh_glow_cone_quads(
+        &mut tbl,
+        1,
+        0,
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        openkor_scene::GlowConeMode::NarrowLong,
+        cam_right,
+        cam_up,
+        Some(Vec3::new(0.0, 1.5, 1.0)),
+        [1.0, 0.97, 0.88],
+        0.9,
+        None,
+        &mut near_v,
+    );
+    let max_a = |vs: &[Vertex3D]| vs.iter().map(|v| v.color[3]).max().unwrap_or(0);
+    assert!(
+        max_a(&near_v) < max_a(&far_v),
+        "near-camera headlight cone must attenuate smoothly: near={} far={}",
+        max_a(&near_v),
+        max_a(&far_v)
     );
 }

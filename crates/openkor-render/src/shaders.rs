@@ -104,6 +104,8 @@ pub const REFLECTION_FLAG_SSR_ACTIVE: u32 = 1 << 4;
 pub const POST_FLAG_AO_ACTIVE: u32 = 1;
 /// `FrameUniforms::frame_flags.w` post-process flag bit 1 (shifted `<< 24`): HDR Bloom active (applies `emissive_gain` to `EMISSIVE` surfaces).
 pub const POST_FLAG_BLOOM_ACTIVE: u32 = 2;
+/// `FrameUniforms::frame_flags.w` post-process flag bit 2 (shifted `<< 24`): Per-pixel atmospheric height/horizon fog & optical windshield bead modulation active.
+pub const POST_FLAG_ATMOS_FOG: u32 = 4;
 
 /// Default HDR Bloom additive intensity applied before `resolve_linear_shoulder`.
 pub const DEFAULT_BLOOM_INTENSITY: f32 = 0.14;
@@ -551,6 +553,9 @@ pub struct SsrUniformParams {
     /// Latched main-pass distance fog `[fog_start, fog_end, fog_density, fog_mode]`
     /// (`fog_mode`: `0 = off`, `1 = exp`, `2 = exp2`, `3 = linear`).
     pub fog_params: [f32; 4],
+    /// When `true`, mirrors per-pixel atmospheric height/horizon fog in `ssr.wgsl` (packed into
+    /// bit 16 of `ssr_flags.y` while low 16 bits carry `max_steps`).
+    pub atmospheric_fog: bool,
 }
 
 /// Packs [`SsrUniformParams`] into `100` `u32` words (`400` bytes), inverting `proj_rev` and
@@ -623,7 +628,7 @@ pub fn pack_ssr_uniforms(p: &SsrUniformParams) -> [u32; SSR_UNIFORMS_WORDS] {
         &mut cur,
         [
             p.scale_divisor.max(1),
-            p.max_steps,
+            (p.max_steps & 0xFFFF) | (u32::from(p.atmospheric_fog) << 16),
             p.debug_view as u32,
             p.frame_index,
         ],
@@ -1832,13 +1837,15 @@ mod tests {
             debug_view: RenderDebugView::SSRConfidence,
             frame_index: 99,
             fog_params: [10.0, 200.0, 0.0, 3.0],
+            atmospheric_fog: true,
         });
         assert_eq!(f32::from_bits(packed[80]), 5000.0);
         assert_eq!(f32::from_bits(packed[83]), 7.0);
         assert_eq!(f32::from_bits(packed[87]), 1.0);
         assert_eq!(f32::from_bits(packed[88]), 1280.0);
         assert_eq!(packed[92], 2);
-        assert_eq!(packed[93], 32);
+        assert_eq!(packed[93] & 0xFFFF, 32);
+        assert_eq!(packed[93] >> 16, 1);
         assert_eq!(packed[94], RenderDebugView::SSRConfidence as u32);
         assert_eq!(packed[95], 99);
     }

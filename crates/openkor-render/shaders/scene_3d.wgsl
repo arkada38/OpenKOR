@@ -1078,6 +1078,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if ((SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z != 0u && can_receive_csm && has_tex1 != 0u) {
             t1 = vec4<f32>(t1.rgb * mix(0.68, 1.0, primary_dir_shadow), t1.a);
         }
+        // Deviation DEV-040: modulate cabin windshield `glass_env.txr` (`SelectArg1` `2u`) by
+        // sRGB height-shaded raindrop beads in `glass.txr` centered at `0.5` linear (`188/255`).
+        if (mat.stage1_op.x == 2u
+            && (mat.flags2.w & SURFACE_REFRACTIVE_GLASS) != 0u
+            && has_tex0 != 0u
+            && has_tex1 != 0u
+            && (post_flags & POST_FLAG_ATMOS_FOG) != 0u)
+        {
+            t1 = vec4<f32>(t1.rgb * (t0.rgb * 2.0), t1.a);
+        }
         cur = run_stage(mat.stage1_op, cur, t1, has_tex1, lit_diffuse);
     }
     if (SHADING_MODE == 0u && (SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z == 0u && can_receive_csm) {
@@ -1213,7 +1223,39 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (frame.frame_flags.y != 0u) {
-        cur = vec4<f32>(mix(frame.fog_color.rgb, cur.rgb, in.fog_factor), cur.a);
+        if ((post_flags & POST_FLAG_ATMOS_FOG) != 0u) {
+            // Deviation DEV-040: per-pixel Euclidean distance + altitude-attenuated fog converging
+            // back to exact `fog_color` by `fog_end` so mountain ridges never pop or seam against sky.
+            if (!is_sky && mat.flags0.x == 0u && frame.frame_flags.z != 0u) {
+                let eye_dist = length(in.world_pos - frame.cam_world_pos.xyz);
+                let fog_start = frame.fog_params.x;
+                let fog_end = max(frame.fog_params.y, fog_start + 0.001);
+                let dist_norm = clamp((eye_dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+                let rel_z = max(in.world_pos.z - frame.cam_world_pos.z, 0.0);
+                let alt_above = max(in.world_pos.z - 180.0, 0.0);
+                let height_scale = clamp(
+                    exp(-rel_z * 0.0045) * clamp(1.0 - alt_above * 0.0018, 0.45, 1.0),
+                    0.35,
+                    1.0,
+                );
+                let eff_height = mix(height_scale, 1.0, smoothstep(0.65, 1.0, dist_norm));
+                var fog_f = 1.0;
+                if (frame.frame_flags.z == 1u) {
+                    fog_f = clamp(exp(-frame.fog_params.z * eye_dist * eff_height), 0.0, 1.0);
+                } else if (frame.frame_flags.z == 2u) {
+                    let fd = frame.fog_params.z * eye_dist * eff_height;
+                    fog_f = clamp(exp(-(fd * fd)), 0.0, 1.0);
+                } else {
+                    let base_fog = smoothstep(fog_start, fog_end, eye_dist);
+                    fog_f = 1.0 - clamp(base_fog * eff_height, 0.0, 1.0);
+                }
+                let scatter_w = 0.22 * (4.0 * fog_f * (1.0 - fog_f));
+                let fog_rgb = mix(frame.fog_color.rgb, frame.ambient_color.rgb, scatter_w);
+                cur = vec4<f32>(mix(fog_rgb, cur.rgb, fog_f), cur.a);
+            }
+        } else {
+            cur = vec4<f32>(mix(frame.fog_color.rgb, cur.rgb, in.fog_factor), cur.a);
+        }
     }
 
     // Transient F11 render debug overlays (0 = Off, 1 = LightClusterHeatmap, 2 = LinearDepth, 3 = ShadowCascades).

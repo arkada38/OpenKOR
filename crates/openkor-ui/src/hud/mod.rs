@@ -611,6 +611,10 @@ pub struct HudSnapshot {
     pub pass_timings: Vec<PassTimingEntry>,
     /// Live `.tr` replay playback HUD state (`MenuRecordHud`).
     pub replay: ReplayHudSnapshot,
+    /// Full-map and minimap road line thickness percentage (`75..=200`; `0` treated as `100` for `Default`).
+    pub map_line_width_pct: u32,
+    /// Full-map and minimap icon and label scale percentage (`75..=175`; `0` treated as `100` for `Default`).
+    pub map_icon_scale_pct: u32,
 }
 
 /// Persistent in-game HUD toggles (`F1`–`F3`, map mode `M`) plus the retail non-pausing

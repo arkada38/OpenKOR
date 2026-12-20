@@ -1742,12 +1742,23 @@ impl UiScreen {
                             || options.openkor_cli_shadow.max_fps != saved_cli_shadow.max_fps
                             || options.openkor_cli_shadow.render_interpolation
                                 != saved_cli_shadow.render_interpolation;
+                        let polish_changed = options.openkor.unified_zoom
+                            != saved_openkor.unified_zoom
+                            || options.openkor.zoom_xpyramid_centi
+                                != saved_openkor.zoom_xpyramid_centi
+                            || options.openkor.map_line_width_pct
+                                != saved_openkor.map_line_width_pct
+                            || options.openkor.map_icon_scale_pct
+                                != saved_openkor.map_icon_scale_pct;
                         options.openkor = **saved_openkor;
                         options.openkor_cli_shadow = **saved_cli_shadow;
                         options.save_openkor_ini(vfs);
                         actions.push(options.graphics_action());
                         if pacing_changed {
                             actions.push(options.pacing_action());
+                        }
+                        if polish_changed {
+                            actions.push(options.display_hud_polish_action());
                         }
                     }
                     if retail_changed {

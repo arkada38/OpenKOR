@@ -250,6 +250,14 @@ pub struct LiveWorldRenderer {
     prev_sun_dir: Option<Vec3>,
     /// Deviation DEV-037: presentation-only weather-driven road wetness inertia.
     pub(in crate::live_game) surface_wetness: SurfaceWetnessState,
+    /// Deviation DEV-040: opt-in per-pixel atmospheric height/horizon fog & outdoor streetlamp cones.
+    pub atmospheric_fog_enabled: bool,
+    /// Deviation DEV-040: opt-in dry-asphalt wheel-slip tire smoke emission.
+    pub tire_smoke_enabled: bool,
+    /// Deviation DEV-040: opt-in unified `Home`/`End` zoom (`1.00..=2.40`) across cab and chase views.
+    pub unified_zoom: bool,
+    /// Deviation DEV-040: continuous unified zoom `xpyramid` (`1.00..=2.40`, persisted in `openkor.ini`).
+    pub zoom_xpyramid: f32,
     /// Retail Cab-view `xpyramid` FOV scale (`1.2..=2.0`, adjusted with `Home`/`End`).
     pub cab_xpyramid: f32,
     /// Exact column-major 4×4 `(view_4x4, proj_4x4)` from the last main 3D render pass
@@ -387,6 +395,10 @@ impl LiveWorldRenderer {
             ssr_history_needs_invalidate: false,
             prev_sun_dir: None,
             surface_wetness: SurfaceWetnessState::default(),
+            atmospheric_fog_enabled: false,
+            tire_smoke_enabled: false,
+            unified_zoom: false,
+            zoom_xpyramid: 1.60,
             cab_xpyramid: 2.0,
             last_main_view_proj: None,
             last_top_mirror_rect: None,
@@ -534,6 +546,18 @@ impl LiveWorldRenderer {
     pub fn clear_interp_poses(&mut self) {
         self.interp.clear();
         self.prev_sun_dir = None;
+        for p in &mut self.vehicle_particles {
+            p.prev_pos = p.pos;
+            p.prev_age = p.age;
+            p.prev_swirl_rad = p.swirl_rad;
+        }
+        for sp in &mut self.spray_drops {
+            sp.prev_pos = sp.pos;
+        }
+        for d in &mut self.debris_chunks {
+            d.prev_pos = d.pos;
+            d.prev_spin_angle = d.spin_angle;
+        }
     }
 
     /// Releases all GPU-cached cluster textures/masks/backdrops/static slabs and terrain slabs cleanly.
@@ -1220,8 +1244,15 @@ impl LiveWorldRenderer {
                         world_batches += 1;
                     }
                 }
-                world_batches +=
-                    self.render_fx_overlay(engine, host, common_clu, &mirror_emit_ctx, vfs, false)?;
+                world_batches += self.render_fx_overlay(
+                    engine,
+                    host,
+                    common_clu,
+                    &mirror_emit_ctx,
+                    vfs,
+                    false,
+                    eff_alpha,
+                )?;
             }
             Ok(world_batches)
         })();
@@ -1339,11 +1370,12 @@ impl LiveWorldRenderer {
 
         // 2. Build live weather parameters from `NativeHostEnv::last_weather`.
         let weather_wave = host.world.core.weather.state.wave_value(0.0) as f32;
-        let under_roof = host
-            .env
-            .last_weather
-            .as_ref()
-            .is_some_and(|w| w.sky.clear_windscreen_rain);
+        let under_roof = host.env.roof_cover_active
+            || host
+                .env
+                .last_weather
+                .as_ref()
+                .is_some_and(|w| w.sky.clear_windscreen_rain);
         let rain_wind_y = host
             .env
             .last_weather
@@ -1355,7 +1387,7 @@ impl LiveWorldRenderer {
                 host.world.core.weather.active_hour(),
                 weather_wave,
                 host.env.lightning_flags,
-                host.env.clock.main_view_time,
+                render_frame_time,
             )
         } else {
             WeatherLiveParams::default()
@@ -1402,8 +1434,13 @@ impl LiveWorldRenderer {
             live_weather.sky_idx = 1;
         }
         // Retail `Pyramid_SetSize` (`world_objects.cpp:401-414` + `TRUCK.INI` `xpyramid`):
-        // Cab view applies live `cab_xpyramid` (`1.2..=2.0`, `Home`/`End`); chase/free uses `2.0`.
-        let xpyr = if !in_free_cam && host.world.core.player_view.camera_mode_1400 == 0 {
+        // Deviation DEV-040: when `unified_zoom` is enabled, apply `zoom_xpyramid` (`1.00..=2.40`)
+        // to both cab (`0`) and exterior chase/bumper (`1`) views; otherwise preserve exact retail
+        // cab-only `cab_xpyramid` (`1.2..=2.0`) and chase `2.0`.
+        let cam_mode = host.world.core.player_view.camera_mode_1400;
+        let xpyr = if !in_free_cam && self.unified_zoom && (cam_mode == 0 || cam_mode == 1) {
+            self.zoom_xpyramid.clamp(1.0, 2.4)
+        } else if !in_free_cam && cam_mode == 0 {
             self.cab_xpyramid.clamp(1.2, 2.0)
         } else {
             2.0
@@ -2271,6 +2308,7 @@ impl LiveWorldRenderer {
                         &frame_ctx,
                         &emit_ctx,
                         &vehicle_items,
+                        &main_scene_lamps,
                         &collected_vis,
                         terrain_solid_trees_sync.as_deref(),
                         player_car,
@@ -2551,6 +2589,7 @@ impl LiveWorldRenderer {
                         &frame_ctx,
                         &emit_ctx,
                         &vehicle_items,
+                        &main_scene_lamps,
                         &collected_vis,
                         terrain_solid_trees_sync.as_deref(),
                         player_car,
@@ -2835,13 +2874,15 @@ impl LiveWorldRenderer {
         ctx: &RenderFrameCtx<'_>,
         emit_ctx: &WorldEmitterCamera<'_>,
         vehicle_items: &[VehicleRenderItem],
+        scene_lamps: &[LightDesc],
         collected_vis: &[VisibilityFrame],
         terrain_solid_trees_sync: Option<&[[f32; 6]]>,
         player_car: Option<TruckCarId>,
         sea_active: bool,
     ) -> Result<(usize, Option<PrecipitationLiveInput>), RenderError> {
         let mut total_batches = 0usize;
-        total_batches += self.render_headlight_beams_pass(engine, host, ctx, vehicle_items)?;
+        total_batches +=
+            self.render_headlight_beams_pass(engine, host, ctx, vehicle_items, scene_lamps)?;
         total_batches += self.render_parked_and_tree_shadows_pass(
             engine,
             host,
@@ -2854,8 +2895,15 @@ impl LiveWorldRenderer {
         )?;
         total_batches += precip_batches;
         if let Some(common_clu) = ctx.common_cluster {
-            total_batches +=
-                self.render_fx_overlay(engine, host, common_clu, emit_ctx, ctx.vfs, true)?;
+            total_batches += self.render_fx_overlay(
+                engine,
+                host,
+                common_clu,
+                emit_ctx,
+                ctx.vfs,
+                true,
+                ctx.eff_alpha,
+            )?;
         }
         Ok((total_batches, frame_precip_in))
     }
@@ -3207,7 +3255,9 @@ pub(super) fn retail_side_mirror_rects(
     } else {
         (fvh / 768.0).clamp(0.5, 2.5)
     };
-    let fov_s = (1.6 / xpyr.clamp(1.2, 2.0)).clamp(0.75, 1.35);
+    // Deviation DEV-040: widen clamp to `1.0..=2.4` for opt-in `unified_zoom` while remaining
+    // mathematically identical across retail `1.2..=2.0`.
+    let fov_s = (1.6 / xpyr.clamp(1.0, 2.4)).clamp(0.66, 1.60);
     let sy = base_s * fov_s;
     let turn_toward = if is_left {
         look_yaw.max(0.0)

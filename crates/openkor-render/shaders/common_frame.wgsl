@@ -16,6 +16,7 @@ const SURFACE_SRGB_ALPHA_BLEND: u32 = 4096u; // 1 << 12
 const SURFACE_CLASS_CAR_PAINT: u32 = 4u;
 const POST_FLAG_AO_ACTIVE: u32 = 1u;
 const POST_FLAG_BLOOM_ACTIVE: u32 = 2u;
+const POST_FLAG_ATMOS_FOG: u32 = 4u;
 
 const CLUSTER_DIM_X: u32 = 16u;
 const CLUSTER_DIM_Y: u32 = 8u;

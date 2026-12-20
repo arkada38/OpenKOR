@@ -22,6 +22,20 @@ pub const RENDER_SCALE_PCT_MAX: u32 = 150;
 pub const DRAW_DISTANCE_PCT_MIN: u32 = 100;
 /// Maximum draw-distance scale percentage (`200%` = `2.0x`).
 pub const DRAW_DISTANCE_PCT_MAX: u32 = 200;
+/// Minimum unified zoom `xpyramid` in centi-units (`100` = `1.00`, narrow telephoto zoom via `Home`).
+pub const ZOOM_XPYRAMID_CENTI_MIN: u32 = 100;
+/// Maximum unified zoom `xpyramid` in centi-units (`240` = `2.40`, wide FOV via `End`).
+pub const ZOOM_XPYRAMID_CENTI_MAX: u32 = 240;
+/// Default unified zoom `xpyramid` in centi-units (`160` = `1.60`, retail baseline).
+pub const ZOOM_XPYRAMID_CENTI_DEFAULT: u32 = 160;
+/// Minimum map/minimap road line thickness percentage (`75%`).
+pub const MAP_LINE_WIDTH_PCT_MIN: u32 = 75;
+/// Maximum map/minimap road line thickness percentage (`200%`).
+pub const MAP_LINE_WIDTH_PCT_MAX: u32 = 200;
+/// Minimum map/minimap icon and label scale percentage (`75%`).
+pub const MAP_ICON_SCALE_PCT_MIN: u32 = 75;
+/// Maximum map/minimap icon and label scale percentage (`175%`).
+pub const MAP_ICON_SCALE_PCT_MAX: u32 = 175;
 
 /// Discrete UI presets for 3D Render Scale (`%`).
 pub const RENDER_SCALE_PRESETS_PCT: [u32; 8] = [50, 60, 75, 85, 100, 115, 125, 150];
@@ -29,6 +43,10 @@ pub const RENDER_SCALE_PRESETS_PCT: [u32; 8] = [50, 60, 75, 85, 100, 115, 125, 1
 pub const DRAW_DISTANCE_PRESETS_PCT: [u32; 5] = [100, 125, 150, 175, 200];
 /// Discrete UI presets for FPS Cap (`0` = uncapped).
 pub const FPS_CAP_PRESETS: [u32; 7] = [0, 30, 60, 90, 120, 144, 240];
+/// Discrete UI presets for map/minimap road line thickness (`%`).
+pub const MAP_LINE_WIDTH_PRESETS_PCT: [u32; 5] = [75, 100, 125, 150, 200];
+/// Discrete UI presets for map/minimap icon and label scale (`%`).
+pub const MAP_ICON_SCALE_PRESETS_PCT: [u32; 5] = [75, 100, 125, 150, 175];
 
 /// Normalizes a requested MSAA sample count to `{1, 2, 4}`.
 #[inline]
@@ -377,12 +395,22 @@ pub struct OpenKorSettings {
     pub bloom: bool,
     pub ao: bool,
     pub fxaa: bool,
+    pub atmospheric_fog: bool,
+    pub tire_smoke: bool,
     // [DISPLAY]
     pub vsync: bool,
     pub max_fps: u32,
     pub render_interpolation: bool,
+    pub unified_zoom: bool,
+    /// Unified `Home`/`End` zoom `xpyramid` stored in centi-units (`100..=240` -> `1.00..=2.40`)
+    /// so [`OpenKorSettings`] preserves `Eq`.
+    pub zoom_xpyramid_centi: u32,
     // [HUD]
     pub top_hud: TopHudConfig,
+    /// Full-map and minimap road line thickness scale (`75..=200`, default `100`).
+    pub map_line_width_pct: u32,
+    /// Full-map and minimap icon/label scale (`75..=175`, default `100`).
+    pub map_icon_scale_pct: u32,
     // [TOUCH]
     pub touch_hud: TouchHudConfig,
 }
@@ -401,10 +429,16 @@ impl Default for OpenKorSettings {
             bloom: false,
             ao: false,
             fxaa: false,
+            atmospheric_fog: false,
+            tire_smoke: false,
             vsync: true,
             max_fps: 0,
             render_interpolation: true,
+            unified_zoom: false,
+            zoom_xpyramid_centi: ZOOM_XPYRAMID_CENTI_DEFAULT,
             top_hud: TopHudConfig::default(),
+            map_line_width_pct: 100,
+            map_icon_scale_pct: 100,
             touch_hud: TouchHudConfig {
                 steer_mode: TouchSteerMode::Buttons,
                 safe_inset_px: if cfg!(target_os = "android") { 36 } else { 0 },
@@ -414,6 +448,24 @@ impl Default for OpenKorSettings {
 }
 
 impl OpenKorSettings {
+    /// Returns the unified zoom `xpyramid` in `[1.00, 2.40]`.
+    #[inline]
+    #[must_use]
+    pub fn zoom_xpyramid(&self) -> f32 {
+        (self
+            .zoom_xpyramid_centi
+            .clamp(ZOOM_XPYRAMID_CENTI_MIN, ZOOM_XPYRAMID_CENTI_MAX) as f32)
+            / 100.0
+    }
+
+    /// Updates `zoom_xpyramid_centi` from a floating-point `xpyramid` clamped to `[1.00, 2.40]`.
+    #[inline]
+    pub fn set_zoom_xpyramid(&mut self, value: f32) {
+        if value.is_finite() {
+            self.zoom_xpyramid_centi = ((value.clamp(1.0, 2.4) * 100.0).round() as u32)
+                .clamp(ZOOM_XPYRAMID_CENTI_MIN, ZOOM_XPYRAMID_CENTI_MAX);
+        }
+    }
     /// Returns the 3D internal render scale in `[0.50, 1.50]`.
     #[inline]
     #[must_use]
@@ -449,6 +501,8 @@ impl OpenKorSettings {
                 self.bloom = false;
                 self.ao = false;
                 self.fxaa = false;
+                self.atmospheric_fog = false;
+                self.tire_smoke = false;
             }
             GraphicsPreset::Low => {
                 self.msaa_samples = 1;
@@ -461,6 +515,8 @@ impl OpenKorSettings {
                 self.bloom = true;
                 self.ao = false;
                 self.fxaa = true;
+                self.atmospheric_fog = true;
+                self.tire_smoke = true;
             }
             GraphicsPreset::Medium => {
                 self.msaa_samples = clamp_msaa_to_supported(2, supported_msaa_mask);
@@ -473,6 +529,8 @@ impl OpenKorSettings {
                 self.bloom = true;
                 self.ao = false;
                 self.fxaa = true;
+                self.atmospheric_fog = true;
+                self.tire_smoke = true;
             }
             GraphicsPreset::High => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
@@ -485,6 +543,8 @@ impl OpenKorSettings {
                 self.bloom = true;
                 self.ao = !cfg!(target_os = "android");
                 self.fxaa = true;
+                self.atmospheric_fog = true;
+                self.tire_smoke = true;
             }
             GraphicsPreset::Ultra => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
@@ -497,6 +557,8 @@ impl OpenKorSettings {
                 self.bloom = true;
                 self.ao = !cfg!(target_os = "android");
                 self.fxaa = true;
+                self.atmospheric_fog = true;
+                self.tire_smoke = true;
             }
             GraphicsPreset::Custom => {}
         }
@@ -533,6 +595,8 @@ impl OpenKorSettings {
             s.ao = !cfg!(target_os = "android")
                 && matches!(s.preset, GraphicsPreset::High | GraphicsPreset::Ultra);
             s.fxaa = s.bloom;
+            s.atmospheric_fog = s.bloom;
+            s.tire_smoke = s.bloom;
         }
         if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "msaa") {
             s.msaa_samples = normalize_msaa_samples(v);
@@ -568,6 +632,12 @@ impl OpenKorSettings {
         if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "fxaa") {
             s.fxaa = v;
         }
+        if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "atmospheric_fog") {
+            s.atmospheric_fog = v;
+        }
+        if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "tire_smoke") {
+            s.tire_smoke = v;
+        }
 
         if let Some(v) = parse_bool_field(&doc, "DISPLAY", "vsync") {
             s.vsync = v;
@@ -578,12 +648,24 @@ impl OpenKorSettings {
         if let Some(v) = parse_bool_field(&doc, "DISPLAY", "render_interpolation") {
             s.render_interpolation = v;
         }
+        if let Some(v) = parse_bool_field(&doc, "DISPLAY", "unified_zoom") {
+            s.unified_zoom = v;
+        }
+        if let Some(v) = parse_f32_field(&doc, "DISPLAY", "zoom_xpyramid") {
+            s.set_zoom_xpyramid(v);
+        }
 
         if let Some(v) = parse_u32_field(&doc, "HUD", "top_gap_px") {
             s.top_hud.gap_px = v.min(TOP_HUD_MAX_GAP_PX);
         }
         if let Some(v) = parse_u32_field(&doc, "HUD", "scale_pct") {
             s.top_hud.scale_pct = v.clamp(TOP_HUD_SCALE_PCT_MIN, TOP_HUD_SCALE_PCT_MAX);
+        }
+        if let Some(v) = parse_u32_field(&doc, "HUD", "map_line_width_pct") {
+            s.map_line_width_pct = v.clamp(MAP_LINE_WIDTH_PCT_MIN, MAP_LINE_WIDTH_PCT_MAX);
+        }
+        if let Some(v) = parse_u32_field(&doc, "HUD", "map_icon_scale_pct") {
+            s.map_icon_scale_pct = v.clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX);
         }
 
         if let Some(v) = doc.get_utf8("TOUCH", "steer_mode") {
@@ -682,6 +764,11 @@ impl OpenKorSettings {
         out.push_str(&format!("bloom={}\r\n", i32::from(self.bloom)));
         out.push_str(&format!("ao={}\r\n", i32::from(self.ao)));
         out.push_str(&format!("fxaa={}\r\n", i32::from(self.fxaa)));
+        out.push_str(&format!(
+            "atmospheric_fog={}\r\n",
+            i32::from(self.atmospheric_fog)
+        ));
+        out.push_str(&format!("tire_smoke={}\r\n", i32::from(self.tire_smoke)));
         out.push_str("\r\n[DISPLAY]\r\n");
         out.push_str(&format!("vsync={}\r\n", i32::from(self.vsync)));
         out.push_str(&format!("max_fps={}\r\n", self.max_fps.min(1000)));
@@ -689,9 +776,24 @@ impl OpenKorSettings {
             "render_interpolation={}\r\n",
             i32::from(self.render_interpolation)
         ));
+        out.push_str(&format!(
+            "unified_zoom={}\r\n",
+            i32::from(self.unified_zoom)
+        ));
+        out.push_str(&format!("zoom_xpyramid={:.2}\r\n", self.zoom_xpyramid()));
         out.push_str("\r\n[HUD]\r\n");
         out.push_str(&format!("top_gap_px={}\r\n", top_hud.gap_px));
         out.push_str(&format!("scale_pct={}\r\n", top_hud.scale_pct));
+        out.push_str(&format!(
+            "map_line_width_pct={}\r\n",
+            self.map_line_width_pct
+                .clamp(MAP_LINE_WIDTH_PCT_MIN, MAP_LINE_WIDTH_PCT_MAX)
+        ));
+        out.push_str(&format!(
+            "map_icon_scale_pct={}\r\n",
+            self.map_icon_scale_pct
+                .clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX)
+        ));
         out.push_str("\r\n[TOUCH]\r\n");
         out.push_str(&format!("steer_mode={steer_str}\r\n"));
         out.push_str(&format!("safe_inset_px={}\r\n", touch_hud.safe_inset_px));
@@ -909,6 +1011,11 @@ fn parse_u32_field(doc: &IniDocument, section: &str, key: &str) -> Option<u32> {
     raw.trim().parse::<u32>().ok()
 }
 
+fn parse_f32_field(doc: &IniDocument, section: &str, key: &str) -> Option<f32> {
+    let raw = doc.get_utf8(section, key)?;
+    raw.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 fn parse_bool_field(doc: &IniDocument, section: &str, key: &str) -> Option<bool> {
     let raw = doc.get_utf8(section, key)?;
     let trimmed = raw.trim();
@@ -977,11 +1084,13 @@ mod tests {
         assert_eq!(s.shadows, ShadowQuality::Low);
         assert_eq!(s.reflections, ReflectionQuality::Low);
         assert!(s.bloom && !s.ao && s.fxaa);
+        assert!(s.atmospheric_fog && s.tire_smoke);
         s.apply_preset(GraphicsPreset::Classic, 0b111);
         assert!(!s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::Off);
         assert_eq!(s.reflections, ReflectionQuality::Off);
         assert!(!s.bloom && !s.ao && !s.fxaa);
+        assert!(!s.atmospheric_fog && !s.tire_smoke);
 
         s.apply_preset(GraphicsPreset::High, 0b111);
         assert_eq!(s.preset, GraphicsPreset::High);
@@ -993,6 +1102,7 @@ mod tests {
         assert_eq!(s.shadows, ShadowQuality::High);
         assert_eq!(s.reflections, ReflectionQuality::High);
         assert!(s.bloom && s.ao == !cfg!(target_os = "android") && s.fxaa);
+        assert!(s.atmospheric_fog && s.tire_smoke);
 
         s.apply_preset(GraphicsPreset::Ultra, 0b011); // adapter only supports 1x/2x
         assert_eq!(s.msaa_samples, 2);
@@ -1002,6 +1112,12 @@ mod tests {
         assert_eq!(s.shadows, ShadowQuality::Ultra);
         assert_eq!(s.reflections, ReflectionQuality::Ultra);
         assert!(s.bloom && s.ao == !cfg!(target_os = "android") && s.fxaa);
+        assert!(s.atmospheric_fog && s.tire_smoke);
+
+        s.unified_zoom = true;
+        s.set_zoom_xpyramid(1.35);
+        s.map_line_width_pct = 150;
+        s.map_icon_scale_pct = 125;
 
         let encoded = s.encode_ini();
         assert!(encoded.contains("clustered_lighting=1"));
@@ -1009,15 +1125,30 @@ mod tests {
         assert!(encoded.contains("reflections=ultra"));
         assert!(encoded.contains("bloom=1"));
         assert!(encoded.contains("fxaa=1"));
+        assert!(encoded.contains("atmospheric_fog=1"));
+        assert!(encoded.contains("tire_smoke=1"));
+        assert!(encoded.contains("unified_zoom=1"));
+        assert!(encoded.contains("zoom_xpyramid=1.35"));
+        assert!(encoded.contains("map_line_width_pct=150"));
+        assert!(encoded.contains("map_icon_scale_pct=125"));
         let parsed = OpenKorSettings::parse_openkor_ini(encoded.as_bytes());
         assert_eq!(parsed, s);
+        assert!((parsed.zoom_xpyramid() - 1.35).abs() < 1e-4);
 
-        // Legacy pre-Phase-6 INI files without `shadows=` / `reflections=` / `bloom=` / `ao=` / `fxaa=` derive cleanly from `preset`.
+        // Legacy pre-Phase-6.2 INI files without Phase 6.2 keys derive cleanly from `preset`.
         let legacy_custom = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=Custom\r\n");
         assert!(!legacy_custom.clustered_lighting);
         assert_eq!(legacy_custom.shadows, ShadowQuality::Off);
         assert_eq!(legacy_custom.reflections, ReflectionQuality::Off);
         assert!(!legacy_custom.bloom && !legacy_custom.ao && !legacy_custom.fxaa);
+        assert!(!legacy_custom.atmospheric_fog && !legacy_custom.tire_smoke);
+        assert!(!legacy_custom.unified_zoom);
+        assert_eq!(
+            legacy_custom.zoom_xpyramid_centi,
+            ZOOM_XPYRAMID_CENTI_DEFAULT
+        );
+        assert_eq!(legacy_custom.map_line_width_pct, 100);
+        assert_eq!(legacy_custom.map_icon_scale_pct, 100);
         let legacy_high = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=High\r\n");
         assert!(legacy_high.clustered_lighting);
         assert_eq!(legacy_high.shadows, ShadowQuality::High);
@@ -1025,8 +1156,13 @@ mod tests {
         assert!(
             legacy_high.bloom && legacy_high.ao == !cfg!(target_os = "android") && legacy_high.fxaa
         );
+        assert!(legacy_high.atmospheric_fog && legacy_high.tire_smoke);
+        assert!(!legacy_high.unified_zoom);
+        assert_eq!(legacy_high.zoom_xpyramid_centi, ZOOM_XPYRAMID_CENTI_DEFAULT);
+        assert_eq!(legacy_high.map_line_width_pct, 100);
+        assert_eq!(legacy_high.map_icon_scale_pct, 100);
 
-        // Malformed integers and unknown future keys must keep safe defaults, never clamp 0.
+        // Malformed integers/floats and unknown future keys must keep safe defaults, never clamp 0.
         let malformed = concat!(
             "[GRAPHICS]\r\n",
             "preset=UnknownFuturePreset\r\n",
@@ -1034,11 +1170,17 @@ mod tests {
             "render_scale_pct=notanumber\r\n",
             "no_lod=maybe\r\n",
             "draw_distance_pct=xyz\r\n",
+            "atmospheric_fog=maybe\r\n",
+            "tire_smoke=nope\r\n",
             "shadows_quality=ultra\r\n",
             "[DISPLAY]\r\n",
             "max_fps=fast\r\n",
+            "unified_zoom=idk\r\n",
+            "zoom_xpyramid=NaN\r\n",
             "[HUD]\r\n",
             "scale_pct=huge\r\n",
+            "map_line_width_pct=wide\r\n",
+            "map_icon_scale_pct=big\r\n",
         );
         let fallback = OpenKorSettings::parse_openkor_ini(malformed.as_bytes());
         assert_eq!(fallback, OpenKorSettings::default());

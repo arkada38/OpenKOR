@@ -247,6 +247,8 @@ impl LiveGameSession {
             map_towns: Arc::clone(&self.cached_map_towns),
             map_service_nodes: Arc::clone(&self.cached_map_services),
             scenario_files: Arc::clone(&self.cached_scenarios),
+            map_line_width_pct: self.ui.options.openkor.map_line_width_pct,
+            map_icon_scale_pct: self.ui.options.openkor.map_icon_scale_pct,
             ..HudSnapshot::default()
         };
 

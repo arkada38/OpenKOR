@@ -1278,3 +1278,123 @@ fn retail_map_projection_is_isotropic_and_bounded_across_aspect_ratios() {
         }
     }
 }
+
+#[test]
+fn map_scale_adjusts_roads_icons_labels_and_preserves_100pct_and_scissor() {
+    let mess = MessTable::default();
+    let make_snap = |line_pct: u32, icon_pct: u32| HudSnapshot {
+        world_loaded: true,
+        player_pos: [0.0, 0.0, 0.0],
+        player_forward: [0.0, 1.0, 0.0],
+        map_bounds: [-2000.0, -2000.0, 2000.0, 2000.0],
+        map_roads: std::sync::Arc::from([MapRoadSegment {
+            x0: -400.0,
+            y0: 0.0,
+            x1: 400.0,
+            y1: 0.0,
+        }]),
+        map_towns: std::sync::Arc::from([MapTownMarker {
+            index: 0,
+            name: "South".to_owned(),
+            x: 100.0,
+            y: 0.0,
+            flags: 0,
+        }]),
+        map_line_width_pct: line_pct,
+        map_icon_scale_pct: icon_pct,
+        ..HudSnapshot::default()
+    };
+
+    for &mode in &[MapMode::Full, MapMode::Minimap] {
+        let mut hud = HudState::new_default();
+        hud.map_mode = mode;
+
+        let render = |snap: &HudSnapshot| {
+            let mut dl = UiDrawList::new(LogicalCanvas::full_viewport(1280, 768), false);
+            draw_hud(
+                &mut dl,
+                snap,
+                &hud,
+                &mess,
+                true,
+                false,
+                TouchDriveState::default(),
+            );
+            dl
+        };
+
+        // `0` (Default) must be bit-identical to `100%`.
+        let dl_zero = render(&make_snap(0, 0));
+        let dl_100 = render(&make_snap(100, 100));
+        let dl_150 = render(&make_snap(150, 150));
+        let dl_clamp = render(&make_snap(500, 500));
+
+        let road_thick = |dl: &UiDrawList| -> f32 {
+            dl.commands
+                .iter()
+                .find_map(|c| match c {
+                    UiDrawCmd::Line {
+                        thickness, color, ..
+                    } if *color == UiColor::MAP_ROAD_GREEN => Some(*thickness),
+                    _ => None,
+                })
+                .expect("road line")
+        };
+        let town_icon_scale = |dl: &UiDrawList| -> (f32, f32) {
+            dl.commands
+                .iter()
+                .find_map(|c| match c {
+                    UiDrawCmd::Image {
+                        image, rect, scale, ..
+                    } if image.name == "m_16\\i_city0.msk" => Some((rect.x, *scale)),
+                    _ => None,
+                })
+                .expect("town icon")
+        };
+        let town_label = |dl: &UiDrawList| -> (f32, f32, f32) {
+            dl.commands
+                .iter()
+                .find_map(|c| match c {
+                    UiDrawCmd::Text {
+                        x, y, scale, text, ..
+                    } if text == "South" => Some((*x, *y, *scale)),
+                    _ => None,
+                })
+                .expect("town label")
+        };
+
+        let expected_base = if mode == MapMode::Minimap { 1.5 } else { 1.25 };
+        assert!((road_thick(&dl_zero) - expected_base).abs() < 1e-6);
+        assert!((road_thick(&dl_100) - expected_base).abs() < 1e-6);
+        assert!((road_thick(&dl_150) - expected_base * 1.5).abs() < 1e-5);
+        assert!((road_thick(&dl_clamp) - expected_base * 2.0).abs() < 1e-5);
+
+        let (ix0, is0) = town_icon_scale(&dl_zero);
+        let (ix100, is100) = town_icon_scale(&dl_100);
+        let (ix150, is150) = town_icon_scale(&dl_150);
+        let (_, is_clamp) = town_icon_scale(&dl_clamp);
+        assert!((is0 - 1.0).abs() < 1e-6 && (is100 - 1.0).abs() < 1e-6);
+        assert!((ix0 - ix100).abs() < 1e-6 && (ix100 - ix150).abs() < 1e-6);
+        assert!((is150 - 1.5).abs() < 1e-5);
+        assert!((is_clamp - 1.75).abs() < 1e-5);
+
+        let (lx100, ly100, ls100) = town_label(&dl_100);
+        let (lx150, ly150, ls150) = town_label(&dl_150);
+        assert!((ls150 - ls100 * 1.5).abs() < 1e-5);
+        assert!(((lx100 - lx150) - 10.0).abs() < 1e-4);
+        assert!(((ly100 - ly150) - 2.5).abs() < 1e-4);
+
+        if mode == MapMode::Minimap {
+            let s100 = dl_100.commands.iter().find_map(|c| match c {
+                UiDrawCmd::SetScissor(Some(r)) => Some(*r),
+                _ => None,
+            });
+            let s150 = dl_150.commands.iter().find_map(|c| match c {
+                UiDrawCmd::SetScissor(Some(r)) => Some(*r),
+                _ => None,
+            });
+            assert_eq!(s100, s150, "minimap scissor must remain unchanged");
+            assert!(s150.is_some());
+        }
+    }
+}

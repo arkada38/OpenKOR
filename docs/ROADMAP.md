@@ -247,7 +247,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 6 — Post-Processing, High-Refresh Polish & UI Visuals
+### Phase 6 — Post-Processing, High-Refresh Polish & UI Visuals *(Done)*
 
 *Cohesive finishing touches, full 120–240+ Hz visual smoothness, and quality-of-life visual upgrades. Delivered in two sequential shippable OpenSpec milestones (6.1 HDR Bloom, Desktop GTAO & 3D-Only FXAA, then 6.2 Atmospheric Fog/Beams, High-Refresh Interpolation, Map AA, Zoom & FX Polish).*
 
@@ -256,7 +256,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
   - **Screen-Space Ambient Occlusion (Desktop GTAO)**: runs after the shared Phase 5 Desktop Prepass + Depth Resolve (capped at `<= 640 px` long edge with separable bilateral blur) and feeds directly into Pass 5 exterior ambient/IBL lighting (`@group(0) @binding(10)`) for grounded contact shadows under chassis, wheel arches, and bridges (auto-disabled on Mobile/Low presets; 3D cabins render with `z_enable = false` in painter's order and are shaded via hemisphere ambient rather than screen-space GTAO), plus `RenderDebugView::AmbientOcclusion` (`"AO"`).
   - **`FXAA`**: lightweight 3D-only FXAA 3.11 post-AA fallback when `msaa = 1` is selected (running strictly before 2D HUD/UI), plus `openkor.ini` `[GRAPHICS]` (`bloom`/`ao`/`fxaa`), Graphics Settings rows, CLI `--bloom`/`--ao`/`--fxaa`, PSO warmup stabilization, budgeted background texture pre-upload, idle `EnvProbe` throttling, and smoothed headlight beam cones.
 
-- **Milestone 6.2 — Atmospheric Fog & Depth-Soft Beams, High-Refresh Interpolation, Map AA, Zoom & FX Polish**
+- **Milestone 6.2 — Atmospheric Fog & Soft Streetlamp Cones, High-Refresh Interpolation, Map AA, Zoom & FX Polish** *(Done)*
   - **Atmospheric Height/Horizon Fog & Soft Volumetric Beams**: smoother per-pixel height/horizon fog blending across all 8 weather zones (`W1..W8`) in `scene_3d.wgsl` (classic linear/exp fog preserved under `Classic`), plus depth-softened volumetric light cones/glows for headlights and streetlamps in rain/fog when resolved depth is available (graceful distance/angle fade on `1×`/mobile paths).
   - **Full `120–240+ Hz` Interpolation Audit**: extend existing sub-tick `alpha` interpolation (already covering camera, chassis, wheels, cab rock, gauges/wipers, sirens, and scene nodes) to Phase 3–5 dynamic render entities (vehicle local lights/headlight beams, spotlight shadow projector poses, precipitation/particle emitters, and smooth `EnvProbe`/CSM alignment) so high-refresh displays run with zero 60 Hz judder while simulation remains deterministic at 60 Hz.
   - **Anti-Aliased Map & Minimap**: smooth anti-aliased road line rendering in `openkor-ui` / `UiRenderer` with configurable line thickness and icon/label scaling (`openkor.ini` `[HUD]`).

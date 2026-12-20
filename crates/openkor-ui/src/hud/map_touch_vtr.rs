@@ -6,6 +6,9 @@ use crate::input::{
     touch_slider_half_travel, touch_ui_scale,
 };
 use crate::mess::MessTable;
+use crate::openkor_settings::{
+    MAP_ICON_SCALE_PCT_MAX, MAP_ICON_SCALE_PCT_MIN, MAP_LINE_WIDTH_PCT_MAX, MAP_LINE_WIDTH_PCT_MIN,
+};
 
 use super::{
     HudSnapshot, HudState, MapPresentKind, MapServiceKind, ReplayHudSnapshot, TopHudConfig,
@@ -79,7 +82,15 @@ pub(super) fn draw_retail_map(
     // 1. Roads (`Pixel_Pack(0, 255, 120)`, `game_shell.cpp:10528-10547`)
     // Use segment AABB rejection instead of per-endpoint rejection so long road segments
     // crossing the minimap border are clipped cleanly by the active scissor rather than dropped.
-    let road_thick = if minimap { 1.5 } else { 1.25 };
+    let line_mul = if snap.map_line_width_pct == 0 {
+        1.0
+    } else {
+        (snap
+            .map_line_width_pct
+            .clamp(MAP_LINE_WIDTH_PCT_MIN, MAP_LINE_WIDTH_PCT_MAX) as f32)
+            / 100.0
+    };
+    let road_thick = (if minimap { 1.5 } else { 1.25 }) * line_mul;
     for seg in snap.map_roads.iter() {
         let rx0 = s * seg.x0 + ox;
         let ry0 = s * (-seg.y0) + oy;
@@ -96,7 +107,15 @@ pub(super) fn draw_retail_map(
         dl.line(rx0, ry0, rx1, ry1, road_thick, UiColor::MAP_ROAD_GREEN);
     }
 
-    let icon_scale = (vh / 768.0).clamp(0.75, 2.0);
+    let icon_mul = if snap.map_icon_scale_pct == 0 {
+        1.0
+    } else {
+        (snap
+            .map_icon_scale_pct
+            .clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX) as f32)
+            / 100.0
+    };
+    let icon_scale = (vh / 768.0).clamp(0.75, 2.0) * icon_mul;
     let draw_icon = |dl: &mut UiDrawList, mx: f32, my: f32, name: &str| {
         dl.image_native_centered(UiImageRef::esc16(name), mx, my, icon_scale, true, true);
     };
@@ -160,8 +179,8 @@ pub(super) fn draw_retail_map(
         if !ring_lbl.is_empty() {
             dl.text_bytes_retail(
                 UiFontId::Matrix1Fon,
-                ring_x - 20.0,
-                ring_y - 5.0,
+                ring_x - 20.0 * icon_mul,
+                ring_y - 5.0 * icon_mul,
                 icon_scale,
                 UiColor::WHITE,
                 TextAlign::Left,
@@ -201,8 +220,8 @@ pub(super) fn draw_retail_map(
         }
         dl.text_retail(
             UiFontId::Matrix1Fon,
-            tx - 20.0,
-            ty - 5.0,
+            tx - 20.0 * icon_mul,
+            ty - 5.0 * icon_mul,
             icon_scale,
             UiColor::WHITE,
             TextAlign::Left,

@@ -7,10 +7,11 @@ use openkor_render::{
     SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, UiRenderer, VehicleLampGeometry,
     VehicleLightRole, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
     WeatherLiveParams, WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc,
-    append_tree_shadow_quad, build_light_aligned_view_state, build_static_spot_shadow_candidate,
-    build_storm_lightning_directional_light, build_vehicle_headlight_shadow_candidate,
-    compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
-    env_probe_face_basis, frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
+    append_tree_shadow_quad, build_light_aligned_view_state, build_perspective_proj,
+    build_static_spot_shadow_candidate, build_storm_lightning_directional_light,
+    build_vehicle_headlight_shadow_candidate, compute_chase_panel_local_offset,
+    compute_hemisphere_ambient, compute_odometer_digits, env_probe_face_basis,
+    frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
     project_vehicle_shadow_quad, resolve_cab_dashboard_parts, resolve_chase_panel_parts,
     retail_cab_daylight_scale, retail_tree_shadow_spec, shadow_casters_to_visibility_frame,
 };
@@ -1562,6 +1563,7 @@ impl LiveWorldRenderer {
         host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         vehicle_items: &[VehicleRenderItem],
+        scene_lamps: &[LightDesc],
     ) -> Result<usize, RenderError> {
         let mut total_batches = 0usize;
         let beam_weather_k = if ctx.live_weather.is_night {
@@ -1697,6 +1699,7 @@ impl LiveWorldRenderer {
                                 GlowConeMode::NarrowLong,
                                 cam_right,
                                 cam_up,
+                                Some(ctx.cam_pos),
                                 [1.0, 0.97, 0.88],
                                 cone_intensity,
                                 clipped_len,
@@ -1726,6 +1729,7 @@ impl LiveWorldRenderer {
                                     GlowConeMode::Wide,
                                     cam_right,
                                     cam_up,
+                                    Some(ctx.cam_pos),
                                     [1.0, 0.22, 0.14],
                                     dist_fade * 0.72,
                                     None,
@@ -1747,6 +1751,7 @@ impl LiveWorldRenderer {
                                     GlowConeMode::Wide,
                                     cam_right,
                                     cam_up,
+                                    Some(ctx.cam_pos),
                                     [0.95, 0.96, 1.0],
                                     dist_fade * 0.65,
                                     None,
@@ -1755,6 +1760,28 @@ impl LiveWorldRenderer {
                             }
                         }
                     }
+                }
+            }
+            // Deviation DEV-040: soft additive volumetric glow cones beneath outdoor rainy/foggy
+            // night streetlamps, suppressed inside roofs/tunnels (`!ctx.under_roof`).
+            if self.atmospheric_fog_enabled
+                && ctx.fx_q.volumetric_cones
+                && ctx.live_weather.is_night
+                && !ctx.under_roof
+                && !scene_lamps.is_empty()
+            {
+                let haze = ((ctx.live_weather.stillness - 0.25) / 0.75)
+                    .max(self.surface_wetness.rain_intensity)
+                    .clamp(0.0, 1.0);
+                if haze > 0.05 {
+                    VehicleVisuals::append_streetlamp_glow_cone_quads(
+                        scene_lamps,
+                        ctx.cam_pos,
+                        cam_right,
+                        cam_up,
+                        haze,
+                        &mut self.scratch_dust_quads,
+                    );
                 }
             }
             if !self.scratch_dust_quads.is_empty() {
@@ -2726,9 +2753,12 @@ impl LiveWorldRenderer {
 
                 let layered = LayeredOverrides::layered(ctx.base_overrides, &panel_ov);
                 engine.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
+                // Deviation DEV-040: pin Pass 5.6 3D chase speedometer panel to retail `xpyr = 2.0`
+                // so opt-in `unified_zoom` (`1.00..=2.40`) never shifts or clips the panel off-screen.
+                let panel_aspect = (ctx.native_w as f32) / (ctx.native_h.max(1) as f32);
                 let panel_cam = VisibilityCamera {
                     view_mat: Mat3x4::IDENTITY,
-                    proj_mat: ctx.proj_mat,
+                    proj_mat: build_perspective_proj(2.0, 1.5, false, Some(panel_aspect)),
                     viewport_width: ctx.w as i32,
                     viewport_height: ctx.h as i32,
                     near_z: 0.05,

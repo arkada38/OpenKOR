@@ -658,6 +658,7 @@ pub struct RenderEngine {
     bloom_enabled: bool,
     ao_enabled: bool,
     fxaa_enabled: bool,
+    atmospheric_fog_enabled: bool,
     active_shadow_pass: Option<ActiveShadowPass>,
     active_env_probe_face: Option<ActiveEnvProbeFace>,
     active_render_phase: ActiveRenderPhase,
@@ -1194,6 +1195,7 @@ impl RenderEngine {
             bloom_enabled: false,
             ao_enabled: false,
             fxaa_enabled: false,
+            atmospheric_fog_enabled: false,
             active_shadow_pass: None,
             active_env_probe_face: None,
             active_render_phase: ActiveRenderPhase::Scene,
@@ -1562,6 +1564,24 @@ impl RenderEngine {
         if !enabled || self.targets.msaa_samples > 1 {
             self.targets.fxaa = None;
         }
+    }
+
+    /// Enables or disables per-pixel atmospheric height/horizon fog and optical windshield
+    /// raindrop shading (`POST_FLAG_ATMOS_FOG`; zero extra VRAM/passes; all 4 OSes).
+    pub fn set_atmospheric_fog_enabled(&mut self, enabled: bool) {
+        if self.atmospheric_fog_enabled == enabled {
+            return;
+        }
+        self.flush();
+        self.atmospheric_fog_enabled = enabled;
+        self.last_frame_uniform = None;
+    }
+
+    /// Returns whether per-pixel atmospheric height/horizon fog is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn atmospheric_fog_enabled(&self) -> bool {
+        self.atmospheric_fog_enabled
     }
 
     /// Returns the active SSR target dimensions `(ssr_width, ssr_height)` when allocated.

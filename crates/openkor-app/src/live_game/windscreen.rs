@@ -142,16 +142,81 @@ impl WindscreenRainState {
     }
 
     /// Marks a raindrop or running streak on the `256×256` alpha mask (`Gfx_MarkPixel`,
-    /// `src/engine/renderer.cpp:3866-3874`): retail sets full 4-bit alpha `0xF` (never blitting
-    /// the unused `+`-shaped `glass_1.msk`), with stationary drops stamped as a clean `2×2` bead
-    /// and running streaks stamped as crisp `1×1` rivulets.
+    /// `src/engine/renderer.cpp:3866-3874`):
+    /// Deviation DEV-040: stationary drops (`large == true`) stamp a soft rounded `3×4` teardrop
+    /// bead (`15` core, `10` side/top rim, `6` lower tail) while running streaks stamp `1×1`
+    /// rivulets and wiper clearing remains 100% intact.
     pub(super) fn mark_droplet(&mut self, cx: i32, cy: i32, large: bool) {
         Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx, cy, 15);
         if large {
-            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx + 1, cy, 15);
+            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx, cy - 1, 10);
+            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx - 1, cy, 10);
+            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx + 1, cy, 10);
             Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx, cy + 1, 15);
-            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx + 1, cy + 1, 15);
+            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx - 1, cy + 1, 10);
+            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx + 1, cy + 1, 10);
+            Self::stamp_glass_pixel(&mut *self.alpha_buf, &mut self.dirty, cx, cy + 2, 6);
         }
+    }
+
+    /// Rebuilds the `256×256` sRGB `rgba_buf` from `alpha_buf` using local 4-neighbor height
+    /// gradients: neutral body `[186, 190, 194]` (`~0.50` linear -> `1.0x` when modulated by `2.0x`),
+    /// upper-left specular meniscus `[242, 248, 255]`, and lower-right refractive shadow rim
+    /// `[146, 158, 172]` (Deviation DEV-040).
+    pub(super) fn rebuild_rgba_from_alpha(&mut self) {
+        let sz = Self::SURF_SIZE;
+        let buf = &*self.alpha_buf;
+        for y in 0..sz {
+            let ym1 = y.saturating_sub(1);
+            let yp1 = (y + 1).min(sz - 1);
+            let row = y * sz;
+            let row_u = ym1 * sz;
+            let row_d = yp1 * sz;
+            for x in 0..sz {
+                let i = row + x;
+                let nib = buf[i];
+                let off = i * 4;
+                if nib == 0 {
+                    self.rgba_buf[off] = 186;
+                    self.rgba_buf[off + 1] = 190;
+                    self.rgba_buf[off + 2] = 194;
+                    self.rgba_buf[off + 3] = 0;
+                    continue;
+                }
+                let xm1 = x.saturating_sub(1);
+                let xp1 = (x + 1).min(sz - 1);
+                let gx = i32::from(buf[row + xp1]) - i32::from(buf[row + xm1]);
+                let gy = i32::from(buf[row_d + x]) - i32::from(buf[row_u + x]);
+                // Upper-left edge of a raised droplet has `right > left` and `down > up` (`gx + gy > 0`);
+                // lower-right edge has `gx + gy < 0`.
+                let s = ((gx + gy) as f32 / 30.0).clamp(-1.0, 1.0);
+                let (r, g, b) = if s >= 0.0 {
+                    (
+                        (186.0 + (242.0 - 186.0) * s).round() as u8,
+                        (190.0 + (248.0 - 190.0) * s).round() as u8,
+                        (194.0 + (255.0 - 194.0) * s).round() as u8,
+                    )
+                } else {
+                    let t = -s;
+                    (
+                        (186.0 + (146.0 - 186.0) * t).round() as u8,
+                        (190.0 + (158.0 - 190.0) * t).round() as u8,
+                        (194.0 + (172.0 - 194.0) * t).round() as u8,
+                    )
+                };
+                self.rgba_buf[off] = r;
+                self.rgba_buf[off + 1] = g;
+                self.rgba_buf[off + 2] = b;
+                self.rgba_buf[off + 3] = nib.saturating_mul(17);
+            }
+        }
+    }
+
+    /// Read-only view of the shaded `256×256` RGBA8 buffer (for tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn rgba_buf(&self) -> &[u8] {
+        &self.rgba_buf
     }
 
     pub(super) fn clear_blade_line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32) {
@@ -378,16 +443,7 @@ impl WindscreenRainState {
         if self.dirty
             && let Some(glass_idx) = assets.find_texture_index(cab_cluster, "glass.txr")
         {
-            for (i, &nib) in self.alpha_buf.iter().enumerate() {
-                // Full retail ARGB4444 alpha (`0..=15 -> 0..=255`); Stage 1 `glass_env` replaces
-                // RGB with live refracted world while Stage 0 alpha gates wet vs dry glass.
-                let a = nib.saturating_mul(17);
-                let off = i * 4;
-                self.rgba_buf[off] = 205;
-                self.rgba_buf[off + 1] = 220;
-                self.rgba_buf[off + 2] = 235;
-                self.rgba_buf[off + 3] = a;
-            }
+            self.rebuild_rgba_from_alpha();
             assets.update_dynamic_rgba8_texture(
                 engine,
                 cab_cluster,
