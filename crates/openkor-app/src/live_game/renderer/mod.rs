@@ -1,15 +1,15 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
     CabDashboardParts, ChasePanelParts, ClearFlags, ClusteredViewDesc, CsmCascadeCache,
-    EffectsQualityTable, FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES,
-    MarineRenderer, PixelViewport, PrecipitationLiveInput, PrecipitationVisuals, RenderEngine,
-    RenderError, SceneAssetBank, SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache,
-    SpotShadowKey, SpotShadowUniforms, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer,
-    VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
-    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
-    WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
-    build_mirror_camera, build_perspective_proj, compute_csm_strength_for_light, map_scene_light,
-    room_geometry_bounds,
+    EffectsQualityTable, EnvProbeCache, FrameRenderParams, LightDesc, LightType,
+    MAX_PROFILED_PASSES, MarineRenderer, PixelViewport, PrecipitationLiveInput,
+    PrecipitationVisuals, ReflectionQuality, RenderEngine, RenderError, SceneAssetBank,
+    SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache, SpotShadowKey,
+    SpotShadowUniforms, TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer, VehicleCarParts,
+    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
+    WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera,
+    WorldVehicleRenderDesc, build_mirror_camera, build_perspective_proj,
+    compute_csm_strength_for_light, map_scene_light, room_geometry_bounds,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, FrustumClipFlags,
@@ -102,6 +102,96 @@ struct TreeSpringState {
     vel: [f32; 2],
 }
 
+/// Presentation-only weather-driven surface wetness inertia (Deviation DEV-037).
+///
+/// Tracks road dampness (`0..=1`) and raindrop ripple intensity (`0..=1`) strictly from
+/// `render_frame_time` deltas so pausing freezes wetness, rain ramps smoothly (~14 s), roads dry
+/// gradually after rain (~35 s), and teleports / world loads / dev-weather jumps snap cleanly.
+/// Never persisted in `.pl1` and never mutates simulation state.
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::live_game) struct SurfaceWetnessState {
+    pub wetness: f32,
+    pub rain_intensity: f32,
+    pub last_game_time: Option<f64>,
+    pub last_cam_pos: Option<Vec3>,
+    pub last_raining: bool,
+    pub last_stillness: f32,
+    pub pending_weather_snap: bool,
+}
+
+impl SurfaceWetnessState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Arms a deferred weather snap that fires once the simulation reflects the new weather
+    /// (either `raining`/`stillness` changes or `game_time` advances past the queued tick).
+    pub fn snap_next(&mut self) {
+        self.pending_weather_snap = true;
+    }
+
+    /// Advances wetness/rain inertia and returns `(wetness, rain_intensity, snapped_for_weather)`.
+    pub fn update(
+        &mut self,
+        game_time: f64,
+        cam_pos: Vec3,
+        raining: bool,
+        stillness: f32,
+    ) -> (f32, f32, bool) {
+        let still = if stillness.is_finite() {
+            stillness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw_rain = if raining { still.max(0.25) } else { 0.0 };
+        let target_wet = if raining {
+            (0.45 + 0.55 * still).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let teleported = self
+            .last_cam_pos
+            .is_some_and(|p| (cam_pos - p).length() > 25.0);
+        let weather_changed =
+            raining != self.last_raining || (still - self.last_stillness).abs() > 1e-3;
+        let sim_ticked = self
+            .last_game_time
+            .is_none_or(|prev| (game_time - prev).abs() > 1e-9);
+        let deferred_snap = self.pending_weather_snap && (weather_changed || sim_ticked);
+        let snap = deferred_snap
+            || match self.last_game_time {
+                None => true,
+                Some(prev) => game_time < prev || (game_time - prev) > 10.0 || teleported,
+            };
+        if deferred_snap {
+            self.pending_weather_snap = false;
+        }
+        if snap {
+            self.wetness = target_wet;
+            self.rain_intensity = raw_rain;
+        } else if let Some(prev) = self.last_game_time {
+            let dt = (game_time - prev).clamp(0.0, 0.25) as f32;
+            if dt > 0.0 {
+                if target_wet > self.wetness {
+                    self.wetness = (self.wetness + dt / 14.0).min(target_wet);
+                } else {
+                    self.wetness = (self.wetness - dt / 35.0).max(target_wet);
+                }
+                if raw_rain > self.rain_intensity {
+                    self.rain_intensity = (self.rain_intensity + dt / 2.5).min(raw_rain);
+                } else {
+                    self.rain_intensity = (self.rain_intensity - dt / 3.0).max(raw_rain);
+                }
+            }
+        }
+        self.last_game_time = Some(game_time);
+        self.last_cam_pos = Some(cam_pos);
+        self.last_raining = raining;
+        self.last_stillness = still;
+        (self.wetness, self.rain_intensity, deferred_snap)
+    }
+}
+
 /// Pure-Rust live world renderer synchronizing `NativeWorldHost` clusters, sky, weather,
 /// terrain, marine sea, streamed map rooms, animated live vehicles, and rear-view mirror
 /// into [`RenderEngine`] without perturbing simulation state.
@@ -142,12 +232,21 @@ pub struct LiveWorldRenderer {
     pub clustered_lighting: bool,
     /// Deviation DEV-035: Sun/Moon Cascaded Shadow Maps quality tier (`Off` disables CSM passes).
     pub shadow_quality: ShadowQuality,
+    /// Deviation DEV-037: Dynamic env cubemap, wet-road puddles, and GGX night specular quality tier.
+    pub reflection_quality: ReflectionQuality,
     /// Staggered far-cascade CSM matrix & split cache (invalidated on world load, teleport, or quality change).
     pub(in crate::live_game) csm_cache: CsmCascadeCache,
     /// Deviation DEV-036: shared spotlight shadow atlas scheduler & static-cone cache.
     pub(in crate::live_game) spot_cache: SpotShadowAtlasCache,
     pub(in crate::live_game) spot_atlas_needs_invalidate: bool,
     last_spot_time: Option<f64>,
+    /// Deviation DEV-037: amortized dynamic environment cubemap face scheduler.
+    pub(in crate::live_game) env_probe_cache: EnvProbeCache,
+    /// Presentation-only previous-tick sun/moon light direction for smooth high-refresh shadow
+    /// interpolation across 60 Hz simulation ticks (cleared on reset / teleports / jumps).
+    prev_sun_dir: Option<Vec3>,
+    /// Deviation DEV-037: presentation-only weather-driven road wetness inertia.
+    pub(in crate::live_game) surface_wetness: SurfaceWetnessState,
     /// Retail Cab-view `xpyramid` FOV scale (`1.2..=2.0`, adjusted with `Home`/`End`).
     pub cab_xpyramid: f32,
     /// Exact column-major 4×4 `(view_4x4, proj_4x4)` from the last main 3D render pass
@@ -276,10 +375,14 @@ impl LiveWorldRenderer {
             draw_distance_scale: 1.0,
             clustered_lighting: false,
             shadow_quality: ShadowQuality::Off,
+            reflection_quality: ReflectionQuality::Off,
             csm_cache: CsmCascadeCache::default(),
             spot_cache: SpotShadowAtlasCache::default(),
             spot_atlas_needs_invalidate: false,
             last_spot_time: None,
+            env_probe_cache: EnvProbeCache::default(),
+            prev_sun_dir: None,
+            surface_wetness: SurfaceWetnessState::default(),
             cab_xpyramid: 2.0,
             last_main_view_proj: None,
             last_top_mirror_rect: None,
@@ -377,7 +480,10 @@ impl LiveWorldRenderer {
         self.wind_particles.reset();
         self.last_precip_time = None;
         self.last_spot_time = None;
+        self.prev_sun_dir = None;
+        self.surface_wetness.reset();
         self.invalidate_shadow_caches();
+        self.invalidate_env_probe_cache();
         self.interp.clear();
     }
 
@@ -389,14 +495,38 @@ impl LiveWorldRenderer {
         self.spot_atlas_needs_invalidate = true;
     }
 
+    /// Invalidates the dynamic environment cubemap cache so all 6 faces rebuild synchronously
+    /// on the next frame (call on world load, reset, room-stream change, or quality switch).
+    pub(in crate::live_game) fn invalidate_env_probe_cache(&mut self) {
+        self.env_probe_cache.invalidate();
+    }
+
+    /// Snaps presentation-only surface wetness & rebuilds the environment cubemap on the next
+    /// frame (called after abrupt `dev_menu` weather jumps).
+    pub(in crate::live_game) fn snap_surface_wetness(&mut self) {
+        self.surface_wetness.snap_next();
+        self.env_probe_cache.invalidate();
+    }
+
     /// Captures start-of-tick `prev` render poses right before `host.step_frame()` runs.
     pub fn capture_prev_poses(&mut self, host: &NativeWorldHost, wiper_rot_y: f32) {
         self.interp.capture_from_host(host, wiper_rot_y);
+        self.prev_sun_dir = host.env.last_weather.as_ref().map(|w| {
+            let p = build_live_weather_params(
+                w,
+                host.world.core.weather.active_hour(),
+                0.0,
+                host.env.lightning_flags,
+                host.env.clock.main_view_time,
+            );
+            p.sun_dir
+        });
     }
 
     /// Clears cached `prev` poses so the next render snaps cleanly to live `host` state.
     pub fn clear_interp_poses(&mut self) {
         self.interp.clear();
+        self.prev_sun_dir = None;
     }
 
     /// Releases all GPU-cached cluster textures/masks/backdrops/static slabs and terrain slabs cleanly.
@@ -1208,9 +1338,24 @@ impl LiveWorldRenderer {
         } else {
             WeatherLiveParams::default()
         };
+        if eff_alpha < 1.0
+            && let Some(prev_sun) = self.prev_sun_dir
+        {
+            let curr_sun = live_weather.sun_dir;
+            let dot = prev_sun.x * curr_sun.x + prev_sun.y * curr_sun.y + prev_sun.z * curr_sun.z;
+            if dot > 0.995 {
+                let blended = prev_sun * (1.0 - eff_alpha) + curr_sun * eff_alpha;
+                if blended.length() > 1e-4 {
+                    live_weather.sun_dir = blended.normalized();
+                }
+            }
+        }
         let fx_q = EffectsQualityTable::from_settings(self.quality_level, self.detail_level);
         live_weather.wave_value = weather_wave;
         live_weather.reflections_enabled = fx_q.reflections;
+        // Deviation DEV-037: suppress retail's flat static `mat_refl_road` planar sky-stretch when
+        // Phase 5 dynamic cubemap/wet-road reflections are active so wet roads do not double-reflect.
+        live_weather.dynamic_reflections_active = self.reflection_quality.is_enabled();
         // Deviation DEV-035: compute effective Sun/Moon CSM strength right after live weather params
         // so live/parked `effect_Shadow` decals and Pass 5.1c tree blobs attenuate smoothly (`blobShadows=auto`).
         let csm_strength = if self.shadow_quality != ShadowQuality::Off {
@@ -1351,6 +1496,7 @@ impl LiveWorldRenderer {
             }
             self.spot_cache.invalidate_tiles();
             self.spot_atlas_needs_invalidate = true;
+            self.env_probe_cache.invalidate();
         }
         for &nid in &self.faza8_cached_nodes {
             base_overrides.set_switch(&host.env.scene.graph, nid, faza_phase);
@@ -1655,6 +1801,33 @@ impl LiveWorldRenderer {
             } else {
                 engine.set_spot_shadow_uniforms(&SpotShadowUniforms::default());
             }
+
+            // Deviation DEV-037: advance presentation-only surface wetness inertia from
+            // `render_frame_time` (pause-safe) and update the dynamic `EnvProbe` cubemap strictly
+            // BEFORE `engine.clear()` so main HDR rendering stays one unbroken TBDR pass.
+            let (wetness, rain_intensity, snapped_for_weather) = self.surface_wetness.update(
+                frame_time,
+                cam_pos,
+                live_weather.raining,
+                live_weather.stillness,
+            );
+            if snapped_for_weather {
+                self.env_probe_cache.invalidate();
+            }
+            engine.set_surface_wetness(
+                wetness,
+                rain_intensity,
+                frame_time.rem_euclid(3600.0) as f32,
+            );
+            self.render_env_probe_passes(
+                engine,
+                host,
+                &frame_ctx,
+                active_roots.first().copied(),
+                hoisted_clustered.as_ref(),
+                terrain_active_cluster,
+                &vehicle_items,
+            )?;
 
             engine.clear(
                 ClearFlags::COLOR_AND_DEPTH,

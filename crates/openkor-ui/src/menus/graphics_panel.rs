@@ -33,7 +33,7 @@ pub(super) const ID_GFX_PRESET_BOX: i32 = 326;
 pub(super) const ID_GFX_ROW_BASE: i32 = 340;
 
 /// Number of scrollable settings rows (ready to grow across Phases 3–7).
-pub const GFX_ROW_COUNT: usize = 11;
+pub const GFX_ROW_COUNT: usize = 12;
 /// Number of simultaneously visible settings rows in the viewport.
 pub const GFX_VISIBLE_ROWS: usize = 7;
 
@@ -342,9 +342,13 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
             },
         ),
         5 => ("Тени", options.openkor.shadows.label_ru().to_owned()),
-        6 => ("Спецэффекты", format!("{}%", options.gfx_quality)),
-        7 => ("Детальность", format!("{}%", options.gfx_detail)),
-        8 => (
+        6 => (
+            "Отражения",
+            options.openkor.reflections.label_ru().to_owned(),
+        ),
+        7 => ("Спецэффекты", format!("{}%", options.gfx_quality)),
+        8 => ("Детальность", format!("{}%", options.gfx_detail)),
+        9 => (
             "Вертикальная синхр.",
             if options.openkor.vsync {
                 "Вкл".to_owned()
@@ -352,7 +356,7 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
                 "Выкл".to_owned()
             },
         ),
-        9 => ("Лимит FPS", fps_cap_label(options.openkor.max_fps)),
+        10 => ("Лимит FPS", fps_cap_label(options.openkor.max_fps)),
         _ => (
             "Интерполяция кадров",
             if options.openkor.render_interpolation {
@@ -452,29 +456,37 @@ pub(super) fn step_graphics_row(
             actions.push(options.graphics_action());
         }
         6 => {
+            options.openkor.reflections = options.openkor.reflections.step(dir);
+            options.openkor.preset = GraphicsPreset::Custom;
+            options.openkor_cli_shadow.reflections = None;
+            options.openkor_cli_shadow.preset = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.graphics_action());
+        }
+        7 => {
             let delta = if dir >= 0 { 10 } else { -10 };
             options.gfx_quality = (options.gfx_quality + delta).clamp(0, 100);
             actions.push(UiAction::ApplyOptions(options.clone()));
         }
-        7 => {
+        8 => {
             let delta = if dir >= 0 { 10 } else { -10 };
             options.gfx_detail = (options.gfx_detail + delta).clamp(0, 100);
             actions.push(UiAction::ApplyOptions(options.clone()));
         }
-        8 => {
+        9 => {
             options.openkor.vsync = !options.openkor.vsync;
             options.openkor_cli_shadow.vsync = None;
             options.save_openkor_ini(vfs);
             actions.push(options.pacing_action());
         }
-        9 => {
+        10 => {
             options.openkor.max_fps =
                 step_preset_u32(options.openkor.max_fps, &FPS_CAP_PRESETS, dir);
             options.openkor_cli_shadow.max_fps = None;
             options.save_openkor_ini(vfs);
             actions.push(options.pacing_action());
         }
-        10 => {
+        11 => {
             options.openkor.render_interpolation = !options.openkor.render_interpolation;
             options.openkor_cli_shadow.render_interpolation = None;
             options.save_openkor_ini(vfs);

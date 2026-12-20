@@ -393,6 +393,16 @@ pub struct FrameLightingPack {
     pub far_z: f32,
     /// `[cluster_base_word_or_forward_local_count, dir_light_offset, dir_light_count, local_light_offset]`.
     pub cluster_meta: [u32; 4],
+    /// Wrapped frame time in seconds (`[0, 3600)`) for animated puddle ripples (`frame_meta.x`).
+    pub time_secs: f32,
+    /// Continuous presentation surface wetness in `[0.0, 1.0]` (`frame_meta.y`).
+    pub wetness: f32,
+    /// Active rain intensity in `[0.0, 1.0]` driving raindrop ripples (`frame_meta.w`).
+    pub rain_intensity: f32,
+    /// Maximum cubemap mip index (`(mip_count - 1) as f32`, `0.0` when `Off`) (`fog_params.w`).
+    pub env_mip_max: f32,
+    /// Reflection feature bitmask packed into `frame_flags.w` bits `16..24`.
+    pub reflection_flags: u32,
 }
 
 impl FrameLightingPack {
@@ -409,6 +419,11 @@ impl FrameLightingPack {
             near_z: 0.25,
             far_z: 2200.0,
             cluster_meta: [0, 0, 0, 0],
+            time_secs: 0.0,
+            wetness: 0.0,
+            rain_intensity: 0.0,
+            env_mip_max: 0.0,
+            reflection_flags: 0,
         }
     }
 }
@@ -484,19 +499,33 @@ impl PackedFrameUniforms {
         // 108..112: fog_color (linear RGB)
         push_f4(&mut words, &mut cur, srgb_rgba_to_linear(state.fog_color));
 
-        // 112..116: fog_params (start, end, density, pad)
+        // 112..116: fog_params (start, end, density, env_mip_max)
         push_f4(
             &mut words,
             &mut cur,
-            [state.fog_start, state.fog_end, state.fog_density, 0.0],
+            [
+                state.fog_start,
+                state.fog_end,
+                state.fog_density,
+                lighting.env_mip_max,
+            ],
         );
 
         // 116..120: ambient_color (linear sky/global ambient RGB)
         let sky_amb = lighting.sky_ambient.unwrap_or(state.global_ambient);
         push_f4(&mut words, &mut cur, srgb_rgba_to_linear(sky_amb));
 
-        // 120..124: frame_meta (time, wetness, exposure, pad)
-        push_f4(&mut words, &mut cur, [0.0, 0.0, 1.0, 0.0]);
+        // 120..124: frame_meta (time_secs, wetness, exposure, rain_intensity)
+        push_f4(
+            &mut words,
+            &mut cur,
+            [
+                lighting.time_secs,
+                lighting.wetness,
+                1.0,
+                lighting.rain_intensity,
+            ],
+        );
 
         // 124..132: hud_xform_x, hud_xform_y
         if state.is_rhw && state.hud_xform.active && !state.hud_xform.apply_to_viewport {
@@ -525,8 +554,10 @@ impl PackedFrameUniforms {
             push_f4(&mut words, &mut cur, [0.0, 1.0, 0.0, 0.0]);
         }
 
-        // 132..136: frame_flags (frame_index, fog_enable, fog_mode, lighting_mode | (debug << 8))
-        let mode_debug = (lighting.lighting_mode & 0xFF) | ((lighting.debug_view as u32) << 8);
+        // 132..136: frame_flags (frame_index, fog_enable, fog_mode, mode | (debug << 8) | (refl << 16))
+        let mode_debug = (lighting.lighting_mode & 0xFF)
+            | ((lighting.debug_view as u32) << 8)
+            | ((lighting.reflection_flags & 0xFF) << 16);
         push_u4(
             &mut words,
             &mut cur,
@@ -926,8 +957,10 @@ impl PackedMaterialUniforms {
             } else {
                 0
             };
-        let alpha_packed =
-            (alpha_test & 0xFF) | ((alpha_func & 0xFF) << 8) | ((early_alpha_mode & 0x3) << 16);
+        let alpha_packed = (alpha_test & 0xFF)
+            | ((alpha_func & 0xFF) << 8)
+            | ((early_alpha_mode & 0x3) << 16)
+            | (u32::from(sem.class as u8) << 24);
         push_u4(
             &mut words,
             &mut cur,
@@ -1066,6 +1099,21 @@ pub fn pack_blit_uniforms_hdr_passthrough() -> [u32; BLIT_UNIFORMS_WORDS] {
     ]
 }
 
+/// Packs `BlitUniforms` for 4-tap bilinear tent downsample into `EnvProbe` `Rgba16Float` mips (`flags.w = 2`).
+#[must_use]
+pub fn pack_blit_uniforms_env_mip_downsample() -> [u32; BLIT_UNIFORMS_WORDS] {
+    [
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        0,
+        0,
+        0,
+        2,
+    ]
+}
+
 /// Packs `OverlayUniforms` (`screen_size: vec4<f32>`).
 #[must_use]
 pub fn pack_overlay_uniforms(screen_w: u32, screen_h: u32) -> [u32; OVERLAY_UNIFORMS_WORDS] {
@@ -1172,6 +1220,11 @@ mod tests {
             near_z: 0.5,
             far_z: 1000.0,
             cluster_meta: [196_608, 2, 1, 3],
+            time_secs: 42.5,
+            wetness: 0.75,
+            rain_intensity: 0.5,
+            env_mip_max: 7.0,
+            reflection_flags: 0x0F,
         };
         let (frame, _vp) =
             PackedFrameUniforms::from_draw_3d(&st, [1.5, 2.0, -0.5, 0.25], &id, 7, &lighting);
@@ -1180,10 +1233,14 @@ mod tests {
         assert_eq!(f32::from_bits(frame.words[112]), 10.0);
         assert_eq!(f32::from_bits(frame.words[113]), 100.0);
         assert_eq!(f32::from_bits(frame.words[114]), 0.25);
+        assert_eq!(f32::from_bits(frame.words[115]), 7.0); // env_mip_max
+        assert_eq!(f32::from_bits(frame.words[120]), 42.5); // time_secs
+        assert_eq!(f32::from_bits(frame.words[121]), 0.75); // wetness
+        assert_eq!(f32::from_bits(frame.words[123]), 0.5); // rain_intensity
         assert_eq!(frame.words[132], 7); // frame_index
         assert_eq!(frame.words[133], 1); // fog_enable
         assert_eq!(frame.words[134], 3); // fog_mode
-        assert_eq!(frame.words[135], 1 | (1 << 8)); // lighting_mode | (debug_view << 8)
+        assert_eq!(frame.words[135], 1 | (1 << 8) | (0x0F << 16)); // lighting_mode | debug_view | reflection_flags
         assert!((f32::from_bits(frame.words[142]) - 1.0).abs() < 1e-6); // normalized hemi_up.z
         assert_eq!(f32::from_bits(frame.words[144]), 10.0); // cluster_view_rect.x
         assert_eq!(f32::from_bits(frame.words[148]), 0.5); // z_near
@@ -1276,7 +1333,10 @@ mod tests {
         assert!(s3d.contains("override SHADOW_MODE"));
         assert!(s3d.contains("override HAS_STAGE1"));
         assert!(s3d.contains("override DEBUG_VIEW_ON"));
+        assert!(s3d.contains("override REFLECTIONS_ON"));
         assert!(s3d.contains("SURFACE_SRGB_ALPHA_BLEND"));
+        assert!(s3d.contains("SURFACE_WET_SURFACE"));
+        assert!(s3d.contains("SURFACE_CLASS_CAR_PAINT"));
         assert!(s3d.contains("@group(0) @binding(1) var<storage, read> lights"));
         assert!(s3d.contains("@group(0) @binding(2) var<storage, read> cluster_data"));
         assert!(s3d.contains("@group(0) @binding(3) var<uniform> shadow: ShadowUniforms"));
@@ -1284,6 +1344,8 @@ mod tests {
         assert!(s3d.contains("@group(0) @binding(5) var s_shadow_cmp: sampler_comparison"));
         assert!(s3d.contains("@group(0) @binding(6) var t_spot_shadow_atlas: texture_depth_2d"));
         assert!(s3d.contains("@group(0) @binding(7) var<uniform> spot_shadow: SpotShadowUniforms"));
+        assert!(s3d.contains("@group(0) @binding(8) var t_env_cubemap: texture_cube<f32>"));
+        assert!(s3d.contains("@group(0) @binding(9) var s_env_linear: sampler"));
         assert!(s3d.contains("textureSampleCompareLevel("));
         assert!(s3d.contains("@group(2) @binding(0) var<storage, read> objects"));
 

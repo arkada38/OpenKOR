@@ -5057,3 +5057,869 @@ fn phase4_spot_shadow_atlas_water_glass_and_debug_preview() {
     engine.present().unwrap();
     engine.set_render_debug_view(RenderDebugView::Off);
 }
+
+#[test]
+fn phase5_dynamic_env_cubemap_wet_roads_ggx_and_debug_views() {
+    use openkor_math::{Mat3x4, Vec3};
+    use openkor_render::{
+        ForwardHemiViewDesc, ReflectionQuality, SemanticMaterial, SurfaceClass,
+        build_env_probe_face_camera, env_probe_face_basis,
+    };
+    use openkor_scene::{PortalViewState, build_d3d_camera_matrices};
+
+    let mut engine = new_test_engine_msaa(128, 128, 4);
+    assert_eq!(engine.reflection_quality(), ReflectionQuality::Off);
+    assert_eq!(engine.env_probe_resolution(), 0);
+
+    engine.set_reflection_quality(ReflectionQuality::High);
+    assert_eq!(engine.reflection_quality(), ReflectionQuality::High);
+    assert_eq!(engine.env_probe_resolution(), 128);
+    assert!(engine.warmup_core_pipelines() > 0);
+
+    let quad_3d = |center: Vec3, right: Vec3, up: Vec3, half: f32, norm: Vec3, col: [u8; 4]| {
+        let p0 = center - right * half - up * half;
+        let p1 = center + right * half - up * half;
+        let p2 = center + right * half + up * half;
+        let p3 = center - right * half + up * half;
+        let n = [norm.x, norm.y, norm.z];
+        let v = |p: Vec3, uv: [f32; 2]| Vertex3D::new([p.x, p.y, p.z], n, col, uv, uv);
+        [
+            v(p0, [0.0, 1.0]),
+            v(p1, [1.0, 1.0]),
+            v(p2, [1.0, 0.0]),
+            v(p0, [0.0, 1.0]),
+            v(p2, [1.0, 0.0]),
+            v(p3, [0.0, 0.0]),
+        ]
+    };
+
+    // 2×2 cutout texture (left half transparent, right half opaque magenta) to prove 1× cutout
+    // (`may_discard = true`) works inside `EnvProbe` even while main scene runs at 4× MSAA.
+    let cutout_px: [u8; 16] = [
+        0, 0, 0, 0, 255, 0, 255, 255, //
+        0, 0, 0, 0, 255, 0, 255, 255,
+    ];
+    let cutout_tex = engine
+        .upload_texture(
+            TextureId::INVALID,
+            &[TextureMipLevel {
+                width: 2,
+                height: 2,
+                pitch: 8,
+                data: &cutout_px,
+            }],
+            TextureUploadDesc {
+                format: PixelFormat::Rgba8,
+                color_key: Some(0),
+                palette: None,
+                generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
+            },
+        )
+        .unwrap();
+
+    // 1. Render all 6 faces with distinct 2×2 quadrant colors (+right/+up=Red, -right/+up=Green,
+    //    +right/-up=Blue, -right/-up=Yellow) so any intra-face U/V mirror or rotation is caught!
+    //    On face 0, also exercise `clear(DEPTH)`, `draw_2d_quads` (no-op guard), `OpaqueCutout`
+    //    at 1×, and a mid-frame `flush()` before the final quadrant to prove resume + mipgen!
+    for face in 0..6usize {
+        let (cam, _) =
+            build_env_probe_face_camera(Vec3::ZERO, face, 128, 100.0, 600.0, -1, [1.0, 1.0, 1.0]);
+        let (view_4x4, _) =
+            build_d3d_camera_matrices(&cam.view_mat, &cam.proj_mat, cam.near_z, None);
+        let root_view = PortalViewState::from_camera(&cam);
+        let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, 128, 128]);
+        let (right, fwd, up) = env_probe_face_basis(face);
+
+        engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+            sky_ambient: [1.0, 1.0, 1.0, 1.0],
+            ground_ambient: [1.0, 1.0, 1.0, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[],
+        });
+        engine.begin_env_probe_face(face as u8, [0.0, 0.0, 0.0, 1.0]);
+
+        let mut st = Draw3DState {
+            is_rhw: false,
+            has_diffuse: true,
+            has_normal: true,
+            lighting_enable: false,
+            color_vertex: true,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::LessEqual,
+            cull_mode: CullMode::None,
+            primitive: PrimitiveType::TriangleList,
+            view_matrix: view_4x4,
+            proj_matrix: dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport::full(128, 128),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            ..Default::default()
+        };
+        st.stages[0].color_op = 2; // SELECTARG1
+        st.stages[0].color_arg1 = 0; // DIFFUSE
+
+        let dist = 20.0_f32;
+        let offset = 10.0_f32;
+        let half = 9.5_f32;
+        let quads: [(Vec3, [u8; 4]); 4] = [
+            (fwd * dist + right * offset + up * offset, [255, 0, 0, 255]), // +R,+U Red
+            (fwd * dist - right * offset + up * offset, [0, 255, 0, 255]), // -R,+U Green
+            (fwd * dist + right * offset - up * offset, [0, 0, 255, 255]), // +R,-U Blue
+            (
+                fwd * dist - right * offset - up * offset,
+                [255, 255, 0, 255],
+            ), // -R,-U Yellow
+        ];
+
+        for (qi, &(center, col)) in quads.iter().enumerate() {
+            if face == 0 && qi == 2 {
+                // Exercise clear(DEPTH) + 2D no-op + 1× cutout + mid-frame flush inside face 0!
+                engine.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
+                let dummy_2d =
+                    [Vertex2D::new([0.0, 0.0], [0.0, 0.0], [255; 4], [0.0, 0.0, 1.0, 1.0]); 3];
+                engine.draw_2d_quads(
+                    &Draw2DBatchDesc {
+                        source: Quad2DSource::Solid,
+                        logical_width: 128,
+                        logical_height: 128,
+                        output_box: ScissorRect {
+                            x: 0,
+                            y: 0,
+                            width: 128,
+                            height: 128,
+                        },
+                        filter: FilterMode::Nearest,
+                        color_key: false,
+                        sharp_2d: false,
+                    },
+                    &dummy_2d,
+                );
+                let mut cut_st = st.clone();
+                cut_st.alpha_test_enable = true;
+                cut_st.alpha_func = CompareFunc::Greater;
+                cut_st.alpha_ref = 15;
+                cut_st.stages[0].texture = cutout_tex;
+                cut_st.stages[0].color_op = 2;
+                cut_st.stages[0].color_arg1 = 2; // TEXTURE
+                cut_st.stages[0].alpha_op = 2;
+                cut_st.stages[0].alpha_arg1 = 2;
+                let tiny = quad_3d(fwd * 40.0, right, up, 0.2, -fwd, [255; 4]);
+                engine.draw_3d(&cut_st, &tiny, None).unwrap();
+                engine.flush();
+            }
+            let verts = quad_3d(center, right, up, half, -fwd, col);
+            engine.draw_3d(&st, &verts, None).unwrap();
+        }
+        engine.end_env_probe_face();
+        engine.end_forward_hemi_view();
+    }
+
+    // Helper: render a single Chrome mirror quad whose reflected vector `R = reflect(-V, N)`
+    // points along `target_dir` and return the center pixel RGBA.
+    let mut sample_cubemap_dir = |target_dir: Vec3, roughness: f32| -> [u8; 4] {
+        let dir = target_dir.normalized();
+        // Place camera at `dir * 10` looking at origin (`V = dir`), quad at origin with normal `N = dir`
+        // so `R = reflect(-dir, dir) = dir`!
+        let ref_up = if dir.z.abs() < 0.9 {
+            Vec3::new(0.0, 0.0, 1.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let cam_fwd = -dir;
+        let cam_right = cam_fwd.cross(ref_up).normalized();
+        let cam_up = cam_right.cross(cam_fwd).normalized();
+        let cam_pos = dir * 10.0;
+        let cam_world = Mat3x4 {
+            m: [
+                cam_right.x,
+                cam_right.y,
+                cam_right.z,
+                cam_fwd.x,
+                cam_fwd.y,
+                cam_fwd.z,
+                cam_up.x,
+                cam_up.y,
+                cam_up.z,
+                cam_pos.x,
+                cam_pos.y,
+                cam_pos.z,
+            ],
+        };
+        let view_mat = cam_world.inverse();
+        let proj_mat = openkor_render::build_perspective_proj(2.0, 2.0, false, Some(1.0));
+        let cam = openkor_scene::VisibilityCamera {
+            view_mat,
+            proj_mat,
+            viewport_width: 128,
+            viewport_height: 128,
+            near_z: 0.5,
+            far_z: 200.0,
+            has_d3d_device: true,
+            ..Default::default()
+        };
+        let (view_4x4, _) =
+            build_d3d_camera_matrices(&cam.view_mat, &cam.proj_mat, cam.near_z, None);
+        let root_view = PortalViewState::from_camera(&cam);
+        let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, 128, 128]);
+
+        let mut st = Draw3DState {
+            is_rhw: false,
+            has_diffuse: false,
+            has_normal: true,
+            lighting_enable: true,
+            color_vertex: false,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::LessEqual,
+            cull_mode: CullMode::None,
+            primitive: PrimitiveType::TriangleList,
+            view_matrix: view_4x4,
+            proj_matrix: dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport::full(128, 128),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            material: MaterialDesc {
+                diffuse: [0.0, 0.0, 0.0, 1.0],
+                ambient: [0.0, 0.0, 0.0, 1.0],
+                emissive: [0.0, 0.0, 0.0, 1.0],
+            },
+            semantic_material: SemanticMaterial {
+                class: SurfaceClass::Chrome,
+                roughness,
+                metallic: 1.0,
+                clearcoat: 0.0,
+                flags: SurfaceFlags::REFLECTIVE,
+                ..SemanticMaterial::default()
+            },
+            ..Default::default()
+        };
+        st.stages[0].color_op = 2;
+        st.stages[0].color_arg1 = 0;
+
+        let verts = quad_3d(Vec3::ZERO, cam_right, cam_up, 8.0, dir, [255; 4]);
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        engine.begin_clustered_view(&ClusteredViewDesc {
+            view_matrix: view_4x4,
+            proj_matrix: dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport::full(128, 128),
+            near_z: 0.5,
+            far_z: 200.0,
+            sky_ambient: [0.0, 0.0, 0.0, 1.0],
+            ground_ambient: [0.0, 0.0, 0.0, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[],
+        });
+        engine.draw_3d(&st, &verts, None).unwrap();
+        engine.end_clustered_view();
+        engine.present().unwrap();
+        let fb = read_rgba(&mut engine, ReadbackSource::Scene);
+        px_rgba(&fb, 128, 64, 64)
+    };
+
+    // Verify ALL 4 off-axis quadrants on ALL 6 faces reflect the exact expected color!
+    for face in 0..6usize {
+        let (right, fwd, up) = env_probe_face_basis(face);
+        let q_ru = sample_cubemap_dir(fwd + right * 0.45 + up * 0.45, 0.04);
+        let q_lu = sample_cubemap_dir(fwd - right * 0.45 + up * 0.45, 0.04);
+        let q_rd = sample_cubemap_dir(fwd + right * 0.45 - up * 0.45, 0.04);
+        let q_ld = sample_cubemap_dir(fwd - right * 0.45 - up * 0.45, 0.04);
+        assert!(
+            q_ru[0] > 80 && q_ru[1] < 20 && q_ru[2] < 20,
+            "face {face} +R,+U must reflect RED, got {q_ru:?}"
+        );
+        assert!(
+            q_lu[1] > 80 && q_lu[0] < 20 && q_lu[2] < 20,
+            "face {face} -R,+U must reflect GREEN, got {q_lu:?}"
+        );
+        assert!(
+            q_rd[2] > 80 && q_rd[0] < 20 && q_rd[1] < 20,
+            "face {face} +R,-U must reflect BLUE, got {q_rd:?}"
+        );
+        assert!(
+            q_ld[0] > 80 && q_ld[1] > 80 && q_ld[2] < 20,
+            "face {face} -R,-U must reflect YELLOW, got {q_ld:?}"
+        );
+    }
+
+    // Verify mip filtering: high roughness on face 0 center blends all 4 quadrant colors (R:G:B ≈ 2:2:1).
+    let rough_px = sample_cubemap_dir(Vec3::new(1.0, 0.0, 0.0), 0.65);
+    assert!(
+        rough_px[0] > 20 && rough_px[1] > 20 && rough_px[2] > 10,
+        "rough mip lookup must average all 4 quadrant colors via mip chain, got {rough_px:?}"
+    );
+
+    // Verify PassProfiler aggregates EnvProbe + main ScenePass discards transient MSAA/depth,
+    // and populate a clean sky-blue horizon/zenith cubemap across all 6 faces for sections 2..4!
+    for face in 0..6u8 {
+        let col = if face == 3 {
+            [0.08, 0.08, 0.08, 1.0]
+        } else {
+            [0.1, 0.4, 0.9, 1.0]
+        };
+        engine.begin_env_probe_face(face, col);
+        engine.end_env_probe_face();
+    }
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.present().unwrap();
+    let stats = engine.last_flush_stats();
+    assert_eq!(stats.scene_passes, 1);
+    assert!(stats.depth_discards >= 1);
+    let timings = engine.last_pass_timings();
+    assert_eq!(
+        timings.iter().filter(|t| t.label == "EnvProbe").count(),
+        1,
+        "PassProfiler must aggregate all 6 EnvProbe faces + mips into one row: {timings:?}"
+    );
+
+    // 2. Dry vs Wet horizontal vs vertical WET_SURFACE asphalt + post-combiner night GGX over dark road!
+    let dark_asphalt_px = [24u8, 24, 24, 255].repeat(4);
+    let dark_tex = engine
+        .upload_texture(
+            TextureId::INVALID,
+            &[TextureMipLevel {
+                width: 2,
+                height: 2,
+                pitch: 8,
+                data: &dark_asphalt_px,
+            }],
+            TextureUploadDesc {
+                format: PixelFormat::Rgba8,
+                color_key: None,
+                palette: None,
+                generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
+            },
+        )
+        .unwrap();
+
+    // Camera at (0, -10, 4) looking at (0, 0, 0) where a horizontal road sits at z = 0,
+    // plus a spotlight at (0, 10, 4) aimed toward (0, 0, 0) so H aligns near (0, 0, 1)!
+    let cam_pos = Vec3::new(0.0, -10.0, 4.0);
+    let cam_fwd = (Vec3::ZERO - cam_pos).normalized();
+    let cam_right = cam_fwd.cross(Vec3::new(0.0, 0.0, 1.0)).normalized();
+    let cam_up = cam_right.cross(cam_fwd).normalized();
+    let cam_world = Mat3x4 {
+        m: [
+            cam_right.x,
+            cam_right.y,
+            cam_right.z,
+            cam_fwd.x,
+            cam_fwd.y,
+            cam_fwd.z,
+            cam_up.x,
+            cam_up.y,
+            cam_up.z,
+            cam_pos.x,
+            cam_pos.y,
+            cam_pos.z,
+        ],
+    };
+    let cam = openkor_scene::VisibilityCamera {
+        view_mat: cam_world.inverse(),
+        proj_mat: openkor_render::build_perspective_proj(1.5, 1.5, false, Some(1.0)),
+        viewport_width: 128,
+        viewport_height: 128,
+        near_z: 0.5,
+        far_z: 200.0,
+        has_d3d_device: true,
+        ..Default::default()
+    };
+    let (view_4x4, _) = build_d3d_camera_matrices(&cam.view_mat, &cam.proj_mat, cam.near_z, None);
+    let root_view = PortalViewState::from_camera(&cam);
+    let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, 128, 128]);
+
+    let night_spot = LightDesc {
+        kind: LightType::Spot,
+        position: [0.0, 10.0, 4.0],
+        direction: [0.0, -10.0 / 10.77, -4.0 / 10.77],
+        diffuse: [2.5, 2.3, 2.0, 1.0],
+        ambient: [0.0; 4],
+        attenuation: [1.0, 0.0, 0.0],
+        range: 60.0,
+        falloff: 1.0,
+        theta: 0.6,
+        phi: 1.1,
+        grazing_lift: 0.35,
+        shadow_slot: -1,
+        shadow_strength: 0.0,
+    };
+
+    let render_road = |eng: &mut RenderEngine,
+                       sem: SemanticMaterial,
+                       norm: Vec3,
+                       lighting_enable: bool,
+                       wet: f32,
+                       rain: f32|
+     -> [u8; 4] {
+        eng.set_surface_wetness(wet, rain, 1.5);
+        let mut st = Draw3DState {
+            is_rhw: false,
+            has_diffuse: !lighting_enable,
+            has_normal: true,
+            lighting_enable,
+            color_vertex: !lighting_enable,
+            z_enable: true,
+            z_write_enable: true,
+            z_func: CompareFunc::LessEqual,
+            cull_mode: CullMode::None,
+            primitive: PrimitiveType::TriangleList,
+            view_matrix: view_4x4,
+            proj_matrix: dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport::full(128, 128),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+            material: MaterialDesc {
+                diffuse: [1.0, 1.0, 1.0, 1.0],
+                ambient: [1.0, 1.0, 1.0, 1.0],
+                emissive: [0.0, 0.0, 0.0, 1.0],
+            },
+            semantic_material: sem,
+            ..Default::default()
+        };
+        st.stages[0].texture = dark_tex;
+        st.stages[0].color_op = 4; // MODULATE
+        st.stages[0].color_arg1 = 2;
+        st.stages[0].color_arg2 = 0;
+
+        let verts = quad_3d(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            8.0,
+            norm,
+            [255; 4],
+        );
+        eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        eng.begin_clustered_view(&ClusteredViewDesc {
+            view_matrix: view_4x4,
+            proj_matrix: dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport::full(128, 128),
+            near_z: 0.5,
+            far_z: 200.0,
+            sky_ambient: [0.05, 0.05, 0.06, 1.0],
+            ground_ambient: [0.03, 0.03, 0.04, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[night_spot],
+        });
+        eng.draw_3d(&st, &verts, None).unwrap();
+        eng.end_clustered_view();
+        eng.present().unwrap();
+        let fb = read_rgba(eng, ReadbackSource::Scene);
+        px_rgba(&fb, 128, 64, 64)
+    };
+
+    let asphalt_sem = SemanticMaterial {
+        class: SurfaceClass::Asphalt,
+        roughness: 0.85,
+        metallic: 0.0,
+        clearcoat: 0.0,
+        flags: SurfaceFlags::WET_SURFACE | SurfaceFlags::RECEIVES_SHADOW,
+        ..SemanticMaterial::default()
+    };
+    let dry_road = render_road(
+        &mut engine,
+        asphalt_sem,
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        0.0,
+        0.0,
+    );
+    let wet_road = render_road(
+        &mut engine,
+        asphalt_sem,
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        1.0,
+        1.0,
+    );
+    assert!(
+        wet_road[0] > dry_road[0] + 40 && wet_road[2] > dry_road[2] + 40,
+        "wet horizontal road must produce post-combiner GGX specular + cubemap reflection over dark asphalt (dry={dry_road:?}, wet={wet_road:?})"
+    );
+
+    // Vertical `WET_SURFACE` guardrail (normal = (0, -1, 0), z = 0 <= 0.75) MUST stay dry!
+    let dry_rail = render_road(
+        &mut engine,
+        asphalt_sem,
+        Vec3::new(0.0, -1.0, 0.0),
+        true,
+        0.0,
+        0.0,
+    );
+    let wet_rail = render_road(
+        &mut engine,
+        asphalt_sem,
+        Vec3::new(0.0, -1.0, 0.0),
+        true,
+        1.0,
+        1.0,
+    );
+    assert_eq!(
+        dry_rail, wet_rail,
+        "vertical WET_SURFACE guardrail must stay completely unaffected by wetness/puddles"
+    );
+
+    // 3. Matte/satin CarPaint (roughness=0.55, clearcoat=0.0) stays dramatically softer than Chrome!
+    let paint_px = render_road(
+        &mut engine,
+        SemanticMaterial {
+            class: SurfaceClass::CarPaint,
+            roughness: 0.55,
+            metallic: 0.0,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        },
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        0.0,
+        0.0,
+    );
+    let chrome_px = render_road(
+        &mut engine,
+        SemanticMaterial {
+            class: SurfaceClass::Chrome,
+            roughness: 0.12,
+            metallic: 0.95,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::REFLECTIVE | SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        },
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        0.0,
+        0.0,
+    );
+    assert!(
+        chrome_px[2] > paint_px[2] + 35,
+        "default satin CarPaint must stay non-mirror compared to Chrome (paint={paint_px:?}, chrome={chrome_px:?})"
+    );
+
+    // 4. Unlit IS_WATER & lit Glass reflect bright +Z sky cubemap!
+    let water_px = render_road(
+        &mut engine,
+        SemanticMaterial {
+            class: SurfaceClass::Water,
+            roughness: 0.06,
+            metallic: 0.0,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::IS_WATER | SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        },
+        Vec3::new(0.0, 0.0, 1.0),
+        false,
+        0.0,
+        0.0,
+    );
+    let glass_px = render_road(
+        &mut engine,
+        SemanticMaterial {
+            class: SurfaceClass::Glass,
+            roughness: 0.08,
+            metallic: 0.0,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::REFRACTIVE_GLASS | SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        },
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        0.0,
+        0.0,
+    );
+    assert!(
+        water_px[2] > water_px[0] + 40,
+        "unlit IS_WATER must reflect blue +Z sky cubemap, got {water_px:?}"
+    );
+    assert!(
+        glass_px[2] > 60,
+        "lit REFRACTIVE_GLASS must reflect cubemap, got {glass_px:?}"
+    );
+
+    // 4b. Classic lighting (`SHADING_MODE == 1u`) + `ReflectionQuality::High`: `IS_FOLIAGE` MUST
+    //     suppress GGX specular while non-foliage glossy surfaces retain specular!
+    {
+        let render_classic_lit = |eng: &mut RenderEngine, flags: u32| -> [u8; 4] {
+            let mut st = Draw3DState {
+                is_rhw: false,
+                has_diffuse: false,
+                has_normal: true,
+                lighting_enable: true,
+                color_vertex: false,
+                z_enable: true,
+                z_write_enable: true,
+                z_func: CompareFunc::LessEqual,
+                cull_mode: CullMode::None,
+                primitive: PrimitiveType::TriangleList,
+                view_matrix: view_4x4,
+                proj_matrix: dev_vp.proj_4x4,
+                pixel_viewport: PixelViewport::full(128, 128),
+                logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+                material: MaterialDesc {
+                    diffuse: [1.0, 1.0, 1.0, 1.0],
+                    ambient: [1.0, 1.0, 1.0, 1.0],
+                    emissive: [0.0, 0.0, 0.0, 1.0],
+                },
+                semantic_material: SemanticMaterial {
+                    class: SurfaceClass::Default,
+                    roughness: 0.08,
+                    metallic: 0.0,
+                    clearcoat: 0.0,
+                    flags,
+                    ..SemanticMaterial::default()
+                },
+                ..Default::default()
+            };
+            st.lights[0] = night_spot;
+            st.light_count = 1;
+            st.stages[0].texture = dark_tex;
+            st.stages[0].color_op = 4; // MODULATE
+            st.stages[0].color_arg1 = 2;
+            st.stages[0].color_arg2 = 0;
+
+            let verts = quad_3d(
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                8.0,
+                Vec3::new(0.0, 0.0, 1.0),
+                [255; 4],
+            );
+            eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            eng.draw_3d(&st, &verts, None).unwrap();
+            eng.present().unwrap();
+            let fb = read_rgba(eng, ReadbackSource::Scene);
+            px_rgba(&fb, 128, 64, 64)
+        };
+        let glossy_classic = render_classic_lit(&mut engine, SurfaceFlags::RECEIVES_SHADOW);
+        let foliage_classic = render_classic_lit(
+            &mut engine,
+            SurfaceFlags::IS_FOLIAGE | SurfaceFlags::RECEIVES_SHADOW,
+        );
+        assert!(
+            glossy_classic[0] > foliage_classic[0] + 60,
+            "SHADING_MODE == 1u must suppress GGX specular on IS_FOLIAGE (glossy={glossy_classic:?}, foliage={foliage_classic:?})"
+        );
+    }
+
+    // 4c. Active CSM shadows + `ReflectionQuality::High`: both unlit `IS_WATER` and lit
+    //     `REFRACTIVE_GLASS` must attenuate cubemap IBL inside CSM shadow!
+    {
+        use openkor_render::{
+            CsmCameraBasis, CsmCascadeCache, CsmPlanInput, ShadowDrawDesc, ShadowQuality,
+        };
+        engine.set_shadow_quality(ShadowQuality::Medium);
+        let sun_dir = Vec3::new(0.0, 0.0, -1.0);
+        let mut csm_cache = CsmCascadeCache::new();
+        let csm_plan = csm_cache.plan_frame(&CsmPlanInput {
+            quality: ShadowQuality::Medium,
+            map_resolution: engine.effective_shadow_resolution(),
+            camera: CsmCameraBasis {
+                world_pos: Vec3::new(0.0, -12.0, 4.0),
+                right: Vec3::new(1.0, 0.0, 0.0),
+                forward: Vec3::new(0.0, 0.9487, -0.3162),
+                up: Vec3::new(0.0, 0.3162, 0.9487),
+                tan_half_x: 0.7,
+                tan_half_y: 0.7,
+            },
+            light_dir: sun_dir,
+            is_night: false,
+            strength: 1.0,
+            fog_end: 200.0,
+        });
+        // Opaque shadow caster covering `x in [-12, 0]`, `y in [-12, 12]` at `z = 6.0`.
+        let occ_left = quad_3d(
+            Vec3::new(-6.0, 0.0, 6.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            6.0,
+            Vec3::new(0.0, 0.0, 1.0),
+            [255; 4],
+        );
+        for &task in csm_plan.cascades.iter().take(csm_plan.active_cascades) {
+            engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
+            engine.draw_shadow_3d(&ShadowDrawDesc::default(), &occ_left, None);
+            engine.end_shadow_cascade();
+        }
+        engine.set_csm_shadow_uniforms(&csm_plan.uniforms);
+        let sun_light = LightDesc {
+            kind: LightType::Directional,
+            direction: [0.0, 0.0, -1.0],
+            diffuse: [0.8, 0.8, 0.8, 1.0],
+            ..LightDesc::default()
+        };
+        let render_csm_refl = |eng: &mut RenderEngine,
+                               sem: SemanticMaterial,
+                               lighting_enable: bool|
+         -> ([u8; 4], [u8; 4]) {
+            let mut st = Draw3DState {
+                is_rhw: false,
+                has_diffuse: !lighting_enable,
+                has_normal: true,
+                lighting_enable,
+                color_vertex: !lighting_enable,
+                z_enable: true,
+                z_write_enable: true,
+                z_func: CompareFunc::LessEqual,
+                cull_mode: CullMode::None,
+                primitive: PrimitiveType::TriangleList,
+                view_matrix: view_4x4,
+                proj_matrix: dev_vp.proj_4x4,
+                pixel_viewport: PixelViewport::full(128, 128),
+                logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+                material: MaterialDesc {
+                    diffuse: [1.0, 1.0, 1.0, 1.0],
+                    ambient: [1.0, 1.0, 1.0, 1.0],
+                    emissive: [0.0, 0.0, 0.0, 1.0],
+                },
+                semantic_material: sem,
+                ..Default::default()
+            };
+            st.stages[0].texture = dark_tex;
+            st.stages[0].color_op = 4; // MODULATE
+            st.stages[0].color_arg1 = 2;
+            st.stages[0].color_arg2 = 0;
+
+            let verts = quad_3d(
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                8.0,
+                Vec3::new(0.0, 0.0, 1.0),
+                [255; 4],
+            );
+            eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            if lighting_enable {
+                eng.begin_clustered_view(&ClusteredViewDesc {
+                    view_matrix: view_4x4,
+                    proj_matrix: dev_vp.proj_4x4,
+                    pixel_viewport: PixelViewport::full(128, 128),
+                    near_z: 0.5,
+                    far_z: 200.0,
+                    sky_ambient: [0.05, 0.05, 0.06, 1.0],
+                    ground_ambient: [0.03, 0.03, 0.04, 1.0],
+                    hemi_up: [0.0, 0.0, 1.0],
+                    directional_lights: &[sun_light],
+                    local_lights: &[],
+                });
+            }
+            eng.draw_3d(&st, &verts, None).unwrap();
+            if lighting_enable {
+                eng.end_clustered_view();
+            }
+            eng.present().unwrap();
+            let fb = read_rgba(eng, ReadbackSource::Scene);
+            // Left half (x = 32) is shadowed (`x_world < 0`), right half (x = 96) is sunlit (`x_world > 0`).
+            (px_rgba(&fb, 128, 32, 64), px_rgba(&fb, 128, 96, 64))
+        };
+        let (w_sh, w_lit) = render_csm_refl(
+            &mut engine,
+            SemanticMaterial {
+                class: SurfaceClass::Water,
+                roughness: 0.06,
+                metallic: 0.0,
+                clearcoat: 0.0,
+                flags: SurfaceFlags::IS_WATER | SurfaceFlags::RECEIVES_SHADOW,
+                ..SemanticMaterial::default()
+            },
+            false,
+        );
+        let (g_sh, g_lit) = render_csm_refl(
+            &mut engine,
+            SemanticMaterial {
+                class: SurfaceClass::Glass,
+                roughness: 0.08,
+                metallic: 0.0,
+                clearcoat: 0.0,
+                flags: SurfaceFlags::REFRACTIVE_GLASS | SurfaceFlags::RECEIVES_SHADOW,
+                ..SemanticMaterial::default()
+            },
+            true,
+        );
+        assert!(
+            w_sh[2] + 25 < w_lit[2],
+            "unlit IS_WATER cubemap IBL must attenuate in CSM shadow (sh={w_sh:?}, lit={w_lit:?})"
+        );
+        assert!(
+            g_sh[2] + 15 < g_lit[2] && g_sh[0] + 10 < g_lit[0],
+            "lit REFRACTIVE_GLASS diffuse + cubemap IBL must attenuate in CSM shadow (sh={g_sh:?}, lit={g_lit:?})"
+        );
+        engine.set_shadow_quality(ShadowQuality::Off);
+    }
+
+    // 5. PuddleMask and Roughness debug views work BOTH at ReflectionQuality::High AND Off!
+    for &qual in &[ReflectionQuality::High, ReflectionQuality::Off] {
+        engine.set_reflection_quality(qual);
+        engine.set_render_debug_view(RenderDebugView::Roughness);
+        let r_dry = render_road(
+            &mut engine,
+            asphalt_sem,
+            Vec3::new(0.0, 0.0, 1.0),
+            true,
+            0.0,
+            0.0,
+        );
+        let r_wet = render_road(
+            &mut engine,
+            asphalt_sem,
+            Vec3::new(0.0, 0.0, 1.0),
+            true,
+            1.0,
+            1.0,
+        );
+        assert!(
+            r_dry[0] > r_wet[0] + 40,
+            "Roughness debug view at {qual:?} must show darker (smoother) wet road (dry={r_dry:?}, wet={r_wet:?})"
+        );
+        engine.set_render_debug_view(RenderDebugView::PuddleMask);
+        let p_dry = render_road(
+            &mut engine,
+            asphalt_sem,
+            Vec3::new(0.0, 0.0, 1.0),
+            true,
+            0.0,
+            0.0,
+        );
+        let p_wet = render_road(
+            &mut engine,
+            asphalt_sem,
+            Vec3::new(0.0, 0.0, 1.0),
+            true,
+            1.0,
+            1.0,
+        );
+        assert_ne!(
+            p_dry, p_wet,
+            "PuddleMask debug view at {qual:?} must visualize wetness/puddles (dry={p_dry:?}, wet={p_wet:?})"
+        );
+    }
+
+    // 6. ReflectionQuality::Off parity (debug Off): wetness=0 vs wetness=1 produces identical pixels!
+    engine.set_render_debug_view(RenderDebugView::Off);
+    engine.set_reflection_quality(ReflectionQuality::Off);
+    assert_eq!(engine.env_probe_resolution(), 0);
+    let off_dry = render_road(
+        &mut engine,
+        asphalt_sem,
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        0.0,
+        0.0,
+    );
+    let off_wet = render_road(
+        &mut engine,
+        asphalt_sem,
+        Vec3::new(0.0, 0.0, 1.0),
+        true,
+        1.0,
+        1.0,
+    );
+    assert_eq!(
+        off_dry, off_wet,
+        "ReflectionQuality::Off must be byte-identical regardless of wetness/rain"
+    );
+
+    engine.destroy_texture(cutout_tex);
+    engine.destroy_texture(dark_tex);
+}

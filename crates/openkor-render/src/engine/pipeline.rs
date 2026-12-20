@@ -28,6 +28,7 @@ pub(crate) struct FramePipeline {
     pub(crate) scene_obj_mat_bgl: wgpu::BindGroupLayout,
     pub(crate) scene_pipeline_layout: wgpu::PipelineLayout,
     pub(crate) scene_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
+    pub(crate) env_probe_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
 
     pub(crate) light_cull_bgl: wgpu::BindGroupLayout,
     pub(crate) light_cull_pipeline: wgpu::ComputePipeline,
@@ -60,12 +61,16 @@ pub(crate) struct FramePipeline {
     pub(crate) clear_color_pipeline: wgpu::RenderPipeline,
     pub(crate) clear_depth_pipeline: wgpu::RenderPipeline,
     pub(crate) clear_both_pipeline: wgpu::RenderPipeline,
+    pub(crate) env_probe_clear_color_pipeline: wgpu::RenderPipeline,
+    pub(crate) env_probe_clear_depth_pipeline: wgpu::RenderPipeline,
+    pub(crate) env_probe_clear_both_pipeline: wgpu::RenderPipeline,
 
     pub(crate) blit_shader: wgpu::ShaderModule,
     pub(crate) blit_uniform_bgl: wgpu::BindGroupLayout,
     pub(crate) blit_tex_bgl: wgpu::BindGroupLayout,
     pub(crate) blit_pipeline_layout: wgpu::PipelineLayout,
     pub(crate) blit_hdr_msaa_pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) blit_env_mip_pipeline: wgpu::RenderPipeline,
     pub(crate) blit_readback_pipeline: wgpu::RenderPipeline,
     pub(crate) blit_glass_srgb_pipeline: wgpu::RenderPipeline,
     pub(crate) present_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
@@ -164,6 +169,22 @@ impl FramePipeline {
                         has_dynamic_offset: false,
                         min_binding_size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -636,6 +657,24 @@ impl FramePipeline {
             true,
             msaa_samples,
         );
+        let env_probe_clear_color_pipeline = create_clear_pipeline(
+            device,
+            &clear_pipeline_layout,
+            &clear_shader,
+            true,
+            false,
+            1,
+        );
+        let env_probe_clear_depth_pipeline = create_clear_pipeline(
+            device,
+            &clear_pipeline_layout,
+            &clear_shader,
+            false,
+            true,
+            1,
+        );
+        let env_probe_clear_both_pipeline =
+            create_clear_pipeline(device, &clear_pipeline_layout, &clear_shader, true, true, 1);
 
         // 4. Resolve / Blit shader & pipelines.
         let blit_src = resolve_blit_wgsl();
@@ -692,6 +731,14 @@ impl FramePipeline {
                 msaa_samples,
             )
         });
+        let blit_env_mip_pipeline = create_blit_pipeline(
+            device,
+            &blit_pipeline_layout,
+            &blit_shader,
+            SCENE_HDR_FORMAT,
+            false,
+            1,
+        );
         let blit_readback_pipeline = create_blit_pipeline(
             device,
             &blit_pipeline_layout,
@@ -765,6 +812,7 @@ impl FramePipeline {
             scene_obj_mat_bgl,
             scene_pipeline_layout,
             scene_pipelines: BTreeMap::new(),
+            env_probe_pipelines: BTreeMap::new(),
             light_cull_bgl,
             light_cull_pipeline,
             shadow_pass_bgl,
@@ -793,11 +841,15 @@ impl FramePipeline {
             clear_color_pipeline,
             clear_depth_pipeline,
             clear_both_pipeline,
+            env_probe_clear_color_pipeline,
+            env_probe_clear_depth_pipeline,
+            env_probe_clear_both_pipeline,
             blit_shader,
             blit_uniform_bgl,
             blit_tex_bgl,
             blit_pipeline_layout,
             blit_hdr_msaa_pipeline,
+            blit_env_mip_pipeline,
             blit_readback_pipeline,
             blit_glass_srgb_pipeline,
             present_pipelines: Vec::new(),
@@ -873,6 +925,29 @@ impl FramePipeline {
         if self.scene_pipelines.contains_key(&key) {
             return;
         }
+        let pl = self.create_scene_pipeline_for_msaa(device, key, msaa_samples);
+        self.scene_pipelines.insert(key, pl);
+    }
+
+    /// Ensures the `1×` `Rgba16Float` `EnvProbe` `RenderPipeline` for `key` is compiled and cached.
+    pub(crate) fn ensure_env_probe_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        key: ScenePipelineKey,
+    ) {
+        if self.env_probe_pipelines.contains_key(&key) {
+            return;
+        }
+        let pl = self.create_scene_pipeline_for_msaa(device, key, 1);
+        self.env_probe_pipelines.insert(key, pl);
+    }
+
+    fn create_scene_pipeline_for_msaa(
+        &self,
+        device: &wgpu::Device,
+        key: ScenePipelineKey,
+        msaa_samples: u32,
+    ) -> wgpu::RenderPipeline {
         let cull_mode = match key.cull_mode {
             1 => Some(wgpu::Face::Back),
             2 => Some(wgpu::Face::Front),
@@ -928,9 +1003,10 @@ impl FramePipeline {
             ("SHADOW_MODE", f64::from(key.shadow_mode)),
             ("HAS_STAGE1", if key.has_stage1 { 1.0 } else { 0.0 }),
             ("DEBUG_VIEW_ON", if key.debug_view_on { 1.0 } else { 0.0 }),
+            ("REFLECTIONS_ON", if key.reflections_on { 1.0 } else { 0.0 }),
         ];
 
-        let pl = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("openkor-scene-pso"),
             layout: Some(&self.scene_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -979,8 +1055,7 @@ impl FramePipeline {
             }),
             multiview_mask: None,
             cache: None,
-        });
-        self.scene_pipelines.insert(key, pl);
+        })
     }
 
     /// Ensures a swapchain present pipeline for `surf_format` is cached and returns it.
@@ -1021,11 +1096,12 @@ impl FramePipeline {
         device: &wgpu::Device,
         msaa_samples: u32,
         shadows_enabled: bool,
+        reflections_enabled: bool,
     ) -> usize {
         let le = CompareFunc::LessEqual as u8;
         let always = CompareFunc::Always as u8;
         let world_shadow_mode = u8::from(shadows_enabled);
-        let mut keys = Vec::with_capacity(24);
+        let mut keys = Vec::with_capacity(28);
 
         // 1. Opaque world / vehicle / terrain / mirror triangles (None / Back / Front culling).
         for cull in [0u8, 1u8, 2u8] {
@@ -1047,6 +1123,7 @@ impl FramePipeline {
                     shadow_mode: world_shadow_mode,
                     has_stage1: false,
                     debug_view_on: false,
+                    reflections_on: reflections_enabled,
                 });
             }
         }
@@ -1070,6 +1147,7 @@ impl FramePipeline {
                 shadow_mode: world_shadow_mode,
                 has_stage1: false,
                 debug_view_on: false,
+                reflections_on: reflections_enabled,
             });
             if msaa_samples > 1 {
                 keys.push(ScenePipelineKey {
@@ -1089,6 +1167,7 @@ impl FramePipeline {
                     shadow_mode: world_shadow_mode,
                     has_stage1: false,
                     debug_view_on: false,
+                    reflections_on: reflections_enabled,
                 });
             }
         }
@@ -1112,6 +1191,7 @@ impl FramePipeline {
                 shadow_mode: 0,
                 has_stage1: false,
                 debug_view_on: false,
+                reflections_on: false,
             });
             keys.push(ScenePipelineKey {
                 topology: GpuTopology::TriangleList,
@@ -1130,6 +1210,7 @@ impl FramePipeline {
                 shadow_mode: 0,
                 has_stage1: false,
                 debug_view_on: false,
+                reflections_on: false,
             });
         }
 
@@ -1157,6 +1238,30 @@ impl FramePipeline {
                     shadow_mode: 0,
                     has_stage1: false,
                     debug_view_on: false,
+                    reflections_on: false,
+                });
+            }
+        }
+        if reflections_enabled {
+            for cull in [0u8, 1u8] {
+                keys.push(ScenePipelineKey {
+                    topology: GpuTopology::TriangleList,
+                    strip_indexed: false,
+                    cull_mode: cull,
+                    wireframe: false,
+                    z_write_enable: false,
+                    z_func: le,
+                    decal_depth_bias: false,
+                    alpha_to_coverage: false,
+                    blend_enable: true,
+                    src_blend: NormBlendFactor::SrcAlpha,
+                    dst_blend: NormBlendFactor::OneMinusSrcAlpha,
+                    may_discard: false,
+                    shading_mode: 2,
+                    shadow_mode: world_shadow_mode,
+                    has_stage1: false,
+                    debug_view_on: false,
+                    reflections_on: true,
                 });
             }
         }
@@ -1179,6 +1284,7 @@ impl FramePipeline {
             shadow_mode: 0,
             has_stage1: false,
             debug_view_on: false,
+            reflections_on: false,
         });
 
         for key in keys {

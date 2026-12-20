@@ -80,10 +80,10 @@ pub(super) fn request_adapter_and_device(
             || adapter_limits.max_compute_workgroup_size_z < 4
             || adapter_limits.max_compute_workgroups_per_dimension < 64
             || adapter_limits.max_storage_buffer_binding_size < CLUSTER_DATA_BUFFER_BYTES
-            || adapter_limits.max_texture_array_layers < 4
+            || adapter_limits.max_texture_array_layers < 6
         {
             return Err(RenderError::DeviceRequest(format!(
-                "adapter '{}' lacks required storage/compute/array limits (ssbo={}/{}/{}, wg_inv={}, wg_xyz={}/{}/{}, dispatch={}, ssbo_bind={}, array_layers={}; need >= 2/1/2, 64, 4/4/4, 64, {CLUSTER_DATA_BUFFER_BYTES}, 4)",
+                "adapter '{}' lacks required storage/compute/array limits (ssbo={}/{}/{}, wg_inv={}, wg_xyz={}/{}/{}, dispatch={}, ssbo_bind={}, array_layers={}; need >= 2/1/2, 64, 4/4/4, 64, {CLUSTER_DATA_BUFFER_BYTES}, 6)",
                 info.name,
                 adapter_limits.max_storage_buffers_per_shader_stage,
                 adapter_limits.max_storage_buffers_in_vertex_stage,

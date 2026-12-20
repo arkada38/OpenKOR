@@ -220,7 +220,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
   - Bind the dynamic environment cubemap in `@group(0)` at `@binding(8)` (`t_env_cubemap: texture_cube<f32>`) and `@binding(9)` (`s_env_linear: sampler`) alongside existing `FrameUniforms` (`frame_meta.y` already carries live `wetness`, extended cleanly with reflection/puddle params as needed — zero new SSBOs, staying strictly within `<= 2` SSBOs per shader stage).
   - Gate reflection/puddle/specular shading in `scene_3d.wgsl` via compile-time specialization (keeping `Classic` and unlit/sky/particle pipelines lean with zero reflection register overhead and full TBDR HSR/Early-Z).
 
-- **Milestone 5.1 — Dynamic Env Cubemap, Wet Roads / Procedural Puddles & Analytic Night Specular**
+- **Milestone 5.1 — Dynamic Env Cubemap, Wet Roads / Procedural Puddles & Analytic Night Specular** *(Done)*
   - **Single Lightweight Dynamic Environment Cubemap Probe (`EnvProbe`)**:
     - One compact `Rgba16Float` cubemap (`64²` on `Low`/`Medium`, `128²` on `High`/`Ultra`) centered on the player vehicle (excluding the player tractor itself while keeping a hitched trailer, and skipping small nearby clutter `< 15 m` so a single probe avoids duplicate-object ghosts without needing a second far-layer cubemap or depth-raymarch parallax).
     - Renders sky + terrain + large rooms via read-only `PreparedRenderFrame` traversal; updated amortized (**1 face/frame**) during normal driving and **synchronously (all 6 faces)** on teleports, world loads, camera cuts, or lighting/reflection toggles so roads and water never flash blank.

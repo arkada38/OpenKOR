@@ -1,0 +1,29 @@
+## ADDED Requirements
+
+### Requirement: Dynamic Environment Cubemap Probe Targets, Render-Pass Mip Chain, and Vulkan 1.1 Binding Compliance
+`RenderEngine` SHALL require `max_texture_array_layers >= 6`, manage a `ReflectionQuality`-scaled `Rgba16Float` cubemap (`1×1` dummy when `Off`, `64²`/`128²` active) with render-pass mip downsampling (zero storage textures), bind `@group(0) @binding(8..9)` (`env_probe_frame_bg` using dummy during face passes), route `clear()`/`draw_3d()` safely at `1×` inside `begin_env_probe_face`/`end_env_probe_face`, and aggregate `"EnvProbe"` in `PassProfiler`.
+
+#### Scenario: Six-face cubemap rendering, mip generation, and mid-frame flush safety preserve <= 2 SSBOs/stage and main TBDR discard
+- **WHEN** an offscreen `RenderEngine` enables `ReflectionQuality::High`, renders a 2×2 quadrant pattern into each of the 6 cube faces via `begin_env_probe_face` / `clear(DEPTH)` / `draw_3d` / `end_env_probe_face` (including an `OpaqueCutout` quad and a forced mid-frame `flush()` partway through a face), generates each updated face's mip chain via render-pass blits, and then submits a clustered main 3D scene pass and calls `present()`
+- **THEN** no shader stage exceeds `2` storage buffers, zero storage textures or read-write hazards occur, off-axis Z-up reflection vectors sample the exact expected quadrant on all 6 faces with smooth higher-mip filtering, cutout geometry discards cleanly at `1×` without A2C artifacts, mid-frame flush preserves open-face color and scratch depth via `StoreOp::Store`/`LoadOp::Load` without corrupting `prev_view_proj` or `hdr_dirty`, `PassProfiler` aggregates `"EnvProbe"` without dropping `SceneHDR`/`Resolve+UI`, main TBDR `StoreOp::Discard` stays intact, and `ReflectionQuality::Off` binds the dummy fallback with zero `"EnvProbe"` passes
+
+### Requirement: Pure-Rust `EnvProbeCache` Amortized and Synchronous Face Scheduler
+`crates/openkor-render` SHALL provide a deterministic `EnvProbeCache` computing right-handed (`det = +1`) Z-up 90° FOV cube-face view/projection matrices and 6-plane frustums, scheduling amortized `1`-face/frame updates during normal movement and synchronous 6-face refreshes on first frame, `invalidate()`, quality change, teleports (`> 18 m`), or abrupt weather/day-night transitions.
+
+#### Scenario: EnvProbeCache amortizes steady driving to 1 face/frame and triggers synchronous 6-face refreshes on teleports and invalidation
+- **WHEN** `EnvProbeCache::plan_frame` runs across initial frame 0, steady 1 m/frame motion for 6 consecutive frames, a `50 m` teleport jump, a day-to-night flip, `invalidate()`, and `ReflectionQuality::Off`
+- **THEN** frame 0 schedules all 6 faces synchronously, steady motion cycles exactly 1 face per frame covering all 6 faces in 6 frames, the `50 m` teleport, day-to-night flip, and `invalidate()` each schedule all 6 faces synchronously, all 6 face matrices have determinant `+1` matching the `d_cube = (x, z, y)` swizzle, and `ReflectionQuality::Off` schedules 0 faces
+
+### Requirement: Procedural Weather-Driven Puddles, Raindrop Ripples, Analytic GGX Night Specular, and Cubemap IBL
+`scene_3d.wgsl` SHALL gate reflections via `override REFLECTIONS_ON: bool`, evaluate world-space puddles and ripples on wet upward-facing (`N.z > 0.75`) `WET_SURFACE` roads, add GGX specular and mip-sampled cubemap IBL after stage combiners (preserving `IS_WATER` CSM shadows and matte `CarPaint` identified via `SurfaceClass`), and render `PuddleMask`/`Roughness` debug views even when reflections are `Off`.
+
+#### Scenario: Wet asphalt puddles, night GGX streaks, water/glass reflections, matte CarPaint, and debug views render deterministically
+- **WHEN** an offscreen `RenderEngine` renders (a) upward-facing and vertical `WET_SURFACE` asphalt at `wetness = 0.0` vs `wetness = 1.0` with `rain_intensity = 1.0` under a dark road texture and night streetlamp/headlight, (b) unlit `IS_WATER` and lit `Glass` quads reflecting a bright sky cubemap under CSM shadow, (c) a default `CarPaint` (`roughness = 0.55`, `clearcoat = 0.0`) quad, and (d) `RenderDebugView::PuddleMask` and `Roughness` (both with `ReflectionQuality::High` and `Off`)
+- **THEN** dry asphalt and vertical `WET_SURFACE` walls show zero puddle darkening or wet sheen, wet horizontal asphalt shows crisp post-combiner GGX night-light specular highlights not crushed by dark road albedo plus smooth puddles and ripples, unlit `IS_WATER` and `Glass` reflect the live cubemap while attenuating under CSM shadows, default `CarPaint` shows only subtle rough-mip bounce without mirror glare, `PuddleMask` and `Roughness` produce distinct deterministic visualizations even when reflections are `Off`, and `ReflectionQuality::Off` restores exact unreflected output
+
+### Requirement: Semantic Asphalt Wet-Surface Classification and Static Road Reflection Suppression
+`SemanticMaterial` SHALL tag all `SurfaceClass::Asphalt` materials with `SurfaceFlags::WET_SURFACE` while preserving grounded `CarPaint` defaults (`roughness = 0.55`, `clearcoat = 0.0`), and `WeatherVisuals::populate_overrides` SHALL suppress the legacy static `mat_refl_road` planar sky-stretch reflection when dynamic Phase 5 reflections are active so wet roads do not double-reflect.
+
+#### Scenario: Retail asphalt receives WET_SURFACE while CarPaint stays matte and legacy planar road reflection yields to dynamic reflections
+- **WHEN** `SemanticMaterial` classifies `mat_road01`, `mat_refl_road`, `asphalt_main`, and `mat_kamaz_body`, and `WeatherVisuals::populate_overrides` runs in rain with dynamic reflections off vs on
+- **THEN** all retail asphalt materials carry `SurfaceFlags::WET_SURFACE`, `mat_kamaz_body` keeps `roughness == 0.55` and `clearcoat == 0.0`, and `WeatherVisuals::populate_overrides` sets `mat_refl_road` planar reflect to `> 0.0` only when dynamic reflections are off and `0.0` when dynamic reflections are active

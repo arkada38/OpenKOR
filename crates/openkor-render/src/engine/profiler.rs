@@ -7,15 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Maximum passes profiled per flush/frame (bounded for `dev_menu` Tab 5 and query set size).
-pub const MAX_PROFILED_PASSES: usize = 32;
+pub const MAX_PROFILED_PASSES: usize = 64;
 
-/// Pass label whose per-cascade CPU and GPU durations are aggregated into a single row.
+/// Pass labels whose per-cascade/tile/face CPU and GPU durations are aggregated into one row.
 pub(crate) const SHADOW_CSM_PASS_LABEL: &str = "ShadowCSM";
 pub(crate) const SHADOW_SPOT_PASS_LABEL: &str = "ShadowSpot";
+pub(crate) const ENV_PROBE_PASS_LABEL: &str = "EnvProbe";
 
 #[inline]
-fn is_aggregated_shadow_label(label: &str) -> bool {
-    label == SHADOW_CSM_PASS_LABEL || label == SHADOW_SPOT_PASS_LABEL
+fn is_aggregated_pass_label(label: &str) -> bool {
+    label == SHADOW_CSM_PASS_LABEL
+        || label == SHADOW_SPOT_PASS_LABEL
+        || label == ENV_PROBE_PASS_LABEL
 }
 
 /// Number of `MAP_READ | COPY_DST` timestamp readback ring slots to survive multi-flush frames.
@@ -214,11 +217,18 @@ impl PassProfiler {
         })
     }
 
-    /// Records the CPU encoding duration of a completed render pass.
+    /// Records the CPU encoding duration of a completed render pass, aggregating repeated
+    /// shadow/probe labels in-place before checking `MAX_PROFILED_PASSES`.
     pub(crate) fn record_cpu_pass(&mut self, label: &'static str, elapsed: Duration) {
+        let ms = elapsed.as_secs_f64() as f32 * 1000.0;
+        if is_aggregated_pass_label(label)
+            && let Some(existing) = self.flush_cpu.iter_mut().find(|(l, _)| *l == label)
+        {
+            existing.1 += ms;
+            return;
+        }
         if self.flush_cpu.len() < MAX_PROFILED_PASSES {
-            self.flush_cpu
-                .push((label, elapsed.as_secs_f64() as f32 * 1000.0));
+            self.flush_cpu.push((label, ms));
         }
     }
 
@@ -288,7 +298,7 @@ impl PassProfiler {
         // into one row per label.
         let mut gpu_used = [false; MAX_PROFILED_PASSES];
         for &(label, cpu_ms) in &self.flush_cpu {
-            if is_aggregated_shadow_label(label)
+            if is_aggregated_pass_label(label)
                 && let Some(existing) = self.last_timings.iter_mut().find(|s| s.label == label)
             {
                 existing.cpu_ms += cpu_ms;
@@ -381,7 +391,7 @@ impl PassProfiler {
                                 ((end - start) as f64) * self.timestamp_period_ns / 1_000_000.0;
                             if ms.is_finite() && (0.0..=10_000.0).contains(&ms) {
                                 let ms_f32 = ms as f32;
-                                if is_aggregated_shadow_label(label)
+                                if is_aggregated_pass_label(label)
                                     && let Some((_, acc)) =
                                         parsed.iter_mut().find(|(l, _)| *l == *label)
                                 {

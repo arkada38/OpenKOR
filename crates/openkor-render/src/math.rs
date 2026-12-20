@@ -365,6 +365,8 @@ pub struct ScenePipelineKey {
     pub has_stage1: bool,
     /// `true` only while an F11 render debug overlay is active (`RenderDebugView != Off`).
     pub debug_view_on: bool,
+    /// `true` only when Phase 5 dynamic cubemap / wet-road / GGX reflections are enabled for this draw.
+    pub reflections_on: bool,
 }
 
 impl ScenePipelineKey {
@@ -433,6 +435,7 @@ impl ScenePipelineKey {
             shadow_mode: 0,
             has_stage1: false,
             debug_view_on: false,
+            reflections_on: false,
         }
     }
 
@@ -446,12 +449,14 @@ impl ScenePipelineKey {
         shadow_mode: u8,
         has_stage1: bool,
         debug_view_on: bool,
+        reflections_on: bool,
     ) -> Self {
         self.may_discard = may_discard && !self.alpha_to_coverage;
         self.shading_mode = shading_mode;
         self.shadow_mode = shadow_mode;
         self.has_stage1 = has_stage1;
         self.debug_view_on = debug_view_on;
+        self.reflections_on = reflections_on;
         self
     }
 }

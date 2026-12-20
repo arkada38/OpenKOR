@@ -8,6 +8,7 @@
 mod block_on;
 mod dev_menu_font8x16;
 pub mod engine;
+pub mod env_probe;
 pub mod formats_upload;
 pub mod math;
 pub mod pixels;
@@ -21,6 +22,11 @@ pub mod ui_renderer;
 pub mod world_emitters;
 
 pub use engine::{MAX_PROFILED_PASSES, PassTimingSample, RenderEngine};
+pub use env_probe::{
+    ENV_PROBE_FACE_COUNT, ENV_PROBE_FAR_Z, ENV_PROBE_MAX_ROOM_DIST_M, ENV_PROBE_MIN_CLUTTER_DIST_M,
+    ENV_PROBE_NEAR_Z, ENV_PROBE_STILLNESS_JUMP, ENV_PROBE_TELEPORT_DIST_M, EnvProbeCache,
+    EnvProbeFaceTask, EnvProbeFramePlan, build_env_probe_face_camera, env_probe_face_basis,
+};
 pub use formats_upload::{
     BackdropTexture, MaskTexture, SceneAssetBank, upload_fon_atlas, upload_msk,
     upload_msk_with_space, upload_sft_atlas, upload_txr, upload_txr_with_space,

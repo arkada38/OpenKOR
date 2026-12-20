@@ -89,6 +89,9 @@ pub struct WeatherLiveParams {
     pub wave_value: f32,
     /// Retail `Effects_FromSettings` `g_wq696064` road-surface reflections gate (`grf > 50 && dtl > 50`).
     pub reflections_enabled: bool,
+    /// Deviation DEV-037: when Phase 5 dynamic cubemap/wet-road reflections are active, suppress
+    /// retail's flat static `mat_refl_road` planar sky-stretch so wet roads do not double-reflect.
+    pub dynamic_reflections_active: bool,
     /// Camera world pose applied to `"Observer"` (parent of `"sun_s0"` in `COMMON.B3D`).
     pub observer_world_mat: Option<Mat3x4>,
     /// Precomputed retail `Sun_FlareStep` (`sun_g0`/`sun_g1`/`sun_s0..sun_s8`) state.
@@ -128,6 +131,7 @@ impl Default for WeatherLiveParams {
             stillness: 0.0,
             wave_value: 0.0,
             reflections_enabled: true,
+            dynamic_reflections_active: false,
             observer_world_mat: None,
             sun_flare_hide_all: true,
             sun_flare_mat: None,
@@ -465,7 +469,7 @@ impl WeatherVisuals {
         backup.prev_palette4 = Some(assets.shared_palette_entry(4));
         let g4 = params.root_palette_grey;
         assets.set_shared_palette_entry(4, [g4, g4, g4]);
-        let road_refl = if params.reflections_enabled {
+        let road_refl = if params.reflections_enabled && !params.dynamic_reflections_active {
             (clamp01(params.stillness) * 0.2).clamp(0.0, 0.2)
         } else {
             0.0
@@ -794,7 +798,7 @@ impl WeatherVisuals {
         let g4 = params.root_palette_grey;
         assets.set_shared_palette_entry(4, [g4, g4, g4]);
 
-        let road_refl = if params.reflections_enabled {
+        let road_refl = if params.reflections_enabled && !params.dynamic_reflections_active {
             (clamp01(params.stillness) * 0.2).clamp(0.0, 0.2)
         } else {
             0.0

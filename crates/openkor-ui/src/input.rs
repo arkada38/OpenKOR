@@ -9,7 +9,8 @@ use crate::hud::{
     ContextPanelSnapshot, HudSnapshot, MapMode, TopHudConfig, top_dash_bar_layout_ex,
 };
 use crate::openkor_settings::{
-    GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, ShadowQuality,
+    GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, ReflectionQuality,
+    ShadowQuality,
 };
 use openkor_vfs::Vfs;
 
@@ -352,6 +353,7 @@ impl UiOptions {
             draw_distance_scale: self.openkor.draw_distance_scale(),
             clustered_lighting: self.openkor.clustered_lighting,
             shadows: self.openkor.shadows,
+            reflections: self.openkor.reflections,
         }
     }
 
@@ -667,6 +669,7 @@ pub enum UiAction {
         draw_distance_scale: f32,
         clustered_lighting: bool,
         shadows: ShadowQuality,
+        reflections: ReflectionQuality,
     },
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),

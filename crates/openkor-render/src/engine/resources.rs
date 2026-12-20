@@ -1105,6 +1105,10 @@ impl RenderEngine {
             .ensure_scene_pipeline(&self.device, key, self.targets.msaa_samples);
     }
 
+    pub(super) fn ensure_env_probe_pipeline(&mut self, key: ScenePipelineKey) {
+        self.pipeline.ensure_env_probe_pipeline(&self.device, key);
+    }
+
     pub(super) fn ensure_scene_vb(&mut self, needed: usize) {
         ensure_raw_buffer(
             &self.device,
@@ -1164,6 +1168,7 @@ impl RenderEngine {
         });
         self.buffers.cluster_data_capacity = CLUSTER_DATA_BUFFER_BYTES;
         self.buffers.frame_bg = None;
+        self.buffers.env_probe_frame_bg = None;
         self.buffers.compute_bg = None;
         true
     }
@@ -1190,6 +1195,7 @@ impl RenderEngine {
         );
         if lights_grew {
             self.buffers.frame_bg = None;
+            self.buffers.env_probe_frame_bg = None;
         }
         if cluster_grew || cull_grew || lights_grew || self.buffers.compute_bg.is_none() {
             let (cull_buf, _) = self.buffers.cull_ub.as_ref().expect("cull_ub allocated");
@@ -1305,9 +1311,95 @@ impl RenderEngine {
                             size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
                         }),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.env_probe_targets.sampling_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::Sampler(&self.env_linear_sampler),
+                    },
                 ],
             });
             self.buffers.frame_bg = Some(bg);
+        }
+        if frame_grew || lights_grew || self.buffers.env_probe_frame_bg.is_none() {
+            let (frame_buf, _) = self.buffers.frame_ub.as_ref().expect("frame_ub allocated");
+            let (lights_buf, _) = self
+                .buffers
+                .lights_sb
+                .as_ref()
+                .expect("lights_sb allocated");
+            // Companion bind group used exclusively during `EnvProbe` face passes: binds the
+            // `1×1×6` dummy cubemap at `@binding(8)` so writing mip 0 of the active cubemap
+            // never triggers a WebGPU/Vulkan read-write texture hazard.
+            let probe_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-env-probe-frame-bg"),
+                layout: &self.pipeline.scene_frame_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: frame_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(FRAME_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.buffers.cluster_data_sb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.shadow_ub,
+                            offset: 0,
+                            size: NonZeroU64::new(SHADOW_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.shadow_targets.sampling_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.shadow_cmp_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.spot_shadow_targets.sampling_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.spot_shadow_ub,
+                            offset: 0,
+                            size: NonZeroU64::new(SPOT_SHADOW_UNIFORMS_SIZE),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.env_probe_targets.dummy_view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::Sampler(&self.env_linear_sampler),
+                    },
+                ],
+            });
+            self.buffers.env_probe_frame_bg = Some(probe_bg);
         }
     }
 

@@ -8,6 +8,7 @@ override SHADING_MODE: u32 = 1u;
 override SHADOW_MODE: u32 = 0u;
 override HAS_STAGE1: bool = false;
 override DEBUG_VIEW_ON: bool = false;
+override REFLECTIONS_ON: bool = false;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -282,18 +283,6 @@ fn pass_alpha_func(fn_id: u32, a: f32, ref_a: f32) -> bool {
     return true;
 }
 
-const POISSON_9: array<vec2<f32>, 9> = array<vec2<f32>, 9>(
-    vec2<f32>(0.000000, 0.000000),
-    vec2<f32>(0.453990, 0.211325),
-    vec2<f32>(-0.211325, 0.453990),
-    vec2<f32>(-0.453990, -0.211325),
-    vec2<f32>(0.211325, -0.453990),
-    vec2<f32>(0.883883, -0.353553),
-    vec2<f32>(0.353553, 0.883883),
-    vec2<f32>(-0.883883, 0.353553),
-    vec2<f32>(-0.353553, -0.883883),
-);
-
 const POISSON_12: array<vec2<f32>, 12> = array<vec2<f32>, 12>(
     vec2<f32>(-0.326212, -0.405810),
     vec2<f32>(-0.840144, -0.073580),
@@ -308,10 +297,6 @@ const POISSON_12: array<vec2<f32>, 12> = array<vec2<f32>, 12>(
     vec2<f32>(-0.321940, -0.932615),
     vec2<f32>(-0.791559, -0.597710),
 );
-
-fn ign_noise(clip_xy: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(clip_xy, vec2<f32>(0.06711056, 0.00583715))));
-}
 
 fn select_csm_cascade(world_pos: vec3<f32>) -> vec4<f32> {
     let count = min(shadow.shadow_meta.x, 4u);
@@ -338,7 +323,6 @@ fn sample_cascade_pcf(
     uv: vec2<f32>,
     depth: f32,
     filter_mode: u32,
-    clip_xy: vec2<f32>,
 ) -> f32 {
     let dims = vec2<f32>(textureDimensions(t_csm_shadow));
     let inv_dims = 1.0 / max(dims, vec2<f32>(1.0));
@@ -351,34 +335,28 @@ fn sample_cascade_pcf(
         let s3 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>(o.x, o.y), layer, depth);
         return (s0 + s1 + s2 + s3) * 0.25;
     }
-    let angle = ign_noise(clip_xy) * 6.2831853;
-    let ca = cos(angle);
-    let sa = sin(angle);
     if (filter_mode == 1u) {
-        let radius = inv_dims * 1.5;
-        var sum = 0.0;
-        for (var i = 0u; i < 9u; i = i + 1u) {
-            let d = POISSON_9[i];
-            let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-            sum = sum + textureSampleCompareLevel(
-                t_csm_shadow,
-                s_shadow_cmp,
-                uv + rot * radius,
-                layer,
-                depth,
-            );
-        }
-        return sum * (1.0 / 9.0);
+        // Crisp world-stable deterministic 3×3 Tent PCF (zero screen-space noise boiling).
+        let o = inv_dims * 0.85;
+        let s00 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>(-o.x, -o.y), layer, depth);
+        let s10 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>( 0.0, -o.y), layer, depth);
+        let s20 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>( o.x, -o.y), layer, depth);
+        let s01 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>(-o.x,  0.0), layer, depth);
+        let s11 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv, layer, depth);
+        let s21 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>( o.x,  0.0), layer, depth);
+        let s02 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>(-o.x,  o.y), layer, depth);
+        let s12 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>( 0.0,  o.y), layer, depth);
+        let s22 = textureSampleCompareLevel(t_csm_shadow, s_shadow_cmp, uv + vec2<f32>( o.x,  o.y), layer, depth);
+        return (s00 + s20 + s02 + s22 + 2.0 * (s10 + s01 + s21 + s12) + 4.0 * s11) * (1.0 / 16.0);
     }
-    let radius = inv_dims * 1.8;
+    // Crisp world-stable fixed-orientation 12-tap Poisson PCF.
+    let radius = inv_dims * 1.1;
     var sum = 0.0;
     for (var i = 0u; i < 12u; i = i + 1u) {
-        let d = POISSON_12[i];
-        let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
         sum = sum + textureSampleCompareLevel(
             t_csm_shadow,
             s_shadow_cmp,
-            uv + rot * radius,
+            uv + POISSON_12[i] * radius,
             layer,
             depth,
         );
@@ -390,7 +368,6 @@ fn sample_csm_shadow(
     world_pos: vec3<f32>,
     world_norm: vec3<f32>,
     light_dir: vec3<f32>,
-    clip_xy: vec2<f32>,
     is_foliage_or_ds: bool,
 ) -> f32 {
     if (shadow.shadow_meta.z == 0u || shadow.shadow_params.x <= 0.001) {
@@ -429,7 +406,6 @@ fn sample_csm_shadow(
         clamp(uv_c, vec2<f32>(0.001), vec2<f32>(0.999)),
         clamp(ndc_c.z, 0.0, 1.0),
         near_filter,
-        clip_xy,
     );
 
     let edge = max(abs(sel.x - 0.5), abs(sel.y - 0.5));
@@ -449,7 +425,7 @@ fn sample_csm_shadow(
             && ndc_n.z >= 0.0
             && ndc_n.z <= 1.0
         ) {
-            let vis_n = sample_cascade_pcf(c_next, uv_n, ndc_n.z, 0u, clip_xy);
+            let vis_n = sample_cascade_pcf(c_next, uv_n, ndc_n.z, 0u);
             let blend = smoothstep(0.42, 0.48, edge);
             vis = mix(vis, vis_n, blend);
         }
@@ -509,33 +485,178 @@ fn sample_spot_shadow_raw(
         let s3 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(o.x, o.y), cmp_depth);
         vis = (s0 + s1 + s2 + s3) * 0.25;
     } else {
-        let angle = ign_noise(clip_xy) * 6.2831853;
-        let ca = cos(angle);
-        let sa = sin(angle);
-        let radius = texel_atlas * slot.bias_params.z;
-        var sum = 0.0;
-        for (var i = 0u; i < 9u; i = i + 1u) {
-            let d = POISSON_9[i];
-            let rot = vec2<f32>(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-            sum = sum + textureSampleCompareLevel(
-                t_spot_shadow_atlas,
-                s_shadow_cmp,
-                uv_atlas + rot * radius,
-                cmp_depth,
-            );
-        }
-        vis = sum * (1.0 / 9.0);
+        // World-stable deterministic 3×3 Tent PCF (zero screen-space noise boiling on thin poles).
+        let o = texel_atlas * max(slot.bias_params.z * 0.75, 0.75);
+        let s00 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(-o.x, -o.y), cmp_depth);
+        let s10 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>( 0.0, -o.y), cmp_depth);
+        let s20 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>( o.x, -o.y), cmp_depth);
+        let s01 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(-o.x,  0.0), cmp_depth);
+        let s11 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas, cmp_depth);
+        let s21 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>( o.x,  0.0), cmp_depth);
+        let s02 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>(-o.x,  o.y), cmp_depth);
+        let s12 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>( 0.0,  o.y), cmp_depth);
+        let s22 = textureSampleCompareLevel(t_spot_shadow_atlas, s_shadow_cmp, uv_atlas + vec2<f32>( o.x,  o.y), cmp_depth);
+        vis = (s00 + s20 + s02 + s22 + 2.0 * (s10 + s01 + s21 + s12) + 4.0 * s11) * (1.0 / 16.0);
     }
     return vis;
 }
+
+fn hash21(p: vec2<f32>) -> f32 {
+    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    let q = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn puddle_noise(world_xy: vec2<f32>) -> f32 {
+    let n0 = value_noise_2d(world_xy * 0.11);
+    let n1 = value_noise_2d(world_xy * 0.27 + vec2<f32>(17.3, 9.1));
+    return n0 * 0.65 + n1 * 0.35;
+}
+
+fn rain_ripple_layer(world_xy: vec2<f32>, time_s: f32, scale: f32) -> vec2<f32> {
+    let p = world_xy * scale;
+    let cell = floor(p);
+    let local = fract(p) - vec2<f32>(0.5);
+    let rnd = hash21(cell);
+    let rnd2 = hash21(cell + vec2<f32>(41.7, 13.9));
+    let offset = (vec2<f32>(rnd, rnd2) - vec2<f32>(0.5)) * 0.45;
+    let delta = local - offset;
+    let dist = length(delta);
+    let phase = fract(time_s * 1.35 + rnd);
+    let radius = phase * 0.45;
+    let ring = dist - radius;
+    let env = exp(-ring * ring * 180.0) * (1.0 - phase) * smoothstep(0.0, 0.05, phase);
+    let wave = cos(ring * 42.0) * env;
+    let dir = select(vec2<f32>(0.0), delta / dist, dist > 1e-4);
+    return dir * wave;
+}
+
+struct WetSurfaceEval {
+    eff_normal: vec3<f32>,
+    eff_roughness: f32,
+    puddle_mask: f32,
+    diffuse_scale: f32,
+    wet_factor: f32,
+};
+
+fn eval_wet_surface(
+    world_pos: vec3<f32>,
+    base_norm: vec3<f32>,
+    base_roughness: f32,
+    surface_flags: u32,
+    wetness: f32,
+    rain: f32,
+    time_s: f32,
+    refl_flags: u32,
+    force_puddle_eval: bool,
+) -> WetSurfaceEval {
+    let is_wet_road = ((surface_flags & SURFACE_WET_SURFACE) != 0u)
+        && ((surface_flags & SURFACE_IS_WATER) == 0u)
+        && (base_norm.z > 0.75);
+    if (!is_wet_road || wetness <= 0.001) {
+        return WetSurfaceEval(base_norm, base_roughness, 0.0, 1.0, 0.0);
+    }
+    let cam_dist = length(world_pos - frame.cam_world_pos.xyz);
+    let puddle_fade = 1.0 - smoothstep(100.0, 160.0, cam_dist);
+    let puddles_allowed = ((refl_flags & 2u) != 0u) || force_puddle_eval;
+    var puddle_mask = 0.0;
+    if (puddles_allowed && puddle_fade > 0.001) {
+        let n = puddle_noise(world_pos.xy);
+        let lo = 0.56 - 0.16 * wetness;
+        let hi = 0.74 - 0.12 * wetness;
+        puddle_mask = smoothstep(lo, hi, n) * smoothstep(0.15, 0.55, wetness) * puddle_fade;
+    }
+    // Conservative wet darkening accounting for retail `root_palette_grey` rain darkening:
+    // ~0.72 on damp asphalt, ~0.55 inside standing puddles.
+    let diffuse_scale = mix(1.0, 0.72, wetness) * mix(1.0, 0.76, puddle_mask);
+    let damp_rough = mix(base_roughness, 0.30, wetness);
+    let eff_roughness = mix(damp_rough, 0.05, puddle_mask);
+
+    var eff_normal = base_norm;
+    if (((refl_flags & 4u) != 0u) && rain > 0.01 && puddle_mask > 0.15) {
+        let ripple_fade = 1.0 - smoothstep(35.0, 75.0, cam_dist);
+        if (ripple_fade > 0.001) {
+            let r0 = rain_ripple_layer(world_pos.xy, time_s, 0.85);
+            let r1 = rain_ripple_layer(world_pos.xy + vec2<f32>(3.7, 5.1), time_s * 1.17 + 0.43, 1.35);
+            let pert = (r0 + r1 * 0.7) * (0.14 * rain * puddle_mask * ripple_fade);
+            eff_normal = normalize(base_norm + vec3<f32>(pert.x, pert.y, 0.0));
+        }
+    }
+    return WetSurfaceEval(eff_normal, eff_roughness, puddle_mask, diffuse_scale, wetness);
+}
+
+fn schlick_pow5(x: f32) -> f32 {
+    let x2 = x * x;
+    return x2 * x2 * x;
+}
+
+fn eval_ggx_spec(
+    n_vec: vec3<f32>,
+    v_vec: vec3<f32>,
+    l_vec: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    albedo: vec3<f32>,
+    light_rgb: vec3<f32>,
+) -> vec3<f32> {
+    let ndotl = max(dot(n_vec, l_vec), 0.0);
+    if (ndotl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let ndotv = max(dot(n_vec, v_vec), 1e-4);
+    let h_raw = v_vec + l_vec;
+    let h_len = length(h_raw);
+    if (h_len <= 1e-5) {
+        return vec3<f32>(0.0);
+    }
+    let h_vec = h_raw / h_len;
+    let ndoth = max(dot(n_vec, h_vec), 0.0);
+    let vdoth = max(dot(v_vec, h_vec), 0.0);
+
+    let alpha = max(roughness * roughness, 0.025);
+    let a2 = alpha * alpha;
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d_term = a2 / (3.14159265 * max(denom * denom, 1e-6));
+
+    let k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+    let gv = ndotv / (ndotv * (1.0 - k) + k);
+    let gl = ndotl / (ndotl * (1.0 - k) + k);
+    let g_term = gv * gl;
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f_term = f0 + (vec3<f32>(1.0) - f0) * schlick_pow5(1.0 - vdoth);
+    let spec_brdf = (d_term * g_term * f_term) / max(4.0 * ndotv * ndotl, 1e-4);
+    return min(spec_brdf * ndotl * light_rgb, vec3<f32>(8.0));
+}
+
+struct SingleLightOut {
+    diff: vec3<f32>,
+    spec: vec3<f32>,
+};
 
 fn eval_single_light(
     l: GpuLight,
     world_pos: vec3<f32>,
     world_norm: vec3<f32>,
+    view_dir: vec3<f32>,
     clip_xy: vec2<f32>,
     mat_diff: vec3<f32>,
     mat_amb: vec3<f32>,
+    spec_albedo: vec3<f32>,
+    eff_roughness: f32,
+    metallic: f32,
+    ggx_on: bool,
     modern: bool,
     is_foliage: bool,
     is_foliage_or_ds: bool,
@@ -543,7 +664,7 @@ fn eval_single_light(
     can_receive_spot: bool,
     last_spot_slot: ptr<function, i32>,
     last_spot_raw_vis: ptr<function, f32>,
-) -> vec3<f32> {
+) -> SingleLightOut {
     let lt = u32(l.spot_dir_type.w + 0.5);
     if (lt == 3u) {
         let dir = l.pos_dir.xyz;
@@ -555,14 +676,27 @@ fn eval_single_light(
             clamp((ndotl_raw + 0.5) * (1.0 / 1.5), 0.0, 1.0),
             modern && is_foliage,
         );
-        return l.ambient.rgb * mat_amb + (ndotl * dir_shadow) * l.diffuse.rgb * mat_diff;
+        var spec = vec3<f32>(0.0);
+        if (REFLECTIONS_ON && ggx_on && !is_foliage && ndotl_raw > 0.0) {
+            spec = eval_ggx_spec(
+                world_norm,
+                view_dir,
+                l_vec,
+                eff_roughness,
+                metallic,
+                spec_albedo,
+                l.diffuse.rgb * dir_shadow,
+            );
+        }
+        let diff = l.ambient.rgb * mat_amb + (ndotl * dir_shadow) * l.diffuse.rgb * mat_diff;
+        return SingleLightOut(diff, spec);
     }
 
     let to_light = l.pos_dir.xyz - world_pos;
     let dist = length(to_light);
     let range = l.atten_range.w;
     if (range > 0.0 && dist > range) {
-        return vec3<f32>(0.0);
+        return SingleLightOut(vec3<f32>(0.0), vec3<f32>(0.0));
     }
     let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), to_light / dist, dist > 1e-5);
     let denom = l.atten_range.x
@@ -597,7 +731,7 @@ fn eval_single_light(
             }
         }
         if (spot <= 0.0) {
-            return vec3<f32>(0.0);
+            return SingleLightOut(vec3<f32>(0.0), vec3<f32>(0.0));
         }
         att = att * spot;
     }
@@ -615,7 +749,7 @@ fn eval_single_light(
     }
     let has_amb = max(l.ambient.r, max(l.ambient.g, l.ambient.b)) > 0.001;
     if (ndotl <= 0.0 && !has_amb) {
-        return vec3<f32>(0.0);
+        return SingleLightOut(vec3<f32>(0.0), vec3<f32>(0.0));
     }
     var light_shadow = 1.0;
     if ((SHADOW_MODE & 2u) != 0u && can_receive_spot && ndotl > 0.0 && l.pos_dir.w >= 0.0 && l.ambient.w > 0.001) {
@@ -634,7 +768,20 @@ fn eval_single_light(
         }
         light_shadow = mix(1.0, raw_vis, l.ambient.w);
     }
-    return att * (l.ambient.rgb * mat_amb + (ndotl * light_shadow) * l.diffuse.rgb * mat_diff);
+    var spec = vec3<f32>(0.0);
+    if (REFLECTIONS_ON && ggx_on && !is_foliage && ndotl_raw > 0.0) {
+        spec = eval_ggx_spec(
+            world_norm,
+            view_dir,
+            l_vec,
+            eff_roughness,
+            metallic,
+            spec_albedo,
+            l.diffuse.rgb * (att * light_shadow),
+        );
+    }
+    let diff = att * (l.ambient.rgb * mat_amb + (ndotl * light_shadow) * l.diffuse.rgb * mat_diff);
+    return SingleLightOut(diff, spec);
 }
 
 fn frag_view_z(world_pos: vec3<f32>) -> f32 {
@@ -688,13 +835,19 @@ fn heatmap_color(cnt: u32) -> vec3<f32> {
 
 struct LitResult {
     color: vec4<f32>,
+    spec: vec3<f32>,
     dir_shadow: f32,
 };
 
 fn eval_per_pixel_lights(
     v_color_lin: vec4<f32>,
+    t0_rgb: vec3<f32>,
     world_pos: vec3<f32>,
-    world_norm_in: vec3<f32>,
+    world_norm: vec3<f32>,
+    view_dir: vec3<f32>,
+    eff_roughness: f32,
+    metallic: f32,
+    ggx_on: bool,
     clip_xy: vec2<f32>,
     view_z: f32,
     light_offset: u32,
@@ -711,15 +864,14 @@ fn eval_per_pixel_lights(
     let mat_diff = pick_mat_source(diff_src, mat.mat_diffuse, v_color_lin);
     let mat_amb = pick_mat_source(amb_src, mat.mat_ambient, v_color_lin);
     let mat_emis = pick_mat_source(emis_src, mat.mat_emissive, v_color_lin);
-
-    let n_len = length(world_norm_in);
-    let world_norm = select(vec3<f32>(0.0, 0.0, 1.0), world_norm_in / n_len, n_len > 1e-6);
+    let spec_albedo = clamp(t0_rgb * mat_diff.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
     var last_spot_slot: i32 = -1;
     var last_spot_raw_vis: f32 = 1.0;
 
     if (SHADING_MODE == 1u) {
         var accum = mat_emis.rgb + frame.ambient_color.rgb * mat_amb.rgb;
+        var spec_accum = vec3<f32>(0.0);
         let count = min(light_count, 8u);
         var applied_dir_shadow = false;
         var primary_dir_shadow = 1.0;
@@ -737,30 +889,37 @@ fn eval_per_pixel_lights(
                         world_pos,
                         world_norm,
                         l.pos_dir.xyz,
-                        clip_xy,
                         is_foliage_or_ds,
                     );
                     primary_dir_shadow = dir_shadow;
                 }
             }
-            accum = accum + eval_single_light(
+            let lr = eval_single_light(
                 l,
                 world_pos,
                 world_norm,
+                view_dir,
                 clip_xy,
                 mat_diff.rgb,
                 mat_amb.rgb,
+                spec_albedo,
+                eff_roughness,
+                metallic,
+                ggx_on,
                 false,
-                false,
+                is_foliage,
                 is_foliage_or_ds,
                 dir_shadow,
                 false,
                 &last_spot_slot,
                 &last_spot_raw_vis,
             );
+            accum = accum + lr.diff;
+            spec_accum = spec_accum + lr.spec;
         }
         return LitResult(
             vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0)),
+            max(spec_accum, vec3<f32>(0.0)),
             primary_dir_shadow,
         );
     }
@@ -769,6 +928,7 @@ fn eval_per_pixel_lights(
     let hemi_t = clamp(dot(world_norm, frame.hemi_up.xyz) * 0.5 + 0.5, 0.0, 1.0);
     let hemi_amb = mix(frame.ground_ambient.rgb, frame.ambient_color.rgb, hemi_t);
     var accum = mat_emis.rgb + hemi_amb * mat_amb.rgb;
+    var spec_accum = vec3<f32>(0.0);
 
     let dir_off = frame.cluster_meta.y;
     let dir_cnt = min(frame.cluster_meta.z, 8u);
@@ -787,19 +947,23 @@ fn eval_per_pixel_lights(
                     world_pos,
                     world_norm,
                     l.pos_dir.xyz,
-                    clip_xy,
                     is_foliage_or_ds,
                 );
                 primary_dir_shadow = dir_shadow;
             }
         }
-        accum = accum + eval_single_light(
+        let lr = eval_single_light(
             l,
             world_pos,
             world_norm,
+            view_dir,
             clip_xy,
             mat_diff.rgb,
             mat_amb.rgb,
+            spec_albedo,
+            eff_roughness,
+            metallic,
+            ggx_on,
             true,
             is_foliage,
             is_foliage_or_ds,
@@ -808,6 +972,8 @@ fn eval_per_pixel_lights(
             &last_spot_slot,
             &last_spot_raw_vis,
         );
+        accum = accum + lr.diff;
+        spec_accum = spec_accum + lr.spec;
     }
 
     let local_off = frame.cluster_meta.w;
@@ -819,13 +985,18 @@ fn eval_per_pixel_lights(
         for (var i = 0u; i < cnt; i = i + 1u) {
             let l_idx = cluster_data[base + 1u + i];
             let l = lights[local_off + l_idx];
-            accum = accum + eval_single_light(
+            let lr = eval_single_light(
                 l,
                 world_pos,
                 world_norm,
+                view_dir,
                 clip_xy,
                 mat_diff.rgb,
                 mat_amb.rgb,
+                spec_albedo,
+                eff_roughness,
+                metallic,
+                ggx_on,
                 true,
                 is_foliage,
                 is_foliage_or_ds,
@@ -834,17 +1005,24 @@ fn eval_per_pixel_lights(
                 &last_spot_slot,
                 &last_spot_raw_vis,
             );
+            accum = accum + lr.diff;
+            spec_accum = spec_accum + lr.spec;
         }
     } else {
         let cnt = min(frame.cluster_meta.x, 16u);
         for (var i = 0u; i < cnt; i = i + 1u) {
-            accum = accum + eval_single_light(
+            let lr = eval_single_light(
                 lights[local_off + i],
                 world_pos,
                 world_norm,
+                view_dir,
                 clip_xy,
                 mat_diff.rgb,
                 mat_amb.rgb,
+                spec_albedo,
+                eff_roughness,
+                metallic,
+                false,
                 true,
                 is_foliage,
                 is_foliage_or_ds,
@@ -853,10 +1031,12 @@ fn eval_per_pixel_lights(
                 &last_spot_slot,
                 &last_spot_raw_vis,
             );
+            accum = accum + lr.diff;
         }
     }
     return LitResult(
         vec4<f32>(max(accum, vec3<f32>(0.0)), clamp(mat_diff.a, 0.0, 1.0)),
+        max(spec_accum, vec3<f32>(0.0)),
         primary_dir_shadow,
     );
 }
@@ -911,13 +1091,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let can_receive_spot = (SHADOW_MODE & 2u) != 0u && base_receives_shadow && spot_shadow.spot_meta.z != 0u;
     let view_z = select(0.0, frag_view_z(in.world_pos), SHADING_MODE == 2u || DEBUG_VIEW_ON);
 
+    let n_len_base = length(in.world_norm);
+    let base_world_norm = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        in.world_norm / n_len_base,
+        n_len_base > 1e-6,
+    );
+    let base_roughness = clamp(mat.pbr_params.x, 0.04, 1.0);
+    let metallic = clamp(mat.pbr_params.y, 0.0, 1.0);
+    let clearcoat = clamp(mat.pbr_params.z, 0.0, 1.0);
+    let refl_flags = (frame.frame_flags.w >> 16u) & 0xFFu;
+    let debug_view_id = select(0u, (frame.frame_flags.w >> 8u) & 0xFFu, DEBUG_VIEW_ON);
+    let force_puddle_eval = DEBUG_VIEW_ON && (debug_view_id == 5u || debug_view_id == 6u);
+
+    var wet_eval = WetSurfaceEval(base_world_norm, base_roughness, 0.0, 1.0, 0.0);
+    if ((REFLECTIONS_ON || force_puddle_eval) && mat.flags0.x == 0u && !is_sky) {
+        wet_eval = eval_wet_surface(
+            in.world_pos,
+            base_world_norm,
+            base_roughness,
+            mat.flags2.w,
+            frame.frame_meta.y,
+            frame.frame_meta.w,
+            frame.frame_meta.x,
+            refl_flags,
+            force_puddle_eval,
+        );
+    }
+
+    var view_dir = vec3<f32>(0.0, 0.0, 1.0);
+    if (REFLECTIONS_ON && mat.flags0.x == 0u && !is_sky) {
+        let to_cam = frame.cam_world_pos.xyz - in.world_pos;
+        let tc_len = length(to_cam);
+        view_dir = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / tc_len, tc_len > 1e-5);
+    }
+    let ggx_on = REFLECTIONS_ON && ((refl_flags & 8u) != 0u) && mat.flags0.x == 0u && !is_sky;
+
     var lit_diffuse = in.v_color_lin;
+    var lit_spec = vec3<f32>(0.0);
     var primary_dir_shadow = 1.0;
     if (SHADING_MODE != 0u && mat.flags0.z != 0u) {
         let lit = eval_per_pixel_lights(
             in.v_color_lin,
+            t0.rgb,
             in.world_pos,
-            in.world_norm,
+            wet_eval.eff_normal,
+            view_dir,
+            wet_eval.eff_roughness,
+            metallic,
+            ggx_on,
             in.clip_pos.xy,
             view_z,
             in.light_offset,
@@ -929,6 +1151,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             is_foliage_or_ds,
         );
         lit_diffuse = lit.color;
+        lit_spec = lit.spec;
         primary_dir_shadow = lit.dir_shadow;
     }
 
@@ -941,20 +1164,85 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         cur = run_stage(mat.stage1_op, cur, t1, has_tex1, lit_diffuse);
     }
     if (SHADING_MODE == 0u && (SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z == 0u && can_receive_csm) {
-        let n_len_w = length(in.world_norm);
-        let world_norm_w = select(
-            vec3<f32>(0.0, 0.0, 1.0),
-            in.world_norm / n_len_w,
-            n_len_w > 1e-6,
-        );
         let water_csm = sample_csm_shadow(
             in.world_pos,
-            world_norm_w,
+            base_world_norm,
             shadow.sun_dir.xyz,
-            in.clip_pos.xy,
             false,
         );
+        primary_dir_shadow = water_csm;
         cur = vec4<f32>(cur.rgb * mix(0.45, 1.0, water_csm), cur.a);
+    }
+
+    // Wet-road darkening, Fresnel cubemap IBL, and post-combiner analytic GGX specular.
+    if (REFLECTIONS_ON && mat.flags0.x == 0u && !is_sky) {
+        if (wet_eval.diffuse_scale < 0.999) {
+            cur = vec4<f32>(cur.rgb * wet_eval.diffuse_scale, cur.a);
+        }
+        if ((refl_flags & 1u) != 0u) {
+            let surface_class = (mat.flags2.z >> 24u) & 0xFFu;
+            let is_glass = (mat.flags2.w & SURFACE_REFRACTIVE_GLASS) != 0u;
+            let is_reflective = (mat.flags2.w & SURFACE_REFLECTIVE) != 0u;
+            if (is_water || wet_eval.wet_factor > 0.001 || is_glass || is_reflective || surface_class == SURFACE_CLASS_CAR_PAINT) {
+                let env_mip_max = frame.fog_params.w;
+                let n_vec = wet_eval.eff_normal;
+                let ndotv = max(dot(n_vec, view_dir), 0.0);
+                let fresnel_pow = schlick_pow5(1.0 - ndotv);
+                let refl_ws = reflect(-view_dir, n_vec);
+                // Z-up world direction -> WebGPU Y-up cube lookup vector.
+                let refl_cube = vec3<f32>(refl_ws.x, refl_ws.z, refl_ws.y);
+                let env_lod = clamp(wet_eval.eff_roughness * env_mip_max, 0.0, env_mip_max);
+                let env_col = textureSampleLevel(t_env_cubemap, s_env_linear, refl_cube, env_lod).rgb;
+
+                if (is_water) {
+                    let fresnel = 0.02 + 0.98 * fresnel_pow;
+                    let ibl_w = clamp(fresnel * 0.85, 0.04, 0.85) * mix(0.45, 1.0, primary_dir_shadow);
+                    cur = vec4<f32>(mix(cur.rgb, env_col, ibl_w), cur.a);
+                } else if (wet_eval.wet_factor > 0.001) {
+                    // Energy-conserving wetness mix with roughness-damped grazing Fresnel so wet
+                    // asphalt reflects sky/lamps naturally without blowing out brighter than the sky.
+                    let f_max = max(1.0 - wet_eval.eff_roughness, 0.04);
+                    let fresnel = 0.04 + (f_max - 0.04) * fresnel_pow;
+                    let wet_strength = mix(0.28 * wet_eval.wet_factor, 0.88, wet_eval.puddle_mask);
+                    let refl_w = clamp(fresnel * wet_strength * mix(0.55, 1.0, primary_dir_shadow), 0.0, 0.85);
+                    cur = vec4<f32>(mix(cur.rgb, env_col, refl_w), cur.a);
+                } else if (is_glass) {
+                    let fresnel = 0.04 + 0.96 * fresnel_pow;
+                    cur = vec4<f32>(
+                        cur.rgb + env_col * (fresnel * (1.0 - wet_eval.eff_roughness * 0.5) * 0.75 * mix(0.65, 1.0, primary_dir_shadow)),
+                        cur.a,
+                    );
+                } else if (is_reflective) {
+                    let f0 = mix(vec3<f32>(0.04), max(cur.rgb, vec3<f32>(0.35)), metallic);
+                    let f_vec = f0 + (vec3<f32>(1.0) - f0) * fresnel_pow;
+                    let rough_atten = (1.0 - wet_eval.eff_roughness) * (1.0 - wet_eval.eff_roughness);
+                    cur = vec4<f32>(
+                        cur.rgb + env_col * f_vec * (mix(0.35, 0.85, metallic) * rough_atten * mix(0.60, 1.0, primary_dir_shadow)),
+                        cur.a,
+                    );
+                } else {
+                    // Authentic matte/satin default truck paint (`roughness = 0.55`, `clearcoat = 0.0`):
+                    // soft rough-mip sky bounce only; opt-in `clearcoat > 0.0` adds a sharper lobe.
+                    let fresnel = 0.04 + 0.96 * fresnel_pow;
+                    let rough_atten = (1.0 - wet_eval.eff_roughness) * (1.0 - wet_eval.eff_roughness);
+                    var paint_ibl = env_col * (fresnel * rough_atten * 0.35);
+                    if (clearcoat > 0.001) {
+                        let cc_env = textureSampleLevel(
+                            t_env_cubemap,
+                            s_env_linear,
+                            refl_cube,
+                            clamp(0.08 * env_mip_max, 0.0, env_mip_max),
+                        ).rgb;
+                        paint_ibl = paint_ibl + cc_env * (fresnel * clearcoat * 0.55);
+                    }
+                    cur = vec4<f32>(
+                        cur.rgb + paint_ibl * mix(0.65, 1.0, primary_dir_shadow),
+                        cur.a,
+                    );
+                }
+            }
+        }
+        cur = vec4<f32>(cur.rgb + lit_spec, cur.a);
     }
 
     let alpha_ref = mat.stage1_planar_refl.w;
@@ -1047,11 +1335,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
             let lum = dot(cur.rgb, vec3<f32>(0.299, 0.587, 0.114));
             cur = vec4<f32>(mix(vec3<f32>(lum * 0.45), tint, 0.72), cur.a);
+        } else if (debug_view == 5u && mat.flags0.x == 0u && !is_sky) {
+            let lum = dot(cur.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let base_dbg = vec3<f32>(lum * 0.22) + vec3<f32>(0.0, 0.16, 0.08) * wet_eval.wet_factor;
+            cur = vec4<f32>(mix(base_dbg, vec3<f32>(0.08, 0.74, 1.0), wet_eval.puddle_mask), cur.a);
+        } else if (debug_view == 6u && mat.flags0.x == 0u && !is_sky) {
+            cur = vec4<f32>(vec3<f32>(wet_eval.eff_roughness), cur.a);
         }
     }
 
     if ((mat.flags2.w & SURFACE_SRGB_ALPHA_BLEND) != 0u) {
-        cur = vec4<f32>(cur.rgb, cur.a * cur.a);
+        // Gentle perceptual alpha curve matching D3D7 sRGB blending over lit/wet roads without
+        // crushing low-alpha mist sprites (`RainSpray` alpha ~0.08..0.24) to invisibility.
+        cur = vec4<f32>(cur.rgb, cur.a * mix(0.58, 1.0, cur.a));
     }
 
     return cur;

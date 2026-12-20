@@ -1916,8 +1916,8 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
     assert_eq!(opts.openkor.draw_distance_pct, 150);
     assert!(vfs.stat(OPENKOR_INI_PATH).is_ok());
 
-    // Move down through all 11 rows (scrolling past visible 7) to row 10 (Interpolation) and toggle.
-    for _ in 0..11 {
+    // Move down through all 12 rows (scrolling past visible 7) to row 11 (Interpolation) and toggle.
+    for _ in 0..12 {
         let _ = screen.handle_nav(
             Some(UiKey::Down),
             0,
@@ -1935,8 +1935,8 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
     assert!(matches!(
         screen,
         UiScreen::GraphicsOptions {
-            selected: 11,
-            scroll: 4,
+            selected: 12,
+            scroll: 5,
             ..
         }
     ));
@@ -2050,13 +2050,14 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
     );
     let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
-    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 4, .. }));
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 5, .. }));
     let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
     assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
 
     // Row 4 ("Освещение: Классика / Кластерное") toggles clustered_lighting and switches preset to Custom.
     assert!(opts.openkor.clustered_lighting);
     assert_eq!(opts.openkor.shadows, crate::ShadowQuality::Low);
+    assert_eq!(opts.openkor.reflections, crate::ReflectionQuality::Low);
     let (_, _, _, r4_right) = layout.row_rects(4);
     let r4_acts = esc.handle_pointer_press(
         r4_right.x + r4_right.w * 0.5,
@@ -2075,6 +2076,7 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
             preset: GraphicsPreset::Custom,
             clustered_lighting: false,
             shadows: crate::ShadowQuality::Low,
+            reflections: crate::ReflectionQuality::Low,
             ..
         }]
     ));
@@ -2097,6 +2099,30 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         [UiAction::SetOpenKorGraphics {
             preset: GraphicsPreset::Custom,
             shadows: crate::ShadowQuality::Medium,
+            reflections: crate::ReflectionQuality::Low,
+            ..
+        }]
+    ));
+
+    // Row 6 ("Отражения") steps ReflectionQuality (Low -> Medium), switches preset to Custom, emits atomic SetOpenKorGraphics, and never writes TRUCK.INI.
+    let (_, _, _, r6_right) = layout.row_rects(6);
+    let r6_acts = esc.handle_pointer_press(
+        r6_right.x + r6_right.w * 0.5,
+        r6_right.y + r6_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.reflections, crate::ReflectionQuality::Medium);
+    assert_eq!(opts.openkor.preset, GraphicsPreset::Custom);
+    assert!(matches!(
+        r6_acts.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            preset: GraphicsPreset::Custom,
+            shadows: crate::ShadowQuality::Medium,
+            reflections: crate::ReflectionQuality::Medium,
             ..
         }]
     ));

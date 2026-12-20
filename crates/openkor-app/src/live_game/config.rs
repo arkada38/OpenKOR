@@ -65,6 +65,8 @@ pub struct LiveGameConfig {
     pub no_lod_override: Option<bool>,
     /// Optional tri-state CLI override for CSM shadow quality (`--shadows`; `None` honors `openkor.ini`).
     pub shadows_override: Option<openkor_ui::ShadowQuality>,
+    /// Optional tri-state CLI override for reflection quality (`--reflections`; `None` honors `openkor.ini`).
+    pub reflections_override: Option<openkor_ui::ReflectionQuality>,
     /// Enables retail `.avi` / `.bne` movie playback (intro, demo, in-game, end-game).
     pub enable_movies: bool,
     /// UDP game port for King Enhanced-compatible multiplayer (`--mp-port`, default `27877`).
@@ -97,6 +99,7 @@ impl Default for LiveGameConfig {
             render_scale_override: None,
             no_lod_override: None,
             shadows_override: None,
+            reflections_override: None,
             enable_movies: true,
             mp_port: DEFAULT_PORT,
             mp_send_rate_hz: DEFAULT_SEND_RATE_HZ,

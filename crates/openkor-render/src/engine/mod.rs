@@ -10,15 +10,15 @@ use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
     FRAME_UNIFORMS_SIZE, GlassRefractMode, MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms,
     SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE,
-    pack_blit_uniforms_hdr_passthrough, pack_blit_uniforms_mode, pack_shadow_uniforms,
-    pack_spot_shadow_uniforms,
+    pack_blit_uniforms_env_mip_downsample, pack_blit_uniforms_hdr_passthrough,
+    pack_blit_uniforms_mode, pack_shadow_uniforms, pack_spot_shadow_uniforms,
 };
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
 use crate::types::{
-    AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, RenderConfig, RenderDebugView,
-    RenderError, ScissorRect, ShadowQuality, StageState, StaticBufferId, TextureId,
-    sanitize_render_scale,
+    AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, ReflectionQuality,
+    RenderConfig, RenderDebugView, RenderError, ScissorRect, ShadowQuality, StageState,
+    StaticBufferId, TextureId, sanitize_render_scale,
 };
 
 mod init;
@@ -168,6 +168,32 @@ enum PendingOp {
     },
     EndShadowCascade,
     EndSpotShadowTile,
+    BeginEnvProbeFace {
+        face: u8,
+        clear: bool,
+        clear_color: [f32; 4],
+    },
+    ClearEnvProbe {
+        flags: ClearFlags,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+    },
+    DrawEnvProbe {
+        pipeline_key: ScenePipelineKey,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        min_depth: f32,
+        max_depth: f32,
+        frame_uniform_offset: u32,
+        mat_uniform_offset: u32,
+        object_index: u32,
+        geometry: DrawGeometrySource,
+    },
+    EndEnvProbeFace,
+    GenerateEnvProbeMips {
+        face: u8,
+    },
     DrawScene {
         pipeline_key: ScenePipelineKey,
         tex_bg_key: TexBindGroupKey,
@@ -267,6 +293,53 @@ struct ActiveSpotShadowTile {
 enum ActiveShadowPass {
     Csm(ActiveShadowCascade),
     Spot(ActiveSpotShadowTile),
+}
+
+struct ActiveEnvProbeFace {
+    face: u8,
+    clear_color: [f32; 4],
+    staged: bool,
+    needs_clear: bool,
+}
+
+struct ActiveEnvProbe {
+    _tex: wgpu::Texture,
+    cube_view: wgpu::TextureView,
+    mip_views: Vec<Vec<wgpu::TextureView>>,
+    mip_blit_bgs: Vec<Vec<wgpu::BindGroup>>,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    resolution: u32,
+    mip_count: u32,
+}
+
+struct EnvProbeTargets {
+    _dummy_tex: wgpu::Texture,
+    dummy_cube_view: wgpu::TextureView,
+    active: Option<ActiveEnvProbe>,
+}
+
+impl EnvProbeTargets {
+    fn sampling_view(&self) -> &wgpu::TextureView {
+        match &self.active {
+            Some(a) => &a.cube_view,
+            None => &self.dummy_cube_view,
+        }
+    }
+
+    fn dummy_view(&self) -> &wgpu::TextureView {
+        &self.dummy_cube_view
+    }
+
+    fn active_resolution(&self) -> u32 {
+        self.active.as_ref().map_or(0, |a| a.resolution)
+    }
+
+    fn env_mip_max(&self) -> f32 {
+        self.active
+            .as_ref()
+            .map_or(0.0, |a| a.mip_count.saturating_sub(1) as f32)
+    }
 }
 
 struct ShadowTargets {
@@ -405,6 +478,7 @@ struct GpuBuffers {
     cluster_data_sb: wgpu::Buffer,
     cluster_data_capacity: u64,
     frame_bg: Option<wgpu::BindGroup>,
+    env_probe_frame_bg: Option<wgpu::BindGroup>,
     compute_bg: Option<wgpu::BindGroup>,
     objects_sb: Option<(wgpu::Buffer, usize)>,
     mat_ub: Option<(wgpu::Buffer, usize)>,
@@ -431,6 +505,7 @@ impl GpuBuffers {
             cluster_data_sb,
             cluster_data_capacity,
             frame_bg: None,
+            env_probe_frame_bg: None,
             compute_bg: None,
             objects_sb: None,
             mat_ub: None,
@@ -467,11 +542,15 @@ pub struct RenderEngine {
     targets: FrameTargets,
     shadow_targets: ShadowTargets,
     spot_shadow_targets: SpotShadowTargets,
+    env_probe_targets: EnvProbeTargets,
     shadow_cmp_sampler: wgpu::Sampler,
+    env_linear_sampler: wgpu::Sampler,
     shadow_ub: wgpu::Buffer,
     spot_shadow_ub: wgpu::Buffer,
     shadow_quality: ShadowQuality,
+    reflection_quality: ReflectionQuality,
     active_shadow_pass: Option<ActiveShadowPass>,
+    active_env_probe_face: Option<ActiveEnvProbeFace>,
     pipeline: FramePipeline,
     profiler: PassProfiler,
 
@@ -479,6 +558,7 @@ pub struct RenderEngine {
     _identity_blit_ub: wgpu::Buffer,
     identity_blit_bg: wgpu::BindGroup,
     identity_hdr_blit_offset: u32,
+    identity_env_mip_blit_offset: u32,
     msaa_color_valid: bool,
     depth_valid: bool,
     last_flush_stats: PassStoreStats,
@@ -512,6 +592,9 @@ pub struct RenderEngine {
     render_debug_view: RenderDebugView,
     csm_shadow_enabled: bool,
     spot_shadow_enabled: bool,
+    surface_wetness: f32,
+    rain_intensity: f32,
+    frame_time_secs: f32,
     active_lighting_view: Option<ActiveLightingView>,
     clustered_view_slots: usize,
 
@@ -702,6 +785,17 @@ impl RenderEngine {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let env_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("openkor-env-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let env_probe_targets = create_dummy_env_probe_targets(&device, &queue);
         let shadow_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-csm-shadow-ub"),
             size: SHADOW_UNIFORMS_SIZE,
@@ -760,9 +854,10 @@ impl RenderEngine {
         queue.write_buffer(&cluster_data_sb, 0, &[0u8; 16]);
 
         let identity_hdr_blit_offset = (small_uniform_stride_words * 4) as u32;
+        let identity_env_mip_blit_offset = identity_hdr_blit_offset * 2;
         let identity_blit_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-identity-blit-ub"),
-            size: u64::from(identity_hdr_blit_offset) * 2,
+            size: u64::from(identity_hdr_blit_offset) * 3,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -782,6 +877,12 @@ impl RenderEngine {
             &identity_blit_ub,
             u64::from(identity_hdr_blit_offset),
             bytemuck::cast_slice(&id_hdr_words),
+        );
+        let id_env_mip_words = pack_blit_uniforms_env_mip_downsample();
+        queue.write_buffer(
+            &identity_blit_ub,
+            u64::from(identity_env_mip_blit_offset),
+            bytemuck::cast_slice(&id_env_mip_words),
         );
         let identity_blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-identity-blit-bg"),
@@ -833,17 +934,22 @@ impl RenderEngine {
             targets,
             shadow_targets,
             spot_shadow_targets,
+            env_probe_targets,
             shadow_cmp_sampler,
+            env_linear_sampler,
             shadow_ub,
             spot_shadow_ub,
             shadow_quality: ShadowQuality::Off,
+            reflection_quality: ReflectionQuality::Off,
             active_shadow_pass: None,
+            active_env_probe_face: None,
             pipeline,
             profiler,
             hdr_dirty: false,
             _identity_blit_ub: identity_blit_ub,
             identity_blit_bg,
             identity_hdr_blit_offset,
+            identity_env_mip_blit_offset,
             msaa_color_valid: true,
             depth_valid: true,
             last_flush_stats: PassStoreStats::default(),
@@ -868,6 +974,9 @@ impl RenderEngine {
             render_debug_view: RenderDebugView::Off,
             csm_shadow_enabled: false,
             spot_shadow_enabled: false,
+            surface_wetness: 0.0,
+            rain_intensity: 0.0,
+            frame_time_secs: 0.0,
             active_lighting_view: None,
             clustered_view_slots: 0,
             submit_epoch: 1,
@@ -930,6 +1039,7 @@ impl RenderEngine {
             max_dim,
         );
         if new_w != self.targets.hdr_width || new_h != self.targets.hdr_height {
+            self.active_env_probe_face = None;
             self.flush();
             self.targets.update_render_scale(
                 &self.device,
@@ -1002,6 +1112,7 @@ impl RenderEngine {
             return;
         }
         self.active_shadow_pass = None;
+        self.active_env_probe_face = None;
         self.flush();
         self.shadow_quality = quality;
         if req_layers == 0 || req_res == 0 {
@@ -1039,6 +1150,69 @@ impl RenderEngine {
             self.spot_shadow_targets.sampling_view(),
         );
         self.buffers.frame_bg = None;
+        self.buffers.env_probe_frame_bg = None;
+    }
+
+    /// Returns the active dynamic environment cubemap / wet-road reflection quality preset.
+    #[must_use]
+    pub const fn reflection_quality(&self) -> ReflectionQuality {
+        self.reflection_quality
+    }
+
+    /// Returns the active per-face resolution of the dynamic `EnvProbe` cubemap (`0` when `Off`).
+    #[must_use]
+    pub fn env_probe_resolution(&self) -> u32 {
+        self.env_probe_targets.active_resolution()
+    }
+
+    /// Updates dynamic environment cubemap & wet-road reflection quality, reallocating the
+    /// `Rgba16Float` 6-layer mipmapped cubemap + `1×` scratch depth target (clamped to
+    /// `max_texture_dimension_2d`) and invalidating `@group(0)` `frame_bg` and `env_probe_frame_bg`
+    /// without touching `scene_hdr`, `scene_ldr`, or MSAA pipelines.
+    pub fn set_reflection_quality(&mut self, quality: ReflectionQuality) {
+        let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
+        let req_res = quality.cubemap_resolution().min(max_dim);
+        if self.reflection_quality == quality
+            && self.env_probe_targets.active_resolution() == req_res
+        {
+            return;
+        }
+        self.active_env_probe_face = None;
+        self.flush();
+        self.reflection_quality = quality;
+        if req_res == 0 {
+            self.env_probe_targets.active = None;
+        } else {
+            self.env_probe_targets.active = Some(create_active_env_probe(
+                &self.device,
+                &self.queue,
+                &self.pipeline.blit_tex_bgl,
+                &self.blit_linear_sampler,
+                req_res,
+            ));
+        }
+        self.buffers.frame_bg = None;
+        self.buffers.env_probe_frame_bg = None;
+    }
+
+    /// Updates presentation-only surface wetness (`0..=1`), rain intensity (`0..=1`), and wrapped
+    /// shader animation clock (`[0, 3600)` seconds) packed into `FrameUniforms::frame_meta`.
+    pub fn set_surface_wetness(&mut self, wetness: f32, rain_intensity: f32, time_secs: f32) {
+        self.surface_wetness = if wetness.is_finite() {
+            wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.rain_intensity = if rain_intensity.is_finite() {
+            rain_intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.frame_time_secs = if time_secs.is_finite() {
+            time_secs.rem_euclid(3600.0)
+        } else {
+            0.0
+        };
     }
 
     /// Pre-compiles core 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
@@ -1049,6 +1223,7 @@ impl RenderEngine {
             &self.device,
             self.targets.msaa_samples,
             self.shadow_quality != ShadowQuality::Off,
+            self.reflection_quality.is_enabled(),
         )
     }
 
@@ -1109,6 +1284,7 @@ impl RenderEngine {
         if target == self.targets.msaa_samples {
             return self.targets.msaa_samples;
         }
+        self.active_env_probe_face = None;
         self.flush();
         self.targets.recreate_msaa(&self.device, target);
         self.pipeline.rebuild_for_msaa(&self.device, target);
@@ -1389,6 +1565,7 @@ impl RenderEngine {
         }
 
         self.active_shadow_pass = None;
+        self.active_env_probe_face = None;
         self.flush();
         self.targets.resize(
             &self.device,
@@ -1407,6 +1584,7 @@ impl RenderEngine {
     /// `Queue`, offscreen targets, textures, and cached pipelines.
     pub fn suspend_surface(&mut self) {
         self.active_shadow_pass = None;
+        self.active_env_probe_face = None;
         self.flush();
         self.surface = None;
     }
@@ -1709,5 +1887,208 @@ fn create_active_spot_atlas(
         _tex: tex,
         view,
         layout,
+    }
+}
+
+fn create_dummy_env_probe_targets(device: &wgpu::Device, queue: &wgpu::Queue) -> EnvProbeTargets {
+    let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-env-probe-dummy-1x1x6"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let dummy_cube_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-env-probe-dummy-cube"),
+        format: Some(SCENE_HDR_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: Some(6),
+        ..Default::default()
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("openkor-env-probe-dummy-clear-enc"),
+    });
+    for face in 0..6u32 {
+        let face_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("openkor-env-probe-dummy-face"),
+            format: Some(SCENE_HDR_FORMAT),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: face,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-env-probe-dummy-clear-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &face_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+    }
+    queue.submit(core::iter::once(encoder.finish()));
+    EnvProbeTargets {
+        _dummy_tex: dummy_tex,
+        dummy_cube_view,
+        active: None,
+    }
+}
+
+fn create_active_env_probe(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    blit_tex_bgl: &wgpu::BindGroupLayout,
+    blit_linear_sampler: &wgpu::Sampler,
+    resolution: u32,
+) -> ActiveEnvProbe {
+    let mip_count = resolution.max(1).ilog2() + 1;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-env-probe-cubemap"),
+        size: wgpu::Extent3d {
+            width: resolution,
+            height: resolution,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let cube_view = tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("openkor-env-probe-cube-view"),
+        format: Some(SCENE_HDR_FORMAT),
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        base_mip_level: 0,
+        mip_level_count: Some(mip_count),
+        base_array_layer: 0,
+        array_layer_count: Some(6),
+        ..Default::default()
+    });
+    let mut mip_views = Vec::with_capacity(6);
+    let mut mip_blit_bgs = Vec::with_capacity(6);
+    for face in 0..6u32 {
+        let mut face_views = Vec::with_capacity(mip_count as usize);
+        for mip in 0..mip_count {
+            face_views.push(tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("openkor-env-probe-face-mip-d2"),
+                format: Some(SCENE_HDR_FORMAT),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                base_array_layer: face,
+                array_layer_count: Some(1),
+                ..Default::default()
+            }));
+        }
+        let mut face_bgs = Vec::with_capacity(mip_count.saturating_sub(1) as usize);
+        for mip in 0..mip_count.saturating_sub(1) {
+            face_bgs.push(create_tex_sampler_bg(
+                device,
+                "openkor-env-probe-mip-blit-bg",
+                blit_tex_bgl,
+                &face_views[mip as usize],
+                blit_linear_sampler,
+            ));
+        }
+        mip_views.push(face_views);
+        mip_blit_bgs.push(face_bgs);
+    }
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("openkor-env-probe-scratch-depth"),
+        size: wgpu::Extent3d {
+            width: resolution,
+            height: resolution,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("openkor-env-probe-init-clear-enc"),
+    });
+    for face_views in &mip_views {
+        for view in face_views {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-env-probe-init-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+    }
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-env-probe-depth-init-clear-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit(core::iter::once(encoder.finish()));
+
+    ActiveEnvProbe {
+        _tex: tex,
+        cube_view,
+        mip_views,
+        mip_blit_bgs,
+        _depth_tex: depth_tex,
+        depth_view,
+        resolution,
+        mip_count,
     }
 }

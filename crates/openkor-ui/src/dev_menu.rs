@@ -30,10 +30,12 @@ pub enum RenderDebugView {
     LinearDepth = 2,
     ShadowCascades = 3,
     ShadowAtlas = 4,
+    PuddleMask = 5,
+    Roughness = 6,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -42,7 +44,9 @@ impl RenderDebugView {
             Self::LightClusterHeatmap => Self::LinearDepth,
             Self::LinearDepth => Self::ShadowCascades,
             Self::ShadowCascades => Self::ShadowAtlas,
-            Self::ShadowAtlas => Self::Off,
+            Self::ShadowAtlas => Self::PuddleMask,
+            Self::PuddleMask => Self::Roughness,
+            Self::Roughness => Self::Off,
         }
     }
 
@@ -56,6 +60,8 @@ impl RenderDebugView {
             Self::LinearDepth => "Глубина",
             Self::ShadowCascades => "Каскады",
             Self::ShadowAtlas => "Атлас",
+            Self::PuddleMask => "Лужи",
+            Self::Roughness => "Шерохов.",
         }
     }
 }
@@ -3456,7 +3462,7 @@ mod tests {
         }
 
         // Verify clicking Render Debug View cycles
-        // Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> Off
+        // Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Off
         // and NEVER persists to dev_menu.ini or openkor.ini.
         let vfs = MemoryVfs::new();
         let mut dm = DevMenuState {
@@ -3474,6 +3480,8 @@ mod tests {
             RenderDebugView::LinearDepth,
             RenderDebugView::ShadowCascades,
             RenderDebugView::ShadowAtlas,
+            RenderDebugView::PuddleMask,
+            RenderDebugView::Roughness,
             RenderDebugView::Off,
         ] {
             let acts = dm.handle_click(
@@ -3490,6 +3498,17 @@ mod tests {
         }
         assert_eq!(RenderDebugView::ShadowCascades.label(), "Каскады");
         assert_eq!(RenderDebugView::ShadowAtlas.label(), "Атлас");
+        assert_eq!(RenderDebugView::PuddleMask.label(), "Лужи");
+        assert_eq!(RenderDebugView::Roughness.label(), "Шерохов.");
+        // Verify longest Tab 5 button text (`"Отладка рендера: Шерохов."`, 25 chars * 8 px = 200 px)
+        // fits comfortably inside the right column even at 620x440 minimum panel width.
+        let min_win = dm.clamped_window(620.0, 440.0);
+        let (_, _, min_rw) = debug_tab_columns(min_win.x + 14.0, min_win.w - 28.0);
+        let longest_label = format!("Отладка рендера: {}", RenderDebugView::Roughness.label());
+        assert!(
+            (longest_label.chars().count() as f32) * 8.0 + 12.0 <= min_rw,
+            "Tab 5 debug button label {longest_label:?} must fit in min_rw={min_rw}"
+        );
         assert!(vfs.stat("dev_menu.ini").is_err());
         assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
     }

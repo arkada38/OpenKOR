@@ -1,7 +1,8 @@
 use openkor_math::{Mat3x4, Plane, Vec3};
 use openkor_render::{
-    ClearFlags, CsmCameraBasis, CsmPlanInput, EffectsQualityTable, ForwardHemiViewDesc,
-    FrameRenderParams, LightDesc, LightType, PrecipitationLiveInput, RenderEngine, RenderError,
+    ClearFlags, CsmCameraBasis, CsmPlanInput, ENV_PROBE_MAX_ROOM_DIST_M,
+    ENV_PROBE_MIN_CLUTTER_DIST_M, EffectsQualityTable, ForwardHemiViewDesc, FrameRenderParams,
+    LightDesc, LightType, PrecipitationLiveInput, ReflectionQuality, RenderEngine, RenderError,
     ScissorRect, ShadowQuality, SpotDynamicMover, SpotShadowCandidate, SpotShadowKey,
     SpotShadowUniforms, TERRAIN_GRID_BOUNDS, UiRenderer, VehicleLampGeometry, VehicleLightRole,
     VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams,
@@ -9,7 +10,7 @@ use openkor_render::{
     build_light_aligned_view_state, build_static_spot_shadow_candidate,
     build_storm_lightning_directional_light, build_vehicle_headlight_shadow_candidate,
     compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
-    frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
+    env_probe_face_basis, frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
     project_vehicle_shadow_quad, resolve_cab_dashboard_parts, resolve_chase_panel_parts,
     retail_cab_daylight_scale, retail_tree_shadow_spec, shadow_casters_to_visibility_frame,
 };
@@ -2795,6 +2796,359 @@ impl LiveWorldRenderer {
         }
 
         engine.set_csm_shadow_uniforms(&plan.uniforms);
+        Ok(())
+    }
+
+    /// Deviation DEV-037: Plans and renders amortized (`1` face/frame, or synchronous 6-face on
+    /// init/teleport/weather-flip/quality-change) `Rgba16Float` environment cubemap faces using
+    /// read-only `ForwardHemi` lighting strictly BEFORE `engine.clear()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_env_probe_passes(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        primary_room: Option<NodeId>,
+        hoisted_clustered: Option<&(ClusteredFrameLights, Vec<LightDesc>)>,
+        terrain_active_cluster: Option<ClusterId>,
+        vehicle_items: &[VehicleRenderItem],
+    ) -> Result<(), RenderError> {
+        if self.reflection_quality == ReflectionQuality::Off {
+            return Ok(());
+        }
+        let probe_res = engine.env_probe_resolution();
+        if probe_res == 0 {
+            return Ok(());
+        }
+        let probe_origin = if ctx.in_free_cam {
+            ctx.cam_pos
+        } else {
+            ctx.cam_pos + Vec3::new(0.0, 0.0, 0.8)
+        };
+        let cam_inv = ctx.main_cam.view_mat.inverse();
+        let cam_fwd = Vec3::new(cam_inv.m[3], cam_inv.m[4], cam_inv.m[5]);
+        let plan = self.env_probe_cache.plan_frame(
+            self.reflection_quality,
+            probe_res,
+            probe_origin,
+            cam_fwd,
+            ctx.live_weather.is_night,
+            ctx.live_weather.stillness,
+            ctx.main_cam.fog_start,
+            ctx.main_cam.fog_end,
+            ctx.main_cam.fog_palette_idx,
+            ctx.main_cam.ambient,
+        );
+        if plan.tasks.is_empty() {
+            return Ok(());
+        }
+
+        // Build `ForwardHemi` lighting for probe faces (falls back cleanly to hemisphere ambient +
+        // weather directional light under `Custom` Classic-lighting + Reflections).
+        let (sky_ambient, ground_ambient, dir_lights, local_lights) =
+            if let Some((clustered, scene_lamps)) = hoisted_clustered {
+                let mut candidates: Vec<(f64, usize, LightDesc)> = Vec::new();
+                for (i, &l) in clustered
+                    .dynamic_lights
+                    .iter()
+                    .chain(scene_lamps.iter())
+                    .enumerate()
+                {
+                    if l.range <= 0.0 {
+                        continue;
+                    }
+                    let d = Vec3::new(
+                        l.position[0] - plan.origin.x,
+                        l.position[1] - plan.origin.y,
+                        l.position[2] - plan.origin.z,
+                    );
+                    let dist_sq = d.length_sq();
+                    let max_d = f64::from(l.range) + 150.0;
+                    if dist_sq <= max_d * max_d {
+                        candidates.push((dist_sq, i, l));
+                    }
+                }
+                candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let top_locals: Vec<LightDesc> =
+                    candidates.into_iter().take(16).map(|(_, _, l)| l).collect();
+                (
+                    clustered.sky_ambient,
+                    clustered.ground_ambient,
+                    clustered.directional_lights.clone(),
+                    top_locals,
+                )
+            } else {
+                let (sky_amb, ground_amb) = compute_hemisphere_ambient(
+                    ctx.live_weather.sky_amb_rgb,
+                    ctx.live_weather.env_amb_rgb,
+                    ctx.live_weather.is_night,
+                    ctx.live_weather.lightning_flash,
+                );
+                let mut dirs = Vec::with_capacity(2);
+                dirs.push(map_scene_light(&ctx.weather_out.directional_light));
+                if let Some(ll) =
+                    build_storm_lightning_directional_light(ctx.live_weather.lightning_flash, None)
+                {
+                    dirs.push(ll);
+                }
+                (sky_amb, ground_amb, dirs, Vec::new())
+            };
+
+        let hemi_desc = ForwardHemiViewDesc {
+            sky_ambient,
+            ground_ambient,
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &dir_lights,
+            local_lights: &local_lights,
+        };
+        let base_layered = LayeredOverrides::single(ctx.base_overrides);
+        let probe_params = FrameRenderParams {
+            win_rect: [0, 0, plan.resolution as i32, plan.resolution as i32],
+            logical_size: (plan.resolution, plan.resolution),
+            wireframe: false,
+            fog_override_disabled: self.fog_disabled,
+            is_sky_pass: false,
+            disable_shadows: true,
+        };
+        let extra_lights = [ctx.weather_out.directional_light];
+        let map_cids: BTreeSet<ClusterId> = host
+            .env
+            .scene
+            .mounted_map_clusters()
+            .into_iter()
+            .map(|(_, cid)| cid)
+            .collect();
+
+        for task in &plan.tasks {
+            let (_, fwd, _) = env_probe_face_basis(task.face as usize);
+            let face_yaw = extract_camera_yaw(fwd);
+            let probe_compile_opts = DrawCompileOptions {
+                frame_time: ctx.frame_time,
+                camera_world_pos: plan.origin,
+                camera_yaw: face_yaw,
+                sky_rgb: Some(ctx.live_weather.sky_color_rgb),
+                lit_procedural_trees: false,
+                ..DrawCompileOptions::default()
+            };
+
+            engine.begin_forward_hemi_view(&hemi_desc);
+            engine.begin_env_probe_face(task.face as u8, ctx.weather_out.sky_clear_color);
+
+            let face_res = (|| -> Result<(), RenderError> {
+                // 1. Sky dome anchored at `plan.origin` via read-only `SceneOverrides`.
+                if let Some(sky_root) = self.sky_root {
+                    let mut sky_ov = SceneOverrides::default();
+                    if let Some((obs_id, mut obs_mat)) = ctx.observer_node_and_mat {
+                        obs_mat.m[9] = plan.origin.x;
+                        obs_mat.m[10] = plan.origin.y;
+                        obs_mat.m[11] = plan.origin.z;
+                        sky_ov.set_matrix(&host.env.scene.graph, obs_id, obs_mat);
+                    }
+                    let _ = self.submitter.render_sky_pass_with_overrides(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        LayeredOverrides::layered(ctx.base_overrides, &sky_ov),
+                        sky_root,
+                        self.sky_space,
+                        self.sky_key,
+                        &task.camera,
+                        plan.origin,
+                        ctx.weather_out.sky_idx,
+                        None,
+                        self.sky_zb,
+                        self.sky_fun,
+                        &probe_compile_opts,
+                        &probe_params,
+                        Some(ctx.vfs),
+                    )?;
+                }
+
+                // 2. Terrain mesh (read-only, no dense grass clutter, leaves `last_solid_trees` untouched).
+                if self.show_world_emitters
+                    && let Some(terrain_clu) = terrain_active_cluster
+                    && let Some(terrain) = self.terrain.as_mut()
+                {
+                    let emit_ctx = WorldEmitterCamera {
+                        camera: &task.camera,
+                        camera_world_pos: plan.origin,
+                        camera_yaw: face_yaw,
+                        fog_scope: ctx.weather_out.fog_scope,
+                        global_lights: &extra_lights,
+                        frame_time_secs: ctx.frame_time,
+                        params: probe_params,
+                    };
+                    let _ = terrain.render_terrain_and_foliage(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        terrain_clu,
+                        &emit_ctx,
+                        false,
+                        false,
+                        Some(ctx.vfs),
+                    )?;
+                }
+
+                // 3. Map rooms within `ENV_PROBE_MAX_ROOM_DIST_M` intersecting this face's 90°
+                //    frustum, sorted nearest-first with per-face `drawn_rooms` deduplication so
+                //    portal-connected rooms are never submitted `O(R²)` times and non-map clusters
+                //    (`COMMON`, `TRUCKS`, `CABINES`, sky) are excluded.
+                let mut room_candidates: Vec<(bool, f64, NodeId)> = self
+                    .room_caster_spheres
+                    .iter()
+                    .filter_map(|(&rid, sph)| {
+                        if Some(rid) == self.sky_root {
+                            return None;
+                        }
+                        let node = host.env.scene.graph.node(rid)?;
+                        if !node.alive || !map_cids.contains(&node.cluster) {
+                            return None;
+                        }
+                        let surf_dist = (sph.center - plan.origin).length() - f64::from(sph.radius);
+                        if surf_dist > ENV_PROBE_MAX_ROOM_DIST_M
+                            || !frustum_intersects_sphere(
+                                &task.frustum_planes,
+                                sph.center,
+                                sph.radius,
+                            )
+                        {
+                            return None;
+                        }
+                        Some((primary_room != Some(rid), surf_dist, rid))
+                    })
+                    .collect();
+                room_candidates.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.total_cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+
+                let mut drawn_rooms: BTreeSet<NodeId> = BTreeSet::new();
+                for (_, _, rid) in room_candidates {
+                    if drawn_rooms.contains(&rid) {
+                        continue;
+                    }
+                    let mut vis = collect_visible_interpolated_with_overrides(
+                        &host.env.scene.graph,
+                        base_layered,
+                        rid,
+                        &task.camera,
+                        ctx.eff_alpha,
+                    );
+                    // Skip mirror-portal geometry, already-submitted portal-linked rooms, and tiny
+                    // `< ENV_PROBE_MIN_CLUTTER_DIST_M` clutter near the probe origin.
+                    vis.packets.retain(|pkt| {
+                        if pkt.mirror_parity {
+                            return false;
+                        }
+                        let pkt_root = host.env.scene.graph.node_root(pkt.node);
+                        if drawn_rooms.contains(&pkt_root) {
+                            return false;
+                        }
+                        if let Some(node) = host.env.scene.graph.node(pkt.node) {
+                            let wcenter = node.sphere.center.transform_point(&pkt.world_mat);
+                            let dist = (wcenter - plan.origin).length();
+                            !(dist < ENV_PROBE_MIN_CLUTTER_DIST_M && node.sphere.radius < 2.5)
+                        } else {
+                            true
+                        }
+                    });
+                    drawn_rooms.insert(rid);
+                    drawn_rooms.extend(vis.visited_rooms.iter().copied());
+                    for pkt in &vis.packets {
+                        drawn_rooms.insert(host.env.scene.graph.node_root(pkt.node));
+                    }
+                    if vis.packets.is_empty() {
+                        continue;
+                    }
+                    let compiled = compile_scene_draws_with_overrides(
+                        &host.env.scene.graph,
+                        base_layered,
+                        &vis,
+                        None,
+                        &[],
+                        &[],
+                        &extra_lights,
+                        None,
+                        &probe_compile_opts,
+                        |c| self.assets.palette_for_cluster(c),
+                        |c, idx| self.assets.tex_meta(c, idx),
+                        |c, idx| self.assets.mask_dims(c, idx),
+                    );
+                    let _ = self.submitter.submit_compiled_frame(
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        &vis,
+                        &compiled,
+                        &probe_params,
+                        Some(ctx.vfs),
+                    )?;
+                }
+
+                // 4. Nearby AI vehicles & hitched trailer (excluding player's own tractor).
+                for item in vehicle_items {
+                    if item.is_player {
+                        continue;
+                    }
+                    let car_pos = Vec3::new(
+                        item.visual_world_mat.m[9],
+                        item.visual_world_mat.m[10],
+                        item.visual_world_mat.m[11],
+                    );
+                    if (car_pos - plan.origin).length_sq() > 180.0 * 180.0
+                        || !frustum_intersects_sphere(&task.frustum_planes, car_pos, 18.0)
+                    {
+                        continue;
+                    }
+                    let parts = self.car_parts_cache.get(&item.car_type);
+                    let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
+                    let cab_node = parts.and_then(|p| p.cab_node);
+                    let desc = WorldVehicleRenderDesc {
+                        body_node: item.body_node,
+                        model_idx: item.model_idx,
+                        sub_model: item.sub_model,
+                        visual_world_mat: item.visual_world_mat,
+                        wheel_nodes,
+                        wheel_mats: &item.wheel_mats,
+                        wheel_count: item.wheel_count,
+                        cab_node,
+                        rock_x: item.rock_x,
+                        rock_y: item.rock_y,
+                        headlights_on: item.headlights_on,
+                        brakes_on: item.brakes_on,
+                        is_copter: item.is_copter,
+                        draw_shadow: false,
+                        shadow_z_local: None,
+                        shadow_ground_plane: None,
+                        switch_overrides: &item.switch_overrides,
+                        hidden_overrides: &item.hidden_overrides,
+                        matrix_overrides: &item.matrix_overrides,
+                        shadow_mesh_verts: None,
+                    };
+                    let _ = self.vehicles.render_world_vehicle_with_overrides(
+                        &mut self.submitter,
+                        engine,
+                        &mut self.assets,
+                        &host.env.scene.graph,
+                        ctx.base_overrides,
+                        &desc,
+                        &task.camera,
+                        &extra_lights,
+                        &[],
+                        &probe_compile_opts,
+                        &probe_params,
+                        Some(ctx.vfs),
+                    )?;
+                }
+                Ok(())
+            })();
+
+            engine.end_env_probe_face();
+            engine.end_forward_hemi_view();
+            face_res?;
+        }
         Ok(())
     }
 

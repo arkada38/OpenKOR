@@ -118,6 +118,61 @@ pub fn sanitize_render_scale(scale: f32) -> f32 {
     }
 }
 
+/// Dynamic environment cubemap, procedural puddles, and wet-road specular quality (`DEV-037`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ReflectionQuality {
+    #[default]
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl ReflectionQuality {
+    /// Returns `true` when dynamic cubemap & wet-road reflections are active.
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Square per-face `Rgba16Float` cubemap resolution in texels (`0` when `Off`).
+    #[inline]
+    #[must_use]
+    pub const fn cubemap_resolution(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low | Self::Medium => 64,
+            Self::High | Self::Ultra => 128,
+        }
+    }
+
+    /// Number of mip levels for the active cubemap (`0` when `Off`).
+    #[inline]
+    #[must_use]
+    pub const fn mip_count(self) -> u32 {
+        let res = self.cubemap_resolution();
+        if res == 0 { 0 } else { res.ilog2() + 1 }
+    }
+
+    /// Packed `reflection_flags` byte stored in `FrameUniforms::frame_flags.w` bits `16..24`:
+    /// - bit 0 (`1`): dynamic cubemap IBL enabled
+    /// - bit 1 (`2`): procedural world-space road puddles enabled (`Medium`+)
+    /// - bit 2 (`4`): animated raindrop puddle ripples enabled (`Medium`+)
+    /// - bit 3 (`8`): analytic GGX light specular enabled (`Low`+)
+    #[inline]
+    #[must_use]
+    pub const fn shader_flags(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 0b0000_1001,
+            Self::Medium | Self::High | Self::Ultra => 0b0000_1111,
+        }
+    }
+}
+
 /// Dynamic sun/moon Cascaded Shadow Map quality preset (`openkor.ini` `[GRAPHICS] shadows`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -903,10 +958,12 @@ pub enum RenderDebugView {
     LinearDepth = 2,
     ShadowCascades = 3,
     ShadowAtlas = 4,
+    PuddleMask = 5,
+    Roughness = 6,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -915,7 +972,9 @@ impl RenderDebugView {
             Self::LightClusterHeatmap => Self::LinearDepth,
             Self::LinearDepth => Self::ShadowCascades,
             Self::ShadowCascades => Self::ShadowAtlas,
-            Self::ShadowAtlas => Self::Off,
+            Self::ShadowAtlas => Self::PuddleMask,
+            Self::PuddleMask => Self::Roughness,
+            Self::Roughness => Self::Off,
         }
     }
 }
@@ -1233,6 +1292,46 @@ impl Default for ShadowDrawDesc {
             cutout_texture: None,
             address_u: TexAddress::Wrap,
             address_v: TexAddress::Wrap,
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase5_type_tests {
+    use super::*;
+
+    #[test]
+    fn reflection_quality_and_debug_view_cycling_match_phase5_contract() {
+        assert!(!ReflectionQuality::Off.is_enabled());
+        assert_eq!(ReflectionQuality::Off.cubemap_resolution(), 0);
+        assert_eq!(ReflectionQuality::Off.mip_count(), 0);
+        assert_eq!(ReflectionQuality::Off.shader_flags(), 0);
+
+        assert!(ReflectionQuality::Low.is_enabled());
+        assert_eq!(ReflectionQuality::Low.cubemap_resolution(), 64);
+        assert_eq!(ReflectionQuality::Low.mip_count(), 7);
+        assert_eq!(ReflectionQuality::Low.shader_flags() & 0b0110, 0);
+        assert_ne!(ReflectionQuality::Low.shader_flags() & 0b1001, 0);
+
+        assert_eq!(ReflectionQuality::Medium.cubemap_resolution(), 64);
+        assert_eq!(ReflectionQuality::Medium.shader_flags(), 0b1111);
+        assert_eq!(ReflectionQuality::High.cubemap_resolution(), 128);
+        assert_eq!(ReflectionQuality::High.mip_count(), 8);
+        assert_eq!(ReflectionQuality::Ultra.cubemap_resolution(), 128);
+
+        let mut v = RenderDebugView::Off;
+        let expected = [
+            RenderDebugView::LightClusterHeatmap,
+            RenderDebugView::LinearDepth,
+            RenderDebugView::ShadowCascades,
+            RenderDebugView::ShadowAtlas,
+            RenderDebugView::PuddleMask,
+            RenderDebugView::Roughness,
+            RenderDebugView::Off,
+        ];
+        for exp in expected {
+            v = v.next();
+            assert_eq!(v, exp);
         }
     }
 }

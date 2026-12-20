@@ -584,9 +584,13 @@ pub(crate) fn classify_retail_material(
         "road",
         "highway",
     ]) {
-        let mut flags = SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW;
+        // Deviation DEV-037: all retail asphalt surfaces opt into `WET_SURFACE` so weather-driven
+        // wetness, procedural puddles, and GGX wet-road streaks work across all highways (inert at
+        // `wetness == 0.0` or vertical normals `N.z <= 0.75`).
+        let mut flags =
+            SurfaceFlags::CASTS_SHADOW | SurfaceFlags::RECEIVES_SHADOW | SurfaceFlags::WET_SURFACE;
         if spec.reflect > 0.0 || (spec.flags & 0x2000) != 0 {
-            flags |= SurfaceFlags::WET_SURFACE | SurfaceFlags::REFLECTIVE;
+            flags |= SurfaceFlags::REFLECTIVE;
         }
         SemanticMaterial::from_class(SurfaceClass::Asphalt, flags)
     } else if has_any(&["dirt", "gravel", "sand", "mud", "grunt", "pesok", "snow"]) {
@@ -662,6 +666,13 @@ mod tests {
         assert!((0.45..=0.65).contains(&car.roughness));
         assert_eq!(car.clearcoat, 0.0);
         assert!(!car.is_decal());
+
+        // All retail asphalt materials carry WET_SURFACE (DEV-037).
+        for road_name in ["mat_road01", "mat_refl_road", "asphalt_main", "highway_02"] {
+            let rd = classify_retail_material(road_name, None, &spec, None, &empty);
+            assert_eq!(rd.class, SurfaceClass::Asphalt);
+            assert_ne!(rd.flags & SurfaceFlags::WET_SURFACE, 0);
+        }
 
         // Retail decal patterns must set IS_DECAL and NOT shadow-cast.
         for decal_name in [

@@ -61,6 +61,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(out_rgb, 1.0);
     }
 
+    if (u.flags.w == 2u) {
+        // 4-tap 4×4 bilinear tent downsample for EnvProbe Rgba16Float mip generation (zero storage textures).
+        let src_dims = vec2<f32>(max(textureDimensions(t_src), vec2<u32>(1u)));
+        let px = vec2<f32>(1.0) / src_dims;
+        let s0 = textureSample(t_src, s_src, clamp(in.uv + vec2<f32>(-px.x, -px.y), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s1 = textureSample(t_src, s_src, clamp(in.uv + vec2<f32>( px.x, -px.y), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s2 = textureSample(t_src, s_src, clamp(in.uv + vec2<f32>(-px.x,  px.y), vec2<f32>(0.0), vec2<f32>(1.0)));
+        let s3 = textureSample(t_src, s_src, clamp(in.uv + vec2<f32>( px.x,  px.y), vec2<f32>(0.0), vec2<f32>(1.0)));
+        return vec4<f32>(max((s0.rgb + s1.rgb + s2.rgb + s3.rgb) * 0.25, vec3<f32>(0.0)), 1.0);
+    }
+
     let texel = textureSample(t_src, s_src, in.uv);
     if (u.flags.w != 0u) {
         return texel;

@@ -16,8 +16,8 @@ use crate::types::ShadowQuality;
 /// Maximum number of CSM cascades supported by `ShadowUniforms` and `Texture2DArray`.
 pub const MAX_CSM_CASCADES: usize = 4;
 
-/// Practical split lambda blending logarithmic and uniform splits (`0.65`).
-pub const CSM_SPLIT_LAMBDA: f32 = 0.65;
+/// Practical split lambda blending logarithmic and uniform splits (`0.78` for crisp near cascades).
+pub const CSM_SPLIT_LAMBDA: f32 = 0.78;
 
 /// Minimum cascade near plane distance in meters.
 pub const CSM_NEAR_PLANE: f32 = 0.5;
@@ -190,6 +190,14 @@ impl Default for CachedCascade {
 /// on normal real-time sun progression).
 const CSM_LIGHT_DIR_INVALIDATE_DOT: f64 = 0.995;
 
+/// Hysteresis recenter distance (meters) for the local texel-snap world anchor, minimizing
+/// sun-rotation lever-arm drift in towns far from world origin (e.g. `> 2000 m`).
+const CSM_LOCAL_ANCHOR_RECENTER_M: f64 = 80.0;
+
+/// Coarse quantization step (meters) for `fog_cap` so smooth weather-fog transitions never
+/// rescale cascade `texel_world_size` on every frame.
+const CSM_FOG_CAP_QUANTUM_M: f32 = 16.0;
+
 /// Stateful per-session CSM cascade cache supporting staggered far-cascade updates and automatic
 /// invalidation on teleports, sharp camera angle cuts, day/night flips, sun direction jumps, and
 /// quality changes.
@@ -201,6 +209,7 @@ pub struct CsmCascadeCache {
     last_light_dir: Option<Vec3>,
     last_is_night: Option<bool>,
     last_quality: ShadowQuality,
+    snap_anchor: Option<Vec3>,
     frame_counter: u64,
 }
 
@@ -220,6 +229,7 @@ impl CsmCascadeCache {
         self.last_cam_fwd = None;
         self.last_light_dir = None;
         self.last_is_night = None;
+        self.snap_anchor = None;
     }
 
     /// Computes this frame's CSM cascade matrices, ortho culling planes, staggered render mask,
@@ -249,7 +259,16 @@ impl CsmCascadeCache {
             for c in &mut self.cascades {
                 c.valid = false;
             }
+            self.snap_anchor = None;
         }
+        let snap_anchor = match self.snap_anchor {
+            Some(a) if (input.camera.world_pos - a).length() <= CSM_LOCAL_ANCHOR_RECENTER_M => a,
+            _ => {
+                let a = input.camera.world_pos;
+                self.snap_anchor = Some(a);
+                a
+            }
+        };
 
         self.last_quality = input.quality;
         self.last_is_night = Some(input.is_night);
@@ -290,7 +309,8 @@ impl CsmCascadeCache {
         let map_res = input.map_resolution;
 
         let fog_cap = if input.fog_end.is_finite() && input.fog_end > 1.0 {
-            (input.fog_end * 0.95).max(30.0)
+            let raw = (input.fog_end * 0.95).max(30.0);
+            (raw / CSM_FOG_CAP_QUANTUM_M).ceil() * CSM_FOG_CAP_QUANTUM_M
         } else {
             input.quality.max_distance()
         };
@@ -342,12 +362,13 @@ impl CsmCascadeCache {
             } else {
                 let slice_near = splits[c];
                 let slice_far = splits[c + 1];
-                let built = build_texel_snapped_cascade(
+                let built = build_texel_snapped_cascade_anchored(
                     &input.camera,
                     input.light_dir,
                     slice_near,
                     slice_far,
                     map_res,
+                    snap_anchor,
                 );
                 self.cascades[c] = CachedCascade {
                     light_view_proj: built.light_view_proj,
@@ -474,21 +495,44 @@ pub fn build_texel_snapped_cascade(
     slice_far: f32,
     map_res: u32,
 ) -> BuiltCascade {
-    let corners = frustum_slice_corners(cam, slice_near, slice_far);
-    let (center, raw_radius) = bounding_sphere_of_corners(&corners);
+    build_texel_snapped_cascade_anchored(cam, light_dir, slice_near, slice_far, map_res, Vec3::ZERO)
+}
+
+fn build_texel_snapped_cascade_anchored(
+    cam: &CsmCameraBasis,
+    light_dir: Vec3,
+    slice_near: f32,
+    slice_far: f32,
+    map_res: u32,
+    snap_anchor: Vec3,
+) -> BuiltCascade {
+    // Pure analytic f64 sphere center & radius: strictly invariant to camera world position and
+    // rotation so `f32` corner rounding never flips `r` across a `CSM_RADIUS_QUANTUM` step.
+    let near_d = f64::from(slice_near.max(0.05));
+    let far_d = f64::from(slice_far.max(slice_near + 0.05));
+    let mid_d = 0.5 * (near_d + far_d);
+    let half_len = 0.5 * (far_d - near_d);
+    let tx = f64::from(cam.tan_half_x);
+    let ty = f64::from(cam.tan_half_y);
+    let raw_radius = safe_sqrt(half_len * half_len + far_d * far_d * (tx * tx + ty * ty));
     let r = ((raw_radius / CSM_RADIUS_QUANTUM).ceil() * CSM_RADIUS_QUANTUM).max(1.0);
+    let center = cam.world_pos + cam.forward * (mid_d as f32);
 
     let (right, up, fwd) = light_view_basis(light_dir);
     let map_res_f = f64::from(map_res.max(1));
     let texel_world_size = (2.0 * r) / map_res_f;
 
-    let cx = dot64(center, right);
-    let cy = dot64(center, up);
+    let ax = dot64(snap_anchor, right);
+    let ay = dot64(snap_anchor, up);
+    let dx = dot64(center, right) - ax;
+    let dy = dot64(center, up) - ay;
     let cz = dot64(center, fwd);
 
-    // Snap orthographic center to exact texel grid increments in light-view XY space.
-    let cx_snap = (cx / texel_world_size).floor() * texel_world_size;
-    let cy_snap = (cy / texel_world_size).floor() * texel_world_size;
+    // Snap orthographic center to exact texel grid increments relative to `snap_anchor` in
+    // light-view XY space (exact texel snapping during translation + ~30x lower sun-rotation
+    // lever-arm drift in towns far from world origin).
+    let cx_snap = ax + (dx / texel_world_size).floor() * texel_world_size;
+    let cy_snap = ay + (dy / texel_world_size).floor() * texel_world_size;
 
     // Generous near pullback prevents behind-near casters from clipping or warping without
     // DEPTH_CLIP_CONTROL while retaining sub-millimeter linear Depth32Float precision.
@@ -612,49 +656,6 @@ pub fn light_horizontal_right(light_dir: Vec3) -> Vec3 {
             0.0,
         )
     }
-}
-
-fn frustum_slice_corners(cam: &CsmCameraBasis, near_d: f32, far_d: f32) -> [Vec3; 8] {
-    let mut corners = [Vec3::ZERO; 8];
-    for (plane_idx, &dist) in [near_d, far_d].iter().enumerate() {
-        let half_w = dist * cam.tan_half_x;
-        let half_h = dist * cam.tan_half_y;
-        let center = cam.world_pos + cam.forward * dist;
-        let rx = cam.right * half_w;
-        let uy = cam.up * half_h;
-        let base = plane_idx * 4;
-        corners[base] = center - rx - uy;
-        corners[base + 1] = center + rx - uy;
-        corners[base + 2] = center + rx + uy;
-        corners[base + 3] = center - rx + uy;
-    }
-    corners
-}
-
-fn bounding_sphere_of_corners(corners: &[Vec3; 8]) -> (Vec3, f64) {
-    let mut sum = [0.0_f64; 3];
-    for c in corners {
-        sum[0] += f64::from(c.x);
-        sum[1] += f64::from(c.y);
-        sum[2] += f64::from(c.z);
-    }
-    let cx = sum[0] / 8.0;
-    let cy = sum[1] / 8.0;
-    let cz = sum[2] / 8.0;
-    let mut max_r2 = 0.0_f64;
-    for c in corners {
-        let dx = f64::from(c.x) - cx;
-        let dy = f64::from(c.y) - cy;
-        let dz = f64::from(c.z) - cz;
-        let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 > max_r2 {
-            max_r2 = d2;
-        }
-    }
-    (
-        Vec3::new(cx as f32, cy as f32, cz as f32),
-        safe_sqrt(max_r2),
-    )
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -940,5 +941,48 @@ mod tests {
         assert!(!p_zero_res.is_enabled());
         assert_eq!(p_zero_res.active_cascades, 0);
         assert_eq!(p_zero_res.uniforms.shadow_meta[2], 0);
+    }
+
+    #[test]
+    fn csm_analytic_radius_and_local_anchor_prevent_far_from_origin_shimmer() {
+        let mut cache = CsmCascadeCache::new();
+        let town_pos = Vec3::new(3000.0, -2500.0, 10.0);
+        let tower_pos = Vec3::new(3012.0, -2492.0, 18.0);
+        let mut inp = CsmPlanInput {
+            quality: ShadowQuality::High,
+            map_resolution: 2048,
+            camera: test_cam(town_pos, 0.2),
+            light_dir: Vec3::new(0.4, 0.3, -0.866).normalized(),
+            is_night: false,
+            strength: 1.0,
+            fog_end: 215.0,
+        };
+        let p0 = cache.plan_frame(&inp);
+        // Driving past the tower with slight yaw + tiny fog drift keeps texel_size bit-identical.
+        inp.camera = test_cam(town_pos + Vec3::new(2.5, 4.0, 0.0), 0.35);
+        inp.fog_end = 216.2;
+        let p1 = cache.plan_frame(&inp);
+        assert_eq!(
+            p0.uniforms.cascade_texel_size[0], p1.uniforms.cascade_texel_size[0],
+            "analytic radius + quantized fog_cap must keep cascade 0 texel size bit-identical"
+        );
+        // Tiny real-time sun step (0.0002 rad) at 3900 m from origin must NOT shift tower shadow UV
+        // by multiple texels (local snap_anchor cancels the 3900 m world-origin lever arm).
+        let proj_u = |m: &[f32; 16], p: Vec3| -> f64 {
+            let ndc_x = f64::from(m[0]) * f64::from(p.x)
+                + f64::from(m[4]) * f64::from(p.y)
+                + f64::from(m[8]) * f64::from(p.z)
+                + f64::from(m[12]);
+            (ndc_x * 0.5 + 0.5) * 2048.0
+        };
+        let u0 = proj_u(&p1.uniforms.light_view_proj[0], tower_pos);
+        inp.light_dir = Vec3::new(0.4002, 0.2998, -0.866).normalized();
+        let p2 = cache.plan_frame(&inp);
+        let u2 = proj_u(&p2.uniforms.light_view_proj[0], tower_pos);
+        let anchored_shift = (u2 - u0).abs();
+        assert!(
+            anchored_shift < 1.0,
+            "local snap anchor must keep tower UV shift < 1 texel on 0.00056 rad sun step (got {anchored_shift:.4}; unanchored at 3900 m would jump ~70 texels)"
+        );
     }
 }

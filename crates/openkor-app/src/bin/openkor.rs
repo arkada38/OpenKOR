@@ -271,6 +271,24 @@ where
                 };
                 opts.live.shadows_override = Some(parsed);
             }
+            "--reflections" => {
+                let v = args.next().ok_or_else(|| {
+                    "--reflections requires one of: off, low, medium, high, ultra".to_owned()
+                })?;
+                let parsed = match v.trim().to_ascii_lowercase().as_str() {
+                    "off" => openkor_ui::ReflectionQuality::Off,
+                    "low" => openkor_ui::ReflectionQuality::Low,
+                    "medium" => openkor_ui::ReflectionQuality::Medium,
+                    "high" => openkor_ui::ReflectionQuality::High,
+                    "ultra" => openkor_ui::ReflectionQuality::Ultra,
+                    _ => {
+                        return Err(format!(
+                            "invalid --reflections: {v} (expected off, low, medium, high, or ultra)"
+                        ));
+                    }
+                };
+                opts.live.reflections_override = Some(parsed);
+            }
             "--chase" => opts.live.start_chase_camera = true,
             "--skip-menu" => opts.skip_menu = true,
             "--no-mirror" => opts.live.show_mirror = false,
@@ -319,7 +337,7 @@ where
             "-h" | "--help" => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
+                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--reflections off|low|medium|high|ultra] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
                 );
                 return Err(String::new());
             }
@@ -712,5 +730,23 @@ mod tests {
         assert!(parse(&["--shadows"]).is_err());
         assert!(parse(&["--shadows", "extreme"]).is_err());
         assert!(parse(&["--shadows", "1"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_validates_reflections_flag() {
+        assert_eq!(parse(&[]).expect("default").live.reflections_override, None);
+        for (arg, expected) in [
+            ("off", openkor_ui::ReflectionQuality::Off),
+            ("low", openkor_ui::ReflectionQuality::Low),
+            ("MEDIUM", openkor_ui::ReflectionQuality::Medium),
+            ("High", openkor_ui::ReflectionQuality::High),
+            ("ultra", openkor_ui::ReflectionQuality::Ultra),
+        ] {
+            let parsed = parse(&["--reflections", arg]).expect("valid --reflections");
+            assert_eq!(parsed.live.reflections_override, Some(expected));
+        }
+        assert!(parse(&["--reflections"]).is_err());
+        assert!(parse(&["--reflections", "extreme"]).is_err());
+        assert!(parse(&["--reflections", "1"]).is_err());
     }
 }

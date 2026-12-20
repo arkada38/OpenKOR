@@ -1266,6 +1266,7 @@ impl LiveGameSession {
             UiAction::SetTimeOfDay { hour } => {
                 if self.is_world_ready() {
                     self.host.world.core.weather.dev_set_hour(hour);
+                    self.renderer.invalidate_env_probe_cache();
                 }
             }
             UiAction::ToggleFreeCam => {
@@ -1383,11 +1384,13 @@ impl LiveGameSession {
             UiAction::DevSetWeatherIntensity { level, zone } => {
                 if self.is_world_ready() {
                     self.host.ui_set_weather_level(level, zone);
+                    self.renderer.snap_surface_wetness();
                 }
             }
             UiAction::DevSetWeatherZone { zone } => {
                 if self.is_world_ready() {
                     self.host.ui_set_uniform_zone(zone);
+                    self.renderer.snap_surface_wetness();
                 }
             }
             UiAction::DevSetFreeCamSpeed { speed } => {
@@ -1452,6 +1455,7 @@ impl LiveGameSession {
                 draw_distance_scale,
                 clustered_lighting,
                 shadows,
+                reflections,
             } => {
                 let norm_msaa = openkor_ui::normalize_msaa_samples(msaa_samples);
                 let clamped_scale = openkor_render::sanitize_render_scale(render_scale);
@@ -1475,6 +1479,7 @@ impl LiveGameSession {
                     );
                 self.ui.options.openkor.clustered_lighting = clustered_lighting;
                 self.ui.options.openkor.shadows = shadows;
+                self.ui.options.openkor.reflections = reflections;
                 self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 self.renderer.no_lod = no_lod;
                 self.renderer.draw_distance_scale = clamped_dd;
@@ -1484,9 +1489,15 @@ impl LiveGameSession {
                     self.renderer.invalidate_shadow_caches();
                 }
                 self.renderer.shadow_quality = render_sq;
+                let render_rq = super::map_ui_reflection_quality(reflections);
+                if self.renderer.reflection_quality != render_rq {
+                    self.renderer.invalidate_env_probe_cache();
+                }
+                self.renderer.reflection_quality = render_rq;
                 self.pending_msaa_update = Some(norm_msaa);
                 self.pending_render_scale_update = Some(clamped_scale);
                 self.pending_shadow_quality_update = Some(render_sq);
+                self.pending_reflection_quality_update = Some(render_rq);
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }
@@ -1506,6 +1517,12 @@ impl LiveGameSession {
                     }
                     openkor_ui::RenderDebugView::ShadowAtlas => {
                         openkor_render::RenderDebugView::ShadowAtlas
+                    }
+                    openkor_ui::RenderDebugView::PuddleMask => {
+                        openkor_render::RenderDebugView::PuddleMask
+                    }
+                    openkor_ui::RenderDebugView::Roughness => {
+                        openkor_render::RenderDebugView::Roughness
                     }
                 });
                 if self.was_frozen_backdrop {

@@ -23,13 +23,13 @@ use crate::types::{
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
-use super::profiler::{SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL};
+use super::profiler::{ENV_PROBE_PASS_LABEL, SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL};
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
-    ActiveLightingView, ActiveShadowCascade, ActiveShadowPass, ActiveSpotShadowTile,
-    ClusteredLightingState, DrawGeometrySource, ForwardHemiLightingState, GpuStaticBuffer,
-    MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT,
-    TexBindGroupKey, TexBindTarget,
+    ActiveEnvProbeFace, ActiveLightingView, ActiveShadowCascade, ActiveShadowPass,
+    ActiveSpotShadowTile, ClusteredLightingState, DrawGeometrySource, ForwardHemiLightingState,
+    GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR, RenderEngine,
+    SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,6 +276,7 @@ impl RenderEngine {
     /// flush occurs while the cascade is open, subsequent draws automatically resume the same
     /// layer with `LoadOp::Load` (`clear = false`) so earlier casters are never erased.
     pub fn begin_shadow_cascade(&mut self, layer: u8, light_view_proj: &[f32; 16]) {
+        self.end_env_probe_face();
         self.end_active_shadow_pass();
         if u32::from(layer) >= self.shadow_targets.active_layers() {
             return;
@@ -312,6 +313,7 @@ impl RenderEngine {
         viewport: [u32; 4],
         light_view_proj: &[f32; 16],
     ) {
+        self.end_env_probe_face();
         self.end_active_shadow_pass();
         let layout = self.spot_shadow_targets.active_layout();
         if !layout.is_enabled()
@@ -341,6 +343,79 @@ impl RenderEngine {
     pub fn end_spot_shadow_tile(&mut self) {
         if matches!(self.active_shadow_pass, Some(ActiveShadowPass::Spot(_))) {
             self.end_active_shadow_pass();
+        }
+    }
+
+    /// Opens `1×` `Rgba16Float` environment cubemap rendering for cube face `face` (`0..6`).
+    ///
+    /// While a face is open, `draw_3d` / `draw_3d_static` / `clear` route into the active
+    /// cubemap face (mip 0) + `1×` scratch `Depth32Float`, forcing `REFLECTIONS_ON = false`,
+    /// `SHADOW_MODE = 0`, `DEBUG_VIEW_ON = false`, and ignoring `draw_2d_quads*` calls.
+    pub fn begin_env_probe_face(&mut self, face: u8, clear_color: [f32; 4]) {
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        if face >= 6 || self.env_probe_targets.active.is_none() {
+            return;
+        }
+        let lin_hdr = |c: f32| {
+            if !c.is_finite() || c <= 0.0 {
+                0.0
+            } else if c > 1.0 {
+                c
+            } else {
+                crate::pixels::srgb_to_linear_f32(c)
+            }
+        };
+        let linear_color = [
+            lin_hdr(clear_color[0]),
+            lin_hdr(clear_color[1]),
+            lin_hdr(clear_color[2]),
+            clear_color[3],
+        ];
+        // Flush before opening if staging is nearly full so `flush_internal` never clears
+        // `needs_clear` on an unstaged face.
+        let needed_bytes = self.frame_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.active_env_probe_face = Some(ActiveEnvProbeFace {
+            face,
+            clear_color: linear_color,
+            staged: false,
+            needs_clear: true,
+        });
+        // Stage immediately so even an empty face clears cleanly to `clear_color`.
+        self.ensure_active_env_probe_face_staged();
+    }
+
+    /// Closes the currently open environment cubemap face pass and unconditionally schedules
+    /// render-pass mip chain generation (`1..mip_count`) for that face.
+    pub fn end_env_probe_face(&mut self) {
+        if let Some(active) = self.active_env_probe_face.take() {
+            if active.staged {
+                self.pending_ops.push(PendingOp::EndEnvProbeFace);
+            }
+            self.pending_ops
+                .push(PendingOp::GenerateEnvProbeMips { face: active.face });
+        }
+    }
+
+    /// Ensures the active `EnvProbe` face begin op is staged in the current flush arena.
+    /// Call strictly AFTER `maybe_flush_for_staging`, `ensure_tex_bind_group`, and
+    /// `ensure_active_lighting_view_staged` so mid-frame flushes resume with `LoadOp::Load`.
+    fn ensure_active_env_probe_face_staged(&mut self) {
+        if let Some(active) = &mut self.active_env_probe_face {
+            if active.staged {
+                return;
+            }
+            let face = active.face;
+            let clear = active.needs_clear;
+            let clear_color = active.clear_color;
+            active.staged = true;
+            active.needs_clear = false;
+            self.pending_ops.push(PendingOp::BeginEnvProbeFace {
+                face,
+                clear,
+                clear_color,
+            });
         }
     }
 
@@ -406,18 +481,18 @@ impl RenderEngine {
         let Some(tex_id) = desc.cutout_texture else {
             return (false, None);
         };
-        let (target, ok, _, _) = self.resolve_stage_texture(tex_id);
+        let (target, ok, _, has_mipmaps) = self.resolve_stage_texture(tex_id);
         if !ok {
             return (false, None);
         }
         let s0_key = SamplerKey::new(
             true,
             true,
-            false,
-            false,
+            has_mipmaps,
+            has_mipmaps,
             desc.address_u,
             desc.address_v,
-            false,
+            has_mipmaps,
         );
         let s1_key = SamplerKey::new(
             false,
@@ -663,6 +738,34 @@ impl RenderEngine {
             color[3],
         ];
 
+        if self.active_env_probe_face.is_some() {
+            let env_res = self.env_probe_targets.active_resolution();
+            if env_res == 0 {
+                return;
+            }
+            let clamped = match rect {
+                None => ScissorRect {
+                    x: 0,
+                    y: 0,
+                    width: env_res,
+                    height: env_res,
+                },
+                Some(r) => match clamp_scissor_rect(r, env_res, env_res) {
+                    Some(c) => c,
+                    None => return,
+                },
+            };
+            self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
+            self.ensure_active_env_probe_face_staged();
+            let uniform_offset = self.push_clear_uniform(linear_color, z);
+            self.pending_ops.push(PendingOp::ClearEnvProbe {
+                flags,
+                scissor: clamped,
+                uniform_offset,
+            });
+            return;
+        }
+
         let clamped = match rect {
             None => ScissorRect {
                 x: 0,
@@ -792,6 +895,12 @@ impl RenderEngine {
         self.ensure_tex_bind_group(tex_bg_key);
         let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
         self.ensure_active_lighting_view_staged(state.is_rhw, is_sky);
+        let in_env_probe = self.active_env_probe_face.is_some();
+        if in_env_probe {
+            // Strictly AFTER `maybe_flush_for_staging`, `ensure_tex_bind_group`, and
+            // `ensure_active_lighting_view_staged` so a mid-frame flush resumes cleanly.
+            self.ensure_active_env_probe_face_staged();
+        }
         if s0_active {
             self.mark_texture_used_in_epoch(state.stages[0].texture);
         }
@@ -799,28 +908,35 @@ impl RenderEngine {
             self.mark_texture_used_in_epoch(state.stages[1].texture);
         }
 
+        let eff_msaa = if in_env_probe {
+            1
+        } else {
+            self.targets.msaa_samples
+        };
         let base_pipeline_key = ScenePipelineKey::from_draw_state(
             state,
             is_indexed,
             self.adapter_info.supports_wireframe,
-            self.targets.msaa_samples,
+            eff_msaa,
         );
 
         // 1. FrameUniforms (@group(0) @binding(0)), deduplicated across consecutive draws.
-        let (lighting_pack, copy_per_draw_lights) = if state.is_rhw || is_sky {
-            (
-                FrameLightingPack::classic(self.render_debug_view),
-                !state.is_rhw,
-            )
+        let eff_debug_view = if in_env_probe {
+            RenderDebugView::Off
+        } else {
+            self.render_debug_view
+        };
+        let (mut lighting_pack, copy_per_draw_lights) = if state.is_rhw || is_sky {
+            (FrameLightingPack::classic(eff_debug_view), !state.is_rhw)
         } else {
             match &self.active_lighting_view {
-                None => (FrameLightingPack::classic(self.render_debug_view), true),
+                None => (FrameLightingPack::classic(eff_debug_view), true),
                 Some(ActiveLightingView::Clustered(c)) => {
                     if state.view_matrix == c.view_matrix {
                         (
                             FrameLightingPack {
                                 lighting_mode: 1,
-                                debug_view: self.render_debug_view,
+                                debug_view: eff_debug_view,
                                 sky_ambient: Some(c.sky_ambient),
                                 ground_ambient: c.ground_ambient,
                                 hemi_up: c.hemi_up,
@@ -833,6 +949,11 @@ impl RenderEngine {
                                     c.dir_lights.len() as u32,
                                     c.local_light_offset,
                                 ],
+                                time_secs: 0.0,
+                                wetness: 0.0,
+                                rain_intensity: 0.0,
+                                env_mip_max: 0.0,
+                                reflection_flags: 0,
                             },
                             false,
                         )
@@ -843,7 +964,7 @@ impl RenderEngine {
                         (
                             FrameLightingPack {
                                 lighting_mode: 2,
-                                debug_view: self.render_debug_view,
+                                debug_view: eff_debug_view,
                                 sky_ambient: Some(c.sky_ambient),
                                 ground_ambient: c.ground_ambient,
                                 hemi_up: c.hemi_up,
@@ -851,6 +972,11 @@ impl RenderEngine {
                                 near_z: c.near_z,
                                 far_z: c.far_z,
                                 cluster_meta: [0, c.dir_light_offset, c.dir_lights.len() as u32, 0],
+                                time_secs: 0.0,
+                                wetness: 0.0,
+                                rain_intensity: 0.0,
+                                env_mip_max: 0.0,
+                                reflection_flags: 0,
                             },
                             false,
                         )
@@ -859,7 +985,7 @@ impl RenderEngine {
                 Some(ActiveLightingView::ForwardHemi(f)) => (
                     FrameLightingPack {
                         lighting_mode: 2,
-                        debug_view: self.render_debug_view,
+                        debug_view: eff_debug_view,
                         sky_ambient: Some(f.sky_ambient),
                         ground_ambient: f.ground_ambient,
                         hemi_up: f.hemi_up,
@@ -872,11 +998,23 @@ impl RenderEngine {
                             f.dir_lights.len() as u32,
                             f.local_light_offset,
                         ],
+                        time_secs: 0.0,
+                        wetness: 0.0,
+                        rain_intensity: 0.0,
+                        env_mip_max: 0.0,
+                        reflection_flags: 0,
                     },
                     false,
                 ),
             }
         };
+        if !in_env_probe {
+            lighting_pack.time_secs = self.frame_time_secs;
+            lighting_pack.wetness = self.surface_wetness;
+            lighting_pack.rain_intensity = self.rain_intensity;
+            lighting_pack.env_mip_max = self.env_probe_targets.env_mip_max();
+            lighting_pack.reflection_flags = self.reflection_quality.shader_flags();
+        }
 
         let (packed_frame, view_proj) = PackedFrameUniforms::from_draw_3d(
             state,
@@ -885,7 +1023,7 @@ impl RenderEngine {
             self.frame_index,
             &lighting_pack,
         );
-        if !state.is_rhw && !self.primary_view_proj_latched {
+        if !in_env_probe && !state.is_rhw && !self.primary_view_proj_latched {
             self.curr_view_proj = view_proj;
             self.primary_view_proj_latched = true;
         }
@@ -940,7 +1078,8 @@ impl RenderEngine {
             tex0_keyed,
             base_pipeline_key.alpha_to_coverage,
         );
-        let debug_view_on = !matches!(self.render_debug_view, RenderDebugView::Off);
+        let debug_view_on =
+            !in_env_probe && !matches!(self.render_debug_view, RenderDebugView::Off);
         let shading_mode: u8 = if !lighting_on {
             0
         } else {
@@ -951,7 +1090,8 @@ impl RenderEngine {
             }
         };
         let is_water = (state.semantic_material.flags & SurfaceFlags::IS_WATER) != 0;
-        let base_receives_shadow = lighting_pack.lighting_mode != 2
+        let base_receives_shadow = !in_env_probe
+            && lighting_pack.lighting_mode != 2
             && !is_sky
             && !state.is_rhw
             && (state.semantic_material.flags & SurfaceFlags::RECEIVES_SHADOW) != 0;
@@ -964,14 +1104,25 @@ impl RenderEngine {
             && self.spot_shadow_enabled;
         let shadow_mode = u8::from(csm_on) | (u8::from(spot_on) << 1);
         let has_stage1 = state.stages[0].color_op > 1 && state.stages[1].color_op > 1;
+        let reflections_on = !in_env_probe
+            && self.reflection_quality.is_enabled()
+            && lighting_pack.lighting_mode != 2
+            && !is_sky
+            && !state.is_rhw
+            && (lighting_on || is_water);
         let pipeline_key = base_pipeline_key.with_shader_spec(
             packed_mat.may_discard(),
             shading_mode,
             shadow_mode,
             has_stage1,
             debug_view_on,
+            reflections_on,
         );
-        self.ensure_scene_pipeline(pipeline_key);
+        if in_env_probe {
+            self.ensure_env_probe_pipeline(pipeline_key);
+        } else {
+            self.ensure_scene_pipeline(pipeline_key);
+        }
         let mat_uniform_offset = push_aligned_uniform(
             &mut self.staging.mat_uniforms,
             self.mat_uniform_stride_words,
@@ -995,11 +1146,14 @@ impl RenderEngine {
         vertices: &[Vertex3D],
         indices: Option<&[u32]>,
     ) -> Result<(), RenderError> {
-        let Some(clamped_vp) = clamp_pixel_viewport(
-            state.pixel_viewport,
-            self.targets.hdr_width,
-            self.targets.hdr_height,
-        ) else {
+        let in_env_probe = self.active_env_probe_face.is_some();
+        let (vp_w, vp_h) = if in_env_probe {
+            let res = self.env_probe_targets.active_resolution();
+            (res, res)
+        } else {
+            (self.targets.hdr_width, self.targets.hdr_height)
+        };
+        let Some(clamped_vp) = clamp_pixel_viewport(state.pixel_viewport, vp_w, vp_h) else {
             return Ok(());
         };
 
@@ -1085,23 +1239,42 @@ impl RenderEngine {
             None
         };
 
-        self.hdr_dirty = true;
-        self.pending_ops.push(PendingOp::DrawScene {
-            pipeline_key,
-            tex_bg_key,
-            viewport: clamped_vp.rect,
-            scissor: clamped_vp.rect,
-            min_depth: clamped_vp.min_depth,
-            max_depth: clamped_vp.max_depth,
-            frame_uniform_offset,
-            mat_uniform_offset,
-            object_index,
-            geometry: DrawGeometrySource::Staging {
-                first_vertex,
-                vertex_count,
-                index_range,
-            },
-        });
+        if in_env_probe {
+            self.pending_ops.push(PendingOp::DrawEnvProbe {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                },
+            });
+        } else {
+            self.hdr_dirty = true;
+            self.pending_ops.push(PendingOp::DrawScene {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                },
+            });
+        }
         Ok(())
     }
 
@@ -1138,11 +1311,14 @@ impl RenderEngine {
                 total_indices.1
             )));
         }
-        let Some(clamped_vp) = clamp_pixel_viewport(
-            state.pixel_viewport,
-            self.targets.hdr_width,
-            self.targets.hdr_height,
-        ) else {
+        let in_env_probe = self.active_env_probe_face.is_some();
+        let (vp_w, vp_h) = if in_env_probe {
+            let res = self.env_probe_targets.active_resolution();
+            (res, res)
+        } else {
+            (self.targets.hdr_width, self.targets.hdr_height)
+        };
+        let Some(clamped_vp) = clamp_pixel_viewport(state.pixel_viewport, vp_w, vp_h) else {
             return Ok(());
         };
         if total_indices.0 == 0 || (index_count as usize) < state.primitive.min_vertices() {
@@ -1169,23 +1345,42 @@ impl RenderEngine {
             entry.used_in_epoch = self.submit_epoch;
         }
 
-        self.hdr_dirty = true;
-        self.pending_ops.push(PendingOp::DrawScene {
-            pipeline_key,
-            tex_bg_key,
-            viewport: clamped_vp.rect,
-            scissor: clamped_vp.rect,
-            min_depth: clamped_vp.min_depth,
-            max_depth: clamped_vp.max_depth,
-            frame_uniform_offset,
-            mat_uniform_offset,
-            object_index,
-            geometry: DrawGeometrySource::Static {
-                buffer,
-                first_index,
-                index_count,
-            },
-        });
+        if in_env_probe {
+            self.pending_ops.push(PendingOp::DrawEnvProbe {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                },
+            });
+        } else {
+            self.hdr_dirty = true;
+            self.pending_ops.push(PendingOp::DrawScene {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                },
+            });
+        }
         Ok(())
     }
 
@@ -1203,7 +1398,7 @@ impl RenderEngine {
         scissor: Option<ScissorRect>,
         vertices: &[Vertex2D],
     ) {
-        if vertices.len() < 3 {
+        if self.active_env_probe_face.is_some() || vertices.len() < 3 {
             return;
         }
         let (target_w, target_h) = self.active_2d_target_size();
@@ -1647,6 +1842,17 @@ impl RenderEngine {
                 start: usize,
                 end: usize,
             },
+            EnvProbeFacePass {
+                face: u8,
+                clear: bool,
+                closed: bool,
+                clear_color: [f32; 4],
+                start: usize,
+                end: usize,
+            },
+            GenerateEnvProbeMips {
+                face: u8,
+            },
             SnapshotScene,
             CaptureGlassRefraction {
                 target: TextureId,
@@ -1689,7 +1895,49 @@ impl RenderEngine {
             match &ops[idx] {
                 PendingOp::CullClusteredView { .. }
                 | PendingOp::EndShadowCascade
-                | PendingOp::EndSpotShadowTile => {
+                | PendingOp::EndSpotShadowTile
+                | PendingOp::EndEnvProbeFace => {
+                    idx += 1;
+                }
+                PendingOp::BeginEnvProbeFace {
+                    face,
+                    clear,
+                    clear_color,
+                } => {
+                    let face = *face;
+                    let clear = *clear;
+                    let clear_color = *clear_color;
+                    idx += 1;
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::ClearEnvProbe { .. }
+                                | PendingOp::DrawEnvProbe { .. }
+                                | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let end = idx;
+                    let closed = idx < ops.len() && matches!(ops[idx], PendingOp::EndEnvProbeFace);
+                    if closed {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::EnvProbeFacePass {
+                        face,
+                        clear,
+                        closed,
+                        clear_color,
+                        start,
+                        end,
+                    });
+                }
+                PendingOp::ClearEnvProbe { .. } | PendingOp::DrawEnvProbe { .. } => {
+                    idx += 1;
+                }
+                PendingOp::GenerateEnvProbeMips { face } => {
+                    segments.push(PlannedSegment::GenerateEnvProbeMips { face: *face });
                     idx += 1;
                 }
                 PendingOp::BeginSpotShadowTile { .. } => {
@@ -1946,6 +2194,34 @@ impl RenderEngine {
                     self.profiler
                         .record_cpu_pass(SHADOW_SPOT_PASS_LABEL, cpu_start.elapsed());
                 }
+                PlannedSegment::EnvProbeFacePass {
+                    face,
+                    clear,
+                    closed,
+                    clear_color,
+                    start,
+                    end,
+                } => {
+                    let ts_token = self.profiler.reserve_pass_timestamps(ENV_PROBE_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_env_probe_face_pass(
+                        &mut encoder,
+                        face,
+                        clear,
+                        closed,
+                        clear_color,
+                        &ops[start..end],
+                        ts_token,
+                    );
+                    self.profiler
+                        .record_cpu_pass(ENV_PROBE_PASS_LABEL, cpu_start.elapsed());
+                }
+                PlannedSegment::GenerateEnvProbeMips { face } => {
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_env_probe_mips(&mut encoder, face);
+                    self.profiler
+                        .record_cpu_pass(ENV_PROBE_PASS_LABEL, cpu_start.elapsed());
+                }
                 PlannedSegment::SnapshotScene => {
                     if let Some((grab_tex, _, gw, gh, _)) = &self.targets.grabbed_scene
                         && *gw == self.targets.scene_width
@@ -2201,6 +2477,7 @@ impl RenderEngine {
         if discard_transient_end {
             self.active_lighting_view = None;
             self.active_shadow_pass = None;
+            self.active_env_probe_face = None;
         } else {
             if let Some(active) = &mut self.active_lighting_view {
                 match active {
@@ -2219,6 +2496,12 @@ impl RenderEngine {
                 }
                 _ => {}
             }
+            if let Some(face) = &mut self.active_env_probe_face
+                && face.staged
+            {
+                face.staged = false;
+                face.needs_clear = false;
+            }
         }
     }
 
@@ -2231,6 +2514,7 @@ impl RenderEngine {
     pub fn present(&mut self) -> Result<(), RenderError> {
         self.active_lighting_view = None;
         self.active_shadow_pass = None;
+        self.active_env_probe_face = None;
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
@@ -2657,6 +2941,11 @@ impl RenderEngine {
                 | PendingOp::DrawShadow { .. }
                 | PendingOp::EndShadowCascade
                 | PendingOp::EndSpotShadowTile
+                | PendingOp::BeginEnvProbeFace { .. }
+                | PendingOp::ClearEnvProbe { .. }
+                | PendingOp::DrawEnvProbe { .. }
+                | PendingOp::EndEnvProbeFace
+                | PendingOp::GenerateEnvProbeMips { .. }
                 | PendingOp::ResolveHdrToLdr { .. }
                 | PendingOp::ClearLdr { .. }
                 | PendingOp::DrawLdr2D { .. }
@@ -2665,6 +2954,278 @@ impl RenderEngine {
                 | PendingOp::SnapshotScene
                 | PendingOp::CaptureGlassRefraction { .. } => {}
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_env_probe_face_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        face: u8,
+        clear: bool,
+        closed: bool,
+        clear_color: [f32; 4],
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BoundBuf {
+            Staging3D,
+            Static(StaticBufferId),
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ProbePipeline {
+            None,
+            Scene(ScenePipelineKey),
+            Clear,
+        }
+
+        let Some(probe) = &self.env_probe_targets.active else {
+            return;
+        };
+        let Some(face_view) = probe
+            .mip_views
+            .get(usize::from(face))
+            .and_then(|mips| mips.first())
+        else {
+            return;
+        };
+        let res = probe.resolution;
+        let color_load = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: f64::from(clear_color[0]),
+                g: f64::from(clear_color[1]),
+                b: f64::from(clear_color[2]),
+                a: f64::from(clear_color[3]),
+            })
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_load = if clear {
+            wgpu::LoadOp::Clear(REVERSED_Z_FAR)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_store = if closed {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-env-probe-face-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: face_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &probe.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: depth_store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+
+        let mut last_pipeline = ProbePipeline::None;
+        let mut last_frame_off: Option<u32> = None;
+        let mut last_tex_bg: Option<TexBindGroupKey> = None;
+        let mut last_vb: Option<BoundBuf> = None;
+        let mut last_ib: Option<BoundBuf> = None;
+        let mut last_viewport: Option<(ScissorRect, u32, u32)> = None;
+        let mut last_scissor: Option<ScissorRect> = None;
+
+        for op in ops {
+            match op {
+                PendingOp::ClearEnvProbe {
+                    flags,
+                    scissor,
+                    uniform_offset,
+                } => {
+                    let Some((_, _, clear_bg)) = &self.buffers.clear_ub else {
+                        continue;
+                    };
+                    let pl = match (flags.color, flags.depth) {
+                        (true, true) => &self.pipeline.env_probe_clear_both_pipeline,
+                        (true, false) => &self.pipeline.env_probe_clear_color_pipeline,
+                        (false, true) => &self.pipeline.env_probe_clear_depth_pipeline,
+                        (false, false) => continue,
+                    };
+                    pass.set_viewport(0.0, 0.0, res as f32, res as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                    pass.set_pipeline(pl);
+                    pass.set_bind_group(0, clear_bg, &[*uniform_offset]);
+                    pass.draw(0..3, 0..1);
+                    last_pipeline = ProbePipeline::Clear;
+                    last_frame_off = None;
+                    last_tex_bg = None;
+                    last_viewport = None;
+                    last_scissor = None;
+                }
+                PendingOp::DrawEnvProbe {
+                    pipeline_key,
+                    tex_bg_key,
+                    viewport,
+                    scissor,
+                    min_depth,
+                    max_depth,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                    geometry,
+                } => {
+                    let (Some(pl), Some(tbg), Some(frame_bg), Some(obj_mat_bg)) = (
+                        self.pipeline.env_probe_pipelines.get(pipeline_key),
+                        self.tex_bind_groups.get(tex_bg_key),
+                        &self.buffers.env_probe_frame_bg,
+                        &self.buffers.obj_mat_bg,
+                    ) else {
+                        continue;
+                    };
+                    let (vb_buf, vb_tag, ib_info, draw_range) = match *geometry {
+                        DrawGeometrySource::Staging {
+                            first_vertex,
+                            vertex_count,
+                            index_range,
+                        } => {
+                            let Some((vb, _)) = &self.buffers.scene_vb else {
+                                continue;
+                            };
+                            let ib = if let Some((first_idx, idx_count)) = index_range {
+                                let Some((ib, _)) = &self.buffers.scene_ib else {
+                                    continue;
+                                };
+                                Some((ib, BoundBuf::Staging3D, first_idx, idx_count))
+                            } else {
+                                None
+                            };
+                            (vb, BoundBuf::Staging3D, ib, (first_vertex, vertex_count))
+                        }
+                        DrawGeometrySource::Static {
+                            buffer,
+                            first_index,
+                            index_count,
+                        } => {
+                            let Some(sb) = self.get_static_buffer(buffer) else {
+                                continue;
+                            };
+                            (
+                                &sb.vertex_buffer,
+                                BoundBuf::Static(buffer),
+                                Some((
+                                    &sb.index_buffer,
+                                    BoundBuf::Static(buffer),
+                                    first_index,
+                                    index_count,
+                                )),
+                                (0, 0),
+                            )
+                        }
+                    };
+                    let vp_key = (*viewport, min_depth.to_bits(), max_depth.to_bits());
+                    if last_viewport != Some(vp_key) {
+                        let rev_min_depth = (1.0 - *max_depth).clamp(0.0, 1.0);
+                        let rev_max_depth = (1.0 - *min_depth).clamp(rev_min_depth, 1.0);
+                        pass.set_viewport(
+                            viewport.x as f32,
+                            viewport.y as f32,
+                            viewport.width as f32,
+                            viewport.height as f32,
+                            rev_min_depth,
+                            rev_max_depth,
+                        );
+                        last_viewport = Some(vp_key);
+                    }
+                    if last_scissor != Some(*scissor) {
+                        pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                        last_scissor = Some(*scissor);
+                    }
+                    let switching_layout = !matches!(last_pipeline, ProbePipeline::Scene(_));
+                    if last_pipeline != ProbePipeline::Scene(*pipeline_key) {
+                        pass.set_pipeline(pl);
+                        last_pipeline = ProbePipeline::Scene(*pipeline_key);
+                    }
+                    if switching_layout || last_frame_off != Some(*frame_uniform_offset) {
+                        pass.set_bind_group(0, frame_bg, &[*frame_uniform_offset]);
+                        last_frame_off = Some(*frame_uniform_offset);
+                    }
+                    if switching_layout || last_tex_bg != Some(*tex_bg_key) {
+                        pass.set_bind_group(1, tbg, &[]);
+                        last_tex_bg = Some(*tex_bg_key);
+                    }
+                    pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                    if last_vb != Some(vb_tag) {
+                        pass.set_vertex_buffer(0, vb_buf.slice(..));
+                        last_vb = Some(vb_tag);
+                    }
+                    let inst = *object_index..(*object_index + 1);
+                    if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
+                        if last_ib != Some(ib_tag) {
+                            pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
+                            last_ib = Some(ib_tag);
+                        }
+                        pass.draw_indexed(first_idx..(first_idx + idx_count), 0, inst);
+                    } else {
+                        let (first_vertex, vertex_count) = draw_range;
+                        pass.draw(first_vertex..(first_vertex + vertex_count), inst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn encode_env_probe_mips(&self, encoder: &mut wgpu::CommandEncoder, face: u8) {
+        let Some(probe) = &self.env_probe_targets.active else {
+            return;
+        };
+        let face_idx = usize::from(face);
+        let (Some(face_views), Some(face_bgs)) = (
+            probe.mip_views.get(face_idx),
+            probe.mip_blit_bgs.get(face_idx),
+        ) else {
+            return;
+        };
+        for dst_mip in 1..probe.mip_count {
+            let dst_idx = dst_mip as usize;
+            let src_idx = dst_idx - 1;
+            let (Some(dst_view), Some(src_bg)) = (face_views.get(dst_idx), face_bgs.get(src_idx))
+            else {
+                break;
+            };
+            let dst_dim = (probe.resolution >> dst_mip).max(1);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-env-probe-mip-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, dst_dim as f32, dst_dim as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, dst_dim, dst_dim);
+            pass.set_pipeline(&self.pipeline.blit_env_mip_pipeline);
+            pass.set_bind_group(
+                0,
+                &self.identity_blit_bg,
+                &[self.identity_env_mip_blit_offset],
+            );
+            pass.set_bind_group(1, src_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
     }
 
@@ -3132,6 +3693,11 @@ impl RenderEngine {
                 | PendingOp::DrawShadow { .. }
                 | PendingOp::EndShadowCascade
                 | PendingOp::EndSpotShadowTile
+                | PendingOp::BeginEnvProbeFace { .. }
+                | PendingOp::ClearEnvProbe { .. }
+                | PendingOp::DrawEnvProbe { .. }
+                | PendingOp::EndEnvProbeFace
+                | PendingOp::GenerateEnvProbeMips { .. }
                 | PendingOp::DrawScene { .. }
                 | PendingOp::DrawHdr2D { .. }
                 | PendingOp::ClearLdr { .. }

@@ -2190,6 +2190,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_msaa_update: None,
         pending_render_scale_update: None,
         pending_shadow_quality_update: None,
+        pending_reflection_quality_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -3716,6 +3717,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_msaa_update: None,
         pending_render_scale_update: None,
         pending_shadow_quality_update: None,
+        pending_reflection_quality_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -5234,6 +5236,7 @@ fn test_live_session(
         pending_msaa_update: None,
         pending_render_scale_update: None,
         pending_shadow_quality_update: None,
+        pending_reflection_quality_update: None,
         pending_render_debug_view: None,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
@@ -6904,6 +6907,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         draw_distance_scale: 1.5,
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Ultra,
+        reflections: openkor_ui::ReflectionQuality::Ultra,
     }]);
     assert!(live.needs_scene_grab);
     assert!((live.renderer.draw_distance_scale - 1.5).abs() < 1e-4);
@@ -6944,6 +6948,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         draw_distance_scale: 1.0,
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Low,
+        reflections: openkor_ui::ReflectionQuality::Low,
     }]);
     let _ = live.render(&mut engine, 1.0).expect("render at 0.50x");
     assert_eq!(engine.hdr_size(), (640, 360));
@@ -7314,6 +7319,7 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
         draw_distance_scale: 1.0,
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::High,
+        reflections: openkor_ui::ReflectionQuality::High,
     }]);
     assert!(live.renderer.clustered_lighting);
 
@@ -7363,6 +7369,8 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             openkor_ui::RenderDebugView::ShadowAtlas => {
                 openkor_render::RenderDebugView::ShadowAtlas
             }
+            openkor_ui::RenderDebugView::PuddleMask => openkor_render::RenderDebugView::PuddleMask,
+            openkor_ui::RenderDebugView::Roughness => openkor_render::RenderDebugView::Roughness,
         };
         assert_eq!(engine.render_debug_view(), expected_engine_dbg);
 
@@ -7384,6 +7392,7 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             draw_distance_scale: 1.0,
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
+            reflections: openkor_ui::ReflectionQuality::Off,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7551,6 +7560,7 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
             draw_distance_scale: 1.0,
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
+            reflections: openkor_ui::ReflectionQuality::Off,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7589,6 +7599,7 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
         draw_distance_scale: 1.0,
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Ultra,
+        reflections: openkor_ui::ReflectionQuality::Ultra,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7683,6 +7694,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             draw_distance_scale: 1.0,
             clustered_lighting: true,
             shadows: openkor_ui::ShadowQuality::High,
+            reflections: openkor_ui::ReflectionQuality::High,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::ShadowAtlas),
     ]);
@@ -7733,6 +7745,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         draw_distance_scale: 1.0,
         clustered_lighting: true,
         shadows: openkor_ui::ShadowQuality::Low,
+        reflections: openkor_ui::ReflectionQuality::Low,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7765,6 +7778,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         draw_distance_scale: 1.0,
         clustered_lighting: false,
         shadows: openkor_ui::ShadowQuality::High,
+        reflections: openkor_ui::ReflectionQuality::Off,
     }]);
     live.step_one_fixed_frame();
     headless.step_one_fixed_frame();
@@ -7794,6 +7808,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             draw_distance_scale: 1.0,
             clustered_lighting: false,
             shadows: openkor_ui::ShadowQuality::Off,
+            reflections: openkor_ui::ReflectionQuality::Off,
         },
         UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
     ]);
@@ -7810,6 +7825,198 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             .last_pass_timings
             .iter()
             .any(|p| p.label == "ShadowSpot")
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false)
+    );
+}
+
+#[test]
+fn surface_wetness_state_ramps_dries_freezes_on_pause_and_snaps_on_teleport() {
+    use super::renderer::SurfaceWetnessState;
+    let mut s = SurfaceWetnessState::default();
+    let p0 = Vec3::new(0.0, 0.0, 1.0);
+
+    // Initial dry frame snaps cleanly to 0.
+    let (w0, r0, snapped0) = s.update(10.0, p0, false, 0.0);
+    assert_eq!((w0, r0, snapped0), (0.0, 0.0, false));
+
+    // Rain starts -> ramps smoothly over multiple frames.
+    let (w1, r1, _) = s.update(10.2, p0, true, 1.0);
+    assert!(w1 > 0.0 && w1 < 0.1 && r1 > 0.0 && r1 < 0.2);
+
+    // Paused (game_time unchanged) -> freezes completely.
+    let (wp, rp, _) = s.update(10.2, p0, true, 1.0);
+    assert_eq!((wp, rp), (w1, r1));
+
+    // Teleport (> 25 m) -> snaps directly to target wetness/rain.
+    let (wt, rt, _) = s.update(10.3, Vec3::new(100.0, 0.0, 1.0), true, 1.0);
+    assert!((wt - 1.0).abs() < 1e-5 && (rt - 1.0).abs() < 1e-5);
+
+    // Rain stops -> dries gradually (~35 s).
+    let (wd, rd, _) = s.update(10.5, Vec3::new(100.0, 0.0, 1.0), false, 0.0);
+    assert!(wd < 1.0 && wd > 0.9 && rd < 1.0 && rd > 0.8);
+
+    // Deferred snap_next (dev_menu weather jump): if rendered BEFORE the 20 Hz sim tick updates
+    // weather/game_time, the snap stays armed; once weather changes or sim advances, it snaps and
+    // signals `snapped == true` for cubemap invalidation!
+    s.snap_next();
+    let (w_wait, r_wait, snapped_wait) = s.update(10.5, Vec3::new(100.0, 0.0, 1.0), false, 0.0);
+    assert!(
+        !snapped_wait && (w_wait - wd).abs() < 1e-5 && (r_wait - rd).abs() < 1e-5,
+        "deferred snap must wait until weather changes or sim ticks"
+    );
+    let (ws, rs, snapped_now) = s.update(10.55, Vec3::new(100.0, 0.0, 1.0), false, 0.0);
+    assert_eq!((ws, rs, snapped_now), (0.0, 0.0, true));
+}
+
+#[test]
+fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
+    use openkor_render::{ReflectionQuality, RenderConfig};
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            reflections_override: Some(openkor_ui::ReflectionQuality::High),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session with --reflections high");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    // Verify --reflections high override initialized renderer and UI option cleanly.
+    assert_eq!(live.renderer.reflection_quality, ReflectionQuality::High);
+    assert_eq!(
+        live.ui.options.openkor.reflections,
+        openkor_ui::ReflectionQuality::High
+    );
+
+    // 1. Render 3 frames at High (sync 6-face frame 0 + amortized 1-face frames 1..2), exercising
+    //    PuddleMask and Roughness debug views and checking EnvProbe aggregation & Oracle parity!
+    for (step, dbg_view) in [
+        openkor_ui::RenderDebugView::Off,
+        openkor_ui::RenderDebugView::PuddleMask,
+        openkor_ui::RenderDebugView::Roughness,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        live.execute_ui_actions(vec![UiAction::SetRenderDebugView(dbg_view)]);
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let batches = live
+            .render(&mut engine, 1.0)
+            .expect("Phase 5.1 High reflection render");
+        assert!(batches > 0);
+        let _ = engine.present();
+        live.renderer.sync_pass_timings(&engine);
+
+        assert_eq!(engine.reflection_quality(), ReflectionQuality::High);
+        assert_eq!(engine.env_probe_resolution(), 128);
+        let env_entries: Vec<_> = live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .filter(|p| p.label == "EnvProbe")
+            .collect();
+        assert_eq!(
+            env_entries.len(),
+            1,
+            "PassProfiler must emit exactly one aggregated EnvProbe row on frame {step}, got {:?}",
+            live.renderer.last_pass_timings
+        );
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "Phase 5.1 dynamic reflections must remain 100% Oracle bit-exact on frame {step}"
+        );
+    }
+
+    // 2. Custom Classic-lighting (`clustered_lighting = false`) + ReflectionQuality::Medium fallback!
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Custom,
+            msaa_samples: 1,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: false,
+            shadows: openkor_ui::ShadowQuality::Off,
+            reflections: openkor_ui::ReflectionQuality::Medium,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
+    ]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_custom = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 5.1 Custom Classic+Reflections render");
+    assert!(batches_custom > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert_eq!(engine.reflection_quality(), ReflectionQuality::Medium);
+    assert_eq!(engine.env_probe_resolution(), 64);
+    assert_eq!(
+        live.renderer
+            .last_pass_timings
+            .iter()
+            .filter(|p| p.label == "EnvProbe")
+            .count(),
+        1
+    );
+
+    // 3. Switch live to ReflectionQuality::Off -> EnvProbe disappears and resolution == 0.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Classic,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::Off,
+        reflections: openkor_ui::ReflectionQuality::Off,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_off = live.render(&mut engine, 1.0).expect("Phase 5.1 Off render");
+    assert!(batches_off > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert_eq!(engine.reflection_quality(), ReflectionQuality::Off);
+    assert_eq!(engine.env_probe_resolution(), 0);
+    assert!(
+        !live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "EnvProbe"),
+        "ReflectionQuality::Off must not emit EnvProbe timings, got {:?}",
+        live.renderer.last_pass_timings
     );
     assert_eq!(
         live.host.oracle_frame_snapshot(0, false),

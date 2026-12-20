@@ -5,10 +5,14 @@
 
 const SURFACE_DOUBLE_SIDED: u32 = 4u;     // 1 << 2
 const SURFACE_RECEIVES_SHADOW: u32 = 16u; // 1 << 4
+const SURFACE_WET_SURFACE: u32 = 32u;     // 1 << 5
+const SURFACE_REFLECTIVE: u32 = 64u;      // 1 << 6
+const SURFACE_REFRACTIVE_GLASS: u32 = 256u; // 1 << 8
 const SURFACE_IS_FOLIAGE: u32 = 512u;     // 1 << 9
 const SURFACE_IS_SKY: u32 = 1024u;        // 1 << 10
 const SURFACE_IS_WATER: u32 = 2048u;      // 1 << 11
 const SURFACE_SRGB_ALPHA_BLEND: u32 = 4096u; // 1 << 12
+const SURFACE_CLASS_CAR_PAINT: u32 = 4u;
 
 const CLUSTER_DIM_X: u32 = 16u;
 const CLUSTER_DIM_Y: u32 = 8u;
@@ -88,6 +92,8 @@ struct SpotShadowUniforms {
 @group(0) @binding(5) var s_shadow_cmp: sampler_comparison;
 @group(0) @binding(6) var t_spot_shadow_atlas: texture_depth_2d;
 @group(0) @binding(7) var<uniform> spot_shadow: SpotShadowUniforms;
+@group(0) @binding(8) var t_env_cubemap: texture_cube<f32>;
+@group(0) @binding(9) var s_env_linear: sampler;
 
 @group(1) @binding(0) var t_tex0: texture_2d<f32>;
 @group(1) @binding(1) var s_tex0: sampler;

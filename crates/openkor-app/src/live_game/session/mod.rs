@@ -178,6 +178,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_render_scale_update: Option<f32>,
     /// Pending CSM shadow quality change applied on next `render()` to allocate/release shadow targets.
     pub(in crate::live_game) pending_shadow_quality_update: Option<openkor_render::ShadowQuality>,
+    pub(in crate::live_game) pending_reflection_quality_update:
+        Option<openkor_render::ReflectionQuality>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
@@ -306,12 +308,19 @@ impl LiveGameSession {
                 .openkor_cli_shadow
                 .override_shadows(&mut ui.options.openkor, shadows);
         }
+        if let Some(reflections) = config.reflections_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_reflections(&mut ui.options.openkor, reflections);
+        }
         ui.dev_menu.sync_from_openkor(&ui.options);
         renderer.no_lod = ui.options.openkor.no_lod;
         renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
         renderer.clustered_lighting = ui.options.openkor.clustered_lighting;
         let init_shadow_quality = map_ui_shadow_quality(ui.options.openkor.shadows);
         renderer.shadow_quality = init_shadow_quality;
+        let init_reflection_quality = map_ui_reflection_quality(ui.options.openkor.reflections);
+        renderer.reflection_quality = init_reflection_quality;
         let pacing = PresentationPacing {
             vsync: ui.options.openkor.vsync,
             max_fps: ui.options.openkor.max_fps.min(1000),
@@ -475,6 +484,7 @@ impl LiveGameSession {
             pending_msaa_update: None,
             pending_render_scale_update: None,
             pending_shadow_quality_update: Some(init_shadow_quality),
+            pending_reflection_quality_update: Some(init_reflection_quality),
             pending_render_debug_view: None,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
@@ -2015,6 +2025,14 @@ impl LiveGameSession {
                 self.needs_scene_grab = true;
             }
         }
+        if let Some(req_rq) = self.pending_reflection_quality_update.take() {
+            engine.set_reflection_quality(req_rq);
+            self.renderer.reflection_quality = req_rq;
+            self.renderer.invalidate_env_probe_cache();
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
         if let Some(dbg_view) = self.pending_render_debug_view.take() {
             engine.set_render_debug_view(dbg_view);
             if self.was_frozen_backdrop {
@@ -2931,6 +2949,18 @@ pub(in crate::live_game) const fn map_ui_shadow_quality(
         openkor_ui::ShadowQuality::Medium => openkor_render::ShadowQuality::Medium,
         openkor_ui::ShadowQuality::High => openkor_render::ShadowQuality::High,
         openkor_ui::ShadowQuality::Ultra => openkor_render::ShadowQuality::Ultra,
+    }
+}
+
+pub(in crate::live_game) const fn map_ui_reflection_quality(
+    q: openkor_ui::ReflectionQuality,
+) -> openkor_render::ReflectionQuality {
+    match q {
+        openkor_ui::ReflectionQuality::Off => openkor_render::ReflectionQuality::Off,
+        openkor_ui::ReflectionQuality::Low => openkor_render::ReflectionQuality::Low,
+        openkor_ui::ReflectionQuality::Medium => openkor_render::ReflectionQuality::Medium,
+        openkor_ui::ReflectionQuality::High => openkor_render::ReflectionQuality::High,
+        openkor_ui::ReflectionQuality::Ultra => openkor_render::ReflectionQuality::Ultra,
     }
 }
 

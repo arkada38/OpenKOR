@@ -1858,3 +1858,51 @@ fn terrain_renderer_shadow_and_mirror_preserve_last_solid_trees() {
         "mirror render_terrain_and_foliage must never mutate last_solid_trees"
     );
 }
+
+#[test]
+fn dynamic_reflections_suppress_legacy_mat_refl_road_planar_reflect() {
+    let mut g = SceneGraph::new();
+    let clu = g.add_empty_cluster("env");
+    let base_spec = openkor_formats::scene_res::MaterialSpec::default();
+    assert!(g.push_cluster_material(
+        clu,
+        openkor_scene::SceneMaterial {
+            name: "mat_refl_road".to_owned(),
+            spec: base_spec.clone(),
+        },
+    ));
+    let mut assets = SceneAssetBank::new();
+
+    // Dynamic reflections OFF: rain sets planar reflect > 0.0.
+    let mut params = WeatherLiveParams {
+        stillness: 1.0,
+        reflections_enabled: true,
+        dynamic_reflections_active: false,
+        ..WeatherLiveParams::default()
+    };
+    let mut ov_off = openkor_scene::SceneOverrides::default();
+    let _ = WeatherVisuals::populate_overrides(&g, &mut assets, &params, &mut ov_off);
+    let mat_off = ov_off
+        .materials
+        .get(&(clu, 0))
+        .expect("mat_refl_road override expected")
+        .apply_to(&base_spec);
+    assert!(
+        mat_off.reflect > 0.15,
+        "legacy mat_refl_road reflect should be active when dynamic reflections are off"
+    );
+
+    // Dynamic reflections ON: legacy planar sky-stretch is suppressed to 0.0.
+    params.dynamic_reflections_active = true;
+    let mut ov_on = openkor_scene::SceneOverrides::default();
+    let _ = WeatherVisuals::populate_overrides(&g, &mut assets, &params, &mut ov_on);
+    let mat_on = ov_on
+        .materials
+        .get(&(clu, 0))
+        .expect("mat_refl_road override expected")
+        .apply_to(&base_spec);
+    assert_eq!(
+        mat_on.reflect, 0.0,
+        "legacy mat_refl_road planar reflect must be suppressed when dynamic reflections are active"
+    );
+}
