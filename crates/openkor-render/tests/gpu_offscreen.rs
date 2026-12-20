@@ -2687,10 +2687,10 @@ fn phase0_hdr_to_ldr_layering_refraction_clear_ldr_and_downsampled_readback() {
         engine.resolve_hdr_to_ldr();
         let hdr_reseed_px = read_rgba(&mut engine, ReadbackSource::Scene);
         // R = 2.0 * 0.5 = 1.0 linear -> 252 sRGB via ResolveLinear (clamped 1.0 * 0.5 would be ~188),
-        // A = 0.5 * 0.5 + 1.0 * 0.5 = 0.75 (191).
+        // A = 0.5 + 1.0 * 0.5 = 1.0 (255) via Porter-Duff Over alpha accumulation.
         assert_eq!(
             px_rgba(&hdr_reseed_px, 128, 64, 64),
-            [252, 0, 0, 191],
+            [252, 0, 0, 255],
             "MSAA seed pass must preserve HDR values > 1.0 without clamping before blending"
         );
 
@@ -5922,4 +5922,785 @@ fn phase5_dynamic_env_cubemap_wet_roads_ggx_and_debug_views() {
 
     engine.destroy_texture(cutout_tex);
     engine.destroy_texture(dark_tex);
+}
+
+#[test]
+fn phase5_desktop_prepass_depth_resolve_ssr_cab_msaa_and_debug_views() {
+    use openkor_math::{Mat3x4, Vec3};
+    use openkor_render::{
+        ClusteredViewDesc, Draw2DBatchDesc, FilterMode, ForwardHemiViewDesc, LightDesc, LightType,
+        MaterialDesc, Quad2DSource, ReflectionQuality, RenderDebugView, SemanticMaterial,
+        SurfaceClass, SurfaceFlags, build_perspective_proj, env_probe_face_basis,
+    };
+    use openkor_scene::{PortalViewState, VisibilityCamera, build_d3d_camera_matrices};
+
+    let make_tex = |eng: &mut RenderEngine, rgba: [u8; 4]| -> TextureId {
+        let mut data = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            data.extend_from_slice(&rgba);
+        }
+        eng.upload_texture(
+            TextureId::INVALID,
+            &[TextureMipLevel {
+                width: 4,
+                height: 4,
+                pitch: 16,
+                data: &data,
+            }],
+            TextureUploadDesc {
+                format: PixelFormat::Rgba8,
+                color_key: None,
+                palette: None,
+                generate_mipmaps: false,
+                color_space: TextureColorSpace::Srgb,
+            },
+        )
+        .unwrap()
+    };
+
+    let quad_3d = |center: Vec3,
+                   u_dir: Vec3,
+                   v_dir: Vec3,
+                   half_u: f32,
+                   half_v: f32,
+                   normal: Vec3,
+                   color: [u8; 4]|
+     -> [Vertex3D; 6] {
+        let p00 = center - u_dir * half_u - v_dir * half_v;
+        let p10 = center + u_dir * half_u - v_dir * half_v;
+        let p11 = center + u_dir * half_u + v_dir * half_v;
+        let p01 = center - u_dir * half_u + v_dir * half_v;
+        let mk = |p: Vec3, uv: [f32; 2]| Vertex3D {
+            pos: [p.x, p.y, p.z],
+            normal: [normal.x, normal.y, normal.z],
+            color,
+            uv0: uv,
+            uv1: uv,
+        };
+        [
+            mk(p00, [0.0, 1.0]),
+            mk(p10, [1.0, 1.0]),
+            mk(p11, [1.0, 0.0]),
+            mk(p00, [0.0, 1.0]),
+            mk(p11, [1.0, 0.0]),
+            mk(p01, [0.0, 0.0]),
+        ]
+    };
+
+    // Camera at (0, -10, 2.2) looking forward (+Y) and slightly downward onto the wet road z=0.
+    let cam_pos = Vec3::new(0.0, -10.0, 2.2);
+    let cam_fwd = Vec3::new(0.0, 0.9701, -0.2425);
+    let cam_right = Vec3::new(1.0, 0.0, 0.0);
+    let cam_up = Vec3::new(0.0, 0.2425, 0.9701);
+    let view_mat = Mat3x4::from_array([
+        cam_right.x,
+        cam_fwd.x,
+        cam_up.x,
+        cam_right.y,
+        cam_fwd.y,
+        cam_up.y,
+        cam_right.z,
+        cam_fwd.z,
+        cam_up.z,
+        -(cam_pos.x * cam_right.x + cam_pos.y * cam_right.y + cam_pos.z * cam_right.z),
+        -(cam_pos.x * cam_fwd.x + cam_pos.y * cam_fwd.y + cam_pos.z * cam_fwd.z),
+        -(cam_pos.x * cam_up.x + cam_pos.y * cam_up.y + cam_pos.z * cam_up.z),
+    ]);
+    let proj_mat = build_perspective_proj(1.4, 1.4, false, None);
+    let cam = VisibilityCamera {
+        view_mat,
+        proj_mat,
+        viewport_width: 128,
+        viewport_height: 128,
+        near_z: 0.5,
+        far_z: 200.0,
+        ..VisibilityCamera::default()
+    };
+    let root_view = PortalViewState::from_camera(&cam);
+    let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, 128, 128]);
+    let (view_4x4, _) = build_d3d_camera_matrices(&cam.view_mat, &cam.proj_mat, cam.near_z, None);
+    let proj_4x4 = dev_vp.proj_4x4;
+
+    let sun = LightDesc {
+        kind: LightType::Directional,
+        direction: [0.0, 0.3, -0.95],
+        diffuse: [0.9, 0.9, 0.9, 1.0],
+        ..LightDesc::default()
+    };
+
+    for &req_msaa in &[4u32, 2u32, 1u32] {
+        let mut engine = new_test_engine_msaa(128, 128, req_msaa);
+        let eff_msaa = engine.msaa_samples();
+
+        // 1. Lazy Desktop-only target allocation lifecycle.
+        assert!(!engine.desktop_ssr_active());
+        assert!(!engine.has_ssr_targets());
+        assert!(!engine.begin_prepass());
+
+        engine.set_reflection_quality(ReflectionQuality::Medium);
+        assert!(!engine.desktop_ssr_active());
+        assert!(!engine.has_ssr_targets());
+        assert!(!engine.begin_prepass());
+
+        engine.set_reflection_quality(ReflectionQuality::High);
+        assert!(engine.desktop_ssr_active());
+        assert!(engine.has_ssr_targets());
+        assert_eq!(engine.ssr_size(), Some((64, 64)));
+        assert_eq!(engine.env_probe_resolution(), 128);
+        assert!(engine.warmup_core_pipelines() > 0);
+
+        // High <-> Ultra resizes SSR targets without tearing down cubemap (stays 128).
+        engine.set_reflection_quality(ReflectionQuality::Ultra);
+        assert_eq!(engine.ssr_size(), Some((128, 128)));
+        assert_eq!(engine.env_probe_resolution(), 128);
+        engine.set_reflection_quality(ReflectionQuality::High);
+        assert_eq!(engine.ssr_size(), Some((64, 64)));
+
+        // Populate EnvProbe cubemap with solid cyan-blue sky (`[0.10, 0.45, 0.95]`).
+        for face in 0..6u8 {
+            let _ = env_probe_face_basis(usize::from(face));
+            engine.begin_env_probe_face(face, [0.10, 0.45, 0.95, 1.0]);
+            engine.end_env_probe_face();
+        }
+        engine.flush();
+
+        let dark_asphalt_tex = make_tex(&mut engine, [45, 45, 48, 255]);
+        let pillar_red_tex = make_tex(&mut engine, [255, 24, 20, 255]);
+        let matte_curb_tex = make_tex(&mut engine, [55, 58, 52, 255]);
+        let chrome_tex = make_tex(&mut engine, [220, 220, 225, 255]);
+        let wall_green_tex = make_tex(&mut engine, [20, 180, 35, 255]);
+        let blended_edge_tex = make_tex(&mut engine, [180, 160, 40, 140]);
+        let glass_tex = make_tex(&mut engine, [40, 220, 230, 128]);
+        let glow_tex = make_tex(&mut engine, [240, 120, 20, 180]);
+
+        let base_3d = |tex: TextureId, sem: SemanticMaterial| -> Draw3DState {
+            let mut st = Draw3DState {
+                is_rhw: false,
+                has_diffuse: false,
+                has_normal: true,
+                lighting_enable: true,
+                color_vertex: false,
+                z_enable: true,
+                z_write_enable: true,
+                z_func: CompareFunc::LessEqual,
+                cull_mode: CullMode::None,
+                primitive: PrimitiveType::TriangleList,
+                view_matrix: view_4x4,
+                proj_matrix: proj_4x4,
+                pixel_viewport: PixelViewport::full(128, 128),
+                logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+                material: MaterialDesc {
+                    diffuse: [1.0, 1.0, 1.0, 1.0],
+                    ambient: [1.0, 1.0, 1.0, 1.0],
+                    emissive: [0.0, 0.0, 0.0, 1.0],
+                },
+                semantic_material: sem,
+                ..Default::default()
+            };
+            st.stages[0].texture = tex;
+            st.stages[0].color_op = 4; // MODULATE
+            st.stages[0].color_arg1 = 2;
+            st.stages[0].color_arg2 = 0;
+            st.stages[0].alpha_op = 2; // SELECTARG1
+            st.stages[0].alpha_arg1 = 2;
+            st
+        };
+
+        let road_sem = SemanticMaterial {
+            class: SurfaceClass::Asphalt,
+            roughness: 0.25,
+            metallic: 0.0,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::WET_SURFACE | SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        };
+        let matte_sem = SemanticMaterial {
+            class: SurfaceClass::Terrain,
+            roughness: 0.92,
+            metallic: 0.0,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        };
+        let chrome_sem = SemanticMaterial {
+            class: SurfaceClass::Chrome,
+            roughness: 0.08,
+            metallic: 1.0,
+            clearcoat: 0.0,
+            flags: SurfaceFlags::REFLECTIVE | SurfaceFlags::RECEIVES_SHADOW,
+            ..SemanticMaterial::default()
+        };
+
+        // Geometry:
+        // - Wet road (`x in [-1.8, 11.8]`, `y in [-8, 12]`, `z = 0`): right side (`x > 2`) open to sky,
+        //   center (`x in [-1.8, 2]`, `y = 2.5`) directly in front of bright red emissive pillar!
+        let road_verts = quad_3d(
+            Vec3::new(5.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            6.8,
+            10.0,
+            Vec3::new(0.0, 0.0, 1.0),
+            [255; 4],
+        );
+        // - Tall bright red emissive pillar standing on road at `(0, 4.5, z in [0, 5])`
+        let mut pillar_st = base_3d(pillar_red_tex, matte_sem);
+        pillar_st.material.emissive = [1.4, 0.05, 0.02, 1.0];
+        let pillar_verts = quad_3d(
+            Vec3::new(0.0, 4.5, 2.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.6,
+            2.5,
+            Vec3::new(0.0, -1.0, 0.0),
+            [255; 4],
+        );
+        // - Matte curb immediately left of road (`x in [-9.8, -1.8]`, `y in [-8, 12]`, `z = 0.05`)
+        let curb_verts = quad_3d(
+            Vec3::new(-5.8, 2.0, 0.05),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            4.0,
+            10.0,
+            Vec3::new(0.0, 0.0, 1.0),
+            [255; 4],
+        );
+        // - Metallic Chrome panel on upper-right (`x = 4.2, y = 4.0, z = 2.2`) facing camera
+        let chrome_verts = quad_3d(
+            Vec3::new(4.2, 4.0, 2.2),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.4,
+            1.2,
+            Vec3::new(0.0, -1.0, 0.0),
+            [255; 4],
+        );
+        // - Opaque green wall behind a blended Z-writer on upper-left (`x = -4.2, y = 5.0, z = 2.2`)
+        let wall_verts = quad_3d(
+            Vec3::new(-4.2, 5.0, 2.2),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.6,
+            1.2,
+            Vec3::new(0.0, -1.0, 0.0),
+            [255; 4],
+        );
+        let mut blended_z_st = base_3d(blended_edge_tex, matte_sem);
+        blended_z_st.alpha_blend_enable = true;
+        blended_z_st.src_blend = BlendFactor::SrcAlpha;
+        blended_z_st.dst_blend = BlendFactor::InvSrcAlpha;
+        blended_z_st.z_write_enable = true;
+        let blended_z_verts = quad_3d(
+            Vec3::new(-4.2, 4.2, 2.2),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.2,
+            0.9,
+            Vec3::new(0.0, -1.0, 0.0),
+            [255; 4],
+        );
+        // - Blended Z-writer (fence/bush) standing directly over the wet road in front of the
+        //   red pillar at `(2.4, -2.5, 0.35)` -> projects near `(88, 92)` on screen so both 1x
+        //   and 4x MSAA verify zero puddle reflection bleeds across Pass 7 blended Z-writers!
+        let mut road_bush_st = base_3d(wall_green_tex, matte_sem);
+        road_bush_st.alpha_blend_enable = true;
+        road_bush_st.src_blend = BlendFactor::SrcAlpha;
+        road_bush_st.dst_blend = BlendFactor::InvSrcAlpha;
+        road_bush_st.z_write_enable = true;
+        let road_bush_verts = quad_3d(
+            Vec3::new(2.4, -2.5, 0.35),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            0.85,
+            0.55,
+            Vec3::new(0.0, -1.0, 0.0),
+            [255; 4],
+        );
+
+        let road_st = base_3d(dark_asphalt_tex, road_sem);
+        let curb_st = base_3d(matte_curb_tex, matte_sem);
+        let chrome_st = base_3d(chrome_tex, chrome_sem);
+        let wall_st = base_3d(wall_green_tex, matte_sem);
+
+        let render_full_ssr_frame = |eng: &mut RenderEngine,
+                                     debug_view: RenderDebugView,
+                                     with_post_and_cab: bool,
+                                     mid_flush: bool,
+                                     heavy_fog: bool|
+         -> Vec<u8> {
+            eng.set_render_debug_view(debug_view);
+            eng.set_surface_wetness(1.0, 0.0, 1.0);
+            eng.set_primary_camera_matrices(&view_4x4, &proj_4x4);
+
+            let mut road_draw = road_st.clone();
+            if heavy_fog {
+                road_draw.fog_enable = true;
+                road_draw.fog_mode = 3; // LINEAR
+                road_draw.fog_start = 1.0;
+                road_draw.fog_end = 2.0;
+                road_draw.fog_color = [0.25, 0.25, 0.25, 1.0];
+            }
+
+            // Pass 3: Desktop Prepass (strictly non-blended Z-writers; blended_z_st is ignored!).
+            assert!(eng.begin_prepass());
+            eng.draw_3d(&road_draw, &road_verts, None).unwrap();
+            eng.draw_3d(&pillar_st, &pillar_verts, None).unwrap();
+            eng.draw_3d(&curb_st, &curb_verts, None).unwrap();
+            eng.draw_3d(&chrome_st, &chrome_verts, None).unwrap();
+            eng.draw_3d(&wall_st, &wall_verts, None).unwrap();
+            // Blended Z-writers passed to Prepass MUST be silently filtered out (zero sky halo!).
+            eng.draw_3d(&blended_z_st, &blended_z_verts, None).unwrap();
+            eng.draw_3d(&road_bush_st, &road_bush_verts, None).unwrap();
+            if mid_flush {
+                // Exercise mid-frame flush immediately before `end_prepass()` (no trailing draws).
+                eng.flush();
+            }
+            eng.end_prepass();
+
+            // Pass 5: Color-only clear to bright magenta sky (to expose any sky-halo bug immediately!).
+            eng.clear(ClearFlags::COLOR, [0.95, 0.15, 0.95, 1.0], 1.0, None);
+            eng.begin_clustered_view(&ClusteredViewDesc {
+                view_matrix: view_4x4,
+                proj_matrix: proj_4x4,
+                pixel_viewport: PixelViewport::full(128, 128),
+                near_z: 0.5,
+                far_z: 200.0,
+                sky_ambient: [0.22, 0.24, 0.28, 1.0],
+                ground_ambient: [0.12, 0.12, 0.14, 1.0],
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &[sun],
+                local_lights: &[],
+            });
+            eng.draw_3d(&road_draw, &road_verts, None).unwrap();
+            eng.draw_3d(&pillar_st, &pillar_verts, None).unwrap();
+            eng.draw_3d(&curb_st, &curb_verts, None).unwrap();
+            eng.draw_3d(&chrome_st, &chrome_verts, None).unwrap();
+            eng.draw_3d(&wall_st, &wall_verts, None).unwrap();
+
+            // Pass 6: SSR raymarch + bilateral composite onto scene_hdr.
+            eng.execute_ssr_pass();
+
+            if with_post_and_cab {
+                // Pass 7: PostSsr1x (1x MSAA) — blended Z-writers (both 1x and 4x MSAA so wet-road
+                // normals behind them never bleed puddle reflections!), soft transparent, side mirror + bezel.
+                eng.begin_post_ssr_scene_pass();
+                eng.draw_3d(&blended_z_st, &blended_z_verts, None).unwrap();
+                eng.draw_3d(&road_bush_st, &road_bush_verts, None).unwrap();
+                eng.end_clustered_view();
+
+                // Scissored side mirror at top-left `[2..26, 2..22]` + 2D bezel (`ui_2d_hdr_1x`).
+                let mirror_rect = ScissorRect {
+                    x: 2,
+                    y: 2,
+                    width: 24,
+                    height: 20,
+                };
+                eng.clear(
+                    ClearFlags::COLOR_AND_DEPTH,
+                    [0.05, 0.35, 0.15, 1.0],
+                    1.0,
+                    Some(mirror_rect),
+                );
+                let bezel_quad = [
+                    Vertex2D::new(
+                        [0.0, 0.0],
+                        [0.0, 0.0],
+                        [255, 255, 0, 255],
+                        [0.0, 0.0, 1.0, 1.0],
+                    ),
+                    Vertex2D::new(
+                        [24.0, 0.0],
+                        [1.0, 0.0],
+                        [255, 255, 0, 255],
+                        [0.0, 0.0, 1.0, 1.0],
+                    ),
+                    Vertex2D::new(
+                        [24.0, 2.0],
+                        [1.0, 1.0],
+                        [255, 255, 0, 255],
+                        [0.0, 0.0, 1.0, 1.0],
+                    ),
+                    Vertex2D::new(
+                        [0.0, 0.0],
+                        [0.0, 0.0],
+                        [255, 255, 0, 255],
+                        [0.0, 0.0, 1.0, 1.0],
+                    ),
+                    Vertex2D::new(
+                        [24.0, 2.0],
+                        [1.0, 1.0],
+                        [255, 255, 0, 255],
+                        [0.0, 0.0, 1.0, 1.0],
+                    ),
+                    Vertex2D::new(
+                        [0.0, 2.0],
+                        [0.0, 1.0],
+                        [255, 255, 0, 255],
+                        [0.0, 0.0, 1.0, 1.0],
+                    ),
+                ];
+                eng.draw_2d_quads(
+                    &Draw2DBatchDesc {
+                        source: Quad2DSource::Solid,
+                        filter: FilterMode::Nearest,
+                        color_key: false,
+                        sharp_2d: false,
+                        output_box: mirror_rect,
+                        logical_width: 24,
+                        logical_height: 20,
+                    },
+                    &bezel_quad,
+                );
+                eng.end_post_ssr_scene_pass();
+
+                // Pass 8: CabMsaa + CabComposite (at msaa > 1; at 1x stays in PostSsr1x).
+                let in_cab_msaa = eng.begin_cab_msaa_pass();
+                if !in_cab_msaa {
+                    eng.begin_post_ssr_scene_pass();
+                }
+                eng.begin_forward_hemi_view(&ForwardHemiViewDesc {
+                    sky_ambient: [0.3, 0.3, 0.3, 1.0],
+                    ground_ambient: [0.2, 0.2, 0.2, 1.0],
+                    hemi_up: [0.0, 0.0, 1.0],
+                    directional_lights: &[sun],
+                    local_lights: &[],
+                });
+                // Diagonal opaque cab triangle in bottom-right corner (`x in [96..126], y in [96..126]`).
+                let mut cab_st = base_rhw_state(128, 128);
+                cab_st.z_enable = true;
+                cab_st.z_write_enable = true;
+                cab_st.z_func = CompareFunc::LessEqual;
+                cab_st.primitive = PrimitiveType::TriangleList;
+                let cab_tri = [
+                    Vertex3D {
+                        pos: [96.0, 126.0, 0.2],
+                        color: [240, 240, 240, 255],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [126.0, 96.0, 0.2],
+                        color: [240, 240, 240, 255],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [126.0, 126.0, 0.2],
+                        color: [240, 240, 240, 255],
+                        ..Default::default()
+                    },
+                ];
+                eng.draw_3d(&cab_st, &cab_tri, None).unwrap();
+
+                // Translucent cab glass strip (`SrcAlpha/InvSrcAlpha`, `[40..56, 4..18]`).
+                let mut cab_glass = cab_st.clone();
+                cab_glass.alpha_blend_enable = true;
+                cab_glass.src_blend = BlendFactor::SrcAlpha;
+                cab_glass.dst_blend = BlendFactor::InvSrcAlpha;
+                cab_glass.z_write_enable = false;
+                cab_glass.stages[0].texture = glass_tex;
+                cab_glass.stages[0].color_op = 2; // SELECTARG1
+                cab_glass.stages[0].color_arg1 = 2; // TEXTURE
+                cab_glass.stages[0].alpha_op = 2;
+                cab_glass.stages[0].alpha_arg1 = 2;
+                let glass_quad = [
+                    Vertex3D {
+                        pos: [40.0, 4.0, 0.15],
+                        uv0: [0.0, 0.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [56.0, 4.0, 0.15],
+                        uv0: [1.0, 0.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [56.0, 18.0, 0.15],
+                        uv0: [1.0, 1.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [40.0, 4.0, 0.15],
+                        uv0: [0.0, 0.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [56.0, 18.0, 0.15],
+                        uv0: [1.0, 1.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [40.0, 18.0, 0.15],
+                        uv0: [0.0, 1.0],
+                        ..Default::default()
+                    },
+                ];
+                eng.draw_3d(&cab_glass, &glass_quad, None).unwrap();
+
+                // Additive cab glow (`SrcAlpha/One`, `[62..78, 4..18]`): must NOT darken sky behind it!
+                let mut cab_glow = cab_glass.clone();
+                cab_glow.dst_blend = BlendFactor::One;
+                cab_glow.stages[0].texture = glow_tex;
+                let glow_quad = [
+                    Vertex3D {
+                        pos: [62.0, 4.0, 0.15],
+                        uv0: [0.0, 0.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [78.0, 4.0, 0.15],
+                        uv0: [1.0, 0.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [78.0, 18.0, 0.15],
+                        uv0: [1.0, 1.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [62.0, 4.0, 0.15],
+                        uv0: [0.0, 0.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [78.0, 18.0, 0.15],
+                        uv0: [1.0, 1.0],
+                        ..Default::default()
+                    },
+                    Vertex3D {
+                        pos: [62.0, 18.0, 0.15],
+                        uv0: [0.0, 1.0],
+                        ..Default::default()
+                    },
+                ];
+                eng.draw_3d(&cab_glow, &glow_quad, None).unwrap();
+                eng.end_forward_hemi_view();
+                if mid_flush {
+                    // Exercise mid-frame flush immediately before `end_cab_msaa_pass()` (no trailing draws).
+                    eng.flush();
+                }
+                if in_cab_msaa {
+                    eng.end_cab_msaa_pass();
+                } else {
+                    eng.end_post_ssr_scene_pass();
+                }
+            } else {
+                eng.end_clustered_view();
+            }
+
+            eng.present().unwrap();
+            read_rgba(eng, ReadbackSource::Scene)
+        };
+
+        // 2. Normal SSR frame (frame 0 + frame 1 to exercise temporal ping-pong reprojection too).
+        let _fb0 = render_full_ssr_frame(&mut engine, RenderDebugView::Off, true, false, false);
+        let fb = render_full_ssr_frame(&mut engine, RenderDebugView::Off, true, false, false);
+
+        let flush_stats = engine.last_flush_stats();
+        assert_eq!(
+            flush_stats.msaa_seed_blits, 0,
+            "msaa={eff_msaa}: Desktop SSR pipeline must incur zero MSAA seed blits"
+        );
+        let labels: Vec<&str> = engine
+            .last_pass_timings()
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect();
+        assert!(
+            labels.contains(&"Prepass") && labels.contains(&"SSR") && labels.contains(&"PostSsr1x"),
+            "msaa={eff_msaa}: expected Prepass/SSR/PostSsr1x timings, got {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|&&l| l == "SSR").count(),
+            1,
+            "SSR + SSRComposite must aggregate into one profiler row: {labels:?}"
+        );
+        if eff_msaa > 1 {
+            assert!(
+                labels.contains(&"DepthResolve") && labels.contains(&"Cab3D"),
+                "msaa={eff_msaa}: expected DepthResolve and Cab3D timings, got {labels:?}"
+            );
+        } else {
+            assert!(
+                !labels.contains(&"DepthResolve"),
+                "1x MSAA must skip DepthResolve completely: {labels:?}"
+            );
+        }
+
+        // Verify wet-road reflection in front of the red pillar vs open-sky cubemap fallback!
+        // Pillar base at `(0, 4.5, 0)` projects near `y = 56`, so `y = 72` lies on wet road right
+        // in front of the pillar (reflected ray hits the pillar face at `z ~ 2.3 m`).
+        let refl_pillar = px_rgba(&fb, 128, 64, 72);
+        let refl_sky = px_rgba(&fb, 128, 102, 72);
+        assert!(
+            refl_pillar[0] > refl_pillar[2] + 25 && refl_pillar[0] > refl_sky[0] + 20,
+            "msaa={eff_msaa}: wet road in front of red pillar must show red SSR reflection (pillar={refl_pillar:?}, sky={refl_sky:?})"
+        );
+        assert!(
+            refl_sky[2] > refl_sky[0] + 15,
+            "msaa={eff_msaa}: open wet road without on-screen occluder must fall back seamlessly to blue EnvProbe cubemap ({refl_sky:?})"
+        );
+
+        // Matte curb next to wet road must have ZERO red SSR bleed!
+        let curb_px = px_rgba(&fb, 128, 18, 72);
+        assert!(
+            curb_px[0] <= curb_px[1] + 12 && curb_px[2] <= curb_px[1] + 12,
+            "msaa={eff_msaa}: matte curb must not receive SSR reflection bleed ({curb_px:?})"
+        );
+
+        // Metallic Chrome panel on upper-right must retain strong blue EnvProbe cubemap IBL!
+        let chrome_px = px_rgba(&fb, 128, 92, 42);
+        assert!(
+            chrome_px[2] > 100 && chrome_px[2] > chrome_px[0] + 20,
+            "msaa={eff_msaa}: metallic Chrome must retain full Phase 5.1 cubemap IBL ({chrome_px:?})"
+        );
+
+        // Blended Z-writer in front of green opaque wall (`x ~ 38, y ~ 42`): MUST show green/yellow blend,
+        // NOT magenta sky halo (bright blue channel would prove Pass 5 rejected the green wall!).
+        let wall_blend_px = px_rgba(&fb, 128, 38, 42);
+        assert!(
+            wall_blend_px[1] > wall_blend_px[2] + 40,
+            "msaa={eff_msaa}: blended Z-writer over green wall must not cause magenta sky halo ({wall_blend_px:?})"
+        );
+        // Blended Z-writer bush/fence standing directly over the wet road (`x ~ 92, y ~ 64`) MUST remain
+        // cleanly green with ZERO wet-road blue/red puddle reflection bleed on BOTH 1x and 4x MSAA!
+        let bush_px = px_rgba(&fb, 128, 92, 64);
+        assert!(
+            bush_px[1] > bush_px[0] + 45 && bush_px[1] > bush_px[2] + 45,
+            "msaa={eff_msaa}: blended Z-writer over wet road must not receive SSR puddle reflection ({bush_px:?})"
+        );
+
+        // PostSsr1x side mirror + yellow 2D bezel at top-left.
+        let bezel_px = px_rgba(&fb, 128, 12, 3);
+        let mirror_px = px_rgba(&fb, 128, 12, 12);
+        assert!(
+            bezel_px[0] > 200 && bezel_px[1] > 200 && bezel_px[2] < 30,
+            "msaa={eff_msaa}: PostSsr1x 2D mirror bezel must render yellow ({bezel_px:?})"
+        );
+        assert!(
+            mirror_px[1] > mirror_px[0] + 30 && mirror_px[1] > mirror_px[2] + 15,
+            "msaa={eff_msaa}: PostSsr1x scissored mirror clear must render green ({mirror_px:?})"
+        );
+
+        // Cab additive glow over bright magenta sky (`x=70, y=10`): sky blue channel (~242) must NOT be darkened!
+        let sky_ref = px_rgba(&fb, 128, 90, 10);
+        let glow_px = px_rgba(&fb, 128, 70, 10);
+        assert!(
+            glow_px[2] + 5 >= sky_ref[2] && glow_px[1] > sky_ref[1] + 25,
+            "msaa={eff_msaa}: additive cab glow must preserve sky blue without darkening (sky={sky_ref:?}, glow={glow_px:?})"
+        );
+
+        // Cab translucent cyan glass over magenta sky (`x=48, y=10`): green increases while red drops.
+        let glass_px = px_rgba(&fb, 128, 48, 10);
+        assert!(
+            glass_px[1] > sky_ref[1] + 40 && glass_px[0] + 30 < sky_ref[0],
+            "msaa={eff_msaa}: translucent cab glass must blend cleanly over sky (sky={sky_ref:?}, glass={glass_px:?})"
+        );
+
+        // At 4x MSAA, diagonal cab edge (`x+y == 222` passes through centers of `(i, 221 - i)`)
+        // must contain anti-aliased intermediate pixels.
+        if eff_msaa > 1 {
+            let mut has_aa_edge = false;
+            for i in 102..120u32 {
+                let p = px_rgba(&fb, 128, i, 221 - i);
+                if p[1] > 60 && p[1] < 220 {
+                    has_aa_edge = true;
+                    break;
+                }
+            }
+            assert!(
+                has_aa_edge,
+                "4x MSAA CabMsaa diagonal edge must exhibit multi-sample anti-aliasing"
+            );
+        }
+
+        // 2b. Mid-frame flush right before `end_prepass()` and `end_cab_msaa_pass()` must still
+        //     resolve `normal_rough_msaa -> normal_rough_1x` and `scene_hdr_msaa -> cab_1x` cleanly!
+        let fb_flush = render_full_ssr_frame(&mut engine, RenderDebugView::Off, true, true, false);
+        let flush_pillar = px_rgba(&fb_flush, 128, 64, 72);
+        let flush_cab = px_rgba(&fb_flush, 128, 120, 120);
+        assert!(
+            flush_pillar[0] > flush_pillar[2] + 25,
+            "msaa={eff_msaa}: mid-frame flush before end_prepass must preserve red SSR reflection ({flush_pillar:?})"
+        );
+        assert!(
+            flush_cab[0] > 180 && flush_cab[1] > 180 && flush_cab[2] > 180,
+            "msaa={eff_msaa}: mid-frame flush before end_cab_msaa_pass must still composite 3D cab ({flush_cab:?})"
+        );
+
+        // 2c. Heavy rain fog (`fog_factor == 0`) must attenuate SSR to zero so wet roads never glow
+        //     brighter than uniform grey horizon fog!
+        engine.invalidate_ssr_history();
+        let fb_fog = render_full_ssr_frame(&mut engine, RenderDebugView::Off, false, false, true);
+        let fog_pillar = px_rgba(&fb_fog, 128, 64, 72);
+        let fog_sky = px_rgba(&fb_fog, 128, 102, 72);
+        assert!(
+            (fog_pillar[0] as i32 - fog_pillar[1] as i32).abs() <= 4
+                && (fog_pillar[2] as i32 - fog_pillar[1] as i32).abs() <= 4
+                && (fog_sky[2] as i32 - fog_sky[0] as i32).abs() <= 4,
+            "msaa={eff_msaa}: full distance fog must suppress additive SSR glow (pillar={fog_pillar:?}, sky={fog_sky:?})"
+        );
+        engine.invalidate_ssr_history();
+
+        // 3. F11 Debug views: Normals, SSRConfidence, and Pass-5 PuddleMask bypass.
+        let fb_norm =
+            render_full_ssr_frame(&mut engine, RenderDebugView::Normals, false, false, false);
+        let norm_road = px_rgba(&fb_norm, 128, 64, 96);
+        let norm_sky = px_rgba(&fb_norm, 128, 90, 10);
+        // Upward Z-up normal (0, 0, 1) -> RGB (0.5, 0.5, 1.0) in linear -> ~[186, 186, 252] sRGB!
+        assert!(
+            norm_road[2] > 235 && (norm_road[0] as i32 - norm_road[1] as i32).abs() < 20,
+            "msaa={eff_msaa}: Normals view on upward road must encode +Z blue ({norm_road:?})"
+        );
+        assert!(
+            norm_sky[0] > 200 && norm_sky[2] > 200 && norm_sky[1] < 80,
+            "msaa={eff_msaa}: Normals view must preserve magenta sky where nr.w == 0 ({norm_sky:?})"
+        );
+
+        let fb_conf = render_full_ssr_frame(
+            &mut engine,
+            RenderDebugView::SSRConfidence,
+            false,
+            false,
+            false,
+        );
+        let conf_hit = px_rgba(&fb_conf, 128, 64, 72);
+        let conf_miss = px_rgba(&fb_conf, 128, 102, 72);
+        let conf_matte = px_rgba(&fb_conf, 128, 18, 72);
+        assert!(
+            conf_hit[0] > conf_miss[0] + 40 || conf_hit[1] > conf_miss[1] + 40,
+            "msaa={eff_msaa}: SSRConfidence must highlight pillar hit warmer than sky fallback (hit={conf_hit:?}, miss={conf_miss:?})"
+        );
+        assert!(
+            conf_miss[2] > conf_matte[2] + 30,
+            "msaa={eff_msaa}: SSRConfidence must distinguish cubemap-fallback wet road from dimmed non-SSR matte curb (miss={conf_miss:?}, matte={conf_matte:?})"
+        );
+
+        // Pass-5 debug view (Roughness) must NOT be washed out by Pass 6b SSR composite.
+        let fb_rough =
+            render_full_ssr_frame(&mut engine, RenderDebugView::Roughness, false, false, false);
+        let rough_road = px_rgba(&fb_rough, 128, 64, 72);
+        let rough_curb = px_rgba(&fb_rough, 128, 18, 72);
+        assert!(
+            rough_curb[0] > rough_road[0] + 40,
+            "msaa={eff_msaa}: Pass-5 Roughness debug view must stay intact under active SSR (road={rough_road:?}, curb={rough_curb:?})"
+        );
+
+        // 4. Invalidate history + teardown back to Medium/Off (single-pass TBDR restored).
+        engine.invalidate_ssr_history();
+        engine.set_render_debug_view(RenderDebugView::Off);
+        engine.set_reflection_quality(ReflectionQuality::Medium);
+        assert!(!engine.desktop_ssr_active());
+        assert!(!engine.has_ssr_targets());
+        assert!(!engine.begin_prepass());
+
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.2, 0.3, 1.0], 1.0, None);
+        engine.draw_3d(&road_st, &road_verts, None).unwrap();
+        engine.present().unwrap();
+        let tbdr_stats = engine.last_flush_stats();
+        assert_eq!(tbdr_stats.scene_passes, 1);
+        assert_eq!(tbdr_stats.msaa_seed_blits, 0);
+
+        engine.set_reflection_quality(ReflectionQuality::Off);
+        assert!(!engine.has_ssr_targets());
+        assert_eq!(engine.env_probe_resolution(), 0);
+    }
 }

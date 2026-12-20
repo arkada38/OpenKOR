@@ -157,11 +157,24 @@ impl ReflectionQuality {
         if res == 0 { 0 } else { res.ilog2() + 1 }
     }
 
+    /// Desktop Screen-Space Reflection resolution divisor relative to HDR size
+    /// (`High -> Some(2)` Half-Res, `Ultra -> Some(1)` Full-Res, `< High -> None`).
+    #[inline]
+    #[must_use]
+    pub const fn ssr_scale_divisor(self) -> Option<u32> {
+        match self {
+            Self::High => Some(2),
+            Self::Ultra => Some(1),
+            Self::Off | Self::Low | Self::Medium => None,
+        }
+    }
+
     /// Packed `reflection_flags` byte stored in `FrameUniforms::frame_flags.w` bits `16..24`:
     /// - bit 0 (`1`): dynamic cubemap IBL enabled
     /// - bit 1 (`2`): procedural world-space road puddles enabled (`Medium`+)
     /// - bit 2 (`4`): animated raindrop puddle ripples enabled (`Medium`+)
     /// - bit 3 (`8`): analytic GGX light specular enabled (`Low`+)
+    /// - bit 4 (`16`): `SSR_ACTIVE` (set dynamically by `RenderEngine` during Pass 5 when Prepass ran)
     #[inline]
     #[must_use]
     pub const fn shader_flags(self) -> u32 {
@@ -960,10 +973,12 @@ pub enum RenderDebugView {
     ShadowAtlas = 4,
     PuddleMask = 5,
     Roughness = 6,
+    Normals = 7,
+    SSRConfidence = 8,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -974,7 +989,9 @@ impl RenderDebugView {
             Self::ShadowCascades => Self::ShadowAtlas,
             Self::ShadowAtlas => Self::PuddleMask,
             Self::PuddleMask => Self::Roughness,
-            Self::Roughness => Self::Off,
+            Self::Roughness => Self::Normals,
+            Self::Normals => Self::SSRConfidence,
+            Self::SSRConfidence => Self::Off,
         }
     }
 }
@@ -1319,6 +1336,12 @@ mod phase5_type_tests {
         assert_eq!(ReflectionQuality::High.mip_count(), 8);
         assert_eq!(ReflectionQuality::Ultra.cubemap_resolution(), 128);
 
+        assert_eq!(ReflectionQuality::Off.ssr_scale_divisor(), None);
+        assert_eq!(ReflectionQuality::Low.ssr_scale_divisor(), None);
+        assert_eq!(ReflectionQuality::Medium.ssr_scale_divisor(), None);
+        assert_eq!(ReflectionQuality::High.ssr_scale_divisor(), Some(2));
+        assert_eq!(ReflectionQuality::Ultra.ssr_scale_divisor(), Some(1));
+
         let mut v = RenderDebugView::Off;
         let expected = [
             RenderDebugView::LightClusterHeatmap,
@@ -1327,6 +1350,8 @@ mod phase5_type_tests {
             RenderDebugView::ShadowAtlas,
             RenderDebugView::PuddleMask,
             RenderDebugView::Roughness,
+            RenderDebugView::Normals,
+            RenderDebugView::SSRConfidence,
             RenderDebugView::Off,
         ];
         for exp in expected {

@@ -530,21 +530,16 @@ impl TerrainRenderer {
         self.render_shadow_casters_prepared(engine, draw_foliage)
     }
 
-    /// Renders terrain and foliage without mutating `last_solid_trees`.
-    ///
-    /// When `use_cached_main_foliage` is `true` and [`Self::update_main_camera_foliage`] has run
-    /// for this frame, reuses the cached main-camera `scratch_decal_lists` directly; otherwise
-    /// (e.g. rear-view mirror views) populates `scratch_shadow_decal_lists` with `out_solid_trees: &mut []`.
+    /// Renders ONLY the opaque plateau heightfield (`ter000` + `ter100`) without procedural
+    /// `Argb4444` blended foliage, suitable for Pass 3 Prepass and Pass 5 Opaque.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_terrain_and_foliage(
+    pub fn render_terrain_opaque_only(
         &mut self,
         engine: &mut RenderEngine,
         assets: &mut SceneAssetBank,
         graph: &SceneGraph,
         terrain_cluster: ClusterId,
         ctx: &WorldEmitterCamera<'_>,
-        draw_foliage: bool,
-        use_cached_main_foliage: bool,
         vfs: Option<&dyn Vfs>,
     ) -> Result<usize, RenderError> {
         self.ensure_gpu_slab(engine)?;
@@ -621,80 +616,138 @@ impl TerrainRenderer {
             }
         }
 
-        if draw_foliage {
-            let use_main_cache = use_cached_main_foliage && self.main_foliage_ready;
-            if !use_main_cache {
-                for list in &mut self.scratch_shadow_decal_lists {
-                    list.clear();
-                }
-                let refs: [&[TerrainCell; TILE_CELLS]; 3] =
-                    [&self.tiles[0], &self.tiles[1], &self.tiles[2]];
-                let cfg = self.build_place_plants_config(
-                    ctx.camera_world_pos,
-                    ctx.camera_yaw,
-                    ctx.camera_yaw,
-                );
-                let day_shade = ((ctx.fog_scope.ambient[0]
-                    + ctx.fog_scope.ambient[1]
-                    + ctx.fog_scope.ambient[2])
+        Ok(tris_drawn)
+    }
+
+    /// Renders ONLY procedural `Argb4444` blended foliage (`kust`/`tree23`/`tree45`/`aa2`/`aa3`)
+    /// without mutating `last_solid_trees`, suitable for the end of `1×` Pass 5 or start of
+    /// `msaa > 1` Pass 7 (`PostSsr1x`) so blended foliage never causes sky halos.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_foliage_only(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        terrain_cluster: ClusterId,
+        ctx: &WorldEmitterCamera<'_>,
+        use_cached_main_foliage: bool,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        let root_view = PortalViewState::from_camera(ctx.camera);
+        let dev_vp = root_view.to_device_viewport(&root_view, ctx.params.win_rect);
+        let (view_4x4, _) = build_d3d_camera_matrices(
+            &ctx.camera.view_mat,
+            &ctx.camera.proj_mat,
+            ctx.camera.near_z,
+            None,
+        );
+        let pal = assets.palette_for_cluster(terrain_cluster);
+        let fog_amb = compile_fog_ambient(&ctx.fog_scope, &pal);
+
+        let use_main_cache = use_cached_main_foliage && self.main_foliage_ready;
+        if !use_main_cache {
+            for list in &mut self.scratch_shadow_decal_lists {
+                list.clear();
+            }
+            let refs: [&[TerrainCell; TILE_CELLS]; 3] =
+                [&self.tiles[0], &self.tiles[1], &self.tiles[2]];
+            let cfg = self.build_place_plants_config(
+                ctx.camera_world_pos,
+                ctx.camera_yaw,
+                ctx.camera_yaw,
+            );
+            let day_shade =
+                ((ctx.fog_scope.ambient[0] + ctx.fog_scope.ambient[1] + ctx.fog_scope.ambient[2])
                     / 3.0)
                     .clamp(0.22, 1.0);
-                let _ = place_plants_nearest(
-                    &self.noise,
-                    &refs,
-                    &self.bounds,
-                    &cfg,
-                    || day_shade,
-                    |list_idx, v| {
-                        if let Some(list) = self.scratch_shadow_decal_lists.get_mut(list_idx) {
-                            list.push(v);
-                        }
-                    },
-                    &mut [],
-                );
-            }
-
-            for (list_idx, mat_name) in TERRAIN_FOLIAGE_MATERIALS.iter().enumerate() {
-                let list = if use_main_cache {
-                    &self.scratch_decal_lists[list_idx]
-                } else {
-                    &self.scratch_shadow_decal_lists[list_idx]
-                };
-                if list.len() < 3 {
-                    continue;
-                }
-                self.scratch_decal_gpu.clear();
-                self.scratch_decal_gpu.reserve(list.len());
-                for dv in list {
-                    self.scratch_decal_gpu.push(Vertex3D::from_d3d_argb(
-                        dv.pos,
-                        [0.0, 0.0, 1.0],
-                        dv.color,
-                        [dv.u, dv.v],
-                        [dv.u, dv.v],
-                    ));
-                }
-                let st = build_named_material_draw_state(
-                    engine,
-                    assets,
-                    graph,
-                    terrain_cluster,
-                    mat_name,
-                    false,
-                    [0.24, 0.45, 0.20, 1.0],
-                    CullMode::None,
-                    &dev_vp,
-                    view_4x4,
-                    &fog_amb,
-                    &[],
-                    &ctx.params,
-                    vfs,
-                );
-                engine.draw_3d(&st, &self.scratch_decal_gpu, None)?;
-                tris_drawn += self.scratch_decal_gpu.len() / 3;
-            }
+            let _ = place_plants_nearest(
+                &self.noise,
+                &refs,
+                &self.bounds,
+                &cfg,
+                || day_shade,
+                |list_idx, v| {
+                    if let Some(list) = self.scratch_shadow_decal_lists.get_mut(list_idx) {
+                        list.push(v);
+                    }
+                },
+                &mut [],
+            );
         }
 
+        let mut tris_drawn = 0usize;
+        for (list_idx, mat_name) in TERRAIN_FOLIAGE_MATERIALS.iter().enumerate() {
+            let list = if use_main_cache {
+                &self.scratch_decal_lists[list_idx]
+            } else {
+                &self.scratch_shadow_decal_lists[list_idx]
+            };
+            if list.len() < 3 {
+                continue;
+            }
+            self.scratch_decal_gpu.clear();
+            self.scratch_decal_gpu.reserve(list.len());
+            for dv in list {
+                self.scratch_decal_gpu.push(Vertex3D::from_d3d_argb(
+                    dv.pos,
+                    [0.0, 0.0, 1.0],
+                    dv.color,
+                    [dv.u, dv.v],
+                    [dv.u, dv.v],
+                ));
+            }
+            let st = build_named_material_draw_state(
+                engine,
+                assets,
+                graph,
+                terrain_cluster,
+                mat_name,
+                false,
+                [0.24, 0.45, 0.20, 1.0],
+                CullMode::None,
+                &dev_vp,
+                view_4x4,
+                &fog_amb,
+                &[],
+                &ctx.params,
+                vfs,
+            );
+            engine.draw_3d(&st, &self.scratch_decal_gpu, None)?;
+            tris_drawn += self.scratch_decal_gpu.len() / 3;
+        }
+        Ok(tris_drawn)
+    }
+
+    /// Renders terrain and foliage without mutating `last_solid_trees`.
+    ///
+    /// When `use_cached_main_foliage` is `true` and [`Self::update_main_camera_foliage`] has run
+    /// for this frame, reuses the cached main-camera `scratch_decal_lists` directly; otherwise
+    /// (e.g. rear-view mirror views) populates `scratch_shadow_decal_lists` with `out_solid_trees: &mut []`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_terrain_and_foliage(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        terrain_cluster: ClusterId,
+        ctx: &WorldEmitterCamera<'_>,
+        draw_foliage: bool,
+        use_cached_main_foliage: bool,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        let mut tris_drawn =
+            self.render_terrain_opaque_only(engine, assets, graph, terrain_cluster, ctx, vfs)?;
+        if draw_foliage {
+            tris_drawn += self.render_foliage_only(
+                engine,
+                assets,
+                graph,
+                terrain_cluster,
+                ctx,
+                use_cached_main_foliage,
+                vfs,
+            )?;
+        }
         Ok(tris_drawn)
     }
 

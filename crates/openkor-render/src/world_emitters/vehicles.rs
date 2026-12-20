@@ -292,6 +292,16 @@ pub struct WorldVehicleRenderDesc<'a> {
     pub shadow_mesh_verts: Option<&'a [Vertex3D]>,
 }
 
+/// Pre-compiled world vehicle frame (`VisibilityFrame` + `CompiledSceneFrame` + deferred
+/// ground-shadow decal vertices) compiled once per frame for reuse across Pass 3 Prepass,
+/// Pass 5 Opaque, and Pass 7 `PostSsr1x` translucent/shadow submission.
+pub struct CompiledWorldVehicle {
+    pub vis: openkor_scene::VisibilityFrame,
+    pub frame: openkor_scene::CompiledSceneFrame,
+    /// Optional prebuilt ground-shadow `TriangleList` (`effect_Shadow`, submitted in Pass 7).
+    pub shadow_verts: Option<Vec<Vertex3D>>,
+}
+
 /// Pure-Rust `COMMON/TRUCKS.B3D` vehicle model catalog and per-instance presenter.
 #[derive(Debug, Clone, Default)]
 pub struct VehicleVisuals {
@@ -2061,15 +2071,14 @@ impl VehicleVisuals {
         result
     }
 
-    /// Read-only Phase 2 twin of [`Self::render_world_vehicle`]: layers a tiny per-vehicle
-    /// [`SceneOverrides`] (`< 12` entries) over `base_overrides` via [`LayeredOverrides`] so
-    /// shared `TRUCKS.B3D` templates render strictly from `&SceneGraph` with zero graph mutations.
+    /// Compiles one visible world vehicle's subtree once (with zero `&mut SceneGraph` mutations
+    /// via [`LayeredOverrides`]), separating its deferred `effect_Shadow` decal triangles so
+    /// Desktop Prepass, Pass 5 Opaque, and Pass 7 `PostSsr1x` submit from the same compiled frame.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_world_vehicle_with_overrides(
+    #[must_use]
+    pub fn compile_world_vehicle_with_overrides(
         &self,
-        submitter: &mut SceneSubmitter,
-        engine: &mut RenderEngine,
-        assets: &mut SceneAssetBank,
+        assets: &SceneAssetBank,
         graph: &SceneGraph,
         base_overrides: &SceneOverrides,
         desc: &WorldVehicleRenderDesc<'_>,
@@ -2077,9 +2086,7 @@ impl VehicleVisuals {
         extra_lights: &[SceneLightDesc],
         glares: &[GlareEmitterDesc],
         opts: &DrawCompileOptions,
-        params: &FrameRenderParams,
-        vfs: Option<&dyn Vfs>,
-    ) -> Result<SceneSubmitStats, RenderError> {
+    ) -> Option<CompiledWorldVehicle> {
         let model = desc.model_idx.and_then(|idx| self.models.get(idx));
         let mut veh_ov = SceneOverrides::default();
 
@@ -2119,34 +2126,163 @@ impl VehicleVisuals {
             veh_ov.set_matrix(graph, nid, mat);
         }
 
-        let shadow_bounds = (desc.draw_shadow && !desc.is_copter)
-            .then(|| model.map(|m| (m.bounds_min, m.bounds_max)))
-            .flatten();
-        let mut veh_opts = *opts;
-        veh_opts.material_caps.quality_level = usize::try_from(desc.sub_model).unwrap_or(0);
         let layered = LayeredOverrides {
             base: base_overrides,
             top: Some(&veh_ov),
         };
-        self.submit_vehicle_subtree_and_shadow_with_overrides(
-            submitter,
-            engine,
-            assets,
+        let mut local_cam = *camera;
+        local_cam.view_mat = desc.visual_world_mat.mul_mat(&camera.view_mat);
+        let mut vis = collect_visible_interpolated_with_overrides(
             graph,
             layered,
             desc.body_node,
-            &desc.visual_world_mat,
-            shadow_bounds,
-            desc.shadow_z_local,
-            desc.shadow_ground_plane,
-            desc.shadow_mesh_verts,
+            &local_cam,
+            1.0,
+        );
+        if vis.packets.is_empty() && glares.is_empty() {
+            return None;
+        }
+
+        for v in &mut vis.views {
+            v.cam_view_mat = camera.view_mat;
+            v.mvp_mat = v.model_mat.mul_mat(&camera.view_mat).mul_mat(&v.proj_mat);
+        }
+        for pkt in &mut vis.packets {
+            pkt.world_mat = pkt.world_mat.mul_mat(&desc.visual_world_mat);
+        }
+        for gl in &mut vis.global_lights {
+            gl.world_mat = gl.world_mat.mul_mat(&desc.visual_world_mat);
+        }
+        for sl in &mut vis.scoped_lights {
+            sl.world_mat = sl.world_mat.mul_mat(&desc.visual_world_mat);
+        }
+
+        let shadow_bounds = (desc.draw_shadow && !desc.is_copter)
+            .then(|| model.map(|m| (m.bounds_min, m.bounds_max)))
+            .flatten();
+        let shadow_verts = if let (Some((bmin, bmax)), Some(_)) =
+            (shadow_bounds, self.trucks_cluster)
+        {
+            if let Some(mesh_verts) = desc.shadow_mesh_verts
+                && mesh_verts.len() >= 3
+            {
+                Some(mesh_verts.to_vec())
+            } else {
+                let (corners, shadow_normal) = if let Some(gp) = desc.shadow_ground_plane {
+                    let n = if gp.1.length() > 1e-4 && gp.1.z > 0.25 {
+                        gp.1.normalized()
+                    } else {
+                        Vec3::new(0.0, 0.0, 1.0)
+                    };
+                    (
+                        project_vehicle_shadow_quad(bmin, bmax, &desc.visual_world_mat, (gp.0, n)),
+                        [n.x, n.y, n.z],
+                    )
+                } else {
+                    let pad_x = 0.45f32;
+                    let pad_y = 0.55f32;
+                    let sx0 = bmin.x - pad_x;
+                    let sx1 = bmax.x + pad_x;
+                    let sy0 = bmin.y - pad_y;
+                    let sy1 = bmax.y + pad_y;
+                    let sz = desc.shadow_z_local.unwrap_or(bmin.z + 0.025);
+                    (
+                        [
+                            Vec3::new(sx0, sy0, sz).transform_point(&desc.visual_world_mat),
+                            Vec3::new(sx1, sy0, sz).transform_point(&desc.visual_world_mat),
+                            Vec3::new(sx1, sy1, sz).transform_point(&desc.visual_world_mat),
+                            Vec3::new(sx0, sy1, sz).transform_point(&desc.visual_world_mat),
+                        ],
+                        [0.0, 0.0, 1.0],
+                    )
+                };
+                let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                let q: [Vertex3D; 4] = core::array::from_fn(|i| {
+                    Vertex3D::from_f32_color(
+                        [corners[i].x, corners[i].y, corners[i].z],
+                        shadow_normal,
+                        [1.0, 1.0, 1.0, 0.68],
+                        uvs[i],
+                        uvs[i],
+                    )
+                });
+                Some(vec![q[0], q[1], q[2], q[0], q[2], q[3]])
+            }
+        } else {
+            None
+        };
+
+        let mut veh_opts = *opts;
+        veh_opts.material_caps.quality_level = usize::try_from(desc.sub_model).unwrap_or(0);
+        let frame = compile_scene_draws_with_overrides(
+            graph,
+            layered,
+            &vis,
+            None,
+            &[],
+            glares,
+            extra_lights,
+            None,
+            &veh_opts,
+            |c| assets.palette_for_cluster(c),
+            |c, idx| assets.tex_meta(c, idx),
+            |c, idx| assets.mask_dims(c, idx),
+        );
+
+        Some(CompiledWorldVehicle {
+            vis,
+            frame,
+            shadow_verts,
+        })
+    }
+
+    /// Read-only Phase 2 twin of [`Self::render_world_vehicle`]: layers a tiny per-vehicle
+    /// [`SceneOverrides`] (`< 12` entries) over `base_overrides` via [`LayeredOverrides`] so
+    /// shared `TRUCKS.B3D` templates render strictly from `&SceneGraph` with zero graph mutations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_vehicle_with_overrides(
+        &self,
+        submitter: &mut SceneSubmitter,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: &SceneOverrides,
+        desc: &WorldVehicleRenderDesc<'_>,
+        camera: &VisibilityCamera,
+        extra_lights: &[SceneLightDesc],
+        glares: &[GlareEmitterDesc],
+        opts: &DrawCompileOptions,
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<SceneSubmitStats, RenderError> {
+        let Some(compiled) = self.compile_world_vehicle_with_overrides(
+            assets,
+            graph,
+            base_overrides,
+            desc,
             camera,
             extra_lights,
             glares,
-            &veh_opts,
+            opts,
+        ) else {
+            return Ok(SceneSubmitStats::default());
+        };
+        let mut stats = submitter.submit_compiled_frame(
+            engine,
+            assets,
+            graph,
+            &compiled.vis,
+            &compiled.frame,
             params,
             vfs,
-        )
+        )?;
+        if let Some(ref shadow_verts) = compiled.shadow_verts
+            && !shadow_verts.is_empty()
+        {
+            stats.batches_submitted +=
+                self.render_shadow_quads(engine, assets, graph, shadow_verts, camera, params, vfs)?;
+        }
+        Ok(stats)
     }
 
     /// Read-only CSM shadow-caster twin of [`Self::render_world_vehicle_with_overrides`]: applies

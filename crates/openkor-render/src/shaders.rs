@@ -85,12 +85,24 @@ pub const SPOT_SHADOW_UNIFORMS_SIZE: u64 = (SPOT_SHADOW_UNIFORMS_WORDS * 4) as u
 pub const SHADOW_PASS_UNIFORMS_WORDS: usize = 20;
 pub const SHADOW_PASS_UNIFORMS_SIZE: u64 = (SHADOW_PASS_UNIFORMS_WORDS * 4) as u64;
 
+/// Word count (`u32`) of WGSL `SsrUniforms` (`100 * 4 = 400` bytes <= `512` B, 16-byte aligned).
+pub const SSR_UNIFORMS_WORDS: usize = 100;
+pub const SSR_UNIFORMS_SIZE: u64 = (SSR_UNIFORMS_WORDS * 4) as u64;
+
+/// `FrameUniforms::frame_flags.w` reflection flag bit 4 (`16u`): Pass 5 main-world SSR active.
+pub const REFLECTION_FLAG_SSR_ACTIVE: u32 = 1 << 4;
+
 const COMMON_COLOR_WGSL: &str = include_str!("../shaders/common_color.wgsl");
 const COMMON_COTANGENT_WGSL: &str = include_str!("../shaders/common_cotangent.wgsl");
 const COMMON_LIGHTS_WGSL: &str = include_str!("../shaders/common_lights.wgsl");
 const COMMON_FRAME_WGSL: &str = include_str!("../shaders/common_frame.wgsl");
+const COMMON_WET_WGSL: &str = include_str!("../shaders/common_wet.wgsl");
 const LIGHT_CULL_SRC_WGSL: &str = include_str!("../shaders/light_cull.wgsl");
 const SCENE_3D_SRC_WGSL: &str = include_str!("../shaders/scene_3d.wgsl");
+const PREPASS_SRC_WGSL: &str = include_str!("../shaders/prepass.wgsl");
+const DEPTH_RESOLVE_SRC_WGSL: &str = include_str!("../shaders/depth_resolve.wgsl");
+const SSR_SRC_WGSL: &str = include_str!("../shaders/ssr.wgsl");
+const SSR_COMPOSITE_SRC_WGSL: &str = include_str!("../shaders/ssr_composite.wgsl");
 const SHADOW_DEPTH_SRC_WGSL: &str = include_str!("../shaders/shadow_depth.wgsl");
 const SPOT_ATLAS_PREVIEW_SRC_WGSL: &str = include_str!("../shaders/spot_atlas_preview.wgsl");
 const UI_2D_SRC_WGSL: &str = include_str!("../shaders/ui_2d.wgsl");
@@ -112,7 +124,7 @@ pub fn compose_wgsl(parts: &[&str]) -> String {
     out
 }
 
-/// Composed 3D linear-HDR scene shader (`common_color` + `common_cotangent` + `common_lights` + `common_frame` + `scene_3d`).
+/// Composed 3D linear-HDR scene shader (`common_color` + `common_cotangent` + `common_lights` + `common_frame` + `common_wet` + `scene_3d`).
 #[must_use]
 pub fn scene_3d_wgsl() -> String {
     compose_wgsl(&[
@@ -120,8 +132,38 @@ pub fn scene_3d_wgsl() -> String {
         COMMON_COTANGENT_WGSL,
         COMMON_LIGHTS_WGSL,
         COMMON_FRAME_WGSL,
+        COMMON_WET_WGSL,
         SCENE_3D_SRC_WGSL,
     ])
+}
+
+/// Composed optional Desktop Depth + Compact Normal/Roughness Prepass shader (`0` FRAGMENT SSBOs).
+#[must_use]
+pub fn prepass_wgsl() -> String {
+    compose_wgsl(&[
+        COMMON_LIGHTS_WGSL,
+        COMMON_FRAME_WGSL,
+        COMMON_WET_WGSL,
+        PREPASS_SRC_WGSL,
+    ])
+}
+
+/// Single-pass MSAA `Depth32Float` -> `1× Depth32Float` Reversed-Z max resolve shader.
+#[must_use]
+pub const fn depth_resolve_wgsl() -> &'static str {
+    DEPTH_RESOLVE_SRC_WGSL
+}
+
+/// Composed Desktop Screen-Space Reflections raymarch shader (`common_wet` + `ssr`).
+#[must_use]
+pub fn ssr_wgsl() -> String {
+    compose_wgsl(&[COMMON_WET_WGSL, SSR_SRC_WGSL])
+}
+
+/// Composed Pass 6b SSR bilateral composite & `Normals`/`SSRConfidence` debug shader (`common_wet` + `ssr_composite`).
+#[must_use]
+pub fn ssr_composite_wgsl() -> String {
+    compose_wgsl(&[COMMON_WET_WGSL, SSR_COMPOSITE_SRC_WGSL])
 }
 
 /// Composed GPU frustum-cluster light culling compute shader (`common_lights` + `light_cull`).
@@ -353,6 +395,170 @@ pub fn mul_mat4_col_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
         }
     }
     out
+}
+
+/// Inverts a column-major 4×4 matrix in `f64` via exact cofactors for millimeter precision
+/// across `±5000 m` world coordinates, returning `None` for singular or non-finite inputs.
+#[must_use]
+pub fn invert_mat4_f64(m: &[f32; 16]) -> Option<[f32; 16]> {
+    let mut a = [0.0_f64; 16];
+    for (dst, &src) in a.iter_mut().zip(m.iter()) {
+        if !src.is_finite() {
+            return None;
+        }
+        *dst = f64::from(src);
+    }
+    let s0 = a[0] * a[5] - a[4] * a[1];
+    let s1 = a[0] * a[6] - a[4] * a[2];
+    let s2 = a[0] * a[7] - a[4] * a[3];
+    let s3 = a[1] * a[6] - a[5] * a[2];
+    let s4 = a[1] * a[7] - a[5] * a[3];
+    let s5 = a[2] * a[7] - a[6] * a[3];
+
+    let c5 = a[10] * a[15] - a[14] * a[11];
+    let c4 = a[9] * a[15] - a[13] * a[11];
+    let c3 = a[9] * a[14] - a[13] * a[10];
+    let c2 = a[8] * a[15] - a[12] * a[11];
+    let c1 = a[8] * a[14] - a[12] * a[10];
+    let c0 = a[8] * a[13] - a[12] * a[9];
+
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    if !det.is_finite() || det.abs() < 1e-18 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let inv = [
+        (a[5] * c5 - a[6] * c4 + a[7] * c3) * inv_det,
+        (-a[1] * c5 + a[2] * c4 - a[3] * c3) * inv_det,
+        (a[13] * s5 - a[14] * s4 + a[15] * s3) * inv_det,
+        (-a[9] * s5 + a[10] * s4 - a[11] * s3) * inv_det,
+        (-a[4] * c5 + a[6] * c2 - a[7] * c1) * inv_det,
+        (a[0] * c5 - a[2] * c2 + a[3] * c1) * inv_det,
+        (-a[12] * s5 + a[14] * s2 - a[15] * s1) * inv_det,
+        (a[8] * s5 - a[10] * s2 + a[11] * s1) * inv_det,
+        (a[4] * c4 - a[5] * c2 + a[7] * c0) * inv_det,
+        (-a[0] * c4 + a[1] * c2 - a[3] * c0) * inv_det,
+        (a[12] * s4 - a[13] * s2 + a[15] * s0) * inv_det,
+        (-a[8] * s4 + a[9] * s2 - a[11] * s0) * inv_det,
+        (-a[4] * c3 + a[5] * c1 - a[6] * c0) * inv_det,
+        (a[0] * c3 - a[1] * c1 + a[2] * c0) * inv_det,
+        (-a[12] * s3 + a[13] * s1 - a[14] * s0) * inv_det,
+        (a[8] * s3 - a[9] * s1 + a[10] * s0) * inv_det,
+    ];
+    let mut out = [0.0_f32; 16];
+    for (dst, &src) in out.iter_mut().zip(inv.iter()) {
+        if !src.is_finite() {
+            return None;
+        }
+        *dst = src as f32;
+    }
+    Some(out)
+}
+
+/// Parameters packed into `SsrUniforms` (`400` bytes) for `ssr.wgsl` and `ssr_composite.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SsrUniformParams {
+    pub view: [f32; 16],
+    /// Already Reversed-Z projection matrix (`reverse_z_proj_matrix(&d3d_proj)`).
+    pub proj_rev: [f32; 16],
+    pub prev_view_proj: [f32; 16],
+    pub cam_world_pos: [f32; 3],
+    pub env_mip_max: f32,
+    pub time_secs: f32,
+    pub wetness: f32,
+    pub rain_intensity: f32,
+    pub history_valid: bool,
+    pub full_width: u32,
+    pub full_height: u32,
+    pub ssr_width: u32,
+    pub ssr_height: u32,
+    pub scale_divisor: u32,
+    pub max_steps: u32,
+    pub debug_view: RenderDebugView,
+    pub frame_index: u32,
+    /// Latched main-pass distance fog `[fog_start, fog_end, fog_density, fog_mode]`
+    /// (`fog_mode`: `0 = off`, `1 = exp`, `2 = exp2`, `3 = linear`).
+    pub fog_params: [f32; 4],
+}
+
+/// Packs [`SsrUniformParams`] into `100` `u32` words (`400` bytes), inverting `proj_rev` and
+/// `proj_rev * view` in `f64` for exact world-position reconstruction at `±5000 m`.
+#[must_use]
+pub fn pack_ssr_uniforms(p: &SsrUniformParams) -> [u32; SSR_UNIFORMS_WORDS] {
+    let id = crate::types::StageState::identity_matrix();
+    let view_proj = mul_mat4_col_major(&p.proj_rev, &p.view);
+    let inv_proj = invert_mat4_f64(&p.proj_rev).unwrap_or(id);
+    let inv_view_proj = invert_mat4_f64(&view_proj).unwrap_or(id);
+
+    let mut words = [0u32; SSR_UNIFORMS_WORDS];
+    let mut cur = 0usize;
+    let push_mat4 = |w: &mut [u32; SSR_UNIFORMS_WORDS], c: &mut usize, m: &[f32; 16]| {
+        for &f in m {
+            w[*c] = f.to_bits();
+            *c += 1;
+        }
+    };
+    let push_f4 = |w: &mut [u32; SSR_UNIFORMS_WORDS], c: &mut usize, vals: [f32; 4]| {
+        for f in vals {
+            w[*c] = f.to_bits();
+            *c += 1;
+        }
+    };
+    let push_u4 = |w: &mut [u32; SSR_UNIFORMS_WORDS], c: &mut usize, vals: [u32; 4]| {
+        for u in vals {
+            w[*c] = u;
+            *c += 1;
+        }
+    };
+
+    push_mat4(&mut words, &mut cur, &p.view);
+    push_mat4(&mut words, &mut cur, &p.proj_rev);
+    push_mat4(&mut words, &mut cur, &inv_proj);
+    push_mat4(&mut words, &mut cur, &inv_view_proj);
+    push_mat4(&mut words, &mut cur, &p.prev_view_proj);
+    push_f4(
+        &mut words,
+        &mut cur,
+        [
+            p.cam_world_pos[0],
+            p.cam_world_pos[1],
+            p.cam_world_pos[2],
+            p.env_mip_max,
+        ],
+    );
+    push_f4(
+        &mut words,
+        &mut cur,
+        [
+            p.time_secs,
+            p.wetness,
+            p.rain_intensity,
+            if p.history_valid { 1.0 } else { 0.0 },
+        ],
+    );
+    push_f4(
+        &mut words,
+        &mut cur,
+        [
+            p.full_width.max(1) as f32,
+            p.full_height.max(1) as f32,
+            p.ssr_width.max(1) as f32,
+            p.ssr_height.max(1) as f32,
+        ],
+    );
+    push_u4(
+        &mut words,
+        &mut cur,
+        [
+            p.scale_divisor.max(1),
+            p.max_steps,
+            p.debug_view as u32,
+            p.frame_index,
+        ],
+    );
+    push_f4(&mut words, &mut cur, p.fog_params);
+    debug_assert_eq!(cur, SSR_UNIFORMS_WORDS);
+    words
 }
 
 /// Computes sanitized logarithmic cluster depth-slice parameters `(z_near, z_far, z_scale, z_bias, log_ratio)`
@@ -1334,6 +1540,10 @@ mod tests {
         assert!(s3d.contains("override HAS_STAGE1"));
         assert!(s3d.contains("override DEBUG_VIEW_ON"));
         assert!(s3d.contains("override REFLECTIONS_ON"));
+        assert!(s3d.contains("override FORCE_OPAQUE_ALPHA"));
+        assert!(s3d.contains("@invariant @builtin(position)"));
+        assert!(s3d.contains("fn compute_wet_road_refl_weight("));
+        assert!(s3d.contains("fn oct_encode("));
         assert!(s3d.contains("SURFACE_SRGB_ALPHA_BLEND"));
         assert!(s3d.contains("SURFACE_WET_SURFACE"));
         assert!(s3d.contains("SURFACE_CLASS_CAR_PAINT"));
@@ -1376,6 +1586,90 @@ mod tests {
         assert!(rb.contains("RESOLVE_LINEAR_K"));
         assert!(clear_wgsl().contains("fn fs_main()"));
         assert!(overlay_wgsl().contains("t_atlas"));
+
+        let pp = prepass_wgsl();
+        assert!(pp.contains("@invariant @builtin(position)"));
+        assert!(pp.contains("override ALPHA_TO_COVERAGE"));
+        assert!(pp.contains("override MAY_DISCARD"));
+        assert!(pp.contains("fn oct_encode("));
+
+        let dr = depth_resolve_wgsl();
+        assert!(dr.contains("textureNumSamples(t_depth_ms)"));
+        assert!(dr.contains("@builtin(frag_depth)"));
+
+        let ssr = ssr_wgsl();
+        assert!(ssr.contains("textureLoad(t_depth_1x"));
+        assert!(ssr.contains("textureLoad(t_normal_rough"));
+        assert!(ssr.contains("fn oct_decode("));
+        assert!(!ssr.contains("var<storage"));
+
+        let ssrc = ssr_composite_wgsl();
+        assert!(ssrc.contains("fn sample_ssr_bilateral("));
+        assert!(!ssrc.contains("var t_scene_hdr"));
+        assert_eq!(SSR_UNIFORMS_SIZE, 400);
+    }
+
+    #[test]
+    fn invert_mat4_f64_and_ssr_uniform_packing_preserve_large_world_coords() {
+        let near = 0.5_f32;
+        let far = 2200.0_f32;
+        let q = far / (far - near);
+        let mut proj = [0.0_f32; 16];
+        proj[0] = 1.3;
+        proj[5] = 1.7;
+        proj[10] = q;
+        proj[11] = 1.0;
+        proj[14] = -q * near;
+        let proj_rev = reverse_z_proj_matrix(&proj);
+
+        // Camera at large world coordinates (±5000 m) looking along +Y (Z-up -> D3D7 view +Z).
+        let view = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -5000.0, -120.0, 4500.0,
+            1.0,
+        ];
+        let vp = mul_mat4_col_major(&proj_rev, &view);
+        let inv_vp = invert_mat4_f64(&vp).expect("invertible view_proj");
+        let prod = mul_mat4_col_major(&inv_vp, &vp);
+        for c in 0..4 {
+            for r in 0..4 {
+                let exp = if c == r { 1.0 } else { 0.0 };
+                assert!(
+                    (prod[c * 4 + r] - exp).abs() < 1e-3,
+                    "prod[{c},{r}] = {} expected {exp}",
+                    prod[c * 4 + r]
+                );
+            }
+        }
+        assert!(invert_mat4_f64(&[0.0; 16]).is_none());
+
+        let packed = pack_ssr_uniforms(&SsrUniformParams {
+            view,
+            proj_rev,
+            prev_view_proj: vp,
+            cam_world_pos: [5000.0, -4500.0, 120.0],
+            env_mip_max: 7.0,
+            time_secs: 12.5,
+            wetness: 0.9,
+            rain_intensity: 0.6,
+            history_valid: true,
+            full_width: 1280,
+            full_height: 720,
+            ssr_width: 640,
+            ssr_height: 360,
+            scale_divisor: 2,
+            max_steps: 32,
+            debug_view: RenderDebugView::SSRConfidence,
+            frame_index: 99,
+            fog_params: [10.0, 200.0, 0.0, 3.0],
+        });
+        assert_eq!(f32::from_bits(packed[80]), 5000.0);
+        assert_eq!(f32::from_bits(packed[83]), 7.0);
+        assert_eq!(f32::from_bits(packed[87]), 1.0);
+        assert_eq!(f32::from_bits(packed[88]), 1280.0);
+        assert_eq!(packed[92], 2);
+        assert_eq!(packed[93], 32);
+        assert_eq!(packed[94], RenderDebugView::SSRConfidence as u32);
+        assert_eq!(packed[95], 99);
     }
 
     #[test]
@@ -1413,8 +1707,12 @@ mod tests {
         else {
             return;
         };
-        let modules: [(&str, String); 8] = [
+        let modules: [(&str, String); 12] = [
             ("scene_3d", scene_3d_wgsl()),
+            ("prepass", prepass_wgsl()),
+            ("depth_resolve", depth_resolve_wgsl().to_string()),
+            ("ssr", ssr_wgsl()),
+            ("ssr_composite", ssr_composite_wgsl()),
             ("shadow_depth", shadow_depth_wgsl().to_string()),
             ("spot_atlas_preview", spot_atlas_preview_wgsl().to_string()),
             ("light_cull", light_cull_wgsl()),

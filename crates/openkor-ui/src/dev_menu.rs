@@ -32,10 +32,12 @@ pub enum RenderDebugView {
     ShadowAtlas = 4,
     PuddleMask = 5,
     Roughness = 6,
+    Normals = 7,
+    SSRConfidence = 8,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Off`.
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -46,7 +48,9 @@ impl RenderDebugView {
             Self::ShadowCascades => Self::ShadowAtlas,
             Self::ShadowAtlas => Self::PuddleMask,
             Self::PuddleMask => Self::Roughness,
-            Self::Roughness => Self::Off,
+            Self::Roughness => Self::Normals,
+            Self::Normals => Self::SSRConfidence,
+            Self::SSRConfidence => Self::Off,
         }
     }
 
@@ -62,6 +66,8 @@ impl RenderDebugView {
             Self::ShadowAtlas => "Атлас",
             Self::PuddleMask => "Лужи",
             Self::Roughness => "Шерохов.",
+            Self::Normals => "Нормали",
+            Self::SSRConfidence => "SSR",
         }
     }
 }
@@ -3462,7 +3468,7 @@ mod tests {
         }
 
         // Verify clicking Render Debug View cycles
-        // Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Off
+        // Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> Off
         // and NEVER persists to dev_menu.ini or openkor.ini.
         let vfs = MemoryVfs::new();
         let mut dm = DevMenuState {
@@ -3475,15 +3481,18 @@ mod tests {
         let cx = win.x + 14.0;
         let cy = win.y + 78.0;
         let (_, rx, rw) = debug_tab_columns(cx, win.w - 28.0);
-        for exp in [
+        let all_views = [
             RenderDebugView::LightClusterHeatmap,
             RenderDebugView::LinearDepth,
             RenderDebugView::ShadowCascades,
             RenderDebugView::ShadowAtlas,
             RenderDebugView::PuddleMask,
             RenderDebugView::Roughness,
+            RenderDebugView::Normals,
+            RenderDebugView::SSRConfidence,
             RenderDebugView::Off,
-        ] {
+        ];
+        for exp in all_views {
             let acts = dm.handle_click(
                 rx + rw * 0.5,
                 cy + 174.0,
@@ -3500,15 +3509,19 @@ mod tests {
         assert_eq!(RenderDebugView::ShadowAtlas.label(), "Атлас");
         assert_eq!(RenderDebugView::PuddleMask.label(), "Лужи");
         assert_eq!(RenderDebugView::Roughness.label(), "Шерохов.");
-        // Verify longest Tab 5 button text (`"Отладка рендера: Шерохов."`, 25 chars * 8 px = 200 px)
-        // fits comfortably inside the right column even at 620x440 minimum panel width.
+        assert_eq!(RenderDebugView::Normals.label(), "Нормали");
+        assert_eq!(RenderDebugView::SSRConfidence.label(), "SSR");
+        // Verify every Tab 5 debug view button label fits comfortably inside the right column
+        // even at 620x440 minimum panel width.
         let min_win = dm.clamped_window(620.0, 440.0);
         let (_, _, min_rw) = debug_tab_columns(min_win.x + 14.0, min_win.w - 28.0);
-        let longest_label = format!("Отладка рендера: {}", RenderDebugView::Roughness.label());
-        assert!(
-            (longest_label.chars().count() as f32) * 8.0 + 12.0 <= min_rw,
-            "Tab 5 debug button label {longest_label:?} must fit in min_rw={min_rw}"
-        );
+        for view in all_views {
+            let label = format!("Отладка рендера: {}", view.label());
+            assert!(
+                (label.chars().count() as f32) * 8.0 + 12.0 <= min_rw,
+                "Tab 5 debug button label {label:?} must fit in min_rw={min_rw}"
+            );
+        }
         assert!(vfs.stat("dev_menu.ini").is_err());
         assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
     }

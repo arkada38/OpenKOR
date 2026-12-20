@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use crate::math::{GpuTopology, NormBlendFactor, ScenePipelineKey};
+use crate::math::{GpuTopology, NormBlendFactor, PrepassPipelineKey, ScenePipelineKey};
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE, FRAME_UNIFORMS_SIZE,
     GPU_LIGHT_SIZE, MATERIAL_UNIFORMS_SIZE, OBJECT_INSTANCE_SIZE, OVERLAY_UNIFORMS_SIZE,
-    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE,
-    UI_2D_UNIFORMS_SIZE, clear_wgsl, light_cull_wgsl, overlay_wgsl, resolve_blit_wgsl,
-    scene_3d_wgsl, shadow_depth_wgsl, spot_atlas_preview_wgsl, ui_2d_wgsl,
+    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE,
+    UI_2D_UNIFORMS_SIZE, clear_wgsl, depth_resolve_wgsl, light_cull_wgsl, overlay_wgsl,
+    prepass_wgsl, resolve_blit_wgsl, scene_3d_wgsl, shadow_depth_wgsl, spot_atlas_preview_wgsl,
+    ssr_composite_wgsl, ssr_wgsl, ui_2d_wgsl,
 };
 use crate::types::CompareFunc;
 
@@ -29,6 +30,20 @@ pub(crate) struct FramePipeline {
     pub(crate) scene_pipeline_layout: wgpu::PipelineLayout,
     pub(crate) scene_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
     pub(crate) env_probe_pipelines: BTreeMap<ScenePipelineKey, wgpu::RenderPipeline>,
+
+    pub(crate) prepass_shader: wgpu::ShaderModule,
+    pub(crate) prepass_frame_bgl: wgpu::BindGroupLayout,
+    pub(crate) prepass_pipeline_layout: wgpu::PipelineLayout,
+    pub(crate) prepass_pipelines: BTreeMap<PrepassPipelineKey, wgpu::RenderPipeline>,
+
+    pub(crate) depth_resolve_bgl: wgpu::BindGroupLayout,
+    pub(crate) depth_resolve_pipeline: wgpu::RenderPipeline,
+
+    pub(crate) ssr_bgl: wgpu::BindGroupLayout,
+    pub(crate) ssr_pipeline: wgpu::RenderPipeline,
+    pub(crate) ssr_composite_bgl: wgpu::BindGroupLayout,
+    pub(crate) ssr_composite_pipeline: wgpu::RenderPipeline,
+    pub(crate) cab_composite_pipeline: wgpu::RenderPipeline,
 
     pub(crate) light_cull_bgl: wgpu::BindGroupLayout,
     pub(crate) light_cull_pipeline: wgpu::ComputePipeline,
@@ -52,6 +67,8 @@ pub(crate) struct FramePipeline {
     pub(crate) ui_2d_pipeline_layout: wgpu::PipelineLayout,
     pub(crate) ui_2d_hdr_opaque: wgpu::RenderPipeline,
     pub(crate) ui_2d_hdr_blend: wgpu::RenderPipeline,
+    pub(crate) ui_2d_hdr_1x_opaque: wgpu::RenderPipeline,
+    pub(crate) ui_2d_hdr_1x_blend: wgpu::RenderPipeline,
     pub(crate) ui_2d_ldr_opaque: wgpu::RenderPipeline,
     pub(crate) ui_2d_ldr_blend: wgpu::RenderPipeline,
 
@@ -260,6 +277,300 @@ impl FramePipeline {
                     Some(&scene_obj_mat_bgl),
                 ],
                 immediate_size: 0,
+            });
+
+        // 1a. Optional Desktop Depth + Compact Normal/Roughness Prepass (0 FRAGMENT SSBOs).
+        let prepass_src = prepass_wgsl();
+        let prepass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-prepass-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(prepass_src.into()),
+        });
+        let prepass_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-prepass-frame-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(FRAME_UNIFORMS_SIZE),
+                },
+                count: None,
+            }],
+        });
+        let prepass_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("openkor-prepass-pl"),
+                bind_group_layouts: &[
+                    Some(&prepass_frame_bgl),
+                    Some(&scene_tex_bgl),
+                    Some(&scene_obj_mat_bgl),
+                ],
+                immediate_size: 0,
+            });
+
+        // 1a2. Single-pass MSAA Depth32Float -> 1x Depth32Float resolve (Reversed-Z max).
+        let depth_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-depth-resolve-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(depth_resolve_wgsl().into()),
+        });
+        let depth_resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-depth-resolve-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: true,
+                },
+                count: None,
+            }],
+        });
+        let depth_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("openkor-depth-resolve-pl"),
+            bind_group_layouts: &[Some(&depth_resolve_bgl)],
+            immediate_size: 0,
+        });
+        let depth_resolve_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-depth-resolve-pso"),
+                layout: Some(&depth_resolve_pl),
+                vertex: wgpu::VertexState {
+                    module: &depth_resolve_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_resolve_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: SCENE_DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // 1a3. Desktop SSR raymarch & hazard-free ROP (One, SrcAlpha) bilateral composite pipelines.
+        let ssr_src = ssr_wgsl();
+        let ssr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-ssr-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(ssr_src.into()),
+        });
+        let ssr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-ssr-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(SSR_UNIFORMS_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ssr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("openkor-ssr-pl"),
+            bind_group_layouts: &[Some(&ssr_bgl)],
+            immediate_size: 0,
+        });
+        let ssr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("openkor-ssr-pso"),
+            layout: Some(&ssr_pl),
+            vertex: wgpu::VertexState {
+                module: &ssr_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ssr_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let ssr_comp_src = ssr_composite_wgsl();
+        let ssr_comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openkor-ssr-composite-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(ssr_comp_src.into()),
+        });
+        let ssr_composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("openkor-ssr-composite-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(SSR_UNIFORMS_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let ssr_comp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("openkor-ssr-composite-pl"),
+            bind_group_layouts: &[Some(&ssr_composite_bgl)],
+            immediate_size: 0,
+        });
+        let ssr_composite_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-ssr-composite-pso"),
+                layout: Some(&ssr_comp_pl),
+                vertex: wgpu::VertexState {
+                    module: &ssr_comp_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &ssr_comp_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_HDR_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::SrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
             });
 
         // 1b. Analytical 3D cluster light-culling compute shader & COMPUTE-only bind group layout.
@@ -592,6 +903,16 @@ impl FramePipeline {
             true,
             msaa_samples,
         );
+        let ui_2d_hdr_1x_opaque = create_ui_2d_pipeline(
+            device,
+            &ui_2d_pipeline_layout,
+            &ui_2d_shader,
+            true,
+            false,
+            1,
+        );
+        let ui_2d_hdr_1x_blend =
+            create_ui_2d_pipeline(device, &ui_2d_pipeline_layout, &ui_2d_shader, true, true, 1);
         let ui_2d_ldr_opaque = create_ui_2d_pipeline(
             device,
             &ui_2d_pipeline_layout,
@@ -755,6 +1076,39 @@ impl FramePipeline {
             false,
             1,
         );
+        let cab_composite_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("openkor-cab-composite-pso"),
+                layout: Some(&blit_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            });
 
         // 5. Overlay shader, layouts, pipeline.
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -813,6 +1167,17 @@ impl FramePipeline {
             scene_pipeline_layout,
             scene_pipelines: BTreeMap::new(),
             env_probe_pipelines: BTreeMap::new(),
+            prepass_shader,
+            prepass_frame_bgl,
+            prepass_pipeline_layout,
+            prepass_pipelines: BTreeMap::new(),
+            depth_resolve_bgl,
+            depth_resolve_pipeline,
+            ssr_bgl,
+            ssr_pipeline,
+            ssr_composite_bgl,
+            ssr_composite_pipeline,
+            cab_composite_pipeline,
             light_cull_bgl,
             light_cull_pipeline,
             shadow_pass_bgl,
@@ -833,6 +1198,8 @@ impl FramePipeline {
             ui_2d_pipeline_layout,
             ui_2d_hdr_opaque,
             ui_2d_hdr_blend,
+            ui_2d_hdr_1x_opaque,
+            ui_2d_hdr_1x_blend,
             ui_2d_ldr_opaque,
             ui_2d_ldr_blend,
             clear_shader,
@@ -913,6 +1280,96 @@ impl FramePipeline {
             sample_count,
         );
         self.scene_pipelines.clear();
+        self.prepass_pipelines.clear();
+    }
+
+    /// Ensures the optional Desktop Depth + Normal/Roughness Prepass `RenderPipeline` for `key` is cached.
+    pub(crate) fn ensure_prepass_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        key: PrepassPipelineKey,
+        msaa_samples: u32,
+    ) {
+        if self.prepass_pipelines.contains_key(&key) {
+            return;
+        }
+        let cull_mode = match key.cull_mode {
+            1 => Some(wgpu::Face::Back),
+            2 => Some(wgpu::Face::Front),
+            _ => None,
+        };
+        let depth_compare = match key.z_func {
+            1 => wgpu::CompareFunction::Never,
+            2 => wgpu::CompareFunction::Greater,
+            3 => wgpu::CompareFunction::Equal,
+            4 => wgpu::CompareFunction::GreaterEqual,
+            5 => wgpu::CompareFunction::Less,
+            6 => wgpu::CompareFunction::NotEqual,
+            7 => wgpu::CompareFunction::LessEqual,
+            _ => wgpu::CompareFunction::Always,
+        };
+        let strip_index_format = if key.strip_indexed {
+            Some(wgpu::IndexFormat::Uint32)
+        } else {
+            None
+        };
+        let eff_a2c = key.alpha_to_coverage && msaa_samples > 1;
+        let eff_may_discard = key.may_discard && !eff_a2c;
+        let frag_constants = [
+            ("ALPHA_TO_COVERAGE", if eff_a2c { 1.0 } else { 0.0 }),
+            ("MAY_DISCARD", if eff_may_discard { 1.0 } else { 0.0 }),
+        ];
+        let pl = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("openkor-prepass-pso"),
+            layout: Some(&self.prepass_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.prepass_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(VERTEX_3D_BUFFER_LAYOUT)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: key.topology.to_wgpu(),
+                strip_index_format,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                unclipped_depth: false,
+                polygon_mode: if key.wireframe {
+                    wgpu::PolygonMode::Line
+                } else {
+                    wgpu::PolygonMode::Fill
+                },
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SCENE_DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(depth_compare),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: msaa_samples,
+                mask: !0,
+                alpha_to_coverage_enabled: eff_a2c,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.prepass_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &frag_constants,
+                    zero_initialize_workgroup_memory: true,
+                },
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.prepass_pipelines.insert(key, pl);
     }
 
     /// Ensures the 3D scene `RenderPipeline` for `key` is compiled and cached.
@@ -964,17 +1421,38 @@ impl FramePipeline {
             _ => wgpu::CompareFunction::Always,
         };
         let blend = if key.blend_enable {
+            let alpha_blend = if key.dst_blend == NormBlendFactor::One {
+                // Additive blends (SrcAlpha/One, One/One): keep destination alpha untouched so
+                // premultiplied CabMsaa compositing never darkens the world behind additive glows.
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                }
+            } else if key.src_blend == NormBlendFactor::SrcAlpha
+                && key.dst_blend == NormBlendFactor::OneMinusSrcAlpha
+            {
+                // Porter-Duff Over alpha accumulation (`src_a + (1 - src_a) * dst_a`) so
+                // translucent cab glass composites cleanly with premultiplied alpha over scene_hdr.
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                }
+            } else {
+                wgpu::BlendComponent {
+                    src_factor: key.src_blend.to_wgpu(),
+                    dst_factor: key.dst_blend.to_wgpu(),
+                    operation: wgpu::BlendOperation::Add,
+                }
+            };
             Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: key.src_blend.to_wgpu(),
                     dst_factor: key.dst_blend.to_wgpu(),
                     operation: wgpu::BlendOperation::Add,
                 },
-                alpha: wgpu::BlendComponent {
-                    src_factor: key.src_blend.to_wgpu(),
-                    dst_factor: key.dst_blend.to_wgpu(),
-                    operation: wgpu::BlendOperation::Add,
-                },
+                alpha: alpha_blend,
             })
         } else {
             None
@@ -996,6 +1474,7 @@ impl FramePipeline {
         };
         let eff_a2c = key.alpha_to_coverage && msaa_samples > 1;
         let eff_may_discard = key.may_discard && !eff_a2c;
+        let force_opaque_alpha = !key.blend_enable && !eff_a2c;
         let frag_constants = [
             ("ALPHA_TO_COVERAGE", if eff_a2c { 1.0 } else { 0.0 }),
             ("MAY_DISCARD", if eff_may_discard { 1.0 } else { 0.0 }),
@@ -1004,6 +1483,10 @@ impl FramePipeline {
             ("HAS_STAGE1", if key.has_stage1 { 1.0 } else { 0.0 }),
             ("DEBUG_VIEW_ON", if key.debug_view_on { 1.0 } else { 0.0 }),
             ("REFLECTIONS_ON", if key.reflections_on { 1.0 } else { 0.0 }),
+            (
+                "FORCE_OPAQUE_ALPHA",
+                if force_opaque_alpha { 1.0 } else { 0.0 },
+            ),
         ];
 
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1097,6 +1580,7 @@ impl FramePipeline {
         msaa_samples: u32,
         shadows_enabled: bool,
         reflections_enabled: bool,
+        desktop_ssr_active: bool,
     ) -> usize {
         let le = CompareFunc::LessEqual as u8;
         let always = CompareFunc::Always as u8;
@@ -1289,6 +1773,16 @@ impl FramePipeline {
 
         for key in keys {
             self.ensure_scene_pipeline(device, key, msaa_samples);
+            if desktop_ssr_active && !key.blend_enable && key.z_write_enable {
+                let mut z_ro = key;
+                z_ro.z_write_enable = false;
+                self.ensure_scene_pipeline(device, z_ro, msaa_samples);
+                self.ensure_prepass_pipeline(
+                    device,
+                    PrepassPipelineKey::from_scene_key(key),
+                    msaa_samples,
+                );
+            }
         }
         self.scene_pipelines.len()
     }

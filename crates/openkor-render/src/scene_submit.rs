@@ -146,6 +146,24 @@ pub struct SceneSubmitStats {
     pub sprites_submitted: usize,
 }
 
+/// Partition mask for [`SceneSubmitter::submit_compiled_frame_masked`], enabling single-compile
+/// scene reuse across Desktop Prepass (`PrepassOpaque`), Pass 5 (`MainOpaque`, plus `BlendedZWriters`
+/// at `1×` MSAA), and Pass 7 `PostSsr1x` (`msaa > 1` `BlendedZWriters` + `SoftTransparent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitPassMask {
+    /// Submit all 3 passes + 2D billboard sprites (unchanged single-pass TBDR / mirror / probe path).
+    All,
+    /// Strictly non-blended Z-writing pass-0 opaque & A2C/color-key cutouts (`!blend_enable && z_write_enable`).
+    PrepassOpaque,
+    /// Non-blended pass-0 opaque & A2C/color-key cutouts matching `PrepassOpaque` (plus any non-Z-writing opaque pass-0 batches).
+    MainOpaque,
+    /// Blended Z-writing batches (`1×` `OpaqueCutout`, `SolidHighAlpha`, back-to-front sorted `$$People`).
+    BlendedZWriters,
+    /// Non-Z-writing pass-1 soft transparents (water, glass, decals, `mat_store_sh`, LOD crossfades),
+    /// pass-2 `!z_enable` overlays, and `frame.sprites_2d`.
+    SoftTransparent,
+}
+
 /// Pure-Rust `openkor-scene` -> `openkor-render` submitter owning reusable vertex scratch buffers
 /// to avoid per-batch heap allocations in steady-state rendering.
 #[derive(Default)]
@@ -177,9 +195,62 @@ impl SceneSubmitter {
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
     ) -> Result<SceneSubmitStats, RenderError> {
+        self.submit_compiled_frame_masked(
+            engine,
+            assets,
+            graph,
+            vis,
+            frame,
+            params,
+            vfs,
+            SubmitPassMask::All,
+        )
+    }
+
+    /// Submits a filtered partition (`mask`) of a pre-compiled `frame` so Desktop Prepass, Pass 5
+    /// Opaque, and Pass 7 `PostSsr1x` share one CPU scene compilation without 3× traversal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_compiled_frame_masked(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        vis: &VisibilityFrame,
+        frame: &CompiledSceneFrame,
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+        mask: SubmitPassMask,
+    ) -> Result<SceneSubmitStats, RenderError> {
         let mut stats = SceneSubmitStats::default();
         let default_root = PortalViewState::from_camera(&VisibilityCamera::default());
         let root_view = vis.views.first().unwrap_or(&default_root);
+        let msaa_samples = engine.msaa_samples();
+
+        let classify_pass0_blended = |assets: &SceneAssetBank, batch: &SceneDrawBatch| -> bool {
+            if !batch.material.alpha_blend_enable {
+                return false;
+            }
+            if is_opaque_stage1_reflection_batch(assets, batch) {
+                return false;
+            }
+            let sem = assets.semantic_material(batch.cluster, batch.material.resolved_material_idx);
+            let eff_a2c = msaa_samples > 1
+                && is_opaque_cutout_batch(assets, graph, batch)
+                && sem.wants_alpha_to_coverage();
+            !eff_a2c
+        };
+        let is_solid_high_alpha_zwriter =
+            |assets: &SceneAssetBank, batch: &SceneDrawBatch| -> bool {
+                batch.material.z_write_enable
+                    && batch.material.diffuse[3] >= 0.99
+                    && match batch.material.stages[0].source {
+                        StageTextureSource::ClusterTexture { tex_idx, .. } => {
+                            assets.tex_alpha_kind(batch.cluster, tex_idx)
+                                == TextureAlphaKind::SolidHighAlpha
+                        }
+                        _ => false,
+                    }
+            };
 
         // Submit in 3 deterministic passes:
         //  0. Z-buffered opaque & solid alpha-cutout (`Argb4444AlphaKind::OpaqueCutout`, e.g.
@@ -196,6 +267,15 @@ impl SceneSubmitter {
         //     (`ZilCab`), and `noz_*` overlays in exact batch order so opaque & alpha layers
         //     (e.g. `RD_body` vs `CabZil_15` vs `CabZil_Rule`) never scramble across each other.
         for pass in 0u8..3u8 {
+            let run_pass = match mask {
+                SubmitPassMask::All => true,
+                SubmitPassMask::PrepassOpaque | SubmitPassMask::MainOpaque => pass == 0,
+                SubmitPassMask::BlendedZWriters => pass == 0 || pass == 1,
+                SubmitPassMask::SoftTransparent => true,
+            };
+            if !run_pass {
+                continue;
+            }
             self.scratch_people_order.clear();
             for (batch_idx, batch) in frame.batches.iter().enumerate() {
                 if batch.is_empty() {
@@ -210,6 +290,38 @@ impl SceneSubmitter {
                 };
                 if !matches_pass {
                     continue;
+                }
+                if mask != SubmitPassMask::All {
+                    let include = match (mask, pass) {
+                        (SubmitPassMask::PrepassOpaque, 0) => {
+                            batch.material.z_write_enable && !classify_pass0_blended(assets, batch)
+                        }
+                        (SubmitPassMask::MainOpaque, 0) => !classify_pass0_blended(assets, batch),
+                        (SubmitPassMask::BlendedZWriters, 0) => {
+                            batch.material.z_write_enable && classify_pass0_blended(assets, batch)
+                        }
+                        (SubmitPassMask::BlendedZWriters, 1) => {
+                            let is_people = is_people_billboard_batch(graph, batch);
+                            (is_people && batch.material.z_write_enable)
+                                || (!is_people && is_solid_high_alpha_zwriter(assets, batch))
+                        }
+                        (SubmitPassMask::SoftTransparent, 0) => {
+                            !batch.material.z_write_enable && classify_pass0_blended(assets, batch)
+                        }
+                        (SubmitPassMask::SoftTransparent, 1) => {
+                            let is_people = is_people_billboard_batch(graph, batch);
+                            if is_people {
+                                !batch.material.z_write_enable
+                            } else {
+                                !is_solid_high_alpha_zwriter(assets, batch)
+                            }
+                        }
+                        (SubmitPassMask::SoftTransparent, 2) => true,
+                        _ => false,
+                    };
+                    if !include {
+                        continue;
+                    }
                 }
                 // Defer `$$People` cutout billboards in Pass 1 so we can sort them back-to-front
                 // and preserve retail Z-write + alpha-test (`ALPHAREF = 15, GREATER`,
@@ -255,45 +367,47 @@ impl SceneSubmitter {
         // Submit 2D billboard sprites unscaled (`w x h` at `(px, py)` with `color_key = true`,
         // matching `Gfx_DrawImage` hardware surface blits). Express coordinates relative to
         // `out_box` so sprites inside narrowed portal viewports align 1:1 with 3D geometry.
-        for spr in &frame.sprites_2d {
-            let Ok(mask) =
-                assets.get_or_upload_mask(engine, spr.cluster, spr.mask_or_bitmap_idx, vfs)
-            else {
-                continue;
-            };
-            let view = vis.views.get(spr.view_idx).unwrap_or(root_view);
-            let dev_vp = select_batch_device_viewport(view, root_view, params.win_rect);
-            let out_box = rect_to_scissor(dev_vp.rect);
-            if out_box.width == 0 || out_box.height == 0 {
-                continue;
+        if matches!(mask, SubmitPassMask::All | SubmitPassMask::SoftTransparent) {
+            for spr in &frame.sprites_2d {
+                let Ok(mask) =
+                    assets.get_or_upload_mask(engine, spr.cluster, spr.mask_or_bitmap_idx, vfs)
+                else {
+                    continue;
+                };
+                let view = vis.views.get(spr.view_idx).unwrap_or(root_view);
+                let dev_vp = select_batch_device_viewport(view, root_view, params.win_rect);
+                let out_box = rect_to_scissor(dev_vp.rect);
+                if out_box.width == 0 || out_box.height == 0 {
+                    continue;
+                }
+                let x0 = (spr.px + params.win_rect[0] - out_box.x as i32) as f32;
+                let y0 = (spr.py + params.win_rect[1] - out_box.y as i32) as f32;
+                let x1 = x0 + mask.width as f32;
+                let y1 = y0 + mask.height as f32;
+                self.scratch_quads.clear();
+                push_2d_quad(
+                    &mut self.scratch_quads,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    [0.0, 0.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                engine.draw_2d_quads(
+                    &Draw2DBatchDesc {
+                        source: Quad2DSource::Texture(mask.texture),
+                        filter: FilterMode::Nearest,
+                        color_key: true,
+                        sharp_2d: false,
+                        output_box: out_box,
+                        logical_width: out_box.width,
+                        logical_height: out_box.height,
+                    },
+                    &self.scratch_quads,
+                );
+                stats.sprites_submitted += 1;
             }
-            let x0 = (spr.px + params.win_rect[0] - out_box.x as i32) as f32;
-            let y0 = (spr.py + params.win_rect[1] - out_box.y as i32) as f32;
-            let x1 = x0 + mask.width as f32;
-            let y1 = y0 + mask.height as f32;
-            self.scratch_quads.clear();
-            push_2d_quad(
-                &mut self.scratch_quads,
-                x0,
-                y0,
-                x1,
-                y1,
-                [0.0, 0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0, 1.0],
-            );
-            engine.draw_2d_quads(
-                &Draw2DBatchDesc {
-                    source: Quad2DSource::Texture(mask.texture),
-                    filter: FilterMode::Nearest,
-                    color_key: true,
-                    sharp_2d: false,
-                    output_box: out_box,
-                    logical_width: out_box.width,
-                    logical_height: out_box.height,
-                },
-                &self.scratch_quads,
-            );
-            stats.sprites_submitted += 1;
         }
 
         Ok(stats)
@@ -466,6 +580,14 @@ impl SceneSubmitter {
 
         let mut state = self
             .build_batch_draw_state(engine, assets, graph, batch, &dev_vp, view_4x4, params, vfs);
+        if pass == 0 && is_opaque_stage1_reflection_batch(assets, batch) {
+            // Retail `mat_road*` + `mat_refl_road` (and opaque stage-1 reflective car bodies) carry
+            // `alpha_blend_enable = true` solely from the `Argb4444` stage-1 reflection map while
+            // outputting alpha == 1.0 everywhere (`Rgb565` stage 0 + alpha-preserving stage 1).
+            // Disable hardware blending so they enter Pass 3 Prepass and Pass 5 SSR-active opaque
+            // cleanly with zero blend overhead.
+            state.alpha_blend_enable = false;
+        }
         if pass == 0
             && batch.material.alpha_blend_enable
             && is_opaque_cutout_batch(assets, graph, batch)
@@ -954,6 +1076,52 @@ impl SceneSubmitter {
         params: &FrameRenderParams,
         vfs: Option<&dyn Vfs>,
     ) -> Result<SceneSubmitStats, RenderError> {
+        self.render_sky_pass_with_overrides_opts(
+            engine,
+            assets,
+            graph,
+            base_overrides,
+            sky_root,
+            sky_space,
+            sky_key,
+            camera,
+            camera_world_pos,
+            camera_sky_idx,
+            room_sky_override,
+            sky_zb,
+            sky_fun,
+            opts,
+            params,
+            vfs,
+            false,
+        )
+    }
+
+    /// Like [`Self::render_sky_pass_with_overrides`], with `skip_post_depth_clear`: when `true`
+    /// (Desktop Prepass active), forces `z_enable = false` and `z_write_enable = false` on all
+    /// compiled sky batches (`sky_tex`, `fon_main`, `gr_mount`, `sun_g0`) and skips the post-sky
+    /// `ClearFlags::DEPTH` so Pass 3 Prepass depth remains intact for Pass 5 depth-equal draws.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sky_pass_with_overrides_opts(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: LayeredOverrides<'_>,
+        sky_root: NodeId,
+        sky_space: Option<NodeId>,
+        sky_key: Option<NodeId>,
+        camera: &VisibilityCamera,
+        camera_world_pos: Vec3,
+        camera_sky_idx: i32,
+        room_sky_override: Option<i32>,
+        sky_zb: f32,
+        sky_fun: f32,
+        opts: &DrawCompileOptions,
+        params: &FrameRenderParams,
+        vfs: Option<&dyn Vfs>,
+        skip_post_depth_clear: bool,
+    ) -> Result<SceneSubmitStats, RenderError> {
         let placement = compute_sky_placement(
             camera_world_pos,
             camera_sky_idx,
@@ -995,6 +1163,12 @@ impl SceneSubmitter {
             |c, idx| assets.mask_dims(c, idx),
         );
         compiled.batches.reverse();
+        if skip_post_depth_clear {
+            for batch in &mut compiled.batches {
+                batch.material.z_enable = false;
+                batch.material.z_write_enable = false;
+            }
+        }
         let sky_params = FrameRenderParams {
             fog_override_disabled: !placement.fog_enabled,
             is_sky_pass: true,
@@ -1002,7 +1176,7 @@ impl SceneSubmitter {
         };
         let result =
             self.submit_compiled_frame(engine, assets, graph, &vis, &compiled, &sky_params, vfs);
-        if result.is_ok() {
+        if result.is_ok() && !skip_post_depth_clear {
             engine.clear(ClearFlags::DEPTH, [0.0, 0.0, 0.0, 0.0], 1.0, None);
         }
         result
@@ -1448,6 +1622,31 @@ fn is_opaque_cutout_batch(
         }
 }
 
+/// Returns `true` when `batch` is a 100% opaque surface (opaque `Rgb565` stage 0, `diffuse.a >= 0.99`,
+/// and stage 1 reflection preserving stage-0/diffuse alpha `1.0`) whose retail `alpha_blend_enable`
+/// flag was only triggered by an attached `Argb4444` stage-1 reflection texture (e.g. `mat_road*` +
+/// `mat_refl_road` in rain).
+#[inline]
+fn is_opaque_stage1_reflection_batch(assets: &SceneAssetBank, batch: &SceneDrawBatch) -> bool {
+    if !batch.material.alpha_blend_enable || batch.material.diffuse[3] < 0.99 {
+        return false;
+    }
+    let stage0_opaque_tex = match batch.material.stages[0].source {
+        StageTextureSource::ClusterTexture { tex_idx, .. } => !assets
+            .tex_meta(batch.cluster, tex_idx)
+            .format
+            .has_alpha_channel(),
+        StageTextureSource::RoomEnvLightmap { .. } | StageTextureSource::None => false,
+    };
+    let st1 = &batch.material.stages[1];
+    let stage1_reflection_preserves_alpha = matches!(
+        st1.color_op,
+        SceneStageOp::BlendTextureAlpha | SceneStageOp::BlendFactorAlpha
+    ) && (st1.alpha_op == SceneStageOp::SelectArg2
+        || (st1.alpha_op == SceneStageOp::SelectArg1 && st1.alpha_arg1 == 1));
+    stage0_opaque_tex && stage1_reflection_preserves_alpha
+}
+
 /// Returns `true` when a Z-enabled batch is genuinely translucent and belongs in Pass 1
 /// (`z_write_enable = false`), versus an opaque surface whose `alpha_blend_enable` was only
 /// set by an attached `Argb4444` stage-1 reflection map (`mat_road*` + `mat_refl_road`, where
@@ -1468,20 +1667,7 @@ pub(crate) fn is_translucent_pass_batch(
     if is_opaque_cutout_batch(assets, graph, batch) {
         return false;
     }
-    let stage0_opaque_tex = match batch.material.stages[0].source {
-        StageTextureSource::ClusterTexture { tex_idx, .. } => !assets
-            .tex_meta(batch.cluster, tex_idx)
-            .format
-            .has_alpha_channel(),
-        StageTextureSource::RoomEnvLightmap { .. } | StageTextureSource::None => false,
-    };
-    let st1 = &batch.material.stages[1];
-    let stage1_reflection_preserves_alpha = matches!(
-        st1.color_op,
-        SceneStageOp::BlendTextureAlpha | SceneStageOp::BlendFactorAlpha
-    ) && (st1.alpha_op == SceneStageOp::SelectArg2
-        || (st1.alpha_op == SceneStageOp::SelectArg1 && st1.alpha_arg1 == 1));
-    !(stage0_opaque_tex && stage1_reflection_preserves_alpha)
+    !is_opaque_stage1_reflection_batch(assets, batch)
 }
 
 #[inline]

@@ -7371,6 +7371,10 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             }
             openkor_ui::RenderDebugView::PuddleMask => openkor_render::RenderDebugView::PuddleMask,
             openkor_ui::RenderDebugView::Roughness => openkor_render::RenderDebugView::Roughness,
+            openkor_ui::RenderDebugView::Normals => openkor_render::RenderDebugView::Normals,
+            openkor_ui::RenderDebugView::SSRConfidence => {
+                openkor_render::RenderDebugView::SSRConfidence
+            }
         };
         assert_eq!(engine.render_debug_view(), expected_engine_dbg);
 
@@ -8021,5 +8025,268 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
     assert_eq!(
         live.host.oracle_frame_snapshot(0, false),
         headless.host.oracle_frame_snapshot(0, false)
+    );
+}
+
+#[test]
+fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
+    use openkor_render::{ReflectionQuality, RenderConfig};
+    use openkor_vfs::HostFs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        msaa_samples: 4,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    let eff_msaa = engine.msaa_samples();
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            reflections_override: Some(openkor_ui::ReflectionQuality::High),
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session with --reflections high");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    // 1. High (Half-Res 640x360 SSR) across Off, Normals, SSRConfidence debug views with cab + mirrors.
+    for (step, dbg_view) in [
+        openkor_ui::RenderDebugView::Off,
+        openkor_ui::RenderDebugView::Normals,
+        openkor_ui::RenderDebugView::SSRConfidence,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        live.execute_ui_actions(vec![UiAction::SetRenderDebugView(dbg_view)]);
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let batches = live
+            .render(&mut engine, 1.0)
+            .expect("Phase 5.2 Desktop High SSR render");
+        assert!(batches > 0);
+        let _ = engine.present();
+        live.renderer.sync_pass_timings(&engine);
+
+        assert!(engine.desktop_ssr_active());
+        assert!(engine.has_ssr_targets());
+        assert_eq!(engine.ssr_size(), Some((640, 360)));
+        assert_eq!(engine.env_probe_resolution(), 128);
+        assert_eq!(
+            engine.last_flush_stats().msaa_seed_blits,
+            0,
+            "Desktop SSR frame {step} must incur zero MSAA seed blits"
+        );
+
+        let labels: Vec<&str> = live
+            .renderer
+            .last_pass_timings
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert!(
+            labels.contains(&"Prepass") && labels.contains(&"SSR") && labels.contains(&"PostSsr1x"),
+            "frame {step}: expected Prepass/SSR/PostSsr1x timings, got {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|&&l| l == "SSR").count(),
+            1,
+            "SSR + SSRComposite must aggregate into one row: {labels:?}"
+        );
+        if eff_msaa > 1 {
+            assert!(
+                labels.contains(&"DepthResolve") && labels.contains(&"Cab3D"),
+                "frame {step} (msaa={eff_msaa}): expected DepthResolve + Cab3D timings, got {labels:?}"
+            );
+        }
+        let exp_dbg = match dbg_view {
+            openkor_ui::RenderDebugView::Normals => openkor_render::RenderDebugView::Normals,
+            openkor_ui::RenderDebugView::SSRConfidence => {
+                openkor_render::RenderDebugView::SSRConfidence
+            }
+            _ => openkor_render::RenderDebugView::Off,
+        };
+        assert_eq!(engine.render_debug_view(), exp_dbg);
+        assert_eq!(
+            live.host.oracle_frame_snapshot(0, false),
+            headless.host.oracle_frame_snapshot(0, false),
+            "Phase 5.2 Desktop High SSR must remain 100% Oracle bit-exact on frame {step}"
+        );
+    }
+
+    // 2. Switch to Ultra (Full-Res 1280x720 SSR) + Classic lighting (`clustered_lighting = false`).
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Custom,
+            msaa_samples: eff_msaa,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: false,
+            shadows: openkor_ui::ShadowQuality::Off,
+            reflections: openkor_ui::ReflectionQuality::Ultra,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::Off),
+    ]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_ultra = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 5.2 Desktop Ultra Classic+SSR render");
+    assert!(batches_ultra > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert_eq!(engine.reflection_quality(), ReflectionQuality::Ultra);
+    assert_eq!(engine.ssr_size(), Some((1280, 720)));
+    assert_eq!(engine.env_probe_resolution(), 128);
+    assert_eq!(engine.last_flush_stats().msaa_seed_blits, 0);
+    assert!(
+        live.renderer
+            .last_pass_timings
+            .iter()
+            .any(|p| p.label == "SSR")
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 3. Switch to Medium -> SSR targets freed, single-pass TBDR restored, EnvProbe stays 64x64.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Medium,
+        msaa_samples: eff_msaa,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::Medium,
+        reflections: openkor_ui::ReflectionQuality::Medium,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_med = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 5.2 Medium TBDR fallback render");
+    assert!(batches_med > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(!engine.desktop_ssr_active());
+    assert!(!engine.has_ssr_targets());
+    assert_eq!(engine.env_probe_resolution(), 64);
+    assert_eq!(engine.last_flush_stats().msaa_seed_blits, 0);
+    assert!(
+        !live.renderer.last_pass_timings.iter().any(|p| matches!(
+            p.label.as_str(),
+            "Prepass" | "DepthResolve" | "SSR" | "Cab3D"
+        )),
+        "Medium must drop all Prepass/SSR/Cab3D passes, got {:?}",
+        live.renderer.last_pass_timings
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 4. Switch to Classic / Off -> all reflection + SSR targets freed cleanly.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Classic,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::Off,
+        reflections: openkor_ui::ReflectionQuality::Off,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_off = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 5.2 Classic Off render");
+    assert!(batches_off > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(!engine.has_ssr_targets());
+    assert_eq!(engine.env_probe_resolution(), 0);
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 5. Verify real retail wet roads (`mat_road*` + `mat_refl_road` stage-1 reflection) actually
+    //    enter Pass 3 Prepass & Pass 6 SSR in rain and produce direct on-screen SSR hits on trucks
+    //    and buildings (regression test against `alpha_blend_enable = true` routing roads to Pass 7).
+    live.host.world.core.player_view.camera_mode_1400 = 1;
+    live.execute_ui_actions(vec![
+        UiAction::SetOpenKorGraphics {
+            preset: openkor_ui::GraphicsPreset::Ultra,
+            msaa_samples: eff_msaa,
+            render_scale: 1.0,
+            no_lod: false,
+            draw_distance_scale: 1.0,
+            clustered_lighting: true,
+            shadows: openkor_ui::ShadowQuality::High,
+            reflections: openkor_ui::ReflectionQuality::Ultra,
+        },
+        UiAction::DevSetWeatherIntensity {
+            level: 1.0,
+            zone: 0,
+        },
+        UiAction::SetRenderDebugView(openkor_ui::RenderDebugView::SSRConfidence),
+    ]);
+    for _ in 0..3 {
+        live.step_one_fixed_frame();
+    }
+    live.render(&mut engine, 1.0)
+        .expect("Phase 5.2 retail rain SSRConfidence render");
+    let _ = engine.present();
+    let mut conf_rgba = vec![0u8; 1280 * 720 * 4];
+    engine
+        .readback(
+            openkor_render::ReadbackSource::Scene,
+            None,
+            &mut conf_rgba,
+            1280,
+            720,
+            1280 * 4,
+            openkor_render::ReadbackFormat::Rgba8,
+        )
+        .expect("readback SSRConfidence");
+    let mut ssr_hit_pixels = 0usize;
+    let mut ssr_wet_pixels = 0usize;
+    for y in 360..710 {
+        for x in 0..1280 {
+            let i = (y * 1280 + x) * 4;
+            let (r, g, b) = (conf_rgba[i], conf_rgba[i + 1], conf_rgba[i + 2]);
+            if (r > 150 && g > 120) || (g > 130 && b < 160) {
+                ssr_hit_pixels += 1;
+                ssr_wet_pixels += 1;
+            } else if b > 140 && r < 90 {
+                ssr_wet_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        ssr_wet_pixels > 50_000 && ssr_hit_pixels > 2_000,
+        "Retail rain roads must enter Prepass & produce real on-screen SSR hits (wet={ssr_wet_pixels}, hits={ssr_hit_pixels})"
     );
 }

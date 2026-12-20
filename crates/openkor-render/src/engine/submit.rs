@@ -1,5 +1,6 @@
 use crate::math::{
-    SamplerKey, ScenePipelineKey, clamp_pixel_viewport, clamp_scissor_rect, letterbox_rect,
+    PrepassPipelineKey, SamplerKey, ScenePipelineKey, camera_fwd_from_view,
+    camera_world_pos_from_view, clamp_pixel_viewport, clamp_scissor_rect, letterbox_rect,
     sanitize_clear_depth, triangulate_fan_indexed, triangulate_fan_non_indexed,
 };
 use crate::pixels::convert_surface_to_rgba8;
@@ -7,11 +8,12 @@ use crate::semantic_material::SurfaceFlags;
 use crate::shaders::{
     CLUSTER_DIM_X, CLUSTER_DIM_Y, CLUSTER_DIM_Z, CLUSTER_VIEW_WORDS, FrameLightingPack,
     GPU_LIGHT_WORDS, MAX_CLUSTERED_VIEWS_PER_FLUSH, OBJECT_INSTANCE_WORDS, OVERLAY_VERTEX_WORDS,
-    PackedFrameUniforms, PackedMaterialUniforms, VERTEX_2D_WORDS, VERTEX_3D_WORDS,
-    pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms, pack_overlay_uniforms,
-    pack_shadow_pass_uniforms, pack_shadow_uniforms, pack_spot_shadow_uniforms,
-    pack_ui_2d_uniforms, push_gpu_light, push_object_instance, push_overlay_vertices,
-    push_vertex_2d, push_vertex_3d,
+    PackedFrameUniforms, PackedMaterialUniforms, REFLECTION_FLAG_SSR_ACTIVE, SsrUniformParams,
+    VERTEX_2D_WORDS, VERTEX_3D_WORDS, pack_blit_uniforms, pack_clear_uniforms,
+    pack_cluster_cull_uniforms, pack_overlay_uniforms, pack_shadow_pass_uniforms,
+    pack_shadow_uniforms, pack_spot_shadow_uniforms, pack_ssr_uniforms, pack_ui_2d_uniforms,
+    push_gpu_light, push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
+    reverse_z_proj_matrix,
 };
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::SpotShadowUniforms;
@@ -23,13 +25,16 @@ use crate::types::{
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
-use super::profiler::{ENV_PROBE_PASS_LABEL, SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL};
+use super::profiler::{
+    CAB_3D_PASS_LABEL, DEPTH_RESOLVE_PASS_LABEL, ENV_PROBE_PASS_LABEL, POST_SSR_1X_PASS_LABEL,
+    PREPASS_PASS_LABEL, SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL, SSR_PASS_LABEL,
+};
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
-    ActiveEnvProbeFace, ActiveLightingView, ActiveShadowCascade, ActiveShadowPass,
-    ActiveSpotShadowTile, ClusteredLightingState, DrawGeometrySource, ForwardHemiLightingState,
-    GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp, REVERSED_Z_FAR, RenderEngine,
-    SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
+    ActiveEnvProbeFace, ActiveLightingView, ActiveRenderPhase, ActiveShadowCascade,
+    ActiveShadowPass, ActiveSpotShadowTile, ClusteredLightingState, DrawGeometrySource,
+    ForwardHemiLightingState, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp,
+    REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -395,6 +400,255 @@ impl RenderEngine {
             }
             self.pending_ops
                 .push(PendingOp::GenerateEnvProbeMips { face: active.face });
+        }
+    }
+
+    pub(super) fn end_active_render_phase(&mut self) {
+        match self.active_render_phase {
+            ActiveRenderPhase::Scene => {}
+            ActiveRenderPhase::Prepass { .. } => self.end_prepass(),
+            ActiveRenderPhase::PostSsr1x { .. } => self.end_post_ssr_scene_pass(),
+            ActiveRenderPhase::CabMsaa { .. } => self.end_cab_msaa_pass(),
+        }
+    }
+
+    fn ensure_active_render_phase_staged(&mut self) {
+        match &mut self.active_render_phase {
+            ActiveRenderPhase::Scene => {}
+            ActiveRenderPhase::Prepass {
+                staged,
+                needs_clear,
+            } => {
+                if *staged {
+                    return;
+                }
+                let clear = *needs_clear;
+                *staged = true;
+                *needs_clear = false;
+                self.pending_ops.push(PendingOp::BeginPrepass { clear });
+            }
+            ActiveRenderPhase::PostSsr1x { staged } => {
+                if *staged {
+                    return;
+                }
+                *staged = true;
+                self.pending_ops.push(PendingOp::BeginPostSsr1x);
+            }
+            ActiveRenderPhase::CabMsaa {
+                staged,
+                needs_clear,
+            } => {
+                if *staged {
+                    return;
+                }
+                let clear = *needs_clear;
+                *staged = true;
+                *needs_clear = false;
+                self.pending_ops.push(PendingOp::BeginCabMsaa { clear });
+            }
+        }
+    }
+
+    /// Opens the optional Desktop Depth + Compact Normal/Roughness Prepass (`Pass 3`).
+    ///
+    /// Returns `false` on Android or when `ReflectionQuality < High`, leaving callers on the
+    /// single-pass TBDR Phase 5.1 path with zero Prepass/SSR allocations.
+    pub fn begin_prepass(&mut self) -> bool {
+        if !self.desktop_ssr_active() {
+            return false;
+        }
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        self.end_active_render_phase();
+        self.sync_ssr_targets();
+        if self.targets.ssr.is_none() {
+            return false;
+        }
+        let needed_bytes = self.frame_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.prepass_ready_this_frame = false;
+        self.curr_ssr_fog_params = [0.0; 4];
+        self.curr_ssr_fog_from_wet = false;
+        self.active_render_phase = ActiveRenderPhase::Prepass {
+            staged: false,
+            needs_clear: true,
+        };
+        self.ensure_active_render_phase_staged();
+        true
+    }
+
+    /// Closes Pass 3 Prepass, resolving `normal_rough_msaa -> normal_rough_1x` (if `msaa > 1`),
+    /// queuing Pass 3.5 `"DepthResolve"` when `msaa_samples > 1`, and arming
+    /// `prepass_ready_this_frame` for Pass 5 depth-equal + `SSR_ACTIVE` shading.
+    pub fn end_prepass(&mut self) {
+        let ActiveRenderPhase::Prepass {
+            staged,
+            needs_clear,
+        } = self.active_render_phase
+        else {
+            return;
+        };
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        if staged {
+            self.pending_ops.push(PendingOp::EndPrepass);
+        } else if !needs_clear && self.targets.msaa_samples > 1 {
+            // A mid-frame flush closed the open MSAA Prepass with `resolve_target: None` and no
+            // further draws entered before `end_prepass()`: issue a resume+resolve pass so
+            // `normal_rough_msaa` still resolves cleanly into `normal_rough_1x`.
+            self.pending_ops
+                .push(PendingOp::BeginPrepass { clear: false });
+            self.pending_ops.push(PendingOp::EndPrepass);
+        }
+        if self.targets.msaa_samples > 1 {
+            self.pending_ops.push(PendingOp::DepthResolve);
+        }
+        self.prepass_ready_this_frame = true;
+    }
+
+    /// Executes Pass 6 Screen-Space Reflections (`ssr.wgsl` + hazard-free `ssr_composite.wgsl`
+    /// onto `scene_hdr`) and clears `prepass_ready_this_frame` so Pass 7/8 run normal shading.
+    pub fn execute_ssr_pass(&mut self) {
+        self.prepass_ready_this_frame = false;
+        if !self.desktop_ssr_active() {
+            return;
+        }
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        self.end_active_render_phase();
+        if self.targets.ssr.is_none() {
+            return;
+        }
+        if self
+            .pending_ops
+            .iter()
+            .any(|op| matches!(op, PendingOp::ExecuteSsr { .. }))
+        {
+            self.flush_internal(false);
+        }
+        let dx = self.curr_cam_world_pos[0] - self.prev_cam_world_pos[0];
+        let dy = self.curr_cam_world_pos[1] - self.prev_cam_world_pos[1];
+        let dz = self.curr_cam_world_pos[2] - self.prev_cam_world_pos[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let fwd_dot = self.curr_cam_fwd[0] * self.prev_cam_fwd[0]
+            + self.curr_cam_fwd[1] * self.prev_cam_fwd[1]
+            + self.curr_cam_fwd[2] * self.prev_cam_fwd[2];
+        let camera_cut = !self.has_prev_camera_pose || dist_sq > (15.0 * 15.0) || fwd_dot < 0.7;
+
+        let Some(ssr) = self.targets.ssr.as_mut() else {
+            return;
+        };
+        let history_valid = ssr.ssr_history_valid && !camera_cut;
+        ssr.ssr_curr_index ^= 1;
+        let curr_idx = ssr.ssr_curr_index;
+        ssr.ssr_history_valid = true;
+
+        let ssr_w = ssr.ssr_width;
+        let ssr_h = ssr.ssr_height;
+        let div = ssr.scale_divisor;
+        let max_steps = if div <= 1 { 56 } else { 40 };
+        let packed = pack_ssr_uniforms(&SsrUniformParams {
+            view: self.curr_view,
+            proj_rev: self.curr_proj_rev,
+            prev_view_proj: self.prev_view_proj,
+            cam_world_pos: self.curr_cam_world_pos,
+            env_mip_max: self.env_probe_targets.env_mip_max(),
+            time_secs: self.frame_time_secs,
+            wetness: self.surface_wetness,
+            rain_intensity: self.rain_intensity,
+            history_valid,
+            full_width: self.targets.hdr_width,
+            full_height: self.targets.hdr_height,
+            ssr_width: ssr_w,
+            ssr_height: ssr_h,
+            scale_divisor: div,
+            max_steps,
+            debug_view: self.render_debug_view,
+            frame_index: self.frame_index,
+            fog_params: self.curr_ssr_fog_params,
+        });
+        self.queue
+            .write_buffer(&self.ssr_ub, 0, bytemuck::cast_slice(&packed));
+        self.pending_ops.push(PendingOp::ExecuteSsr {
+            ssr_index: curr_idx as u8,
+        });
+        self.hdr_dirty = true;
+    }
+
+    /// Opens a `1×` HDR scene pass (`PostSsr1x`: `scene_hdr` + `scene_depth_1x`/`scene_depth`)
+    /// for Pass 7 transparents, `Pass 5.25b` side mirrors & 2D bezels, and trailing `Pass 6`
+    /// top rear-view mirror. Binds real `frame_bg` and uses `1×` scene/clear/`ui_2d_hdr_1x` PSOs.
+    pub fn begin_post_ssr_scene_pass(&mut self) {
+        self.prepass_ready_this_frame = false;
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        self.end_active_render_phase();
+        let needed_bytes = self.frame_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.active_render_phase = ActiveRenderPhase::PostSsr1x { staged: false };
+        self.ensure_active_render_phase_staged();
+    }
+
+    /// Closes the currently open `PostSsr1x` `1×` HDR scene pass.
+    pub fn end_post_ssr_scene_pass(&mut self) {
+        let ActiveRenderPhase::PostSsr1x { staged } = self.active_render_phase else {
+            return;
+        };
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        if staged {
+            self.pending_ops.push(PendingOp::EndPostSsr1x);
+        }
+    }
+
+    /// Opens MSAA-preserving 3D cabin rendering (`CabMsaa`: `scene_hdr_msaa` -> `cab_1x` + MSAA
+    /// `scene_depth`, `alpha_to_coverage = false`). Returns `false` at `1×` MSAA (callers stay
+    /// inside `PostSsr1x` directly with zero extra cab composite).
+    pub fn begin_cab_msaa_pass(&mut self) -> bool {
+        self.prepass_ready_this_frame = false;
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        self.end_active_render_phase();
+        if self.targets.msaa_samples <= 1
+            || self
+                .targets
+                .ssr
+                .as_ref()
+                .and_then(|s| s.cab_1x.as_ref())
+                .is_none()
+        {
+            return false;
+        }
+        let needed_bytes = self.frame_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.active_render_phase = ActiveRenderPhase::CabMsaa {
+            staged: false,
+            needs_clear: true,
+        };
+        self.ensure_active_render_phase_staged();
+        true
+    }
+
+    /// Closes `CabMsaa`, resolving `scene_hdr_msaa -> cab_1x` with `StoreOp::Discard` and
+    /// premultiplied-alpha compositing `cab_1x` onto `scene_hdr`.
+    pub fn end_cab_msaa_pass(&mut self) {
+        let ActiveRenderPhase::CabMsaa {
+            staged,
+            needs_clear,
+        } = self.active_render_phase
+        else {
+            return;
+        };
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        if staged {
+            self.pending_ops.push(PendingOp::EndCabMsaa);
+            self.hdr_dirty = true;
+        } else if !needs_clear {
+            // A mid-frame flush closed the open MSAA Cab pass with `resolve_target: None` and no
+            // further draws entered before `end_cab_msaa_pass()`: resume and resolve into `cab_1x`
+            // so `CabComposite` still composites the 3D cabin over `scene_hdr`.
+            self.pending_ops
+                .push(PendingOp::BeginCabMsaa { clear: false });
+            self.pending_ops.push(PendingOp::EndCabMsaa);
+            self.hdr_dirty = true;
         }
     }
 
@@ -766,6 +1020,10 @@ impl RenderEngine {
             return;
         }
 
+        if matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. }) {
+            return;
+        }
+
         let clamped = match rect {
             None => ScissorRect {
                 x: 0,
@@ -781,10 +1039,44 @@ impl RenderEngine {
             }
         };
 
+        if matches!(
+            self.active_render_phase,
+            ActiveRenderPhase::PostSsr1x { .. }
+        ) {
+            self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
+            self.ensure_active_render_phase_staged();
+            let uniform_offset = self.push_clear_uniform(linear_color, z);
+            self.pending_ops.push(PendingOp::ClearPostSsr1x {
+                flags,
+                scissor: clamped,
+                uniform_offset,
+            });
+            if flags.color {
+                self.hdr_dirty = true;
+            }
+            return;
+        }
+
+        if matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. }) {
+            self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
+            self.ensure_active_render_phase_staged();
+            let uniform_offset = self.push_clear_uniform(linear_color, z);
+            self.pending_ops.push(PendingOp::ClearCabMsaa {
+                flags,
+                scissor: clamped,
+                uniform_offset,
+            });
+            return;
+        }
+
         let is_full = clamped.x == 0
             && clamped.y == 0
             && clamped.width == self.targets.hdr_width
             && clamped.height == self.targets.hdr_height;
+
+        if is_full && flags.depth {
+            self.prepass_ready_this_frame = false;
+        }
 
         // Route full-frame depth-only clears through the in-pass `clear_depth_pipeline` quad so
         // mid-frame clears (sky -> world, world -> 3D cab) stay inside one render pass instead of
@@ -817,6 +1109,8 @@ impl RenderEngine {
     /// Idempotent: returns immediately when no HDR writes have occurred since the last resolve or
     /// LDR clear.
     pub fn resolve_hdr_to_ldr(&mut self) {
+        self.end_active_render_phase();
+        self.prepass_ready_this_frame = false;
         if !self.hdr_dirty {
             return;
         }
@@ -827,6 +1121,8 @@ impl RenderEngine {
 
     /// Internal helper to auto-resolve `scene_hdr` → `scene_ldr` before LDR consumers.
     pub(super) fn auto_resolve_hdr_if_dirty(&mut self, discard_hdr: bool) {
+        self.end_active_render_phase();
+        self.prepass_ready_this_frame = false;
         if self.hdr_dirty {
             self.pending_ops
                 .push(PendingOp::ResolveHdrToLdr { discard_hdr });
@@ -839,6 +1135,144 @@ impl RenderEngine {
     pub fn clear_ldr(&mut self, color: [f32; 4]) {
         self.pending_ops.push(PendingOp::ClearLdr { color });
         self.hdr_dirty = false;
+    }
+
+    /// Shared prepass pipeline/bind-group/uniform packing for `draw_3d` and `draw_3d_static`
+    /// while `ActiveRenderPhase::Prepass` is active. Returns `None` for any draw excluded by the
+    /// strictly non-blended Z-writer rule (`!z_write_enable || blend_enable || is_rhw || is_sky`).
+    fn prepare_prepass_draw(
+        &mut self,
+        state: &Draw3DState,
+        clip_remap: [f32; 4],
+        is_indexed: bool,
+    ) -> Option<(PrepassPipelineKey, TexBindGroupKey, u32, u32, u32)> {
+        let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
+        if state.is_rhw || is_sky {
+            return None;
+        }
+        let base_key = ScenePipelineKey::from_draw_state(
+            state,
+            is_indexed,
+            self.adapter_info.supports_wireframe,
+            self.targets.msaa_samples,
+        );
+        if !base_key.z_write_enable || base_key.blend_enable {
+            return None;
+        }
+
+        let s0_active = state.stages[0].color_op > 1;
+        let allow_aniso = !self.adapter_info.is_software;
+        let (t0_target, has_tex0, tex0_mips, tex0_keyed) = if s0_active {
+            self.resolve_stage_texture(state.stages[0].texture)
+        } else {
+            (TexBindTarget::White, false, false, false)
+        };
+        let s0 = &state.stages[0];
+        let s0_key = SamplerKey::new(
+            matches!(s0.mag_filter, FilterMode::Linear),
+            matches!(s0.min_filter, FilterMode::Linear),
+            s0.mip_enabled,
+            tex0_mips,
+            s0.address_u,
+            s0.address_v,
+            allow_aniso,
+        );
+        let s1_key = SamplerKey::new(
+            false,
+            false,
+            false,
+            false,
+            TexAddress::Clamp,
+            TexAddress::Clamp,
+            false,
+        );
+        let tex_bg_key = TexBindGroupKey {
+            t0: t0_target,
+            s0: s0_key,
+            t1: TexBindTarget::White,
+            s1: s1_key,
+        };
+        self.ensure_tex_bind_group(tex_bg_key);
+        self.ensure_active_render_phase_staged();
+        if s0_active {
+            self.mark_texture_used_in_epoch(state.stages[0].texture);
+        }
+
+        let mut lighting_pack = FrameLightingPack::classic(RenderDebugView::Off);
+        lighting_pack.time_secs = self.frame_time_secs;
+        lighting_pack.wetness = self.surface_wetness;
+        lighting_pack.rain_intensity = self.rain_intensity;
+        lighting_pack.env_mip_max = self.env_probe_targets.env_mip_max();
+        lighting_pack.reflection_flags = self.reflection_quality.shader_flags();
+
+        let (packed_frame, view_proj) = PackedFrameUniforms::from_draw_3d(
+            state,
+            clip_remap,
+            &self.prev_view_proj,
+            self.frame_index,
+            &lighting_pack,
+        );
+        if !self.primary_view_proj_latched {
+            self.curr_view = state.view_matrix;
+            self.curr_proj_rev = reverse_z_proj_matrix(&state.proj_matrix);
+            self.curr_view_proj = view_proj;
+            self.curr_cam_world_pos = camera_world_pos_from_view(&state.view_matrix);
+            self.curr_cam_fwd = camera_fwd_from_view(&state.view_matrix);
+            self.primary_view_proj_latched = true;
+        }
+        let frame_uniform_offset = if let Some((last_frame, last_off)) = &self.last_frame_uniform
+            && *last_frame == packed_frame
+        {
+            *last_off
+        } else {
+            let off = push_aligned_uniform(
+                &mut self.staging.frame_uniforms,
+                self.frame_uniform_stride_words,
+                &packed_frame.words,
+            );
+            self.last_frame_uniform = Some((packed_frame, off));
+            off
+        };
+
+        let object_index = (self.staging.objects.len() / OBJECT_INSTANCE_WORDS) as u32;
+        push_object_instance(
+            &state.world_matrix,
+            state.unlit_tint_rgba,
+            0,
+            0,
+            state.semantic_material.flags,
+            &mut self.staging.objects,
+        );
+
+        let packed_mat = PackedMaterialUniforms::from_draw_3d(
+            state,
+            has_tex0,
+            false,
+            tex0_keyed,
+            base_key.alpha_to_coverage,
+        );
+        let prepass_key = PrepassPipelineKey::from_scene_key(base_key.with_shader_spec(
+            packed_mat.may_discard(),
+            0,
+            0,
+            false,
+            false,
+            false,
+        ));
+        self.ensure_prepass_pipeline(prepass_key);
+        let mat_uniform_offset = push_aligned_uniform(
+            &mut self.staging.mat_uniforms,
+            self.mat_uniform_stride_words,
+            &packed_mat.words,
+        );
+
+        Some((
+            prepass_key,
+            tex_bg_key,
+            frame_uniform_offset,
+            mat_uniform_offset,
+            object_index,
+        ))
     }
 
     /// Shared pipeline, texture bind group, epoch-marking, and 3-group uniform/storage packing
@@ -896,10 +1330,19 @@ impl RenderEngine {
         let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
         self.ensure_active_lighting_view_staged(state.is_rhw, is_sky);
         let in_env_probe = self.active_env_probe_face.is_some();
+        let in_post_ssr_1x = !in_env_probe
+            && matches!(
+                self.active_render_phase,
+                ActiveRenderPhase::PostSsr1x { .. }
+            );
+        let in_cab_msaa =
+            !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. });
         if in_env_probe {
             // Strictly AFTER `maybe_flush_for_staging`, `ensure_tex_bind_group`, and
             // `ensure_active_lighting_view_staged` so a mid-frame flush resumes cleanly.
             self.ensure_active_env_probe_face_staged();
+        } else if in_post_ssr_1x || in_cab_msaa {
+            self.ensure_active_render_phase_staged();
         }
         if s0_active {
             self.mark_texture_used_in_epoch(state.stages[0].texture);
@@ -908,7 +1351,9 @@ impl RenderEngine {
             self.mark_texture_used_in_epoch(state.stages[1].texture);
         }
 
-        let eff_msaa = if in_env_probe {
+        // In `CabMsaa`, force `alpha_to_coverage = false` (falling back to `MAY_DISCARD` +
+        // `FORCE_OPAQUE_ALPHA`) so A2C never double-attenuates resolved alpha in `cab_1x`.
+        let key_msaa = if in_env_probe || in_post_ssr_1x || in_cab_msaa {
             1
         } else {
             self.targets.msaa_samples
@@ -917,7 +1362,7 @@ impl RenderEngine {
             state,
             is_indexed,
             self.adapter_info.supports_wireframe,
-            eff_msaa,
+            key_msaa,
         );
 
         // 1. FrameUniforms (@group(0) @binding(0)), deduplicated across consecutive draws.
@@ -1013,7 +1458,30 @@ impl RenderEngine {
             lighting_pack.wetness = self.surface_wetness;
             lighting_pack.rain_intensity = self.rain_intensity;
             lighting_pack.env_mip_max = self.env_probe_targets.env_mip_max();
-            lighting_pack.reflection_flags = self.reflection_quality.shader_flags();
+            let mut refl_flags = self.reflection_quality.shader_flags();
+            let ssr_active_for_draw = !in_post_ssr_1x
+                && !in_cab_msaa
+                && self.prepass_ready_this_frame
+                && lighting_pack.lighting_mode != 2
+                && !is_sky
+                && !state.is_rhw;
+            if ssr_active_for_draw {
+                refl_flags |= REFLECTION_FLAG_SSR_ACTIVE;
+                let is_wet = (state.semantic_material.flags & SurfaceFlags::WET_SURFACE) != 0;
+                if is_wet || !self.curr_ssr_fog_from_wet {
+                    let fog_mode_u32 = if state.fog_enable { state.fog_mode } else { 0 };
+                    self.curr_ssr_fog_params = [
+                        state.fog_start,
+                        state.fog_end,
+                        state.fog_density,
+                        fog_mode_u32 as f32,
+                    ];
+                    if is_wet {
+                        self.curr_ssr_fog_from_wet = true;
+                    }
+                }
+            }
+            lighting_pack.reflection_flags = refl_flags;
         }
 
         let (packed_frame, view_proj) = PackedFrameUniforms::from_draw_3d(
@@ -1023,8 +1491,12 @@ impl RenderEngine {
             self.frame_index,
             &lighting_pack,
         );
-        if !in_env_probe && !state.is_rhw && !self.primary_view_proj_latched {
+        if !in_env_probe && !in_cab_msaa && !state.is_rhw && !self.primary_view_proj_latched {
+            self.curr_view = state.view_matrix;
+            self.curr_proj_rev = reverse_z_proj_matrix(&state.proj_matrix);
             self.curr_view_proj = view_proj;
+            self.curr_cam_world_pos = camera_world_pos_from_view(&state.view_matrix);
+            self.curr_cam_fwd = camera_fwd_from_view(&state.view_matrix);
             self.primary_view_proj_latched = true;
         }
         let frame_uniform_offset = if let Some((last_frame, last_off)) = &self.last_frame_uniform
@@ -1110,7 +1582,7 @@ impl RenderEngine {
             && !is_sky
             && !state.is_rhw
             && (lighting_on || is_water);
-        let pipeline_key = base_pipeline_key.with_shader_spec(
+        let mut pipeline_key = base_pipeline_key.with_shader_spec(
             packed_mat.may_discard(),
             shading_mode,
             shadow_mode,
@@ -1118,7 +1590,20 @@ impl RenderEngine {
             debug_view_on,
             reflections_on,
         );
-        if in_env_probe {
+        // Pass 5 depth-equal optimization: preserve `PackedMaterialUniforms` and `decal_depth_bias`
+        // from unmodified `Draw3DState`, and ONLY disable depth writes on non-blended originally
+        // Z-writing draws (keeping `z_func = LessEqual` -> hardware `GreaterEqual`).
+        if !in_env_probe
+            && !in_post_ssr_1x
+            && !in_cab_msaa
+            && self.prepass_ready_this_frame
+            && !base_pipeline_key.blend_enable
+            && state.z_enable
+            && state.z_write_enable
+        {
+            pipeline_key.z_write_enable = false;
+        }
+        if in_env_probe || in_post_ssr_1x {
             self.ensure_env_probe_pipeline(pipeline_key);
         } else {
             self.ensure_scene_pipeline(pipeline_key);
@@ -1194,6 +1679,78 @@ impl RenderEngine {
         self.maybe_flush_for_staging(needed_bytes);
 
         let is_indexed = indices.is_some() || matches!(state.primitive, PrimitiveType::TriangleFan);
+        let in_prepass =
+            !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. });
+        if in_prepass {
+            let Some((
+                prepass_key,
+                tex_bg_key,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+            )) = self.prepare_prepass_draw(state, clamped_vp.clip_remap, is_indexed)
+            else {
+                return Ok(());
+            };
+            let first_vertex = u32::try_from(self.staging.scene_verts.len() / VERTEX_3D_WORDS)
+                .map_err(|_| RenderError::InvalidInput("scene vertex staging overflow".into()))?;
+            let vertex_count = u32::try_from(vertices.len())
+                .map_err(|_| RenderError::InvalidInput("vertex count exceeds u32".into()))?;
+            if first_vertex.checked_add(vertex_count).is_none() {
+                return Err(RenderError::InvalidInput(
+                    "scene vertex staging index overflow".into(),
+                ));
+            }
+            push_vertex_3d(vertices, &mut self.staging.scene_verts);
+            let index_range = if matches!(state.primitive, PrimitiveType::TriangleFan) {
+                let first_idx = self.staging.scene_indices.len() as u32;
+                let emitted = match indices {
+                    Some(idx) => triangulate_fan_indexed(
+                        idx,
+                        vertices.len(),
+                        first_vertex,
+                        &mut self.staging.scene_indices,
+                    )
+                    .unwrap_or(0),
+                    None => triangulate_fan_non_indexed(
+                        vertices.len(),
+                        first_vertex,
+                        &mut self.staging.scene_indices,
+                    ),
+                };
+                if emitted == 0 {
+                    return Ok(());
+                }
+                Some((first_idx, emitted as u32))
+            } else if let Some(idx) = indices {
+                let first_idx = self.staging.scene_indices.len() as u32;
+                self.staging.scene_indices.reserve(idx.len());
+                for &i in idx {
+                    self.staging.scene_indices.push(first_vertex + i);
+                }
+                Some((first_idx, idx.len() as u32))
+            } else {
+                None
+            };
+            self.pending_ops.push(PendingOp::DrawPrepass {
+                pipeline_key: prepass_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                },
+            });
+            return Ok(());
+        }
+
         let (pipeline_key, tex_bg_key, frame_uniform_offset, mat_uniform_offset, object_index) =
             self.prepare_3d_draw(state, clamped_vp.clip_remap, is_indexed);
 
@@ -1241,6 +1798,44 @@ impl RenderEngine {
 
         if in_env_probe {
             self.pending_ops.push(PendingOp::DrawEnvProbe {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                },
+            });
+        } else if matches!(
+            self.active_render_phase,
+            ActiveRenderPhase::PostSsr1x { .. }
+        ) {
+            self.hdr_dirty = true;
+            self.pending_ops.push(PendingOp::DrawPostSsr1x {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                },
+            });
+        } else if matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. }) {
+            self.pending_ops.push(PendingOp::DrawCabMsaa {
                 pipeline_key,
                 tex_bg_key,
                 viewport: clamped_vp.rect,
@@ -1333,6 +1928,44 @@ impl RenderEngine {
             * 4;
         self.maybe_flush_for_staging(needed_bytes);
 
+        let in_prepass =
+            !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. });
+        if in_prepass {
+            let Some((
+                prepass_key,
+                tex_bg_key,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+            )) = self.prepare_prepass_draw(state, clamped_vp.clip_remap, true)
+            else {
+                return Ok(());
+            };
+            if let Some(slot) = self.static_buffers.get_mut(slot_idx)
+                && slot.generation == generation
+                && let Some(entry) = slot.entry.as_mut()
+            {
+                entry.used_in_epoch = self.submit_epoch;
+            }
+            self.pending_ops.push(PendingOp::DrawPrepass {
+                pipeline_key: prepass_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                },
+            });
+            return Ok(());
+        }
+
         let (pipeline_key, tex_bg_key, frame_uniform_offset, mat_uniform_offset, object_index) =
             self.prepare_3d_draw(state, clamped_vp.clip_remap, true);
 
@@ -1347,6 +1980,44 @@ impl RenderEngine {
 
         if in_env_probe {
             self.pending_ops.push(PendingOp::DrawEnvProbe {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                },
+            });
+        } else if matches!(
+            self.active_render_phase,
+            ActiveRenderPhase::PostSsr1x { .. }
+        ) {
+            self.hdr_dirty = true;
+            self.pending_ops.push(PendingOp::DrawPostSsr1x {
+                pipeline_key,
+                tex_bg_key,
+                viewport: clamped_vp.rect,
+                scissor: clamped_vp.rect,
+                min_depth: clamped_vp.min_depth,
+                max_depth: clamped_vp.max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry: DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                },
+            });
+        } else if matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. }) {
+            self.pending_ops.push(PendingOp::DrawCabMsaa {
                 pipeline_key,
                 tex_bg_key,
                 viewport: clamped_vp.rect,
@@ -1398,7 +2069,10 @@ impl RenderEngine {
         scissor: Option<ScissorRect>,
         vertices: &[Vertex2D],
     ) {
-        if self.active_env_probe_face.is_some() || vertices.len() < 3 {
+        if self.active_env_probe_face.is_some()
+            || matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. })
+            || vertices.len() < 3
+        {
             return;
         }
         let (target_w, target_h) = self.active_2d_target_size();
@@ -1503,15 +2177,43 @@ impl RenderEngine {
         let vertex_count = (vertices.len() / 3 * 3) as u32;
 
         if self.hdr_dirty {
-            self.pending_ops.push(PendingOp::DrawHdr2D {
-                color_key: desc.color_key,
-                tex_bg_key,
-                viewport: clamped_box,
-                scissor: eff_scissor,
-                uniform_offset,
-                first_vertex,
-                vertex_count,
-            });
+            match self.active_render_phase {
+                ActiveRenderPhase::PostSsr1x { .. } => {
+                    self.ensure_active_render_phase_staged();
+                    self.pending_ops.push(PendingOp::DrawPostSsr1x2D {
+                        color_key: desc.color_key,
+                        tex_bg_key,
+                        viewport: clamped_box,
+                        scissor: eff_scissor,
+                        uniform_offset,
+                        first_vertex,
+                        vertex_count,
+                    });
+                }
+                ActiveRenderPhase::CabMsaa { .. } => {
+                    self.ensure_active_render_phase_staged();
+                    self.pending_ops.push(PendingOp::DrawCabMsaa2D {
+                        color_key: desc.color_key,
+                        tex_bg_key,
+                        viewport: clamped_box,
+                        scissor: eff_scissor,
+                        uniform_offset,
+                        first_vertex,
+                        vertex_count,
+                    });
+                }
+                _ => {
+                    self.pending_ops.push(PendingOp::DrawHdr2D {
+                        color_key: desc.color_key,
+                        tex_bg_key,
+                        viewport: clamped_box,
+                        scissor: eff_scissor,
+                        uniform_offset,
+                        first_vertex,
+                        vertex_count,
+                    });
+                }
+            }
         } else {
             self.pending_ops.push(PendingOp::DrawLdr2D {
                 color_key: desc.color_key,
@@ -1853,6 +2555,27 @@ impl RenderEngine {
             GenerateEnvProbeMips {
                 face: u8,
             },
+            Prepass {
+                clear: bool,
+                closed: bool,
+                start: usize,
+                end: usize,
+            },
+            DepthResolve,
+            ExecuteSsr {
+                ssr_index: u8,
+            },
+            PostSsr1xPass {
+                closed: bool,
+                start: usize,
+                end: usize,
+            },
+            CabMsaaPass {
+                clear: bool,
+                closed: bool,
+                start: usize,
+                end: usize,
+            },
             SnapshotScene,
             CaptureGlassRefraction {
                 target: TextureId,
@@ -1896,7 +2619,105 @@ impl RenderEngine {
                 PendingOp::CullClusteredView { .. }
                 | PendingOp::EndShadowCascade
                 | PendingOp::EndSpotShadowTile
-                | PendingOp::EndEnvProbeFace => {
+                | PendingOp::EndEnvProbeFace
+                | PendingOp::EndPrepass
+                | PendingOp::EndPostSsr1x
+                | PendingOp::EndCabMsaa => {
+                    idx += 1;
+                }
+                PendingOp::BeginPrepass { clear } => {
+                    let clear = *clear;
+                    idx += 1;
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::DrawPrepass { .. } | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let end = idx;
+                    let closed = idx < ops.len() && matches!(ops[idx], PendingOp::EndPrepass);
+                    if closed {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::Prepass {
+                        clear,
+                        closed,
+                        start,
+                        end,
+                    });
+                }
+                PendingOp::DrawPrepass { .. } => {
+                    idx += 1;
+                }
+                PendingOp::DepthResolve => {
+                    segments.push(PlannedSegment::DepthResolve);
+                    idx += 1;
+                }
+                PendingOp::ExecuteSsr { ssr_index } => {
+                    segments.push(PlannedSegment::ExecuteSsr {
+                        ssr_index: *ssr_index,
+                    });
+                    idx += 1;
+                }
+                PendingOp::BeginPostSsr1x => {
+                    idx += 1;
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::ClearPostSsr1x { .. }
+                                | PendingOp::DrawPostSsr1x { .. }
+                                | PendingOp::DrawPostSsr1x2D { .. }
+                                | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let end = idx;
+                    let closed = idx < ops.len() && matches!(ops[idx], PendingOp::EndPostSsr1x);
+                    if closed {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::PostSsr1xPass { closed, start, end });
+                }
+                PendingOp::ClearPostSsr1x { .. }
+                | PendingOp::DrawPostSsr1x { .. }
+                | PendingOp::DrawPostSsr1x2D { .. } => {
+                    idx += 1;
+                }
+                PendingOp::BeginCabMsaa { clear } => {
+                    let clear = *clear;
+                    idx += 1;
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::ClearCabMsaa { .. }
+                                | PendingOp::DrawCabMsaa { .. }
+                                | PendingOp::DrawCabMsaa2D { .. }
+                                | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let end = idx;
+                    let closed = idx < ops.len() && matches!(ops[idx], PendingOp::EndCabMsaa);
+                    if closed {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::CabMsaaPass {
+                        clear,
+                        closed,
+                        start,
+                        end,
+                    });
+                }
+                PendingOp::ClearCabMsaa { .. }
+                | PendingOp::DrawCabMsaa { .. }
+                | PendingOp::DrawCabMsaa2D { .. } => {
                     idx += 1;
                 }
                 PendingOp::BeginEnvProbeFace {
@@ -2222,6 +3043,125 @@ impl RenderEngine {
                     self.profiler
                         .record_cpu_pass(ENV_PROBE_PASS_LABEL, cpu_start.elapsed());
                 }
+                PlannedSegment::Prepass {
+                    clear,
+                    closed,
+                    start,
+                    end,
+                } => {
+                    let ts_token = self.profiler.reserve_pass_timestamps(PREPASS_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_prepass(&mut encoder, clear, closed, &ops[start..end], ts_token);
+                    self.profiler
+                        .record_cpu_pass(PREPASS_PASS_LABEL, cpu_start.elapsed());
+                    self.depth_valid = true;
+                    if !has_msaa {
+                        self.depth_1x_valid = true;
+                    }
+                }
+                PlannedSegment::DepthResolve => {
+                    if has_msaa {
+                        let ts_token = self
+                            .profiler
+                            .reserve_pass_timestamps(DEPTH_RESOLVE_PASS_LABEL);
+                        let cpu_start = std::time::Instant::now();
+                        self.encode_depth_resolve(&mut encoder, ts_token);
+                        self.profiler
+                            .record_cpu_pass(DEPTH_RESOLVE_PASS_LABEL, cpu_start.elapsed());
+                        self.depth_1x_valid = true;
+                    }
+                }
+                PlannedSegment::ExecuteSsr { ssr_index } => {
+                    self.encode_ssr_passes(&mut encoder, ssr_index as usize);
+                }
+                PlannedSegment::PostSsr1xPass { closed, start, end } => {
+                    let mut depth_store = wgpu::StoreOp::Store;
+                    if closed {
+                        let mut keep_depth_1x = false;
+                        let mut saw_discard_end = false;
+                        for s in &segments[(seg_idx + 1)..] {
+                            match s {
+                                PlannedSegment::PostSsr1xPass { .. }
+                                | PlannedSegment::ExecuteSsr { .. } => {
+                                    keep_depth_1x = true;
+                                    break;
+                                }
+                                PlannedSegment::LdrPass {
+                                    has_discard_hdr_resolve: true,
+                                    ..
+                                }
+                                | PlannedSegment::Prepass { .. } => {
+                                    saw_discard_end = true;
+                                    break;
+                                }
+                                PlannedSegment::ScenePass { depth_load, .. } => {
+                                    if !has_msaa && matches!(depth_load, wgpu::LoadOp::Load) {
+                                        keep_depth_1x = true;
+                                    } else {
+                                        saw_discard_end = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !keep_depth_1x && (saw_discard_end || discard_transient_end) {
+                            depth_store = wgpu::StoreOp::Discard;
+                        }
+                    }
+                    let depth_load = if self.depth_1x_valid {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(REVERSED_Z_FAR)
+                    };
+                    let ts_token = self
+                        .profiler
+                        .reserve_pass_timestamps(POST_SSR_1X_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_post_ssr_1x_pass(
+                        &mut encoder,
+                        depth_load,
+                        depth_store,
+                        &ops[start..end],
+                        ts_token,
+                    );
+                    self.profiler
+                        .record_cpu_pass(POST_SSR_1X_PASS_LABEL, cpu_start.elapsed());
+                    self.depth_1x_valid = depth_store == wgpu::StoreOp::Store;
+                    if !has_msaa {
+                        self.depth_valid = self.depth_1x_valid;
+                    }
+                }
+                PlannedSegment::CabMsaaPass {
+                    clear,
+                    closed,
+                    start,
+                    end,
+                } => {
+                    let ts_token = self.profiler.reserve_pass_timestamps(CAB_3D_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_cab_msaa_pass(
+                        &mut encoder,
+                        clear,
+                        closed,
+                        &ops[start..end],
+                        ts_token,
+                    );
+                    self.profiler
+                        .record_cpu_pass(CAB_3D_PASS_LABEL, cpu_start.elapsed());
+                    if closed {
+                        self.msaa_color_valid = false;
+                        self.depth_valid = false;
+                        let comp_ts = self.profiler.reserve_pass_timestamps(CAB_3D_PASS_LABEL);
+                        let comp_start = std::time::Instant::now();
+                        self.encode_cab_composite_pass(&mut encoder, comp_ts);
+                        self.profiler
+                            .record_cpu_pass(CAB_3D_PASS_LABEL, comp_start.elapsed());
+                    } else {
+                        self.msaa_color_valid = true;
+                        self.depth_valid = true;
+                    }
+                }
                 PlannedSegment::SnapshotScene => {
                     if let Some((grab_tex, _, gw, gh, _)) = &self.targets.grabbed_scene
                         && *gw == self.targets.scene_width
@@ -2329,6 +3269,7 @@ impl RenderEngine {
                 } => {
                     enum NextHdrOutcome {
                         DiscardBoth,
+                        PostSsrStage,
                         NextScene {
                             clears_color: bool,
                             clears_depth: bool,
@@ -2341,8 +3282,15 @@ impl RenderEngine {
                             PlannedSegment::LdrPass {
                                 has_discard_hdr_resolve: true,
                                 ..
-                            } => {
+                            }
+                            | PlannedSegment::Prepass { .. } => {
                                 outcome = NextHdrOutcome::DiscardBoth;
+                                break;
+                            }
+                            PlannedSegment::ExecuteSsr { .. }
+                            | PlannedSegment::PostSsr1xPass { .. }
+                            | PlannedSegment::CabMsaaPass { .. } => {
+                                outcome = NextHdrOutcome::PostSsrStage;
                                 break;
                             }
                             PlannedSegment::ScenePass {
@@ -2364,6 +3312,7 @@ impl RenderEngine {
                     } else {
                         match outcome {
                             NextHdrOutcome::DiscardBoth
+                            | NextHdrOutcome::PostSsrStage
                             | NextHdrOutcome::NextScene {
                                 clears_color: true, ..
                             } => wgpu::StoreOp::Discard,
@@ -2382,6 +3331,16 @@ impl RenderEngine {
                         | NextHdrOutcome::NextScene {
                             clears_depth: true, ..
                         } => wgpu::StoreOp::Discard,
+                        NextHdrOutcome::PostSsrStage => {
+                            // At `msaa > 1`, `scene_depth_1x` already holds resolved Prepass depth
+                            // so MSAA `scene_depth` discards cleanly; at `1×`, `scene_depth` IS
+                            // the depth texture bound by Pass 6 SSR & Pass 7 and MUST store.
+                            if has_msaa {
+                                wgpu::StoreOp::Discard
+                            } else {
+                                wgpu::StoreOp::Store
+                            }
+                        }
                         NextHdrOutcome::NextScene {
                             clears_depth: false,
                             ..
@@ -2478,6 +3437,7 @@ impl RenderEngine {
             self.active_lighting_view = None;
             self.active_shadow_pass = None;
             self.active_env_probe_face = None;
+            self.active_render_phase = ActiveRenderPhase::Scene;
         } else {
             if let Some(active) = &mut self.active_lighting_view {
                 match active {
@@ -2502,6 +3462,27 @@ impl RenderEngine {
                 face.staged = false;
                 face.needs_clear = false;
             }
+            match &mut self.active_render_phase {
+                ActiveRenderPhase::Scene => {}
+                ActiveRenderPhase::Prepass {
+                    staged,
+                    needs_clear,
+                } if *staged => {
+                    *staged = false;
+                    *needs_clear = false;
+                }
+                ActiveRenderPhase::PostSsr1x { staged } if *staged => {
+                    *staged = false;
+                }
+                ActiveRenderPhase::CabMsaa {
+                    staged,
+                    needs_clear,
+                } if *staged => {
+                    *staged = false;
+                    *needs_clear = false;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2515,10 +3496,15 @@ impl RenderEngine {
         self.active_lighting_view = None;
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.end_active_render_phase();
+        self.prepass_ready_this_frame = false;
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
         self.prev_view_proj = self.curr_view_proj;
+        self.prev_cam_world_pos = self.curr_cam_world_pos;
+        self.prev_cam_fwd = self.curr_cam_fwd;
+        self.has_prev_camera_pose = self.primary_view_proj_latched;
         self.primary_view_proj_latched = false;
         self.frame_index = self.frame_index.wrapping_add(1);
 
@@ -2946,6 +3932,21 @@ impl RenderEngine {
                 | PendingOp::DrawEnvProbe { .. }
                 | PendingOp::EndEnvProbeFace
                 | PendingOp::GenerateEnvProbeMips { .. }
+                | PendingOp::BeginPrepass { .. }
+                | PendingOp::DrawPrepass { .. }
+                | PendingOp::EndPrepass
+                | PendingOp::DepthResolve
+                | PendingOp::ExecuteSsr { .. }
+                | PendingOp::BeginPostSsr1x
+                | PendingOp::ClearPostSsr1x { .. }
+                | PendingOp::DrawPostSsr1x { .. }
+                | PendingOp::DrawPostSsr1x2D { .. }
+                | PendingOp::EndPostSsr1x
+                | PendingOp::BeginCabMsaa { .. }
+                | PendingOp::ClearCabMsaa { .. }
+                | PendingOp::DrawCabMsaa { .. }
+                | PendingOp::DrawCabMsaa2D { .. }
+                | PendingOp::EndCabMsaa
                 | PendingOp::ResolveHdrToLdr { .. }
                 | PendingOp::ClearLdr { .. }
                 | PendingOp::DrawLdr2D { .. }
@@ -2955,6 +3956,717 @@ impl RenderEngine {
                 | PendingOp::CaptureGlassRefraction { .. } => {}
             }
         }
+    }
+
+    fn encode_prepass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        clear: bool,
+        closed: bool,
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BoundBuf {
+            Staging3D,
+            Static(StaticBufferId),
+        }
+
+        let Some(ssr) = &self.targets.ssr else {
+            return;
+        };
+        let (color_view, resolve_target, color_store) =
+            if let Some((_, msaa_view)) = &ssr.normal_rough_msaa {
+                if closed {
+                    (
+                        msaa_view,
+                        Some(&ssr.normal_rough_1x_view),
+                        wgpu::StoreOp::Discard,
+                    )
+                } else {
+                    (msaa_view, None, wgpu::StoreOp::Store)
+                }
+            } else {
+                (&ssr.normal_rough_1x_view, None, wgpu::StoreOp::Store)
+            };
+        let color_load = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 1.0,
+                a: 0.0,
+            })
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_load = if clear {
+            wgpu::LoadOp::Clear(REVERSED_Z_FAR)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-prepass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: color_store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.scene_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+
+        let mut last_pipeline: Option<PrepassPipelineKey> = None;
+        let mut last_frame_off: Option<u32> = None;
+        let mut last_tex_bg: Option<TexBindGroupKey> = None;
+        let mut last_vb: Option<BoundBuf> = None;
+        let mut last_ib: Option<BoundBuf> = None;
+        let mut last_viewport: Option<(ScissorRect, u32, u32)> = None;
+        let mut last_scissor: Option<ScissorRect> = None;
+
+        for op in ops {
+            let PendingOp::DrawPrepass {
+                pipeline_key,
+                tex_bg_key,
+                viewport,
+                scissor,
+                min_depth,
+                max_depth,
+                frame_uniform_offset,
+                mat_uniform_offset,
+                object_index,
+                geometry,
+            } = op
+            else {
+                continue;
+            };
+            let (Some(pl), Some(tbg), Some(frame_bg), Some(obj_mat_bg)) = (
+                self.pipeline.prepass_pipelines.get(pipeline_key),
+                self.tex_bind_groups.get(tex_bg_key),
+                &self.buffers.prepass_frame_bg,
+                &self.buffers.obj_mat_bg,
+            ) else {
+                continue;
+            };
+            let (vb_buf, vb_tag, ib_info, draw_range) = match *geometry {
+                DrawGeometrySource::Staging {
+                    first_vertex,
+                    vertex_count,
+                    index_range,
+                } => {
+                    let Some((vb, _)) = &self.buffers.scene_vb else {
+                        continue;
+                    };
+                    let ib = if let Some((first_idx, idx_count)) = index_range {
+                        let Some((ib, _)) = &self.buffers.scene_ib else {
+                            continue;
+                        };
+                        Some((ib, BoundBuf::Staging3D, first_idx, idx_count))
+                    } else {
+                        None
+                    };
+                    (vb, BoundBuf::Staging3D, ib, (first_vertex, vertex_count))
+                }
+                DrawGeometrySource::Static {
+                    buffer,
+                    first_index,
+                    index_count,
+                } => {
+                    let Some(sb) = self.get_static_buffer(buffer) else {
+                        continue;
+                    };
+                    (
+                        &sb.vertex_buffer,
+                        BoundBuf::Static(buffer),
+                        Some((
+                            &sb.index_buffer,
+                            BoundBuf::Static(buffer),
+                            first_index,
+                            index_count,
+                        )),
+                        (0, 0),
+                    )
+                }
+            };
+            let vp_key = (*viewport, min_depth.to_bits(), max_depth.to_bits());
+            if last_viewport != Some(vp_key) {
+                let rev_min_depth = (1.0 - *max_depth).clamp(0.0, 1.0);
+                let rev_max_depth = (1.0 - *min_depth).clamp(rev_min_depth, 1.0);
+                pass.set_viewport(
+                    viewport.x as f32,
+                    viewport.y as f32,
+                    viewport.width as f32,
+                    viewport.height as f32,
+                    rev_min_depth,
+                    rev_max_depth,
+                );
+                last_viewport = Some(vp_key);
+            }
+            if last_scissor != Some(*scissor) {
+                pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                last_scissor = Some(*scissor);
+            }
+            if last_pipeline != Some(*pipeline_key) {
+                pass.set_pipeline(pl);
+                last_pipeline = Some(*pipeline_key);
+            }
+            if last_frame_off != Some(*frame_uniform_offset) {
+                pass.set_bind_group(0, frame_bg, &[*frame_uniform_offset]);
+                last_frame_off = Some(*frame_uniform_offset);
+            }
+            if last_tex_bg != Some(*tex_bg_key) {
+                pass.set_bind_group(1, tbg, &[]);
+                last_tex_bg = Some(*tex_bg_key);
+            }
+            pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+            if last_vb != Some(vb_tag) {
+                pass.set_vertex_buffer(0, vb_buf.slice(..));
+                last_vb = Some(vb_tag);
+            }
+            let inst = *object_index..(*object_index + 1);
+            if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
+                if last_ib != Some(ib_tag) {
+                    pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    last_ib = Some(ib_tag);
+                }
+                pass.draw_indexed(first_idx..(first_idx + idx_count), 0, inst);
+            } else {
+                let (first_vertex, vertex_count) = draw_range;
+                pass.draw(first_vertex..(first_vertex + vertex_count), inst);
+            }
+        }
+    }
+
+    fn encode_depth_resolve(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some(ssr) = &self.targets.ssr else {
+            return;
+        };
+        let (Some((_, depth_1x_view)), Some(bg)) = (&ssr.scene_depth_1x, &ssr.depth_resolve_bg)
+        else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-depth-resolve-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_1x_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(REVERSED_Z_FAR),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            self.targets.hdr_width as f32,
+            self.targets.hdr_height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
+        pass.set_pipeline(&self.pipeline.depth_resolve_pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn encode_ssr_passes(&mut self, encoder: &mut wgpu::CommandEncoder, ssr_index: usize) {
+        let Some(ssr) = &self.targets.ssr else {
+            return;
+        };
+        let ssr_w = ssr.ssr_width;
+        let ssr_h = ssr.ssr_height;
+        let hdr_w = self.targets.hdr_width;
+        let hdr_h = self.targets.hdr_height;
+        let idx = ssr_index & 1;
+
+        // Pass 6a: SSR raymarch into current ping-pong target.
+        let ssr_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
+        let ssr_start = std::time::Instant::now();
+        {
+            let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
+            let dst_view = if idx == 0 {
+                &ssr.ssr_ping_view
+            } else {
+                &ssr.ssr_pong_view
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-ssr-raymarch-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.profiler.timestamp_writes(ssr_ts),
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, ssr_w as f32, ssr_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, ssr_w, ssr_h);
+            pass.set_pipeline(&self.pipeline.ssr_pipeline);
+            pass.set_bind_group(0, &ssr.ssr_bgs[idx], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.profiler
+            .record_cpu_pass(SSR_PASS_LABEL, ssr_start.elapsed());
+
+        // Pass 6b: Hazard-free bilateral composite & Normals/SSRConfidence debug into scene_hdr.
+        let comp_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
+        let comp_start = std::time::Instant::now();
+        {
+            let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-ssr-composite-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.scene_hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.profiler.timestamp_writes(comp_ts),
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, hdr_w as f32, hdr_h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, hdr_w, hdr_h);
+            pass.set_pipeline(&self.pipeline.ssr_composite_pipeline);
+            pass.set_bind_group(0, &ssr.ssr_composite_bgs[idx], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.profiler
+            .record_cpu_pass(SSR_PASS_LABEL, comp_start.elapsed());
+    }
+
+    fn encode_post_ssr_1x_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_load: wgpu::LoadOp<f32>,
+        depth_store: wgpu::StoreOp,
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let depth_view = self
+            .targets
+            .ssr
+            .as_ref()
+            .and_then(|s| s.scene_depth_1x.as_ref().map(|(_, v)| v))
+            .unwrap_or(&self.targets.scene_depth_view);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-post-ssr-1x-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.scene_hdr_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: depth_store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        self.encode_hdr_subpass_ops(&mut pass, ops, false);
+    }
+
+    fn encode_cab_msaa_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        clear: bool,
+        closed: bool,
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let (Some((_, msaa_view)), Some(ssr)) = (&self.targets.scene_hdr_msaa, &self.targets.ssr)
+        else {
+            return;
+        };
+        let Some((_, cab_view, _)) = &ssr.cab_1x else {
+            return;
+        };
+        let color_load = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_load = if clear {
+            wgpu::LoadOp::Clear(REVERSED_Z_FAR)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let (resolve_target, color_store, depth_store) = if closed {
+            (
+                Some(cab_view),
+                wgpu::StoreOp::Discard,
+                wgpu::StoreOp::Discard,
+            )
+        } else {
+            (None, wgpu::StoreOp::Store, wgpu::StoreOp::Store)
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-cab-msaa-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: msaa_view,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: color_store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.scene_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: depth_store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        self.encode_hdr_subpass_ops(&mut pass, ops, true);
+    }
+
+    /// Shared command recorder for `PostSsr1x` (`is_msaa = false`, `1×` PSOs + real `frame_bg`)
+    /// and `CabMsaa` (`is_msaa = true`, MSAA scene/clear/2D PSOs).
+    fn encode_hdr_subpass_ops(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        ops: &[PendingOp],
+        is_msaa: bool,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BoundBuf {
+            Staging3D,
+            Staging2D,
+            Static(StaticBufferId),
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SubpassPipeline {
+            None,
+            Scene(ScenePipelineKey),
+            Hdr2D(bool),
+            Clear,
+        }
+
+        let mut last_pipeline = SubpassPipeline::None;
+        let mut last_frame_off: Option<u32> = None;
+        let mut last_tex_bg: Option<TexBindGroupKey> = None;
+        let mut last_vb: Option<BoundBuf> = None;
+        let mut last_ib: Option<BoundBuf> = None;
+        let mut last_viewport: Option<(ScissorRect, u32, u32)> = None;
+        let mut last_scissor: Option<ScissorRect> = None;
+
+        for op in ops {
+            match op {
+                PendingOp::ClearPostSsr1x {
+                    flags,
+                    scissor,
+                    uniform_offset,
+                }
+                | PendingOp::ClearCabMsaa {
+                    flags,
+                    scissor,
+                    uniform_offset,
+                } => {
+                    let Some((_, _, clear_bg)) = &self.buffers.clear_ub else {
+                        continue;
+                    };
+                    let pl = match (is_msaa, flags.color, flags.depth) {
+                        (true, true, true) => &self.pipeline.clear_both_pipeline,
+                        (true, true, false) => &self.pipeline.clear_color_pipeline,
+                        (true, false, true) => &self.pipeline.clear_depth_pipeline,
+                        (false, true, true) => &self.pipeline.env_probe_clear_both_pipeline,
+                        (false, true, false) => &self.pipeline.env_probe_clear_color_pipeline,
+                        (false, false, true) => &self.pipeline.env_probe_clear_depth_pipeline,
+                        (_, false, false) => continue,
+                    };
+                    pass.set_viewport(
+                        0.0,
+                        0.0,
+                        self.targets.hdr_width as f32,
+                        self.targets.hdr_height as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                    pass.set_pipeline(pl);
+                    pass.set_bind_group(0, clear_bg, &[*uniform_offset]);
+                    pass.draw(0..3, 0..1);
+                    last_pipeline = SubpassPipeline::Clear;
+                    last_frame_off = None;
+                    last_tex_bg = None;
+                    last_viewport = None;
+                    last_scissor = None;
+                }
+                PendingOp::DrawPostSsr1x {
+                    pipeline_key,
+                    tex_bg_key,
+                    viewport,
+                    scissor,
+                    min_depth,
+                    max_depth,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                    geometry,
+                }
+                | PendingOp::DrawCabMsaa {
+                    pipeline_key,
+                    tex_bg_key,
+                    viewport,
+                    scissor,
+                    min_depth,
+                    max_depth,
+                    frame_uniform_offset,
+                    mat_uniform_offset,
+                    object_index,
+                    geometry,
+                } => {
+                    let pl_opt = if is_msaa {
+                        self.pipeline.scene_pipelines.get(pipeline_key)
+                    } else {
+                        self.pipeline.env_probe_pipelines.get(pipeline_key)
+                    };
+                    let (Some(pl), Some(tbg), Some(frame_bg), Some(obj_mat_bg)) = (
+                        pl_opt,
+                        self.tex_bind_groups.get(tex_bg_key),
+                        &self.buffers.frame_bg,
+                        &self.buffers.obj_mat_bg,
+                    ) else {
+                        continue;
+                    };
+                    let (vb_buf, vb_tag, ib_info, draw_range) = match *geometry {
+                        DrawGeometrySource::Staging {
+                            first_vertex,
+                            vertex_count,
+                            index_range,
+                        } => {
+                            let Some((vb, _)) = &self.buffers.scene_vb else {
+                                continue;
+                            };
+                            let ib = if let Some((first_idx, idx_count)) = index_range {
+                                let Some((ib, _)) = &self.buffers.scene_ib else {
+                                    continue;
+                                };
+                                Some((ib, BoundBuf::Staging3D, first_idx, idx_count))
+                            } else {
+                                None
+                            };
+                            (vb, BoundBuf::Staging3D, ib, (first_vertex, vertex_count))
+                        }
+                        DrawGeometrySource::Static {
+                            buffer,
+                            first_index,
+                            index_count,
+                        } => {
+                            let Some(sb) = self.get_static_buffer(buffer) else {
+                                continue;
+                            };
+                            (
+                                &sb.vertex_buffer,
+                                BoundBuf::Static(buffer),
+                                Some((
+                                    &sb.index_buffer,
+                                    BoundBuf::Static(buffer),
+                                    first_index,
+                                    index_count,
+                                )),
+                                (0, 0),
+                            )
+                        }
+                    };
+                    let vp_key = (*viewport, min_depth.to_bits(), max_depth.to_bits());
+                    if last_viewport != Some(vp_key) {
+                        let rev_min_depth = (1.0 - *max_depth).clamp(0.0, 1.0);
+                        let rev_max_depth = (1.0 - *min_depth).clamp(rev_min_depth, 1.0);
+                        pass.set_viewport(
+                            viewport.x as f32,
+                            viewport.y as f32,
+                            viewport.width as f32,
+                            viewport.height as f32,
+                            rev_min_depth,
+                            rev_max_depth,
+                        );
+                        last_viewport = Some(vp_key);
+                    }
+                    if last_scissor != Some(*scissor) {
+                        pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                        last_scissor = Some(*scissor);
+                    }
+                    let switching_layout = !matches!(last_pipeline, SubpassPipeline::Scene(_));
+                    if last_pipeline != SubpassPipeline::Scene(*pipeline_key) {
+                        pass.set_pipeline(pl);
+                        last_pipeline = SubpassPipeline::Scene(*pipeline_key);
+                    }
+                    if switching_layout || last_frame_off != Some(*frame_uniform_offset) {
+                        pass.set_bind_group(0, frame_bg, &[*frame_uniform_offset]);
+                        last_frame_off = Some(*frame_uniform_offset);
+                    }
+                    if switching_layout || last_tex_bg != Some(*tex_bg_key) {
+                        pass.set_bind_group(1, tbg, &[]);
+                        last_tex_bg = Some(*tex_bg_key);
+                    }
+                    pass.set_bind_group(2, obj_mat_bg, &[*mat_uniform_offset]);
+                    if last_vb != Some(vb_tag) {
+                        pass.set_vertex_buffer(0, vb_buf.slice(..));
+                        last_vb = Some(vb_tag);
+                    }
+                    let inst = *object_index..(*object_index + 1);
+                    if let Some((ib_buf, ib_tag, first_idx, idx_count)) = ib_info {
+                        if last_ib != Some(ib_tag) {
+                            pass.set_index_buffer(ib_buf.slice(..), wgpu::IndexFormat::Uint32);
+                            last_ib = Some(ib_tag);
+                        }
+                        pass.draw_indexed(first_idx..(first_idx + idx_count), 0, inst);
+                    } else {
+                        let (first_vertex, vertex_count) = draw_range;
+                        pass.draw(first_vertex..(first_vertex + vertex_count), inst);
+                    }
+                }
+                PendingOp::DrawPostSsr1x2D {
+                    color_key,
+                    tex_bg_key,
+                    viewport,
+                    scissor,
+                    uniform_offset,
+                    first_vertex,
+                    vertex_count,
+                }
+                | PendingOp::DrawCabMsaa2D {
+                    color_key,
+                    tex_bg_key,
+                    viewport,
+                    scissor,
+                    uniform_offset,
+                    first_vertex,
+                    vertex_count,
+                } => {
+                    let (Some(tbg), Some((_, _, ubg)), Some((vb, _))) = (
+                        self.tex_bind_groups.get(tex_bg_key),
+                        &self.buffers.ui_2d_ub,
+                        &self.buffers.ui_2d_vb,
+                    ) else {
+                        continue;
+                    };
+                    let vp_key = (*viewport, 0.0f32.to_bits(), 1.0f32.to_bits());
+                    if last_viewport != Some(vp_key) {
+                        pass.set_viewport(
+                            viewport.x as f32,
+                            viewport.y as f32,
+                            viewport.width as f32,
+                            viewport.height as f32,
+                            0.0,
+                            1.0,
+                        );
+                        last_viewport = Some(vp_key);
+                    }
+                    if last_scissor != Some(*scissor) {
+                        pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                        last_scissor = Some(*scissor);
+                    }
+                    let switching_layout = !matches!(last_pipeline, SubpassPipeline::Hdr2D(_));
+                    if last_pipeline != SubpassPipeline::Hdr2D(*color_key) {
+                        let pl = match (is_msaa, *color_key) {
+                            (true, true) => &self.pipeline.ui_2d_hdr_blend,
+                            (true, false) => &self.pipeline.ui_2d_hdr_opaque,
+                            (false, true) => &self.pipeline.ui_2d_hdr_1x_blend,
+                            (false, false) => &self.pipeline.ui_2d_hdr_1x_opaque,
+                        };
+                        pass.set_pipeline(pl);
+                        last_pipeline = SubpassPipeline::Hdr2D(*color_key);
+                    }
+                    pass.set_bind_group(0, ubg, &[*uniform_offset]);
+                    last_frame_off = None;
+                    if switching_layout || last_tex_bg != Some(*tex_bg_key) {
+                        pass.set_bind_group(1, tbg, &[]);
+                        last_tex_bg = Some(*tex_bg_key);
+                    }
+                    if last_vb != Some(BoundBuf::Staging2D) {
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        last_vb = Some(BoundBuf::Staging2D);
+                    }
+                    pass.draw(*first_vertex..(*first_vertex + *vertex_count), 0..1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn encode_cab_composite_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some(ssr) = &self.targets.ssr else {
+            return;
+        };
+        let Some((_, _, cab_bg)) = &ssr.cab_1x else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-cab-composite-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.scene_hdr_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            self.targets.hdr_width as f32,
+            self.targets.hdr_height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
+        pass.set_pipeline(&self.pipeline.cab_composite_pipeline);
+        pass.set_bind_group(0, &self.identity_blit_bg, &[self.identity_hdr_blit_offset]);
+        pass.set_bind_group(1, cab_bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3698,6 +5410,21 @@ impl RenderEngine {
                 | PendingOp::DrawEnvProbe { .. }
                 | PendingOp::EndEnvProbeFace
                 | PendingOp::GenerateEnvProbeMips { .. }
+                | PendingOp::BeginPrepass { .. }
+                | PendingOp::DrawPrepass { .. }
+                | PendingOp::EndPrepass
+                | PendingOp::DepthResolve
+                | PendingOp::ExecuteSsr { .. }
+                | PendingOp::BeginPostSsr1x
+                | PendingOp::ClearPostSsr1x { .. }
+                | PendingOp::DrawPostSsr1x { .. }
+                | PendingOp::DrawPostSsr1x2D { .. }
+                | PendingOp::EndPostSsr1x
+                | PendingOp::BeginCabMsaa { .. }
+                | PendingOp::ClearCabMsaa { .. }
+                | PendingOp::DrawCabMsaa { .. }
+                | PendingOp::DrawCabMsaa2D { .. }
+                | PendingOp::EndCabMsaa
                 | PendingOp::DrawScene { .. }
                 | PendingOp::DrawHdr2D { .. }
                 | PendingOp::ClearLdr { .. }

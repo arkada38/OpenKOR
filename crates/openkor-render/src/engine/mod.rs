@@ -4,12 +4,15 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use crate::math::{SamplerKey, ScenePipelineKey};
+use crate::math::{
+    PrepassPipelineKey, SamplerKey, ScenePipelineKey, camera_fwd_from_view,
+    camera_world_pos_from_view,
+};
 use crate::pixels::convert_surface_to_rgba8;
 use crate::shaders::{
     BLIT_UNIFORMS_SIZE, BlitColorMode, CLEAR_UNIFORMS_SIZE, CULL_UNIFORMS_SIZE,
     FRAME_UNIFORMS_SIZE, GlassRefractMode, MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms,
-    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE,
+    SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE, SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE,
     pack_blit_uniforms_env_mip_downsample, pack_blit_uniforms_hdr_passthrough,
     pack_blit_uniforms_mode, pack_shadow_uniforms, pack_spot_shadow_uniforms,
 };
@@ -37,7 +40,7 @@ use init::{
 use pipeline::FramePipeline;
 use profiler::PassProfiler;
 use resources::create_tex_sampler_bg;
-use targets::FrameTargets;
+use targets::{FrameTargets, SsrTargets};
 
 const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SCENE_LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -194,6 +197,84 @@ enum PendingOp {
     GenerateEnvProbeMips {
         face: u8,
     },
+    BeginPrepass {
+        clear: bool,
+    },
+    DrawPrepass {
+        pipeline_key: PrepassPipelineKey,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        min_depth: f32,
+        max_depth: f32,
+        frame_uniform_offset: u32,
+        mat_uniform_offset: u32,
+        object_index: u32,
+        geometry: DrawGeometrySource,
+    },
+    EndPrepass,
+    DepthResolve,
+    ExecuteSsr {
+        ssr_index: u8,
+    },
+    BeginPostSsr1x,
+    ClearPostSsr1x {
+        flags: ClearFlags,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+    },
+    DrawPostSsr1x {
+        pipeline_key: ScenePipelineKey,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        min_depth: f32,
+        max_depth: f32,
+        frame_uniform_offset: u32,
+        mat_uniform_offset: u32,
+        object_index: u32,
+        geometry: DrawGeometrySource,
+    },
+    DrawPostSsr1x2D {
+        color_key: bool,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+        first_vertex: u32,
+        vertex_count: u32,
+    },
+    EndPostSsr1x,
+    BeginCabMsaa {
+        clear: bool,
+    },
+    ClearCabMsaa {
+        flags: ClearFlags,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+    },
+    DrawCabMsaa {
+        pipeline_key: ScenePipelineKey,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        min_depth: f32,
+        max_depth: f32,
+        frame_uniform_offset: u32,
+        mat_uniform_offset: u32,
+        object_index: u32,
+        geometry: DrawGeometrySource,
+    },
+    DrawCabMsaa2D {
+        color_key: bool,
+        tex_bg_key: TexBindGroupKey,
+        viewport: ScissorRect,
+        scissor: ScissorRect,
+        uniform_offset: u32,
+        first_vertex: u32,
+        vertex_count: u32,
+    },
+    EndCabMsaa,
     DrawScene {
         pipeline_key: ScenePipelineKey,
         tex_bg_key: TexBindGroupKey,
@@ -300,6 +381,14 @@ struct ActiveEnvProbeFace {
     clear_color: [f32; 4],
     staged: bool,
     needs_clear: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveRenderPhase {
+    Scene,
+    Prepass { staged: bool, needs_clear: bool },
+    PostSsr1x { staged: bool },
+    CabMsaa { staged: bool, needs_clear: bool },
 }
 
 struct ActiveEnvProbe {
@@ -479,6 +568,7 @@ struct GpuBuffers {
     cluster_data_capacity: u64,
     frame_bg: Option<wgpu::BindGroup>,
     env_probe_frame_bg: Option<wgpu::BindGroup>,
+    prepass_frame_bg: Option<wgpu::BindGroup>,
     compute_bg: Option<wgpu::BindGroup>,
     objects_sb: Option<(wgpu::Buffer, usize)>,
     mat_ub: Option<(wgpu::Buffer, usize)>,
@@ -506,6 +596,7 @@ impl GpuBuffers {
             cluster_data_capacity,
             frame_bg: None,
             env_probe_frame_bg: None,
+            prepass_frame_bg: None,
             compute_bg: None,
             objects_sb: None,
             mat_ub: None,
@@ -547,10 +638,13 @@ pub struct RenderEngine {
     env_linear_sampler: wgpu::Sampler,
     shadow_ub: wgpu::Buffer,
     spot_shadow_ub: wgpu::Buffer,
+    ssr_ub: wgpu::Buffer,
     shadow_quality: ShadowQuality,
     reflection_quality: ReflectionQuality,
     active_shadow_pass: Option<ActiveShadowPass>,
     active_env_probe_face: Option<ActiveEnvProbeFace>,
+    active_render_phase: ActiveRenderPhase,
+    prepass_ready_this_frame: bool,
     pipeline: FramePipeline,
     profiler: PassProfiler,
 
@@ -561,6 +655,7 @@ pub struct RenderEngine {
     identity_env_mip_blit_offset: u32,
     msaa_color_valid: bool,
     depth_valid: bool,
+    depth_1x_valid: bool,
     last_flush_stats: PassStoreStats,
     next_view_gen: u64,
 
@@ -587,7 +682,16 @@ pub struct RenderEngine {
     frame_index: u32,
     prev_view_proj: [f32; 16],
     curr_view_proj: [f32; 16],
+    curr_view: [f32; 16],
+    curr_proj_rev: [f32; 16],
+    curr_cam_world_pos: [f32; 3],
+    curr_cam_fwd: [f32; 3],
+    prev_cam_world_pos: [f32; 3],
+    prev_cam_fwd: [f32; 3],
+    has_prev_camera_pose: bool,
     primary_view_proj_latched: bool,
+    curr_ssr_fog_params: [f32; 4],
+    curr_ssr_fog_from_wet: bool,
     last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
     render_debug_view: RenderDebugView,
     csm_shadow_enabled: bool,
@@ -811,6 +915,12 @@ impl RenderEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let ssr_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("openkor-ssr-ub"),
+            size: SSR_UNIFORMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let default_spot_words = pack_spot_shadow_uniforms(&SpotShadowUniforms::default());
         queue.write_buffer(
             &spot_shadow_ub,
@@ -939,10 +1049,13 @@ impl RenderEngine {
             env_linear_sampler,
             shadow_ub,
             spot_shadow_ub,
+            ssr_ub,
             shadow_quality: ShadowQuality::Off,
             reflection_quality: ReflectionQuality::Off,
             active_shadow_pass: None,
             active_env_probe_face: None,
+            active_render_phase: ActiveRenderPhase::Scene,
+            prepass_ready_this_frame: false,
             pipeline,
             profiler,
             hdr_dirty: false,
@@ -952,6 +1065,7 @@ impl RenderEngine {
             identity_env_mip_blit_offset,
             msaa_color_valid: true,
             depth_valid: true,
+            depth_1x_valid: false,
             last_flush_stats: PassStoreStats::default(),
             next_view_gen: 1,
             readback_target: None,
@@ -969,7 +1083,16 @@ impl RenderEngine {
             frame_index: 0,
             prev_view_proj: identity_mat,
             curr_view_proj: identity_mat,
+            curr_view: identity_mat,
+            curr_proj_rev: identity_mat,
+            curr_cam_world_pos: [0.0, 0.0, 0.0],
+            curr_cam_fwd: [0.0, 1.0, 0.0],
+            prev_cam_world_pos: [0.0, 0.0, 0.0],
+            prev_cam_fwd: [0.0, 1.0, 0.0],
+            has_prev_camera_pose: false,
             primary_view_proj_latched: false,
+            curr_ssr_fog_params: [0.0; 4],
+            curr_ssr_fog_from_wet: false,
             last_frame_uniform: None,
             render_debug_view: RenderDebugView::Off,
             csm_shadow_enabled: false,
@@ -1040,6 +1163,9 @@ impl RenderEngine {
         );
         if new_w != self.targets.hdr_width || new_h != self.targets.hdr_height {
             self.active_env_probe_face = None;
+            self.active_render_phase = ActiveRenderPhase::Scene;
+            self.prepass_ready_this_frame = false;
+            self.has_prev_camera_pose = false;
             self.flush();
             self.targets.update_render_scale(
                 &self.device,
@@ -1048,6 +1174,7 @@ impl RenderEngine {
                 clamped,
                 max_dim,
             );
+            self.sync_ssr_targets();
             self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
             self.flush();
             self.hdr_dirty = false;
@@ -1165,34 +1292,129 @@ impl RenderEngine {
         self.env_probe_targets.active_resolution()
     }
 
+    /// Returns `true` when optional Desktop Prepass + Screen-Space Reflections are active
+    /// (`!cfg!(target_os = "android")` and `ReflectionQuality::High | Ultra`).
+    #[inline]
+    #[must_use]
+    pub const fn desktop_ssr_active(&self) -> bool {
+        !cfg!(target_os = "android") && self.reflection_quality.ssr_scale_divisor().is_some()
+    }
+
+    /// Returns `true` when lazy Desktop Prepass/SSR offscreen targets are currently allocated.
+    #[inline]
+    #[must_use]
+    pub fn has_ssr_targets(&self) -> bool {
+        self.targets.ssr.is_some()
+    }
+
+    /// Returns the active SSR target dimensions `(ssr_width, ssr_height)` when allocated.
+    #[inline]
+    #[must_use]
+    pub fn ssr_size(&self) -> Option<(u32, u32)> {
+        self.targets
+            .ssr
+            .as_ref()
+            .map(|s| (s.ssr_width, s.ssr_height))
+    }
+
+    /// Lazily ensures or drops Desktop-only `SsrTargets` to match `(desktop_ssr_active, hdr_size, msaa, divisor)`.
+    pub(super) fn sync_ssr_targets(&mut self) {
+        if !self.desktop_ssr_active() {
+            self.targets.ssr = None;
+            return;
+        }
+        let Some(div) = self.reflection_quality.ssr_scale_divisor() else {
+            self.targets.ssr = None;
+            return;
+        };
+        let hdr_w = self.targets.hdr_width;
+        let hdr_h = self.targets.hdr_height;
+        let msaa = self.targets.msaa_samples;
+        if self
+            .targets
+            .ssr
+            .as_ref()
+            .is_some_and(|s| s.matches(hdr_w, hdr_h, msaa, div))
+        {
+            return;
+        }
+        self.targets.ssr = Some(SsrTargets::new(
+            &self.device,
+            &self.queue,
+            hdr_w,
+            hdr_h,
+            msaa,
+            div,
+            &self.targets.scene_hdr_view,
+            &self.targets.scene_depth_view,
+            self.env_probe_targets.sampling_view(),
+            &self.ssr_ub,
+            &self.env_linear_sampler,
+            &self.pipeline.blit_tex_bgl,
+            &self.blit_linear_sampler,
+            &self.pipeline.depth_resolve_bgl,
+            &self.pipeline.ssr_bgl,
+            &self.pipeline.ssr_composite_bgl,
+        ));
+        self.depth_1x_valid = false;
+    }
+
+    /// Invalidates SSR temporal reprojection history (call on teleports, camera cuts, or session resets).
+    pub fn invalidate_ssr_history(&mut self) {
+        self.has_prev_camera_pose = false;
+        if let Some(ssr) = self.targets.ssr.as_mut() {
+            ssr.ssr_history_valid = false;
+        }
+    }
+
     /// Updates dynamic environment cubemap & wet-road reflection quality, reallocating the
-    /// `Rgba16Float` 6-layer mipmapped cubemap + `1×` scratch depth target (clamped to
-    /// `max_texture_dimension_2d`) and invalidating `@group(0)` `frame_bg` and `env_probe_frame_bg`
+    /// `Rgba16Float` 6-layer mipmapped cubemap + `1×` scratch depth target (when cubemap
+    /// resolution changes) and lazily allocating/resizing/freeing Desktop-only `SsrTargets`
     /// without touching `scene_hdr`, `scene_ldr`, or MSAA pipelines.
     pub fn set_reflection_quality(&mut self, quality: ReflectionQuality) {
         let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
         let req_res = quality.cubemap_resolution().min(max_dim);
-        if self.reflection_quality == quality
-            && self.env_probe_targets.active_resolution() == req_res
-        {
+        let prev_quality = self.reflection_quality;
+        let need_cube_rebuild = self.env_probe_targets.active_resolution() != req_res;
+        let prev_div = if !cfg!(target_os = "android") {
+            prev_quality.ssr_scale_divisor()
+        } else {
+            None
+        };
+        let req_div = if !cfg!(target_os = "android") {
+            quality.ssr_scale_divisor()
+        } else {
+            None
+        };
+        let need_ssr_change = prev_div != req_div
+            || (req_div.is_some() && self.targets.ssr.is_none())
+            || (req_div.is_none() && self.targets.ssr.is_some());
+        if prev_quality == quality && !need_cube_rebuild && !need_ssr_change {
             return;
         }
         self.active_env_probe_face = None;
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        self.prepass_ready_this_frame = false;
         self.flush();
         self.reflection_quality = quality;
-        if req_res == 0 {
-            self.env_probe_targets.active = None;
-        } else {
-            self.env_probe_targets.active = Some(create_active_env_probe(
-                &self.device,
-                &self.queue,
-                &self.pipeline.blit_tex_bgl,
-                &self.blit_linear_sampler,
-                req_res,
-            ));
+        if need_cube_rebuild {
+            if req_res == 0 {
+                self.env_probe_targets.active = None;
+            } else {
+                self.env_probe_targets.active = Some(create_active_env_probe(
+                    &self.device,
+                    &self.queue,
+                    &self.pipeline.blit_tex_bgl,
+                    &self.blit_linear_sampler,
+                    req_res,
+                ));
+            }
+            self.buffers.frame_bg = None;
+            self.buffers.env_probe_frame_bg = None;
+            // Cubemap view changed; drop SSR bind groups so `sync_ssr_targets` rebinds to it.
+            self.targets.ssr = None;
         }
-        self.buffers.frame_bg = None;
-        self.buffers.env_probe_frame_bg = None;
+        self.sync_ssr_targets();
     }
 
     /// Updates presentation-only surface wetness (`0..=1`), rain intensity (`0..=1`), and wrapped
@@ -1224,6 +1446,7 @@ impl RenderEngine {
             self.targets.msaa_samples,
             self.shadow_quality != ShadowQuality::Off,
             self.reflection_quality.is_enabled(),
+            self.desktop_ssr_active(),
         )
     }
 
@@ -1233,12 +1456,16 @@ impl RenderEngine {
         self.pipeline.scene_pipelines.len()
     }
 
-    /// Explicitly latches the primary main-camera `(view, proj)` matrices for this frame's
-    /// temporal `prev_view_proj` history so later subviews (mirrors, cab interior, chase panel)
-    /// do not overwrite the main camera's previous-frame projection.
+    /// Explicitly latches the primary main-camera `(view, proj)` matrices and world-space camera
+    /// pose for this frame's SSR reconstruction and temporal `prev_view_proj` history so later
+    /// subviews (mirrors, cab interior, chase panel) do not overwrite them.
     pub fn set_primary_camera_matrices(&mut self, view: &[f32; 16], proj: &[f32; 16]) {
         let proj_rev = crate::shaders::reverse_z_proj_matrix(proj);
+        self.curr_view = *view;
+        self.curr_proj_rev = proj_rev;
         self.curr_view_proj = crate::shaders::mul_mat4_col_major(&proj_rev, view);
+        self.curr_cam_world_pos = camera_world_pos_from_view(view);
+        self.curr_cam_fwd = camera_fwd_from_view(view);
         self.primary_view_proj_latched = true;
     }
 
@@ -1285,9 +1512,12 @@ impl RenderEngine {
             return self.targets.msaa_samples;
         }
         self.active_env_probe_face = None;
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        self.prepass_ready_this_frame = false;
         self.flush();
         self.targets.recreate_msaa(&self.device, target);
         self.pipeline.rebuild_for_msaa(&self.device, target);
+        self.sync_ssr_targets();
 
         // Initialize fresh `scene_depth` to Reversed-Z far (`0.0`). When transitioning to MSAA > 1x,
         // seed `scene_hdr_msaa` from existing single-sample `scene_hdr` (without resolving back
@@ -1566,6 +1796,9 @@ impl RenderEngine {
 
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        self.prepass_ready_this_frame = false;
+        self.has_prev_camera_pose = false;
         self.flush();
         self.targets.resize(
             &self.device,
@@ -1575,17 +1808,23 @@ impl RenderEngine {
             h,
             max_dim,
         );
+        self.sync_ssr_targets();
         self.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
         self.clear_ldr([0.0, 0.0, 0.0, 1.0]);
         self.flush();
     }
 
     /// Drops the active window surface (e.g. Android `Suspended`) while preserving the `Device`,
-    /// `Queue`, offscreen targets, textures, and cached pipelines.
+    /// `Queue`, offscreen targets, textures, and cached pipelines. Releases Desktop SSR targets
+    /// cleanly (re-ensured lazily on `resume_surface()` / `begin_prepass()`).
     pub fn suspend_surface(&mut self) {
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.active_render_phase = ActiveRenderPhase::Scene;
+        self.prepass_ready_this_frame = false;
+        self.has_prev_camera_pose = false;
         self.flush();
+        self.targets.ssr = None;
         self.surface = None;
     }
 
@@ -1617,6 +1856,7 @@ impl RenderEngine {
         });
         if !paused {
             self.resize(w, h);
+            self.sync_ssr_targets();
         }
         Ok(())
     }

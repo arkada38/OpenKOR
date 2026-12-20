@@ -32,9 +32,10 @@ pub use formats_upload::{
     upload_msk_with_space, upload_sft_atlas, upload_txr, upload_txr_with_space,
 };
 pub use scene_submit::{
-    FrameRenderParams, SceneSubmitStats, SceneSubmitter, build_light_aligned_view_state,
-    build_mirror_camera, build_perspective_proj, find_best_rooms_for_point, map_scene_light,
-    mat3x4_to_col_major_4x4, room_geometry_bounds, shadow_casters_to_visibility_frame,
+    FrameRenderParams, SceneSubmitStats, SceneSubmitter, SubmitPassMask,
+    build_light_aligned_view_state, build_mirror_camera, build_perspective_proj,
+    find_best_rooms_for_point, map_scene_light, mat3x4_to_col_major_4x4, room_geometry_bounds,
+    shadow_casters_to_visibility_frame,
 };
 pub use semantic_material::{
     MaterialOverrideRule, MaterialOverrides, SemanticMaterial, SurfaceClass, SurfaceFlags,
@@ -58,16 +59,17 @@ pub use types::*;
 pub use ui_renderer::UiRenderer;
 pub use wgpu;
 pub use world_emitters::{
-    CabDashboardParts, ChasePanelParts, ClusteredVehicleLight, DiscoveredVehicleModel,
-    EffectsQualityTable, MarineRenderer, PrecipitationLiveInput, PrecipitationVisuals, SEA_BASE_Z,
-    SEA_MAX_X, SEA_MAX_Y, SEA_MIN_X, SEA_MIN_Y, TERRAIN_GRID_BOUNDS, TERRAIN_SPLIT_HEIGHT,
-    TerrainRenderer, VehicleCarParts, VehicleInstancePose, VehicleLampGeometry, VehicleLightRole,
-    VehicleVisuals, WeatherFrameOutput, WeatherGraphBackup, WeatherLiveParams, WeatherPreset,
-    WeatherVisuals, WindParticlesLiveInput, WindParticlesVisuals, WorldEmitterCamera,
-    WorldVehicleRenderDesc, append_tree_shadow_quad, build_storm_lightning_directional_light,
-    compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
-    project_vehicle_shadow_quad, resolve_cab_dashboard_parts, resolve_chase_panel_parts,
-    retail_cab_daylight_scale, retail_tree_shadow_spec, rgb_to_hsl_mod,
+    CabDashboardParts, ChasePanelParts, ClusteredVehicleLight, CompiledWorldVehicle,
+    DiscoveredVehicleModel, EffectsQualityTable, MarineRenderer, PrecipitationLiveInput,
+    PrecipitationVisuals, SEA_BASE_Z, SEA_MAX_X, SEA_MAX_Y, SEA_MIN_X, SEA_MIN_Y,
+    TERRAIN_GRID_BOUNDS, TERRAIN_SPLIT_HEIGHT, TerrainRenderer, VehicleCarParts,
+    VehicleInstancePose, VehicleLampGeometry, VehicleLightRole, VehicleVisuals, WeatherFrameOutput,
+    WeatherGraphBackup, WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesLiveInput,
+    WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
+    build_storm_lightning_directional_light, compute_chase_panel_local_offset,
+    compute_hemisphere_ambient, compute_odometer_digits, project_vehicle_shadow_quad,
+    resolve_cab_dashboard_parts, resolve_chase_panel_parts, retail_cab_daylight_scale,
+    retail_tree_shadow_spec, rgb_to_hsl_mod,
 };
 
 /// Serializes offscreen `wgpu` device creation across library unit tests so drivers that dislike

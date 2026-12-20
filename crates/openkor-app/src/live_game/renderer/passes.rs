@@ -1,13 +1,13 @@
 use openkor_math::{Mat3x4, Plane, Vec3};
 use openkor_render::{
-    ClearFlags, CsmCameraBasis, CsmPlanInput, ENV_PROBE_MAX_ROOM_DIST_M,
+    ClearFlags, CompiledWorldVehicle, CsmCameraBasis, CsmPlanInput, ENV_PROBE_MAX_ROOM_DIST_M,
     ENV_PROBE_MIN_CLUTTER_DIST_M, EffectsQualityTable, ForwardHemiViewDesc, FrameRenderParams,
     LightDesc, LightType, PrecipitationLiveInput, ReflectionQuality, RenderEngine, RenderError,
     ScissorRect, ShadowQuality, SpotDynamicMover, SpotShadowCandidate, SpotShadowKey,
-    SpotShadowUniforms, TERRAIN_GRID_BOUNDS, UiRenderer, VehicleLampGeometry, VehicleLightRole,
-    VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams,
-    WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
-    build_light_aligned_view_state, build_static_spot_shadow_candidate,
+    SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, UiRenderer, VehicleLampGeometry,
+    VehicleLightRole, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
+    WeatherLiveParams, WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc,
+    append_tree_shadow_quad, build_light_aligned_view_state, build_static_spot_shadow_candidate,
     build_storm_lightning_directional_light, build_vehicle_headlight_shadow_candidate,
     compute_chase_panel_local_offset, compute_hemisphere_ambient, compute_odometer_digits,
     env_probe_face_basis, frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
@@ -47,6 +47,13 @@ pub(super) struct VehicleSnapshotResult {
     player_hitch_partner: Option<TruckCarId>,
     pub(super) items: Vec<VehicleRenderItem>,
     pub(super) player_interp_world: Option<Mat3x4>,
+}
+
+/// Single-compiled visible live vehicle reused across Desktop Prepass (Pass 3), Main Opaque
+/// (Pass 5), and PostSsr1x (Pass 7) without triple CPU scene compilation (Deviation DEV-038).
+pub(super) struct CompiledLiveVehicle {
+    pub(super) item_idx: usize,
+    pub(super) compiled: CompiledWorldVehicle,
 }
 
 pub(super) struct CabRenderInfo {
@@ -1271,8 +1278,68 @@ impl LiveWorldRenderer {
         main_mvp: &Mat3x4,
         extra_lights: &[SceneLightDesc],
     ) -> Result<usize, RenderError> {
+        let compiled_vehicles =
+            self.compile_live_vehicles_for_ssr(host, ctx, vehicle_items, main_mvp, extra_lights);
         let mut total_batches = 0usize;
-        for item in vehicle_items {
+        for cv in &compiled_vehicles {
+            let stats = self.submitter.submit_compiled_frame(
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                &cv.compiled.vis,
+                &cv.compiled.frame,
+                &ctx.params,
+                Some(ctx.vfs),
+            )?;
+            total_batches += stats.batches_submitted;
+            if let Some(ref shadow_verts) = cv.compiled.shadow_verts
+                && !shadow_verts.is_empty()
+            {
+                total_batches += self.vehicles.render_shadow_quads(
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    shadow_verts,
+                    ctx.main_cam,
+                    &ctx.params,
+                    Some(ctx.vfs),
+                )?;
+            }
+            let item = &vehicle_items[cv.item_idx];
+            if item.siren_on
+                && let Some(parts) = self.car_parts_cache.get(&item.car_type)
+            {
+                total_batches += self.vehicles.render_police_siren_glows(
+                    &mut self.submitter,
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    parts,
+                    &item.visual_world_mat,
+                    ctx.cam_pos,
+                    item.siren_phase,
+                    ctx.main_cam,
+                    ctx.compile_opts,
+                    &ctx.params,
+                    Some(ctx.vfs),
+                )?;
+            }
+        }
+        Ok(total_batches)
+    }
+
+    /// Compiles every frustum-visible live vehicle strictly once per frame for Desktop Prepass +
+    /// Main Opaque + PostSsr1x reuse (Deviation DEV-038).
+    pub(super) fn compile_live_vehicles_for_ssr(
+        &self,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        vehicle_items: &[VehicleRenderItem],
+        main_mvp: &Mat3x4,
+        extra_lights: &[SceneLightDesc],
+    ) -> Vec<CompiledLiveVehicle> {
+        let mut out = Vec::with_capacity(vehicle_items.len());
+        for (item_idx, item) in vehicle_items.iter().enumerate() {
             if !ctx.in_free_cam && item.hidden_in_retail_cam {
                 continue;
             }
@@ -1357,10 +1424,8 @@ impl LiveWorldRenderer {
                 shadow_mesh_verts: (!item.shadow_mesh_verts.is_empty())
                     .then_some(item.shadow_mesh_verts.as_slice()),
             };
-            let stats = self.vehicles.render_world_vehicle_with_overrides(
-                &mut self.submitter,
-                engine,
-                &mut self.assets,
+            if let Some(compiled) = self.vehicles.compile_world_vehicle_with_overrides(
+                &self.assets,
                 &host.env.scene.graph,
                 ctx.base_overrides,
                 &desc,
@@ -1368,10 +1433,77 @@ impl LiveWorldRenderer {
                 extra_lights,
                 &glares,
                 ctx.compile_opts,
+            ) {
+                out.push(CompiledLiveVehicle { item_idx, compiled });
+            }
+        }
+        out
+    }
+
+    /// Submits a filtered subset (`PrepassOpaque`, `MainOpaque`, or `BlendedZWriters`) of
+    /// single-compiled live vehicles.
+    pub(super) fn submit_compiled_live_vehicles_masked(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        compiled_vehicles: &[CompiledLiveVehicle],
+        mask: SubmitPassMask,
+    ) -> Result<usize, RenderError> {
+        let mut total_batches = 0usize;
+        for cv in compiled_vehicles {
+            let stats = self.submitter.submit_compiled_frame_masked(
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                &cv.compiled.vis,
+                &cv.compiled.frame,
                 &ctx.params,
                 Some(ctx.vfs),
+                mask,
             )?;
             total_batches += stats.batches_submitted;
+        }
+        Ok(total_batches)
+    }
+
+    /// Submits Pass 7 (`PostSsr1x`) soft-transparent vehicle meshes (glass, glares, overlays),
+    /// deferred `effect_Shadow` ground decals, and pulsing police siren glows.
+    pub(super) fn submit_compiled_live_vehicles_post_ssr(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        vehicle_items: &[VehicleRenderItem],
+        compiled_vehicles: &[CompiledLiveVehicle],
+    ) -> Result<usize, RenderError> {
+        let mut total_batches = 0usize;
+        for cv in compiled_vehicles {
+            if let Some(ref shadow_verts) = cv.compiled.shadow_verts
+                && !shadow_verts.is_empty()
+            {
+                total_batches += self.vehicles.render_shadow_quads(
+                    engine,
+                    &mut self.assets,
+                    &host.env.scene.graph,
+                    shadow_verts,
+                    ctx.main_cam,
+                    &ctx.params,
+                    Some(ctx.vfs),
+                )?;
+            }
+            let stats = self.submitter.submit_compiled_frame_masked(
+                engine,
+                &mut self.assets,
+                &host.env.scene.graph,
+                &cv.compiled.vis,
+                &cv.compiled.frame,
+                &ctx.params,
+                Some(ctx.vfs),
+                SubmitPassMask::SoftTransparent,
+            )?;
+            total_batches += stats.batches_submitted;
+            let item = &vehicle_items[cv.item_idx];
             if item.siren_on
                 && let Some(parts) = self.car_parts_cache.get(&item.car_type)
             {
@@ -1391,7 +1523,6 @@ impl LiveWorldRenderer {
                 )?;
             }
         }
-
         Ok(total_batches)
     }
 
@@ -2235,7 +2366,7 @@ impl LiveWorldRenderer {
         host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
         cab: &CabRenderInfo,
-        windscreen: &mut Option<&mut WindscreenRainState>,
+        windscreen: Option<&WindscreenRainState>,
         clustered: Option<(&ClusteredFrameLights, &[LightDesc])>,
     ) -> Result<usize, RenderError> {
         let graph = &host.env.scene.graph;
@@ -2259,10 +2390,7 @@ impl LiveWorldRenderer {
         for id in wiper_meshes.into_iter().flatten() {
             cab_ov.set_hidden(id, false);
         }
-        if let Some(ws) = windscreen.as_deref_mut() {
-            if let Some(cab_node) = graph.node(cab.cab_root) {
-                let _ = ws.upload_textures(engine, &mut self.assets, cab_node.cluster);
-            }
+        if let Some(ws) = windscreen {
             if let Some(gid) = glass_key_node {
                 cab_ov.set_switch(graph, gid, i32::from(ws.show_glass()));
             }

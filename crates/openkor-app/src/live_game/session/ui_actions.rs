@@ -1524,6 +1524,12 @@ impl LiveGameSession {
                     openkor_ui::RenderDebugView::Roughness => {
                         openkor_render::RenderDebugView::Roughness
                     }
+                    openkor_ui::RenderDebugView::Normals => {
+                        openkor_render::RenderDebugView::Normals
+                    }
+                    openkor_ui::RenderDebugView::SSRConfidence => {
+                        openkor_render::RenderDebugView::SSRConfidence
+                    }
                 });
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;

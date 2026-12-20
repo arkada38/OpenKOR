@@ -212,7 +212,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ---
 
-### Phase 5 — Reflections & Wet-Weather Atmosphere
+### Phase 5 — Reflections & Wet-Weather Atmosphere *(Done)*
 
 *Introduce dynamic environment cubemap reflections, weather-driven puddles and wet roads, analytic GGX night specular highlights, and optional Desktop Prepass + SSR cleanly alongside MSAA and TBDR. Delivered in two sequential shippable OpenSpec milestones (5.1 Dynamic Cubemap, Wet Roads/Puddles & Analytic Night Specular, then 5.2 Optional Desktop Prepass, Depth Resolve & SSR).*
 
@@ -235,7 +235,7 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
     - Add `reflections` quality control (`Off` / `Low` / `Medium` / `High` / `Ultra`) to `openkor.ini` `[GRAPHICS]` and the unified Graphics Settings UI (with `Classic` setting `reflections = Off`).
     - Add **`PuddleMask`** and **`Roughness`** debug views to `F11`.
 
-- **Milestone 5.2 — Optional Desktop Prepass, Depth Resolve & Screen-Space Reflections (SSR)**
+- **Milestone 5.2 — Optional Desktop Prepass, Depth Resolve & Screen-Space Reflections (SSR)** *(Done)*
   - **Optional Depth + Compact Normal/Roughness Prepass & Single Depth Resolve**:
     - Enabled only on Desktop presets where SSR (`High`/`Ultra`) or Phase 6 GTAO needs resolved normals; skipped completely on Mobile Vulkan / `Off` / `Low` / `Medium` / `Classic` presets (keeping Pass 5 + Pass 7 in one unbroken MSAA pass with full `StoreOp::Discard`).
     - Pack the Prepass color target as **`(oct_normal.xy, roughness, coverage_alpha)`** so `.a` carries cutout alpha for identical `alpha_to_coverage` MSAA masks between Pass 3 and Pass 5 (never placing roughness in `.a`).

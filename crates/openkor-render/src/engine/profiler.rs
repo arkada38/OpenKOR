@@ -9,16 +9,24 @@ use std::time::Duration;
 /// Maximum passes profiled per flush/frame (bounded for `dev_menu` Tab 5 and query set size).
 pub const MAX_PROFILED_PASSES: usize = 64;
 
-/// Pass labels whose per-cascade/tile/face CPU and GPU durations are aggregated into one row.
+/// Pass labels whose per-cascade/tile/face/subpass CPU and GPU durations are aggregated into one row.
 pub(crate) const SHADOW_CSM_PASS_LABEL: &str = "ShadowCSM";
 pub(crate) const SHADOW_SPOT_PASS_LABEL: &str = "ShadowSpot";
 pub(crate) const ENV_PROBE_PASS_LABEL: &str = "EnvProbe";
+pub(crate) const PREPASS_PASS_LABEL: &str = "Prepass";
+pub(crate) const DEPTH_RESOLVE_PASS_LABEL: &str = "DepthResolve";
+pub(crate) const SSR_PASS_LABEL: &str = "SSR";
+pub(crate) const POST_SSR_1X_PASS_LABEL: &str = "PostSsr1x";
+pub(crate) const CAB_3D_PASS_LABEL: &str = "Cab3D";
 
 #[inline]
 fn is_aggregated_pass_label(label: &str) -> bool {
     label == SHADOW_CSM_PASS_LABEL
         || label == SHADOW_SPOT_PASS_LABEL
         || label == ENV_PROBE_PASS_LABEL
+        || label == SSR_PASS_LABEL
+        || label == POST_SSR_1X_PASS_LABEL
+        || label == CAB_3D_PASS_LABEL
 }
 
 /// Number of `MAP_READ | COPY_DST` timestamp readback ring slots to survive multi-flush frames.

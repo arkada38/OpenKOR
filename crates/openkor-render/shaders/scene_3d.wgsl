@@ -9,6 +9,7 @@ override SHADOW_MODE: u32 = 0u;
 override HAS_STAGE1: bool = false;
 override DEBUG_VIEW_ON: bool = false;
 override REFLECTIONS_ON: bool = false;
+override FORCE_OPAQUE_ALPHA: bool = false;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -19,7 +20,7 @@ struct VsIn {
 };
 
 struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) v_color_lin: vec4<f32>,
     @location(1) uv0: vec2<f32>,
     @location(2) uv1: vec2<f32>,
@@ -499,106 +500,6 @@ fn sample_spot_shadow_raw(
         vis = (s00 + s20 + s02 + s22 + 2.0 * (s10 + s01 + s21 + s12) + 4.0 * s11) * (1.0 / 16.0);
     }
     return vis;
-}
-
-fn hash21(p: vec2<f32>) -> f32 {
-    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
-    let q = p3 + dot(p3, p3.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn value_noise_2d(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-fn puddle_noise(world_xy: vec2<f32>) -> f32 {
-    let n0 = value_noise_2d(world_xy * 0.11);
-    let n1 = value_noise_2d(world_xy * 0.27 + vec2<f32>(17.3, 9.1));
-    return n0 * 0.65 + n1 * 0.35;
-}
-
-fn rain_ripple_layer(world_xy: vec2<f32>, time_s: f32, scale: f32) -> vec2<f32> {
-    let p = world_xy * scale;
-    let cell = floor(p);
-    let local = fract(p) - vec2<f32>(0.5);
-    let rnd = hash21(cell);
-    let rnd2 = hash21(cell + vec2<f32>(41.7, 13.9));
-    let offset = (vec2<f32>(rnd, rnd2) - vec2<f32>(0.5)) * 0.45;
-    let delta = local - offset;
-    let dist = length(delta);
-    let phase = fract(time_s * 1.35 + rnd);
-    let radius = phase * 0.45;
-    let ring = dist - radius;
-    let env = exp(-ring * ring * 180.0) * (1.0 - phase) * smoothstep(0.0, 0.05, phase);
-    let wave = cos(ring * 42.0) * env;
-    let dir = select(vec2<f32>(0.0), delta / dist, dist > 1e-4);
-    return dir * wave;
-}
-
-struct WetSurfaceEval {
-    eff_normal: vec3<f32>,
-    eff_roughness: f32,
-    puddle_mask: f32,
-    diffuse_scale: f32,
-    wet_factor: f32,
-};
-
-fn eval_wet_surface(
-    world_pos: vec3<f32>,
-    base_norm: vec3<f32>,
-    base_roughness: f32,
-    surface_flags: u32,
-    wetness: f32,
-    rain: f32,
-    time_s: f32,
-    refl_flags: u32,
-    force_puddle_eval: bool,
-) -> WetSurfaceEval {
-    let is_wet_road = ((surface_flags & SURFACE_WET_SURFACE) != 0u)
-        && ((surface_flags & SURFACE_IS_WATER) == 0u)
-        && (base_norm.z > 0.75);
-    if (!is_wet_road || wetness <= 0.001) {
-        return WetSurfaceEval(base_norm, base_roughness, 0.0, 1.0, 0.0);
-    }
-    let cam_dist = length(world_pos - frame.cam_world_pos.xyz);
-    let puddle_fade = 1.0 - smoothstep(100.0, 160.0, cam_dist);
-    let puddles_allowed = ((refl_flags & 2u) != 0u) || force_puddle_eval;
-    var puddle_mask = 0.0;
-    if (puddles_allowed && puddle_fade > 0.001) {
-        let n = puddle_noise(world_pos.xy);
-        let lo = 0.56 - 0.16 * wetness;
-        let hi = 0.74 - 0.12 * wetness;
-        puddle_mask = smoothstep(lo, hi, n) * smoothstep(0.15, 0.55, wetness) * puddle_fade;
-    }
-    // Conservative wet darkening accounting for retail `root_palette_grey` rain darkening:
-    // ~0.72 on damp asphalt, ~0.55 inside standing puddles.
-    let diffuse_scale = mix(1.0, 0.72, wetness) * mix(1.0, 0.76, puddle_mask);
-    let damp_rough = mix(base_roughness, 0.30, wetness);
-    let eff_roughness = mix(damp_rough, 0.05, puddle_mask);
-
-    var eff_normal = base_norm;
-    if (((refl_flags & 4u) != 0u) && rain > 0.01 && puddle_mask > 0.15) {
-        let ripple_fade = 1.0 - smoothstep(35.0, 75.0, cam_dist);
-        if (ripple_fade > 0.001) {
-            let r0 = rain_ripple_layer(world_pos.xy, time_s, 0.85);
-            let r1 = rain_ripple_layer(world_pos.xy + vec2<f32>(3.7, 5.1), time_s * 1.17 + 0.43, 1.35);
-            let pert = (r0 + r1 * 0.7) * (0.14 * rain * puddle_mask * ripple_fade);
-            eff_normal = normalize(base_norm + vec3<f32>(pert.x, pert.y, 0.0));
-        }
-    }
-    return WetSurfaceEval(eff_normal, eff_roughness, puddle_mask, diffuse_scale, wetness);
-}
-
-fn schlick_pow5(x: f32) -> f32 {
-    let x2 = x * x;
-    return x2 * x2 * x;
 }
 
 fn eval_ggx_spec(
@@ -1101,8 +1002,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let metallic = clamp(mat.pbr_params.y, 0.0, 1.0);
     let clearcoat = clamp(mat.pbr_params.z, 0.0, 1.0);
     let refl_flags = (frame.frame_flags.w >> 16u) & 0xFFu;
+    let ssr_active = (refl_flags & 16u) != 0u;
     let debug_view_id = select(0u, (frame.frame_flags.w >> 8u) & 0xFFu, DEBUG_VIEW_ON);
-    let force_puddle_eval = DEBUG_VIEW_ON && (debug_view_id == 5u || debug_view_id == 6u);
+    let force_puddle_eval = DEBUG_VIEW_ON && (debug_view_id == 5u || debug_view_id == 6u || debug_view_id == 7u);
 
     var wet_eval = WetSurfaceEval(base_world_norm, base_roughness, 0.0, 1.0, 0.0);
     if ((REFLECTIONS_ON || force_puddle_eval) && mat.flags0.x == 0u && !is_sky) {
@@ -1111,6 +1013,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             base_world_norm,
             base_roughness,
             mat.flags2.w,
+            frame.cam_world_pos.xyz,
             frame.frame_meta.y,
             frame.frame_meta.w,
             frame.frame_meta.x,
@@ -1183,7 +1086,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let surface_class = (mat.flags2.z >> 24u) & 0xFFu;
             let is_glass = (mat.flags2.w & SURFACE_REFRACTIVE_GLASS) != 0u;
             let is_reflective = (mat.flags2.w & SURFACE_REFLECTIVE) != 0u;
-            if (is_water || wet_eval.wet_factor > 0.001 || is_glass || is_reflective || surface_class == SURFACE_CLASS_CAR_PAINT) {
+            let is_ssr_road = ssr_active
+                && (mat.flags0.z != 0u)
+                && !is_water
+                && (wet_eval.wet_factor > 0.001)
+                && (wet_eval.eff_roughness <= SSR_MAX_ROUGHNESS);
+            if (is_ssr_road) {
+                // Pass 6 SSR adds `mix(env_col, ssr_hit_rgb, confidence) * base_refl_w`;
+                // apply diffuse transmission `(1 - base_refl_w)` here and skip cubemap IBL.
+                let ndotv = max(dot(wet_eval.eff_normal, view_dir), 0.0);
+                let base_refl_w = compute_wet_road_refl_weight(
+                    wet_eval.eff_roughness,
+                    wet_eval.wet_factor,
+                    wet_eval.puddle_mask,
+                    ndotv,
+                );
+                cur = vec4<f32>(cur.rgb * (1.0 - base_refl_w), cur.a);
+            } else if (is_water || wet_eval.wet_factor > 0.001 || is_glass || is_reflective || surface_class == SURFACE_CLASS_CAR_PAINT) {
                 let env_mip_max = frame.fog_params.w;
                 let n_vec = wet_eval.eff_normal;
                 let ndotv = max(dot(n_vec, view_dir), 0.0);
@@ -1201,10 +1120,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 } else if (wet_eval.wet_factor > 0.001) {
                     // Energy-conserving wetness mix with roughness-damped grazing Fresnel so wet
                     // asphalt reflects sky/lamps naturally without blowing out brighter than the sky.
-                    let f_max = max(1.0 - wet_eval.eff_roughness, 0.04);
-                    let fresnel = 0.04 + (f_max - 0.04) * fresnel_pow;
-                    let wet_strength = mix(0.28 * wet_eval.wet_factor, 0.88, wet_eval.puddle_mask);
-                    let refl_w = clamp(fresnel * wet_strength * mix(0.55, 1.0, primary_dir_shadow), 0.0, 0.85);
+                    let base_refl_w = compute_wet_road_refl_weight(
+                        wet_eval.eff_roughness,
+                        wet_eval.wet_factor,
+                        wet_eval.puddle_mask,
+                        ndotv,
+                    );
+                    let refl_w = clamp(base_refl_w * mix(0.55, 1.0, primary_dir_shadow), 0.0, 0.85);
                     cur = vec4<f32>(mix(cur.rgb, env_col, refl_w), cur.a);
                 } else if (is_glass) {
                     let fresnel = 0.04 + 0.96 * fresnel_pow;
@@ -1261,6 +1183,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (alpha_test != 0u && !pass_alpha_func(alpha_func, cur.a, alpha_ref)) {
             discard;
         }
+    }
+    if (FORCE_OPAQUE_ALPHA) {
+        cur = vec4<f32>(cur.rgb, 1.0);
     }
 
     if (frame.frame_flags.y != 0u) {
@@ -1341,6 +1266,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             cur = vec4<f32>(mix(base_dbg, vec3<f32>(0.08, 0.74, 1.0), wet_eval.puddle_mask), cur.a);
         } else if (debug_view == 6u && mat.flags0.x == 0u && !is_sky) {
             cur = vec4<f32>(vec3<f32>(wet_eval.eff_roughness), cur.a);
+        } else if (debug_view == 7u && !ssr_active && mat.flags0.x == 0u && !is_sky) {
+            cur = vec4<f32>(wet_eval.eff_normal * 0.5 + vec3<f32>(0.5), cur.a);
+        } else if (debug_view == 8u && !ssr_active && mat.flags0.x == 0u && !is_sky) {
+            let lum = dot(cur.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            cur = vec4<f32>(vec3<f32>(0.03, 0.05, 0.12) + vec3<f32>(lum * 0.22), cur.a);
         }
     }
 

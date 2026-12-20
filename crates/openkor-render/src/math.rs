@@ -461,6 +461,50 @@ impl ScenePipelineKey {
     }
 }
 
+/// Normalized `RenderPipeline` cache key for the optional Desktop Depth + Normal/Roughness Prepass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrepassPipelineKey {
+    pub topology: GpuTopology,
+    pub strip_indexed: bool,
+    pub cull_mode: u8,
+    pub wireframe: bool,
+    pub z_func: u8,
+    pub alpha_to_coverage: bool,
+    pub may_discard: bool,
+}
+
+impl PrepassPipelineKey {
+    /// Derives a Prepass pipeline key from a [`ScenePipelineKey`].
+    #[inline]
+    #[must_use]
+    pub const fn from_scene_key(key: ScenePipelineKey) -> Self {
+        Self {
+            topology: key.topology,
+            strip_indexed: key.strip_indexed,
+            cull_mode: key.cull_mode,
+            wireframe: key.wireframe,
+            z_func: key.z_func,
+            alpha_to_coverage: key.alpha_to_coverage,
+            may_discard: key.may_discard && !key.alpha_to_coverage,
+        }
+    }
+}
+
+/// Computes camera world-space forward unit vector (`+Z` view axis) from a column-major view matrix.
+#[inline]
+#[must_use]
+pub fn camera_fwd_from_view(v: &[f32; 16]) -> [f32; 3] {
+    let fx = v[2];
+    let fy = v[6];
+    let fz = v[10];
+    let len = openkor_math::safe_sqrt(f64::from(fx * fx + fy * fy + fz * fz)) as f32;
+    if len > 1e-6 {
+        [fx / len, fy / len, fz / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
 /// Normalized `wgpu::Sampler` cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SamplerKey {

@@ -46,11 +46,11 @@ pub use precipitation::{
 };
 pub use terrain::{TERRAIN_GRID_BOUNDS, TERRAIN_SPLIT_HEIGHT, TerrainRenderer};
 pub use vehicles::{
-    CabDashboardParts, ChasePanelParts, ClusteredVehicleLight, DiscoveredVehicleModel,
-    VehicleCarParts, VehicleInstancePose, VehicleLampGeometry, VehicleLightRole, VehicleVisuals,
-    WorldVehicleRenderDesc, append_tree_shadow_quad, compute_chase_panel_local_offset,
-    compute_odometer_digits, project_vehicle_shadow_quad, resolve_cab_dashboard_parts,
-    resolve_chase_panel_parts, retail_tree_shadow_spec,
+    CabDashboardParts, ChasePanelParts, ClusteredVehicleLight, CompiledWorldVehicle,
+    DiscoveredVehicleModel, VehicleCarParts, VehicleInstancePose, VehicleLampGeometry,
+    VehicleLightRole, VehicleVisuals, WorldVehicleRenderDesc, append_tree_shadow_quad,
+    compute_chase_panel_local_offset, compute_odometer_digits, project_vehicle_shadow_quad,
+    resolve_cab_dashboard_parts, resolve_chase_panel_parts, retail_tree_shadow_spec,
 };
 pub use weather::{
     WeatherFrameOutput, WeatherGraphBackup, WeatherLiveParams, WeatherPreset, WeatherVisuals,

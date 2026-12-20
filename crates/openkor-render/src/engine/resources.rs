@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
-use crate::math::{SamplerKey, ScenePipelineKey, clamp_scissor_rect};
+use crate::math::{PrepassPipelineKey, SamplerKey, ScenePipelineKey, clamp_scissor_rect};
 use crate::pixels::{
     convert_surface_to_rgba8, generate_rgba8_mip_srgb, generate_rgba8_mipmaps, max_mip_levels,
     mip_dimensions, pack_rgba8_readback, validate_readback_dst,
@@ -1109,6 +1109,11 @@ impl RenderEngine {
         self.pipeline.ensure_env_probe_pipeline(&self.device, key);
     }
 
+    pub(super) fn ensure_prepass_pipeline(&mut self, key: PrepassPipelineKey) {
+        self.pipeline
+            .ensure_prepass_pipeline(&self.device, key, self.targets.msaa_samples);
+    }
+
     pub(super) fn ensure_scene_vb(&mut self, needed: usize) {
         ensure_raw_buffer(
             &self.device,
@@ -1400,6 +1405,22 @@ impl RenderEngine {
                 ],
             });
             self.buffers.env_probe_frame_bg = Some(probe_bg);
+        }
+        if frame_grew || self.buffers.prepass_frame_bg.is_none() {
+            let (frame_buf, _) = self.buffers.frame_ub.as_ref().expect("frame_ub allocated");
+            let prepass_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openkor-prepass-frame-bg"),
+                layout: &self.pipeline.prepass_frame_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: frame_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(FRAME_UNIFORMS_SIZE),
+                    }),
+                }],
+            });
+            self.buffers.prepass_frame_bg = Some(prepass_bg);
         }
     }
 

@@ -467,15 +467,7 @@ pub(super) fn create_ui_2d_pipeline(
     sample_count: u32,
 ) -> wgpu::RenderPipeline {
     let blend = if color_key_blend {
-        let comp = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::SrcAlpha,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        };
-        Some(wgpu::BlendState {
-            color: comp,
-            alpha: comp,
-        })
+        Some(wgpu::BlendState::ALPHA_BLENDING)
     } else {
         None
     };
