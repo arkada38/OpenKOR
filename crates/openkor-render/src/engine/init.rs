@@ -4,7 +4,7 @@ use crate::shaders::{
 };
 use crate::types::{AdapterInfo, MSAA_MASK_1X, MSAA_MASK_2X, MSAA_MASK_4X, RenderError};
 
-use super::{SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
+use super::{PREPASS_NORMAL_ROUGH_FORMAT, SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
 
 pub(super) fn create_instance(mut desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
     let default_backends = if cfg!(target_os = "android") {
@@ -117,23 +117,30 @@ pub(super) fn request_adapter_and_device(
         let max_tex_2d = required_limits.max_texture_dimension_2d;
         let max_buffer_size = required_limits.max_buffer_size;
 
-        // Probe `MULTISAMPLE_RESOLVE` strictly on `SCENE_HDR_FORMAT` (`Rgba16Float`), never on
-        // `Depth32Float` (WebGPU/wgpu forbids hardware depth resolve).
+        // Probe `MULTISAMPLE_RESOLVE` strictly on `SCENE_HDR_FORMAT` (`Rgba16Float`) and
+        // `PREPASS_NORMAL_ROUGH_FORMAT` (`Rgba8Unorm`), never on `Depth32Float` (WebGPU/wgpu
+        // forbids hardware depth resolve).
         let hdr_flags = adapter.get_texture_format_features(SCENE_HDR_FORMAT).flags;
+        let prepass_flags = adapter
+            .get_texture_format_features(PREPASS_NORMAL_ROUGH_FORMAT)
+            .flags;
         let depth_flags = adapter
             .get_texture_format_features(SCENE_DEPTH_FORMAT)
             .flags;
-        let can_resolve = hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
+        let can_resolve = hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+            && prepass_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
         let mut supported_msaa_mask = MSAA_MASK_1X;
         if can_resolve
             && supports_adapter_format_features
             && hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2)
+            && prepass_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2)
             && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2)
         {
             supported_msaa_mask |= MSAA_MASK_2X;
         }
         if can_resolve
             && hdr_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            && prepass_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
             && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
         {
             supported_msaa_mask |= MSAA_MASK_4X;

@@ -1801,6 +1801,7 @@ fn terrain_renderer_shadow_and_mirror_preserve_last_solid_trees() {
         vsync: false,
         msaa_samples: 1,
         render_scale: 1.0,
+        ..crate::RenderConfig::default()
     }) else {
         return;
     };

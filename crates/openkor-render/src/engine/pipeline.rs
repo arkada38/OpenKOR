@@ -21,7 +21,7 @@ use super::init::{
     VERTEX_3D_BUFFER_LAYOUT, create_blit_pipeline, create_clear_pipeline, create_overlay_pipeline,
     create_ui_2d_pipeline,
 };
-use super::{SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
+use super::{PREPASS_NORMAL_ROUGH_FORMAT, SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT};
 
 /// Owns all compiled shader modules, bind group layouts, pipeline layouts, and cached pipelines.
 pub(crate) struct FramePipeline {
@@ -50,7 +50,9 @@ pub(crate) struct FramePipeline {
     pub(crate) ssr_pipeline: wgpu::RenderPipeline,
     pub(crate) ssr_composite_bgl: wgpu::BindGroupLayout,
     pub(crate) ssr_composite_pipeline: wgpu::RenderPipeline,
+    pub(crate) ssr_composite_depth_pipeline: wgpu::RenderPipeline,
     pub(crate) cab_composite_pipeline: wgpu::RenderPipeline,
+    pub(crate) cab_composite_depth_pipeline: wgpu::RenderPipeline,
 
     pub(crate) gtao_bgl: wgpu::BindGroupLayout,
     pub(crate) gtao_pipeline: wgpu::RenderPipeline,
@@ -587,6 +589,16 @@ impl FramePipeline {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let ssr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -672,50 +684,63 @@ impl FramePipeline {
             bind_group_layouts: &[Some(&ssr_composite_bgl)],
             immediate_size: 0,
         });
-        let ssr_composite_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("openkor-ssr-composite-pso"),
-                layout: Some(&ssr_comp_pl),
-                vertex: wgpu::VertexState {
-                    module: &ssr_comp_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &ssr_comp_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_HDR_FORMAT,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::SrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
-            });
+        let mk_ssr_comp_pipeline =
+            |label: &'static str, depth_stencil: Option<wgpu::DepthStencilState>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&ssr_comp_pl),
+                    vertex: wgpu::VertexState {
+                        module: &ssr_comp_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &ssr_comp_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: SCENE_HDR_FORMAT,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::SrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil,
+                    multisample: wgpu::MultisampleState {
+                        count: 1,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let ssr_composite_pipeline = mk_ssr_comp_pipeline("openkor-ssr-composite-pso", None);
+        let ssr_composite_depth_pipeline = mk_ssr_comp_pipeline(
+            "openkor-ssr-composite-depth-pso",
+            Some(wgpu::DepthStencilState {
+                format: SCENE_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+        );
 
         // 1b. Analytical 3D cluster light-culling compute shader & COMPUTE-only bind group layout.
         let light_cull_src = light_cull_wgsl();
@@ -1220,39 +1245,52 @@ impl FramePipeline {
             false,
             1,
         );
-        let cab_composite_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("openkor-cab-composite-pso"),
-                layout: Some(&blit_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &blit_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &blit_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_HDR_FORMAT,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
-            });
+        let mk_cab_comp_pipeline =
+            |label: &'static str, depth_stencil: Option<wgpu::DepthStencilState>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&blit_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &blit_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &blit_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: SCENE_HDR_FORMAT,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil,
+                    multisample: wgpu::MultisampleState {
+                        count: 1,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let cab_composite_pipeline = mk_cab_comp_pipeline("openkor-cab-composite-pso", None);
+        let cab_composite_depth_pipeline = mk_cab_comp_pipeline(
+            "openkor-cab-composite-depth-pso",
+            Some(wgpu::DepthStencilState {
+                format: SCENE_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+        );
 
         // 5. Overlay shader, layouts, pipeline.
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1606,7 +1644,9 @@ impl FramePipeline {
             ssr_pipeline,
             ssr_composite_bgl,
             ssr_composite_pipeline,
+            ssr_composite_depth_pipeline,
             cab_composite_pipeline,
+            cab_composite_depth_pipeline,
             gtao_bgl,
             gtao_pipeline,
             gtao_blur_bgl,
@@ -1798,7 +1838,7 @@ impl FramePipeline {
                 module: &self.prepass_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: SCENE_HDR_FORMAT,
+                    format: PREPASS_NORMAL_ROUGH_FORMAT,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -2015,12 +2055,14 @@ impl FramePipeline {
     /// first-frame shader compilation hitches (strictly zero `unsafe` pipeline caches).
     ///
     /// Returns the total number of cached 3D scene pipelines after warmup.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn warmup_core_pipelines(
         &mut self,
         device: &wgpu::Device,
         msaa_samples: u32,
         shadows_enabled: bool,
         reflections_enabled: bool,
+        desktop_prepass_active: bool,
         desktop_ssr_active: bool,
     ) -> usize {
         let le = CompareFunc::LessEqual as u8;
@@ -2266,7 +2308,7 @@ impl FramePipeline {
 
         for key in keys {
             self.ensure_scene_pipeline(device, key, msaa_samples);
-            if desktop_ssr_active && !key.blend_enable && key.z_write_enable {
+            if desktop_prepass_active && !key.blend_enable && key.z_write_enable {
                 let mut z_ro = key;
                 z_ro.z_write_enable = false;
                 self.ensure_scene_pipeline(device, z_ro, msaa_samples);

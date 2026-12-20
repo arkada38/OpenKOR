@@ -1,8 +1,8 @@
-// Optional Desktop Depth + Compact Normal/Roughness Prepass shader (`Rgba16Float` + `Depth32Float`).
+// Optional Desktop Depth + Compact Normal/Roughness Prepass shader (`Rgba8Unorm` + `Depth32Float`).
 // - Strictly 0 FRAGMENT SSBOs (binds dedicated 1-entry `prepass_frame_bgl` at @group(0)).
 // - Exact `@invariant @builtin(position)` and `frame.proj * (frame.view * world_pos)` + `vp_remap`
 //   parity with `scene_3d.wgsl` so Pass 5 depth-equal passes with zero z-fighting.
-// - Packing: `.xy = oct_encode(eff_normal)`, `.z = eff_roughness (<= 0.45)` ONLY for lit
+// - Packing: `.xy = oct_encode(eff_normal) * 0.5 + 0.5`, `.z = eff_roughness (<= 0.45)` ONLY for lit
 //   SSR-eligible wet roads else positive `1.0` sentinel, `.w = coverage_alpha`.
 
 override ALPHA_TO_COVERAGE: bool = false;
@@ -235,6 +235,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         && (wet_eval.wet_factor > 0.001)
         && (wet_eval.eff_roughness <= SSR_MAX_ROUGHNESS);
     let out_rough = select(1.0, wet_eval.eff_roughness, ssr_road_eligible);
-    let oct_n = oct_encode(wet_eval.eff_normal);
+    let oct_n = oct_encode(wet_eval.eff_normal) * 0.5 + vec2<f32>(0.5);
     return vec4<f32>(oct_n.x, oct_n.y, out_rough, cov);
 }

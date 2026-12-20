@@ -647,24 +647,25 @@ impl RenderEngine {
     }
 
     /// Opens MSAA-preserving 3D cabin rendering (`CabMsaa`: `scene_hdr_msaa` -> `cab_1x` + MSAA
-    /// `scene_depth`, `alpha_to_coverage = false`). Returns `false` at `1×` MSAA (callers stay
-    /// inside `PostSsr1x` directly with zero extra cab composite).
+    /// `scene_depth`, `alpha_to_coverage = false`). Returns `false` at `1×` MSAA or when SSR
+    /// `cab_1x` is not allocated, preserving the caller's active render phase without forcing an
+    /// MSAA re-seed.
     pub fn begin_cab_msaa_pass(&mut self) -> bool {
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
-        self.end_active_shadow_pass();
-        self.end_env_probe_face();
-        self.end_active_render_phase();
         if self.targets.msaa_samples <= 1
             || self
                 .targets
-                .prepass
+                .ssr
                 .as_ref()
-                .and_then(|p| p.cab_1x.as_ref())
+                .and_then(|s| s.cab_1x.as_ref())
                 .is_none()
         {
             return false;
         }
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        self.end_active_render_phase();
         let needed_bytes = self.frame_uniform_stride_words * 4;
         self.maybe_flush_for_staging(needed_bytes);
         self.active_render_phase = ActiveRenderPhase::CabMsaa {
@@ -2777,7 +2778,20 @@ impl RenderEngine {
                     if closed {
                         idx += 1;
                     }
-                    segments.push(PlannedSegment::PostSsr1xPass { closed, start, end });
+                    if let Some(PlannedSegment::PostSsr1xPass {
+                        closed: prev_closed,
+                        end: prev_end,
+                        ..
+                    }) = segments.last_mut()
+                    {
+                        // Coalesce adjacent `1x` `PostSsr1xPass` segments with zero intervening
+                        // segments (never crossing `CaptureGlassRefraction`, `CabMsaaPass`,
+                        // `ExecuteSsr`, `LdrPass`, or `ScenePass`).
+                        *prev_end = end;
+                        *prev_closed = closed;
+                    } else {
+                        segments.push(PlannedSegment::PostSsr1xPass { closed, start, end });
+                    }
                 }
                 PendingOp::ClearPostSsr1x { .. }
                 | PendingOp::DrawPostSsr1x { .. }
@@ -3070,6 +3084,13 @@ impl RenderEngine {
                 .record_cpu_pass("LightCull", cull_start.elapsed());
         }
 
+        #[derive(Clone, Copy)]
+        enum FusedPostSsrPrelude {
+            SsrComposite(usize),
+            CabComposite,
+        }
+        let mut pending_post_ssr_prelude: Option<FusedPostSsrPrelude> = None;
+
         let has_msaa = self.targets.scene_hdr_msaa.is_some();
         for seg_idx in 0..segments.len() {
             match segments[seg_idx] {
@@ -3175,14 +3196,26 @@ impl RenderEngine {
                     run_raymarch,
                     run_composite,
                 } => {
+                    let fuse_composite = run_composite
+                        && self.targets.ssr.is_some()
+                        && matches!(
+                            segments.get(seg_idx + 1),
+                            Some(PlannedSegment::PostSsr1xPass { .. })
+                        );
                     self.encode_ssr_passes(
                         &mut encoder,
                         ssr_index as usize,
                         run_raymarch,
-                        run_composite,
+                        run_composite && !fuse_composite,
                     );
+                    if fuse_composite {
+                        pending_post_ssr_prelude =
+                            Some(FusedPostSsrPrelude::SsrComposite(ssr_index as usize));
+                        stats.fused_composite_passes += 1;
+                    }
                 }
                 PlannedSegment::PostSsr1xPass { closed, start, end } => {
+                    let fused_prelude = pending_post_ssr_prelude.take();
                     let mut depth_store = wgpu::StoreOp::Store;
                     if closed {
                         let mut keep_depth_1x = false;
@@ -3230,6 +3263,10 @@ impl RenderEngine {
                         &mut encoder,
                         depth_load,
                         depth_store,
+                        fused_prelude.map(|p| match p {
+                            FusedPostSsrPrelude::SsrComposite(i) => (true, i),
+                            FusedPostSsrPrelude::CabComposite => (false, 0),
+                        }),
                         &ops[start..end],
                         ts_token,
                     );
@@ -3260,11 +3297,27 @@ impl RenderEngine {
                     if closed {
                         self.msaa_color_valid = false;
                         self.depth_valid = false;
-                        let comp_ts = self.profiler.reserve_pass_timestamps(CAB_3D_PASS_LABEL);
-                        let comp_start = std::time::Instant::now();
-                        self.encode_cab_composite_pass(&mut encoder, comp_ts);
-                        self.profiler
-                            .record_cpu_pass(CAB_3D_PASS_LABEL, comp_start.elapsed());
+                        let has_cab_1x = self
+                            .targets
+                            .ssr
+                            .as_ref()
+                            .and_then(|s| s.cab_1x.as_ref())
+                            .is_some();
+                        let fuse_cab = has_cab_1x
+                            && matches!(
+                                segments.get(seg_idx + 1),
+                                Some(PlannedSegment::PostSsr1xPass { .. })
+                            );
+                        if fuse_cab {
+                            pending_post_ssr_prelude = Some(FusedPostSsrPrelude::CabComposite);
+                            stats.fused_composite_passes += 1;
+                        } else {
+                            let comp_ts = self.profiler.reserve_pass_timestamps(CAB_3D_PASS_LABEL);
+                            let comp_start = std::time::Instant::now();
+                            self.encode_cab_composite_pass(&mut encoder, comp_ts);
+                            self.profiler
+                                .record_cpu_pass(CAB_3D_PASS_LABEL, comp_start.elapsed());
+                        }
                     } else {
                         self.msaa_color_valid = true;
                         self.depth_valid = true;
@@ -4155,8 +4208,8 @@ impl RenderEngine {
             };
         let color_load = if clear {
             wgpu::LoadOp::Clear(wgpu::Color {
-                r: 0.0,
-                g: 0.0,
+                r: 0.5,
+                g: 0.5,
                 b: 1.0,
                 a: 0.0,
             })
@@ -4629,24 +4682,38 @@ impl RenderEngine {
         }
         let ssr_w = ssr.ssr_width;
         let ssr_h = ssr.ssr_height;
-        let hiz_levels = ssr.hiz_mip_views.len();
         let hdr_w = self.targets.hdr_width;
         let hdr_h = self.targets.hdr_height;
         let idx = ssr_index & 1;
 
         if run_raymarch {
-            // Pass 6.0: Conservative Reversed-Z Max-Z Hi-Z pyramid (`1/2`, `1/4` res)
-            // for cache-friendly coarse-to-fine empty-space skipping in Pass 6a.
-            for level in 0..hiz_levels {
+            // Pass 6.0: Split single-mip conservative Reversed-Z Max-Z Hi-Z (`1/2`, `1/4` res)
+            // for cache-friendly coarse-to-fine empty-space skipping in Pass 6a without
+            // same-texture mip-to-mip barrier hazards.
+            for level in 0..2usize {
                 let hiz_ts = self.profiler.reserve_pass_timestamps(SSR_PASS_LABEL);
                 let hiz_start = std::time::Instant::now();
                 {
                     let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
-                    let (mw, mh) = ssr.hiz_mip_dims[level];
+                    let ((mw, mh), view, src_bg, pipeline) = if level == 0 {
+                        (
+                            ssr.hiz_0_dims,
+                            &ssr.depth_hiz_0_view,
+                            &ssr.hiz_src_0_bg,
+                            &self.pipeline.depth_hiz_from_depth_pipeline,
+                        )
+                    } else {
+                        (
+                            ssr.hiz_1_dims,
+                            &ssr.depth_hiz_1_view,
+                            &ssr.hiz_src_1_bg,
+                            &self.pipeline.depth_hiz_from_hiz_pipeline,
+                        )
+                    };
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("openkor-depth-hiz-pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &ssr.hiz_mip_views[level],
+                            view,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -4660,13 +4727,8 @@ impl RenderEngine {
                     });
                     pass.set_viewport(0.0, 0.0, mw as f32, mh as f32, 0.0, 1.0);
                     pass.set_scissor_rect(0, 0, mw, mh);
-                    let pipeline = if level == 0 {
-                        &self.pipeline.depth_hiz_from_depth_pipeline
-                    } else {
-                        &self.pipeline.depth_hiz_from_hiz_pipeline
-                    };
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &ssr.hiz_src_bgs[level], &[]);
+                    pass.set_bind_group(0, src_bg, &[]);
                     pass.draw(0..3, 0..1);
                 }
                 self.profiler
@@ -4740,11 +4802,15 @@ impl RenderEngine {
         }
     }
 
+    /// Encodes a `1×` `PostSsr1x` pass, optionally executing a fused prelude fullscreen composite
+    /// (`Some((true, ssr_idx))` = Pass 6b SSR composite, `Some((false, _))` = Pass 8 Cab composite)
+    /// directly inside the same TBDR render pass before `ops`.
     fn encode_post_ssr_1x_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         depth_load: wgpu::LoadOp<f32>,
         depth_store: wgpu::StoreOp,
+        fused_prelude: Option<(bool, usize)>,
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
     ) {
@@ -4777,6 +4843,31 @@ impl RenderEngine {
             timestamp_writes: self.profiler.timestamp_writes(ts_token),
             ..Default::default()
         });
+        if let Some((is_ssr_composite, ssr_index)) = fused_prelude {
+            pass.set_viewport(
+                0.0,
+                0.0,
+                self.targets.hdr_width as f32,
+                self.targets.hdr_height as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
+            if is_ssr_composite {
+                if let Some(ssr) = &self.targets.ssr {
+                    pass.set_pipeline(&self.pipeline.ssr_composite_depth_pipeline);
+                    pass.set_bind_group(0, &ssr.ssr_composite_bgs[ssr_index & 1], &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            } else if let Some(ssr) = &self.targets.ssr
+                && let Some((_, _, cab_bg)) = &ssr.cab_1x
+            {
+                pass.set_pipeline(&self.pipeline.cab_composite_depth_pipeline);
+                pass.set_bind_group(0, &self.identity_blit_bg, &[self.identity_hdr_blit_offset]);
+                pass.set_bind_group(1, cab_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
         self.encode_hdr_subpass_ops(&mut pass, ops, false);
     }
 
@@ -4788,12 +4879,11 @@ impl RenderEngine {
         ops: &[PendingOp],
         ts_token: Option<(usize, u32, u32)>,
     ) {
-        let (Some((_, msaa_view)), Some(prepass)) =
-            (&self.targets.scene_hdr_msaa, &self.targets.prepass)
+        let (Some((_, msaa_view)), Some(ssr)) = (&self.targets.scene_hdr_msaa, &self.targets.ssr)
         else {
             return;
         };
-        let Some((_, cab_view, _)) = &prepass.cab_1x else {
+        let Some((_, cab_view, _)) = &ssr.cab_1x else {
             return;
         };
         let color_load = if clear {
@@ -5112,10 +5202,10 @@ impl RenderEngine {
         encoder: &mut wgpu::CommandEncoder,
         ts_token: Option<(usize, u32, u32)>,
     ) {
-        let Some(prepass) = &self.targets.prepass else {
+        let Some(ssr) = &self.targets.ssr else {
             return;
         };
-        let Some((_, _, cab_bg)) = &prepass.cab_1x else {
+        let Some((_, _, cab_bg)) = &ssr.cab_1x else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

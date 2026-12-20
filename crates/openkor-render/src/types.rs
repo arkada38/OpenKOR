@@ -99,6 +99,9 @@ pub struct PassStoreStats {
     pub promoted_depth_clears: u32,
     /// Number of automatic `scene_color -> scene_color_msaa` seed blits issued before `LoadOp::Load`.
     pub msaa_seed_blits: u32,
+    /// Number of Pass 6b SSR Composite / Pass 8 Cab Composite draws fused into a following
+    /// `PostSsr1x` render pass (eliminating separate full-res `scene_hdr` `Load+Store` passes).
+    pub fused_composite_passes: u32,
 }
 
 /// Minimum supported 3D internal render scale factor (`50%`).
@@ -115,6 +118,24 @@ pub fn sanitize_render_scale(scale: f32) -> f32 {
         scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX)
     } else {
         1.0
+    }
+}
+
+/// Resolves the automatic HiDPI 3D internal render scale from native drawable dimensions
+/// (`<= 1920 px` long edge -> `1.00`, `1921..=2560 px` -> `0.85`, `> 2560 px` -> `0.67`).
+///
+/// 2D HUD, menus, fonts, and map overlays always remain at native `scene_size()`.
+/// Deviation DEV-041.
+#[inline]
+#[must_use]
+pub const fn resolve_auto_render_scale(scene_w: u32, scene_h: u32) -> f32 {
+    let long_edge = if scene_w >= scene_h { scene_w } else { scene_h };
+    if long_edge <= 1920 {
+        1.00
+    } else if long_edge <= 2560 {
+        0.85
+    } else {
+        0.67
     }
 }
 
@@ -276,6 +297,9 @@ pub struct RenderConfig {
     pub msaa_samples: u32,
     /// Decoupled 3D internal render scale (`0.50..=1.50`, default `1.0`).
     pub render_scale: f32,
+    /// When `true`, automatically resolves internal 3D HDR scale from drawable dimensions via
+    /// [`resolve_auto_render_scale`] on creation and `resize()` (default `false`).
+    pub auto_render_scale: bool,
 }
 
 impl Default for RenderConfig {
@@ -287,6 +311,7 @@ impl Default for RenderConfig {
             vsync: true,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
         }
     }
 }
@@ -1361,5 +1386,20 @@ mod phase5_type_tests {
             v = v.next();
             assert_eq!(v, exp);
         }
+    }
+
+    #[test]
+    fn auto_render_scale_thresholds() {
+        assert_eq!(resolve_auto_render_scale(640, 480), 1.00);
+        assert_eq!(resolve_auto_render_scale(1920, 1080), 1.00);
+        assert_eq!(resolve_auto_render_scale(1080, 1920), 1.00);
+        assert_eq!(resolve_auto_render_scale(1921, 1080), 0.85);
+        assert_eq!(resolve_auto_render_scale(2560, 1440), 0.85);
+        assert_eq!(resolve_auto_render_scale(1080, 2400), 0.85);
+        assert_eq!(resolve_auto_render_scale(2561, 1440), 0.67);
+        assert_eq!(resolve_auto_render_scale(3024, 1964), 0.67);
+        assert_eq!(resolve_auto_render_scale(3440, 1440), 0.67);
+        assert_eq!(resolve_auto_render_scale(3840, 2160), 0.67);
+        assert!(!RenderConfig::default().auto_render_scale);
     }
 }

@@ -395,6 +395,7 @@ fn run_headless_capture(mut opts: CliOptions, game_dir: &Path) -> Result<(), Str
         height: opts.height,
         msaa_samples: session.msaa_samples(),
         render_scale: session.render_scale(),
+        auto_render_scale: session.auto_render_scale(),
         ..RenderConfig::default()
     };
     let mut engine =

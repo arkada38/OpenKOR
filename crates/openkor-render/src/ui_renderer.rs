@@ -1611,6 +1611,7 @@ mod tests {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            ..RenderConfig::default()
         }) else {
             return;
         };
@@ -1743,6 +1744,7 @@ mod tests {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            ..RenderConfig::default()
         }) else {
             return;
         };
@@ -1915,6 +1917,7 @@ mod tests {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            ..RenderConfig::default()
         }) else {
             return;
         };
@@ -2397,6 +2400,7 @@ mod tests {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            ..RenderConfig::default()
         }) else {
             return;
         };
@@ -2560,6 +2564,7 @@ mod tests {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            ..RenderConfig::default()
         }) else {
             return;
         };

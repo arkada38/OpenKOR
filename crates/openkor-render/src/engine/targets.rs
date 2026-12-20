@@ -5,18 +5,19 @@
 use std::num::NonZeroU64;
 
 use crate::shaders::{GTAO_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE};
+use crate::types::resolve_auto_render_scale;
 
 use super::init::{
     create_hdr_targets, create_ldr_target, create_scene_depth, create_scene_hdr_msaa,
 };
 use super::resources::create_tex_sampler_bg;
 use super::{
-    REVERSED_Z_FAR, SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT, SCENE_LDR_FORMAT, sanitize_render_scale,
-    scaled_hdr_dims,
+    PREPASS_NORMAL_ROUGH_FORMAT, REVERSED_Z_FAR, SCENE_DEPTH_FORMAT, SCENE_HDR_FORMAT,
+    SCENE_LDR_FORMAT, sanitize_render_scale, scaled_hdr_dims,
 };
 
 /// Lazily allocated Desktop-only Prepass targets shared by GTAO and SSR (`normal_rough`,
-/// `scene_depth_1x`, `depth_resolve_bg`, and MSAA 3D cabin composite buffer `cab_1x`).
+/// `scene_depth_1x`, and `depth_resolve_bg`).
 pub(crate) struct PrepassTargets {
     pub(crate) hdr_width: u32,
     pub(crate) hdr_height: u32,
@@ -25,7 +26,6 @@ pub(crate) struct PrepassTargets {
     pub(crate) normal_rough_1x_view: wgpu::TextureView,
     pub(crate) normal_rough_msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
     pub(crate) scene_depth_1x: Option<(wgpu::Texture, wgpu::TextureView)>,
-    pub(crate) cab_1x: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) depth_resolve_bg: Option<wgpu::BindGroup>,
 }
 
@@ -38,8 +38,6 @@ impl PrepassTargets {
         hdr_height: u32,
         msaa_samples: u32,
         scene_depth_view: &wgpu::TextureView,
-        blit_tex_bgl: &wgpu::BindGroupLayout,
-        blit_linear_sampler: &wgpu::Sampler,
         depth_resolve_bgl: &wgpu::BindGroupLayout,
     ) -> Self {
         let normal_rough_1x = device.create_texture(&wgpu::TextureDescriptor {
@@ -52,7 +50,7 @@ impl PrepassTargets {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SCENE_HDR_FORMAT,
+            format: PREPASS_NORMAL_ROUGH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -71,7 +69,7 @@ impl PrepassTargets {
                 mip_level_count: 1,
                 sample_count: msaa_samples,
                 dimension: wgpu::TextureDimension::D2,
-                format: SCENE_HDR_FORMAT,
+                format: PREPASS_NORMAL_ROUGH_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -101,34 +99,6 @@ impl PrepassTargets {
             (tex, view)
         });
 
-        let cab_1x = (msaa_samples > 1).then(|| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("openkor-cab-1x"),
-                size: wgpu::Extent3d {
-                    width: hdr_width,
-                    height: hdr_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SCENE_HDR_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = create_tex_sampler_bg(
-                device,
-                "openkor-cab-1x-blit-bg",
-                blit_tex_bgl,
-                &view,
-                blit_linear_sampler,
-            );
-            (tex, view, bg)
-        });
-
         let depth_resolve_bg = (msaa_samples > 1).then(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("openkor-depth-resolve-bg"),
@@ -150,7 +120,12 @@ impl PrepassTargets {
                     view: &normal_rough_1x_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.5,
+                            g: 0.5,
+                            b: 1.0,
+                            a: 0.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -174,22 +149,6 @@ impl PrepassTargets {
                 ..Default::default()
             });
         }
-        if let Some((_, cab_view, _)) = &cab_1x {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("openkor-cab-1x-clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: cab_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-        }
         queue.submit(core::iter::once(encoder.finish()));
 
         Self {
@@ -200,7 +159,6 @@ impl PrepassTargets {
             normal_rough_1x_view,
             normal_rough_msaa,
             scene_depth_1x,
-            cab_1x,
             depth_resolve_bg,
         }
     }
@@ -384,7 +342,8 @@ impl AoTargets {
     }
 }
 
-/// Lazily allocated Desktop-only targets for Pass 6 Hi-Z + SSR + bilateral composite.
+/// Lazily allocated Desktop-only targets for Pass 6 split single-mip Hi-Z + SSR + bilateral
+/// composite + MSAA 3D cabin composite buffer `cab_1x`.
 pub(crate) struct SsrTargets {
     pub(crate) hdr_width: u32,
     pub(crate) hdr_height: u32,
@@ -392,14 +351,19 @@ pub(crate) struct SsrTargets {
     pub(crate) ssr_width: u32,
     pub(crate) ssr_height: u32,
     pub(crate) scale_divisor: u32,
-    pub(crate) _depth_hiz: wgpu::Texture,
-    pub(crate) hiz_mip_views: Vec<wgpu::TextureView>,
-    pub(crate) hiz_mip_dims: Vec<(u32, u32)>,
-    pub(crate) hiz_src_bgs: Vec<wgpu::BindGroup>,
+    pub(crate) _depth_hiz_0: wgpu::Texture,
+    pub(crate) depth_hiz_0_view: wgpu::TextureView,
+    pub(crate) hiz_0_dims: (u32, u32),
+    pub(crate) hiz_src_0_bg: wgpu::BindGroup,
+    pub(crate) _depth_hiz_1: wgpu::Texture,
+    pub(crate) depth_hiz_1_view: wgpu::TextureView,
+    pub(crate) hiz_1_dims: (u32, u32),
+    pub(crate) hiz_src_1_bg: wgpu::BindGroup,
     pub(crate) _ssr_ping: wgpu::Texture,
     pub(crate) ssr_ping_view: wgpu::TextureView,
     pub(crate) _ssr_pong: wgpu::Texture,
     pub(crate) ssr_pong_view: wgpu::TextureView,
+    pub(crate) cab_1x: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) ssr_bgs: [wgpu::BindGroup; 2],
     pub(crate) ssr_composite_bgs: [wgpu::BindGroup; 2],
     pub(crate) ssr_curr_index: usize,
@@ -421,6 +385,8 @@ impl SsrTargets {
         env_cube_view: &wgpu::TextureView,
         ssr_ub: &wgpu::Buffer,
         env_linear_sampler: &wgpu::Sampler,
+        blit_tex_bgl: &wgpu::BindGroupLayout,
+        blit_linear_sampler: &wgpu::Sampler,
         depth_hiz_from_depth_bgl: &wgpu::BindGroupLayout,
         depth_hiz_from_hiz_bgl: &wgpu::BindGroupLayout,
         ssr_bgl: &wgpu::BindGroupLayout,
@@ -453,59 +419,76 @@ impl SsrTargets {
         let (ssr_ping, ssr_ping_view) = mk_ssr_tex("openkor-ssr-ping");
         let (ssr_pong, ssr_pong_view) = mk_ssr_tex("openkor-ssr-pong");
 
-        // Conservative Max-Z Reversed-Z Hi-Z pyramid (`1/2`, `1/4` res, `R32Float`).
-        let hiz_w0 = (hdr_width / 2).max(1);
-        let hiz_h0 = (hdr_height / 2).max(1);
-        let max_levels = (32 - hiz_w0.max(hiz_h0).leading_zeros()).max(1);
-        let hiz_mips = max_levels.min(2);
-        let depth_hiz = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("openkor-depth-hiz"),
-            size: wgpu::Extent3d {
-                width: hiz_w0,
-                height: hiz_h0,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: hiz_mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+        let cab_1x = (msaa_samples > 1).then(|| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("openkor-cab-1x"),
+                size: wgpu::Extent3d {
+                    width: hdr_width,
+                    height: hdr_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = create_tex_sampler_bg(
+                device,
+                "openkor-cab-1x-blit-bg",
+                blit_tex_bgl,
+                &view,
+                blit_linear_sampler,
+            );
+            (tex, view, bg)
         });
-        let depth_hiz_full_view = depth_hiz.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut hiz_mip_views = Vec::with_capacity(hiz_mips as usize);
-        let mut hiz_mip_dims = Vec::with_capacity(hiz_mips as usize);
-        for level in 0..hiz_mips {
-            let mw = (hiz_w0 >> level).max(1);
-            let mh = (hiz_h0 >> level).max(1);
-            hiz_mip_dims.push((mw, mh));
-            hiz_mip_views.push(depth_hiz.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("openkor-depth-hiz-mip"),
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            }));
-        }
-        let mut hiz_src_bgs = Vec::with_capacity(hiz_mips as usize);
-        hiz_src_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+
+        // Split single-mip conservative Max-Z Reversed-Z Hi-Z targets (`1/2`, `1/4` res, `R32Float`)
+        // to avoid same-texture mip-to-mip barrier stalls on Metal/Vulkan (Deviation DEV-041).
+        let hiz_0_dims = ((hdr_width / 2).max(1), (hdr_height / 2).max(1));
+        let hiz_1_dims = ((hiz_0_dims.0 / 2).max(1), (hiz_0_dims.1 / 2).max(1));
+        let mk_hiz_tex = |label: &'static str, (w, h): (u32, u32)| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (depth_hiz_0, depth_hiz_0_view) = mk_hiz_tex("openkor-depth-hiz-0", hiz_0_dims);
+        let (depth_hiz_1, depth_hiz_1_view) = mk_hiz_tex("openkor-depth-hiz-1", hiz_1_dims);
+        let hiz_src_0_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-depth-hiz-src-0-bg"),
             layout: depth_hiz_from_depth_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(resolved_depth_view),
             }],
-        }));
-        for level in 1..(hiz_mips as usize) {
-            hiz_src_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("openkor-depth-hiz-src-mip-bg"),
-                layout: depth_hiz_from_hiz_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&hiz_mip_views[level - 1]),
-                }],
-            }));
-        }
+        });
+        let hiz_src_1_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("openkor-depth-hiz-src-1-bg"),
+            layout: depth_hiz_from_hiz_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&depth_hiz_0_view),
+            }],
+        });
 
         let mk_ssr_bg = |label: &'static str, prev_view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -546,7 +529,11 @@ impl SsrTargets {
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&depth_hiz_full_view),
+                        resource: wgpu::BindingResource::TextureView(&depth_hiz_0_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(&depth_hiz_1_view),
                     },
                 ],
             })
@@ -604,7 +591,23 @@ impl SsrTargets {
                 ..Default::default()
             });
         }
-        for hiz_view in &hiz_mip_views {
+        if let Some((_, cab_view, _)) = &cab_1x {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-cab-1x-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cab_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        for hiz_view in [&depth_hiz_0_view, &depth_hiz_1_view] {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("openkor-depth-hiz-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -629,14 +632,19 @@ impl SsrTargets {
             ssr_width,
             ssr_height,
             scale_divisor: div,
-            _depth_hiz: depth_hiz,
-            hiz_mip_views,
-            hiz_mip_dims,
-            hiz_src_bgs,
+            _depth_hiz_0: depth_hiz_0,
+            depth_hiz_0_view,
+            hiz_0_dims,
+            hiz_src_0_bg,
+            _depth_hiz_1: depth_hiz_1,
+            depth_hiz_1_view,
+            hiz_1_dims,
+            hiz_src_1_bg,
             _ssr_ping: ssr_ping,
             ssr_ping_view,
             _ssr_pong: ssr_pong,
             ssr_pong_view,
+            cab_1x,
             ssr_bgs,
             ssr_composite_bgs,
             ssr_curr_index: 0,
@@ -846,6 +854,7 @@ pub(crate) struct FrameTargets {
     pub(crate) hdr_width: u32,
     pub(crate) hdr_height: u32,
     pub(crate) render_scale: f32,
+    pub(crate) auto_render_scale: bool,
     pub(crate) msaa_samples: u32,
     pub(crate) scene_hdr: wgpu::Texture,
     pub(crate) scene_hdr_view: wgpu::TextureView,
@@ -882,10 +891,15 @@ impl FrameTargets {
         scene_width: u32,
         scene_height: u32,
         render_scale: f32,
+        auto_render_scale: bool,
         msaa_samples: u32,
         max_dim: u32,
     ) -> Self {
-        let render_scale = sanitize_render_scale(render_scale);
+        let render_scale = if auto_render_scale {
+            resolve_auto_render_scale(scene_width, scene_height)
+        } else {
+            sanitize_render_scale(render_scale)
+        };
         let (hdr_width, hdr_height) =
             scaled_hdr_dims(scene_width, scene_height, render_scale, max_dim);
         let hdr_targets = create_hdr_targets(device, hdr_width, hdr_height, msaa_samples);
@@ -910,6 +924,7 @@ impl FrameTargets {
             hdr_width,
             hdr_height,
             render_scale,
+            auto_render_scale,
             msaa_samples,
             scene_hdr: hdr_targets.hdr,
             scene_hdr_view: hdr_targets.hdr_view,
@@ -999,6 +1014,9 @@ impl FrameTargets {
         height: u32,
         max_dim: u32,
     ) {
+        if self.auto_render_scale {
+            self.render_scale = resolve_auto_render_scale(width, height);
+        }
         let (new_hdr_w, new_hdr_h) = scaled_hdr_dims(width, height, self.render_scale, max_dim);
         let hdr_targets = create_hdr_targets(device, new_hdr_w, new_hdr_h, self.msaa_samples);
         let (scene_ldr, scene_ldr_view) = create_ldr_target(device, width, height);
@@ -1032,5 +1050,60 @@ impl FrameTargets {
         self.ssr = None;
         self.bloom = None;
         self.fxaa = None;
+    }
+
+    /// Exact byte footprint of all currently allocated `FrameTargets` GPU textures.
+    pub(crate) fn estimated_vram_bytes(&self) -> u64 {
+        let hdr_px = (self.hdr_width as u64) * (self.hdr_height as u64);
+        let scene_px = (self.scene_width as u64) * (self.scene_height as u64);
+        let msaa = self.msaa_samples.max(1) as u64;
+
+        let mut total = hdr_px * 8 + hdr_px * 4 * msaa + scene_px * 4;
+        if self.scene_hdr_msaa.is_some() {
+            total += hdr_px * 8 * msaa;
+        }
+        if let Some(prepass) = &self.prepass {
+            let pp_px = (prepass.hdr_width as u64) * (prepass.hdr_height as u64);
+            let pp_msaa = prepass.msaa_samples.max(1) as u64;
+            total += pp_px * 4;
+            if prepass.normal_rough_msaa.is_some() {
+                total += pp_px * 4 * pp_msaa;
+            }
+            if prepass.scene_depth_1x.is_some() {
+                total += pp_px * 4;
+            }
+        }
+        if let Some(ao) = &self.ao {
+            let ao_px = (ao.ao_width as u64) * (ao.ao_height as u64);
+            total += 3 * ao_px;
+        }
+        if let Some(ssr) = &self.ssr {
+            let ssr_px = (ssr.ssr_width as u64) * (ssr.ssr_height as u64);
+            let hiz0_px = (ssr.hiz_0_dims.0 as u64) * (ssr.hiz_0_dims.1 as u64);
+            let hiz1_px = (ssr.hiz_1_dims.0 as u64) * (ssr.hiz_1_dims.1 as u64);
+            total += 2 * ssr_px * 8 + hiz0_px * 4 + hiz1_px * 4;
+            if ssr.cab_1x.is_some() {
+                total += (ssr.hdr_width as u64) * (ssr.hdr_height as u64) * 8;
+            }
+        }
+        if let Some(bloom) = &self.bloom {
+            for &(mw, mh) in &bloom.mip_dims {
+                total += (mw as u64) * (mh as u64) * 8;
+            }
+        }
+        if let Some(fxaa) = &self.fxaa {
+            total += (fxaa.scene_width as u64) * (fxaa.scene_height as u64) * 4;
+        }
+        if let Some((_, _, gw, gh, _)) = &self.grabbed_scene {
+            total += (*gw as u64) * (*gh as u64) * 4;
+        }
+        if let Some((_, _, gw, gh, fmt)) = &self.glass_env_target {
+            let bpp = match fmt {
+                wgpu::TextureFormat::Rgba16Float => 8u64,
+                _ => 4u64,
+            };
+            total += (*gw as u64) * (*gh as u64) * bpp;
+        }
+        total
     }
 }

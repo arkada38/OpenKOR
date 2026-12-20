@@ -1445,6 +1445,7 @@ mod tests {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            ..crate::RenderConfig::default()
         })
         .expect("offscreen engine");
         let empty = TxrImage {

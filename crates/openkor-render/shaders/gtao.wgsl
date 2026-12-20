@@ -41,10 +41,14 @@ fn bayer4x4_ao(p: vec2<i32>) -> f32 {
 fn reconstruct_view_pos(full_xy: vec2<i32>, depth: f32) -> vec3<f32> {
     let full_dims = max(u.dims.xy, vec2<f32>(1.0));
     let uv = (vec2<f32>(full_xy) + vec2<f32>(0.5)) / full_dims;
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let vp = u.inv_proj * ndc;
-    let inv_w = select(1.0, 1.0 / vp.w, abs(vp.w) > 1e-6);
-    return vp.xyz * inv_w;
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
+    let inv_w = select(1.0, 1.0 / vw, abs(vw) > 1e-6);
+    let vx = (ndc_x * u.inv_proj[0].x + u.inv_proj[3].x) * inv_w;
+    let vy = (ndc_y * u.inv_proj[1].y + u.inv_proj[3].y) * inv_w;
+    let vz = (depth * u.inv_proj[2].z + u.inv_proj[3].z) * inv_w;
+    return vec3<f32>(vx, vy, vz);
 }
 
 @fragment
@@ -73,7 +77,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
 
-    let world_n = oct_decode(nr.xy);
+    let world_n = oct_decode(nr.xy * 2.0 - vec2<f32>(1.0));
     let view_mat3 = mat3x3<f32>(u.view[0].xyz, u.view[1].xyz, u.view[2].xyz);
     let vn_raw = view_mat3 * world_n;
     let vn_len = length(vn_raw);

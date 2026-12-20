@@ -1,0 +1,8 @@
+## ADDED Requirements
+
+### Requirement: Live Auto Render Scale, Unbroken Standalone GTAO, and Fused Rendering with Oracle Invariance
+`InteractiveGameApp`, `LiveGameSession`, and `openkor.rs` SHALL forward `auto_render_scale` across startup, `on_resumed`, headless capture, and `UiAction::SetOpenKorGraphics` into `RenderConfig` and `RenderEngine` (honoring explicit `--render-scale` CLI overrides without clobbering disk `auto`), keep standalone Desktop GTAO (`prepass_active && !ssr_active`) inside an unbroken MSAA `ScenePass` after Pass 5 opaque draws, and render fused SSR/Cab frames while keeping `openkor-oracle` bit-exact.
+
+#### Scenario: Live session runs Auto HiDPI render scale, compact 32-bit Prepass, unbroken standalone GTAO, and fused SSR/Cab passes with Oracle parity
+- **WHEN** `LiveGameSession` renders rainy cab and chase frames with `High` (`auto_render_scale = true`, `4× MSAA`, GTAO + SSR + top mirror) and standalone GTAO (`Medium`, `ao = true`, `4× MSAA`) on an offscreen `RenderEngine` alongside an unrendered headless `LiveGameSession`, then resizes to a HiDPI resolution and toggles explicit `render_scale` and `Classic`
+- **THEN** `engine.auto_render_scale()` tracks `SetOpenKorGraphics` and `on_resumed` cleanly without resetting `render_scale_pct` to `100`, `hdr_size()` scales automatically on HiDPI resizes while native mirror bezels remain in `scene_size()`, standalone GTAO keeps 4× MSAA cab rendering with zero `cab_1x` allocation, `last_flush_stats().fused_composite_passes > 0` during rainy SSR frames, and every `oracle_frame_snapshot` matches headless stepping bit-for-bit

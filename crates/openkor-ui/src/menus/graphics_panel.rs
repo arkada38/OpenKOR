@@ -8,8 +8,8 @@ use crate::draw_list::{TextAlign, UiColor, UiDrawList, UiFontId, UiImageRef, UiP
 use crate::input::{UiAction, UiOptions};
 use crate::openkor_settings::{
     DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS, GraphicsPreset, MAP_ICON_SCALE_PRESETS_PCT,
-    MAP_LINE_WIDTH_PRESETS_PCT, RENDER_SCALE_PRESETS_PCT, ZOOM_XPYRAMID_CENTI_DEFAULT,
-    fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
+    MAP_LINE_WIDTH_PRESETS_PCT, RENDER_SCALE_PCT_AUTO, RENDER_SCALE_PRESETS_PCT,
+    ZOOM_XPYRAMID_CENTI_DEFAULT, fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
 };
 use crate::widgets::RetailButtonSpec;
 
@@ -320,7 +320,11 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
         ),
         1 => (
             "Масштаб рендера",
-            format!("{}%", options.openkor.render_scale_pct),
+            if options.openkor.render_scale_pct == RENDER_SCALE_PCT_AUTO {
+                "Авто".to_owned()
+            } else {
+                format!("{}%", options.openkor.render_scale_pct)
+            },
         ),
         2 => (
             "Без упрощения LOD",

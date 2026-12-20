@@ -112,7 +112,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         if (nr.w <= 0.0) {
             discard;
         }
-        let n = oct_decode(nr.xy);
+        let n = oct_decode(nr.xy * 2.0 - vec2<f32>(1.0));
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 0.0);
     }
 

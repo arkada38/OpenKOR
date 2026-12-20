@@ -176,8 +176,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_pacing_update: Option<PresentationPacing>,
     /// Pending scene MSAA sample-count change emitted by `dev_menu` Tab 5 or Graphics UI.
     pub(in crate::live_game) pending_msaa_update: Option<u32>,
-    /// Pending decoupled 3D render-scale change emitted by Graphics UI.
-    pub(in crate::live_game) pending_render_scale_update: Option<f32>,
+    /// Pending decoupled 3D render-scale change `(auto_render_scale, explicit_scale)` emitted by Graphics UI.
+    pub(in crate::live_game) pending_render_scale_update: Option<(bool, f32)>,
     /// Pending CSM shadow quality change applied on next `render()` to allocate/release shadow targets.
     pub(in crate::live_game) pending_shadow_quality_update: Option<openkor_render::ShadowQuality>,
     pub(in crate::live_game) pending_reflection_quality_update:
@@ -557,6 +557,12 @@ impl LiveGameSession {
     #[must_use]
     pub fn render_scale(&self) -> f32 {
         self.ui.options.openkor.render_scale()
+    }
+
+    /// Returns `true` when HiDPI automatic 3D internal render scaling is active (`render_scale_pct=auto`).
+    #[must_use]
+    pub fn auto_render_scale(&self) -> bool {
+        self.ui.options.openkor.is_auto_render_scale()
     }
 
     /// Synchronizes adapter-supported MSAA presets and the active sample count from `engine`.
@@ -2065,8 +2071,12 @@ impl LiveGameSession {
                 self.needs_scene_grab = true;
             }
         }
-        if let Some(req_scale) = self.pending_render_scale_update.take() {
-            engine.set_render_scale(req_scale);
+        if let Some((auto_scale, req_scale)) = self.pending_render_scale_update.take() {
+            if auto_scale {
+                engine.set_auto_render_scale(true);
+            } else {
+                engine.set_render_scale(req_scale);
+            }
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }

@@ -1559,6 +1559,7 @@ fn cab_gauges_and_retail_hud_preserve_oracle_invariance() {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
         })
     else {
         return;
@@ -1693,6 +1694,7 @@ fn retail_menus_loading_esc_and_f1_pause_render_and_capture_thumbnail() {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
         })
     else {
         return;
@@ -2326,6 +2328,7 @@ fn retail_rain_splashes_windshield_and_wipers_render_cleanly() {
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
         })
     else {
         return;
@@ -2480,6 +2483,7 @@ fn retail_4d_2b4_economy_f4_f5_gas_service_endgame_and_devmenu_render_cleanly() 
             vsync: false,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
         })
     else {
         return;
@@ -6896,6 +6900,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         vsync: false,
         msaa_samples: 1,
         render_scale: 0.75,
+        auto_render_scale: false,
     }) else {
         return;
     };
@@ -6936,6 +6941,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::Ultra,
         msaa_samples: 1,
         render_scale: 1.25,
+        auto_render_scale: false,
         no_lod: true,
         draw_distance_scale: 1.5,
         clustered_lighting: true,
@@ -6982,6 +6988,7 @@ fn phase1_render_scale_no_lod_draw_distance_mirrors_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::Low,
         msaa_samples: 1,
         render_scale: 0.50,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
@@ -7114,6 +7121,7 @@ fn phase2_materials_ini_vfs_overlay_and_pass_timings_contract() {
         vsync: false,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
     }) else {
         return;
     };
@@ -7161,6 +7169,7 @@ fn phase2_immutable_scene_graph_during_live_render_and_dev_menu_pass_timings() {
         vsync: false,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
     }) else {
         return;
     };
@@ -7358,6 +7367,7 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::High,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
@@ -7443,6 +7453,7 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             preset: openkor_ui::GraphicsPreset::Classic,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
@@ -7616,6 +7627,7 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
             preset: openkor_ui::GraphicsPreset::Classic,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
@@ -7660,6 +7672,7 @@ fn phase4_csm_live_world_timings_debug_view_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::Ultra,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
@@ -7760,6 +7773,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             preset: openkor_ui::GraphicsPreset::High,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: true,
@@ -7816,6 +7830,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         preset: openkor_ui::GraphicsPreset::Low,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
@@ -7854,6 +7869,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
         preset: openkor_ui::GraphicsPreset::Custom,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: false,
@@ -7889,6 +7905,7 @@ fn phase4_spot_shadow_atlas_live_night_timings_debug_view_and_oracle_invariance(
             preset: openkor_ui::GraphicsPreset::Classic,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
@@ -8053,6 +8070,7 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
             preset: openkor_ui::GraphicsPreset::Custom,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
@@ -8090,6 +8108,7 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::Classic,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: false,
@@ -8126,6 +8145,7 @@ fn phase5_wet_roads_env_probe_timings_debug_views_and_oracle_invariance() {
 
 #[test]
 fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use openkor_render::{ReflectionQuality, RenderConfig};
     use openkor_vfs::HostFs;
 
@@ -8238,6 +8258,7 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             preset: openkor_ui::GraphicsPreset::Custom,
             msaa_samples: eff_msaa,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
@@ -8279,6 +8300,7 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::Medium,
         msaa_samples: eff_msaa,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: true,
@@ -8320,6 +8342,7 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
         preset: openkor_ui::GraphicsPreset::Classic,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: false,
@@ -8355,6 +8378,7 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
             preset: openkor_ui::GraphicsPreset::Ultra,
             msaa_samples: eff_msaa,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: true,
@@ -8412,6 +8436,7 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
 
 #[test]
 fn phase6_live_postprocess_bloom_gtao_fxaa_cli_and_oracle_invariance() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use openkor_render::RenderConfig;
     use openkor_vfs::HostFs;
 
@@ -8425,6 +8450,7 @@ fn phase6_live_postprocess_bloom_gtao_fxaa_cli_and_oracle_invariance() {
         vsync: false,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
     }) {
         Ok(e) => e,
         Err(_) => return,
@@ -8530,6 +8556,7 @@ fn phase6_live_postprocess_bloom_gtao_fxaa_cli_and_oracle_invariance() {
             preset: openkor_ui::GraphicsPreset::Classic,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.0,
             clustered_lighting: false,
@@ -8895,6 +8922,7 @@ fn windscreen_teardrop_beads_shade_height_gradient_and_clear_under_wipers() {
 
 #[test]
 fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use openkor_render::RenderConfig;
     use openkor_vfs::HostFs;
 
@@ -8908,6 +8936,7 @@ fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
         vsync: false,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
     }) {
         Ok(e) => e,
         Err(_) => return,
@@ -8941,6 +8970,7 @@ fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
             preset: openkor_ui::GraphicsPreset::High,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
             no_lod: false,
             draw_distance_scale: 1.5,
             clustered_lighting: true,
@@ -9023,6 +9053,7 @@ fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
         preset: openkor_ui::GraphicsPreset::Custom,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.5,
         clustered_lighting: true,
@@ -9052,6 +9083,7 @@ fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
         preset: openkor_ui::GraphicsPreset::Classic,
         msaa_samples: 1,
         render_scale: 1.0,
+        auto_render_scale: false,
         no_lod: false,
         draw_distance_scale: 1.0,
         clustered_lighting: false,
@@ -9075,5 +9107,207 @@ fn phase6_2_live_atmosphere_interp_zoom_and_oracle_parity() {
         live.host.oracle_frame_snapshot(0, false),
         headless.host.oracle_frame_snapshot(0, false),
         "Phase 6.2 Classic toggle must remain Oracle bit-exact"
+    );
+}
+
+#[test]
+fn phase7_1_hidpi_auto_scale_pass_fusion_and_oracle_parity() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+        width: 1920,
+        height: 1080,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 4,
+        render_scale: 1.0,
+        auto_render_scale: true,
+    }) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    let vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 7.1 live session");
+    let mut headless = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open Phase 7.1 headless session");
+
+    // 1. Apply High with Auto render scale + 4x MSAA + GTAO + SSR and verify ui_actions preserves Auto (0).
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::High,
+        msaa_samples: 4,
+        render_scale: 1.0,
+        auto_render_scale: true,
+        no_lod: true,
+        draw_distance_scale: 1.5,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::High,
+        reflections: openkor_ui::ReflectionQuality::High,
+        bloom: true,
+        ao: !cfg!(target_os = "android"),
+        fxaa: true,
+        atmospheric_fog: true,
+        tire_smoke: true,
+    }]);
+    assert!(
+        live.auto_render_scale(),
+        "SetOpenKorGraphics with auto_render_scale=true must preserve RENDER_SCALE_PCT_AUTO"
+    );
+    assert_eq!(
+        live.ui.options.openkor.render_scale_pct,
+        openkor_ui::RENDER_SCALE_PCT_AUTO
+    );
+
+    // Rainy night across cab view (mode 0) and chase view (mode 1).
+    live.host.world.core.weather.dev_set_hour(23.0);
+    headless.host.world.core.weather.dev_set_hour(23.0);
+    live.execute_ui_actions(vec![UiAction::DevSetWeatherIntensity {
+        level: 1.0,
+        zone: 0,
+    }]);
+    headless.execute_ui_actions(vec![UiAction::DevSetWeatherIntensity {
+        level: 1.0,
+        zone: 0,
+    }]);
+
+    live.host.world.core.player_view.camera_mode_1400 = 0;
+    headless.host.world.core.player_view.camera_mode_1400 = 0;
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_cab = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 7.1 rainy cab render");
+    assert!(batches_cab > 0);
+    let _ = engine.present();
+    assert!(engine.auto_render_scale());
+    assert_eq!(engine.hdr_size(), (1920, 1080));
+    if !cfg!(target_os = "android") {
+        assert!(
+            engine.last_flush_stats().fused_composite_passes > 0,
+            "rainy Desktop SSR cab frame must fuse SSR/Cab composite passes into PostSsr1x"
+        );
+    }
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 2. Resize to Retina 3024x1964 -> Auto render scale drops HDR to 67% (2026x1316) while scene_size stays native.
+    engine.resize(3024, 1964);
+    assert!(engine.auto_render_scale());
+    assert_eq!(engine.scene_size(), (3024, 1964));
+    assert_eq!(engine.hdr_size(), (2026, 1316));
+    live.host.world.core.player_view.camera_mode_1400 = 1;
+    headless.host.world.core.player_view.camera_mode_1400 = 1;
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_retina = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 7.1 Retina Auto chase render");
+    assert!(batches_retina > 0);
+    let _ = engine.present();
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 3. Standalone Desktop GTAO (`Medium` reflections, `ao = true`, `4x MSAA`) stays in unbroken
+    //    MSAA ScenePass with zero `SsrTargets`/`cab_1x` allocation and zero MSAA seed blits.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Custom,
+        msaa_samples: 4,
+        render_scale: 1.0,
+        auto_render_scale: true,
+        no_lod: false,
+        draw_distance_scale: 1.25,
+        clustered_lighting: true,
+        shadows: openkor_ui::ShadowQuality::Medium,
+        reflections: openkor_ui::ReflectionQuality::Medium,
+        bloom: true,
+        ao: !cfg!(target_os = "android"),
+        fxaa: true,
+        atmospheric_fog: true,
+        tire_smoke: true,
+    }]);
+    live.host.world.core.player_view.camera_mode_1400 = 0;
+    headless.host.world.core.player_view.camera_mode_1400 = 0;
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_gtao = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 7.1 standalone GTAO unbroken MSAA cab render");
+    assert!(batches_gtao > 0);
+    let _ = engine.present();
+    assert!(!engine.has_ssr_targets());
+    assert_eq!(
+        engine.last_flush_stats().msaa_seed_blits,
+        0,
+        "standalone Desktop GTAO must stay in unbroken MSAA ScenePass with zero seed blits"
+    );
+    if !cfg!(target_os = "android") {
+        assert!(engine.has_ao_targets());
+        let timings = engine.last_pass_timings();
+        assert!(
+            !timings
+                .iter()
+                .any(|t| t.label == "PostSsr1x" || t.label == "Cab3D"),
+            "standalone Desktop GTAO must stay in unbroken MSAA ScenePass without PostSsr1x/Cab3D: {timings:?}"
+        );
+    }
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+    );
+
+    // 4. Switch to explicit Classic (`100%`, auto=false) -> disables Auto and matches headless Oracle.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Classic,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        auto_render_scale: false,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::Off,
+        reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
+    }]);
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_classic = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 7.1 Classic explicit 100% render");
+    assert!(batches_classic > 0);
+    let _ = engine.present();
+    assert!(!engine.auto_render_scale());
+    assert!(!live.auto_render_scale());
+    assert_eq!(engine.hdr_size(), (3024, 1964));
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
     );
 }

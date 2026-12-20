@@ -63,6 +63,7 @@ fn new_engine(w: u32, h: u32) -> LockedEngine {
         vsync: false,
         msaa_samples: 1,
         render_scale: 1.0,
+        ..RenderConfig::default()
     })
     .expect("offscreen wgpu engine must initialize");
     LockedEngine {

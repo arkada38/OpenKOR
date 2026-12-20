@@ -2509,3 +2509,75 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         }
     );
 }
+
+#[test]
+fn graphics_panel_row1_auto_render_scale_label_and_stepping() {
+    let vfs = MemoryVfs::new();
+    let mut opts = UiOptions::default();
+    opts.openkor
+        .apply_preset(crate::GraphicsPreset::High, 0b111);
+    assert_eq!(opts.openkor.render_scale_pct, crate::RENDER_SCALE_PCT_AUTO);
+    let (lbl, val) = super::graphics_panel::row_label_and_value(1, &opts);
+    assert_eq!(lbl, "Масштаб рендера");
+    assert_eq!(val, "Авто");
+
+    let mut esc = UiScreen::OpenKorGraphics {
+        selected: 0,
+        scroll: 0,
+        return_to: OpenKorGraphicsOrigin::EscMenu,
+    };
+    let mut ptr = MenuPointerState::default();
+    let layout = super::graphics_panel::GraphicsPanelLayout::compute(
+        super::graphics_panel::GraphicsPanelMode::InGameModal,
+        1920.0,
+        1080.0,
+    );
+    let (_, r1_left, _, r1_right) = layout.row_rects(1);
+
+    // Step forward: Auto (0) -> 50%
+    let acts_fwd = esc.handle_pointer_press(
+        r1_right.x + r1_right.w * 0.5,
+        r1_right.y + r1_right.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.render_scale_pct, 50);
+    assert_eq!(
+        super::graphics_panel::row_label_and_value(1, &opts).1,
+        "50%"
+    );
+    assert!(matches!(
+        acts_fwd.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            auto_render_scale: false,
+            render_scale,
+            ..
+        }] if (*render_scale - 0.50).abs() < 1e-4
+    ));
+
+    // Step backward: 50% -> Auto (0)
+    let acts_back = esc.handle_pointer_press(
+        r1_left.x + r1_left.w * 0.5,
+        r1_left.y + r1_left.h * 0.5,
+        1920.0,
+        1080.0,
+        &mut ptr,
+        &mut opts,
+        &vfs,
+    );
+    assert_eq!(opts.openkor.render_scale_pct, crate::RENDER_SCALE_PCT_AUTO);
+    assert_eq!(
+        super::graphics_panel::row_label_and_value(1, &opts).1,
+        "Авто"
+    );
+    assert!(matches!(
+        acts_back.as_slice(),
+        [UiAction::SetOpenKorGraphics {
+            auto_render_scale: true,
+            ..
+        }]
+    ));
+}

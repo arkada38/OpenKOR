@@ -2188,17 +2188,22 @@ impl LiveWorldRenderer {
                         &compiled_vehicles,
                     )?;
 
-                    if ssr_active {
-                        // Pass 6: SSR raymarch + hazard-free bilateral composite onto scene_hdr.
-                        engine.execute_ssr_pass();
-                    }
+                    // Pass 6: Clears `prepass_ready_this_frame` and `ao_ready_this_frame` in all
+                    // prepass modes; when `ssr_active`, also runs Pass 6 Hi-Z + SSR raymarch +
+                    // bilateral composite (fused into Pass 7 `PostSsr1x`). When `!ssr_active`
+                    // (standalone Desktop GTAO), returns early without closing the MSAA `ScenePass`
+                    // so Pass 7 transparents, mirrors, and 3D cab stay in one unbroken MSAA pass
+                    // with zero `cab_1x` allocation (Deviation DEV-041).
+                    engine.execute_ssr_pass();
 
-                    // Pass 7: PostSsr1x (1x scene_hdr + 1x scene_depth_1x / scene_depth).
-                    // BlendedZWriters + Argb4444 terrain foliage ALWAYS run here (both 1x and 4x
-                    // MSAA) strictly after SSR so wet-road normals behind bushes/fences/people
-                    // never bleed puddle reflections onto them.
-                    engine.begin_post_ssr_scene_pass();
-                    post_ssr_open = true;
+                    if ssr_active {
+                        // Pass 7: PostSsr1x (1x scene_hdr + 1x scene_depth_1x / scene_depth).
+                        // BlendedZWriters + Argb4444 terrain foliage ALWAYS run here (both 1x and 4x
+                        // MSAA) strictly after SSR so wet-road normals behind bushes/fences/people
+                        // never bleed puddle reflections onto them.
+                        engine.begin_post_ssr_scene_pass();
+                        post_ssr_open = true;
+                    }
 
                     if let Some(terrain_clu) = terrain_active_cluster
                         && let Some(terrain) = self.terrain.as_mut()
@@ -2382,8 +2387,12 @@ impl LiveWorldRenderer {
                     false
                 };
                 if cab_render_info.is_some() || will_draw_chase_panel {
-                    let in_cab_msaa = engine.begin_cab_msaa_pass();
-                    if !in_cab_msaa {
+                    let in_cab_msaa = if ssr_active {
+                        engine.begin_cab_msaa_pass()
+                    } else {
+                        false
+                    };
+                    if ssr_active && !in_cab_msaa {
                         engine.begin_post_ssr_scene_pass();
                     }
                     let cab_res = (|| -> Result<(), RenderError> {
@@ -2412,13 +2421,15 @@ impl LiveWorldRenderer {
                     })();
                     if in_cab_msaa {
                         engine.end_cab_msaa_pass();
-                    } else {
+                    } else if ssr_active {
                         engine.end_post_ssr_scene_pass();
                     }
                     cab_res?;
                 }
 
-                // Trailing PostSsr1x Pass 6: Top center rear-view mirror over the 3D cab roof.
+                // Trailing Pass 6: Top center rear-view mirror over the 3D cab roof
+                // (`PostSsr1x` with fused CabComposite when `ssr_active`, or unbroken MSAA
+                // `ScenePass` during standalone Desktop GTAO).
                 let want_top_mirror = !active_roots.is_empty()
                     && !in_free_cam
                     && host.world.core.player_view.camera_mode_1400 == 0
@@ -2436,10 +2447,14 @@ impl LiveWorldRenderer {
                         vehicle_items: &vehicle_items,
                         player_mirror: player_mirror_geom.as_ref(),
                     };
-                    engine.begin_post_ssr_scene_pass();
+                    if ssr_active {
+                        engine.begin_post_ssr_scene_pass();
+                    }
                     let top_res =
                         self.render_top_mirror_pass(engine, host, &frame_ctx, &mirror_ctx);
-                    engine.end_post_ssr_scene_pass();
+                    if ssr_active {
+                        engine.end_post_ssr_scene_pass();
+                    }
                     total_batches += top_res?;
                 }
             } else {

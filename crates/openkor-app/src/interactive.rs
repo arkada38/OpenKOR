@@ -188,7 +188,11 @@ impl AppDelegate for InteractiveGameApp {
         self.pacer.set_max_fps(pacing.max_fps);
         if let Some(eng) = self.engine.as_mut() {
             eng.set_vsync(pacing.vsync);
-            eng.set_render_scale(self.session.render_scale());
+            if self.session.auto_render_scale() {
+                eng.set_auto_render_scale(true);
+            } else {
+                eng.set_render_scale(self.session.render_scale());
+            }
             if let Err(err) = eng.resume_surface(win, w, h) {
                 log::error!("openkor: resume_surface failed: {err}");
             }
@@ -199,19 +203,21 @@ impl AppDelegate for InteractiveGameApp {
                 vsync: pacing.vsync,
                 msaa_samples: self.session.msaa_samples(),
                 render_scale: self.session.render_scale(),
+                auto_render_scale: self.session.auto_render_scale(),
                 ..RenderConfig::default()
             };
             match RenderEngine::new_with_surface(win, ctx.display_handle(), cfg) {
                 Ok(eng) => {
                     self.session.sync_msaa_from_engine(&eng);
                     log::info!(
-                        "openkor: wgpu initialized on {:?} ({}, vsync={}, max_fps={}, msaa={}x, scale={:.0}%)",
+                        "openkor: wgpu initialized on {:?} ({}, vsync={}, max_fps={}, msaa={}x, scale={:.0}%, auto={})",
                         eng.adapter_info().backend,
                         eng.adapter_info().name,
                         pacing.vsync,
                         pacing.max_fps,
                         eng.msaa_samples(),
                         eng.render_scale() * 100.0,
+                        eng.auto_render_scale(),
                     );
                     self.engine = Some(Box::new(eng));
                 }

@@ -3219,6 +3219,7 @@ mod tests {
             vsync: false,
             msaa_samples: 4,
             render_scale: 1.0,
+            ..crate::RenderConfig::default()
         }) else {
             return;
         };

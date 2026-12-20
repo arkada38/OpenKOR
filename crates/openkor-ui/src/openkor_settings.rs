@@ -14,9 +14,12 @@ use crate::input::{TOUCH_MAX_SAFE_INSET_PX, TouchHudConfig, TouchSteerMode};
 /// VFS filename for OpenKOR user-facing preferences.
 pub const OPENKOR_INI_PATH: &str = "openkor.ini";
 
-/// Minimum 3D internal render scale percentage (`50%` = `0.50x`).
+/// Sentinel value for HiDPI-aware automatic 3D internal render scaling (`"auto"` in `openkor.ini`).
+/// Deviation DEV-041.
+pub const RENDER_SCALE_PCT_AUTO: u32 = 0;
+/// Minimum explicit 3D internal render scale percentage (`50%` = `0.50x`).
 pub const RENDER_SCALE_PCT_MIN: u32 = 50;
-/// Maximum 3D internal render scale percentage (`150%` = `1.50x`).
+/// Maximum explicit 3D internal render scale percentage (`150%` = `1.50x`).
 pub const RENDER_SCALE_PCT_MAX: u32 = 150;
 /// Minimum draw-distance scale percentage (`100%` = `1.0x`, bit-identical to retail).
 pub const DRAW_DISTANCE_PCT_MIN: u32 = 100;
@@ -37,8 +40,9 @@ pub const MAP_ICON_SCALE_PCT_MIN: u32 = 75;
 /// Maximum map/minimap icon and label scale percentage (`175%`).
 pub const MAP_ICON_SCALE_PCT_MAX: u32 = 175;
 
-/// Discrete UI presets for 3D Render Scale (`%`).
-pub const RENDER_SCALE_PRESETS_PCT: [u32; 8] = [50, 60, 75, 85, 100, 115, 125, 150];
+/// Discrete UI presets for 3D Render Scale (`0` = HiDPI Auto, otherwise explicit `%`).
+pub const RENDER_SCALE_PRESETS_PCT: [u32; 9] =
+    [RENDER_SCALE_PCT_AUTO, 50, 60, 75, 85, 100, 115, 125, 150];
 /// Discrete UI presets for Draw Distance (`%`).
 pub const DRAW_DISTANCE_PRESETS_PCT: [u32; 5] = [100, 125, 150, 175, 200];
 /// Discrete UI presets for FPS Cap (`0` = uncapped).
@@ -466,14 +470,26 @@ impl OpenKorSettings {
                 .clamp(ZOOM_XPYRAMID_CENTI_MIN, ZOOM_XPYRAMID_CENTI_MAX);
         }
     }
-    /// Returns the 3D internal render scale in `[0.50, 1.50]`.
+    /// Returns `true` when 3D internal render scale is set to HiDPI automatic mode (`"auto"`).
+    #[inline]
+    #[must_use]
+    pub const fn is_auto_render_scale(&self) -> bool {
+        self.render_scale_pct == RENDER_SCALE_PCT_AUTO
+    }
+
+    /// Returns the explicit 3D render scale multiplier in `[0.50, 1.50]` (`1.0` fallback when in
+    /// HiDPI automatic mode without a viewport size).
     #[inline]
     #[must_use]
     pub fn render_scale(&self) -> f32 {
-        (self
-            .render_scale_pct
-            .clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX) as f32)
-            / 100.0
+        if self.is_auto_render_scale() {
+            1.0
+        } else {
+            (self
+                .render_scale_pct
+                .clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX) as f32)
+                / 100.0
+        }
     }
 
     /// Returns the draw-distance scale multiplier in `[1.0, 2.0]`.
@@ -520,7 +536,7 @@ impl OpenKorSettings {
             }
             GraphicsPreset::Medium => {
                 self.msaa_samples = clamp_msaa_to_supported(2, supported_msaa_mask);
-                self.render_scale_pct = 100;
+                self.render_scale_pct = RENDER_SCALE_PCT_AUTO;
                 self.no_lod = false;
                 self.draw_distance_pct = 125;
                 self.clustered_lighting = true;
@@ -534,7 +550,7 @@ impl OpenKorSettings {
             }
             GraphicsPreset::High => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
-                self.render_scale_pct = 100;
+                self.render_scale_pct = RENDER_SCALE_PCT_AUTO;
                 self.no_lod = true;
                 self.draw_distance_pct = 150;
                 self.clustered_lighting = true;
@@ -548,7 +564,7 @@ impl OpenKorSettings {
             }
             GraphicsPreset::Ultra => {
                 self.msaa_samples = clamp_msaa_to_supported(4, supported_msaa_mask);
-                self.render_scale_pct = 100;
+                self.render_scale_pct = RENDER_SCALE_PCT_AUTO;
                 self.no_lod = true;
                 self.draw_distance_pct = 200;
                 self.clustered_lighting = true;
@@ -601,8 +617,17 @@ impl OpenKorSettings {
         if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "msaa") {
             s.msaa_samples = normalize_msaa_samples(v);
         }
-        if let Some(v) = parse_u32_field(&doc, "GRAPHICS", "render_scale_pct") {
-            s.render_scale_pct = v.clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX);
+        if let Some(raw) = doc.get_utf8("GRAPHICS", "render_scale_pct") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                s.render_scale_pct = RENDER_SCALE_PCT_AUTO;
+            } else if let Ok(v) = trimmed.parse::<u32>() {
+                s.render_scale_pct = if v == RENDER_SCALE_PCT_AUTO {
+                    RENDER_SCALE_PCT_AUTO
+                } else {
+                    v.clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX)
+                };
+            }
         }
         if let Some(v) = parse_bool_field(&doc, "GRAPHICS", "no_lod") {
             s.no_lod = v;
@@ -741,11 +766,15 @@ impl OpenKorSettings {
             "msaa={}\r\n",
             normalize_msaa_samples(self.msaa_samples)
         ));
-        out.push_str(&format!(
-            "render_scale_pct={}\r\n",
-            self.render_scale_pct
-                .clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX)
-        ));
+        if self.render_scale_pct == RENDER_SCALE_PCT_AUTO {
+            out.push_str("render_scale_pct=auto\r\n");
+        } else {
+            out.push_str(&format!(
+                "render_scale_pct={}\r\n",
+                self.render_scale_pct
+                    .clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX)
+            ));
+        }
         out.push_str(&format!("no_lod={}\r\n", i32::from(self.no_lod)));
         out.push_str(&format!(
             "draw_distance_pct={}\r\n",
@@ -973,7 +1002,11 @@ impl OpenKorCliShadow {
             out.msaa_samples = normalize_msaa_samples(m);
         }
         if let Some(rs) = self.render_scale_pct {
-            out.render_scale_pct = rs.clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX);
+            out.render_scale_pct = if rs == RENDER_SCALE_PCT_AUTO {
+                RENDER_SCALE_PCT_AUTO
+            } else {
+                rs.clamp(RENDER_SCALE_PCT_MIN, RENDER_SCALE_PCT_MAX)
+            };
         }
         if let Some(nl) = self.no_lod {
             out.no_lod = nl;
@@ -1095,7 +1128,8 @@ mod tests {
         s.apply_preset(GraphicsPreset::High, 0b111);
         assert_eq!(s.preset, GraphicsPreset::High);
         assert_eq!(s.msaa_samples, 4);
-        assert_eq!(s.render_scale_pct, 100);
+        assert_eq!(s.render_scale_pct, RENDER_SCALE_PCT_AUTO);
+        assert!(s.is_auto_render_scale());
         assert!(s.no_lod);
         assert_eq!(s.draw_distance_pct, 150);
         assert!(s.clustered_lighting);
@@ -1106,7 +1140,8 @@ mod tests {
 
         s.apply_preset(GraphicsPreset::Ultra, 0b011); // adapter only supports 1x/2x
         assert_eq!(s.msaa_samples, 2);
-        assert_eq!(s.render_scale_pct, 100);
+        assert_eq!(s.render_scale_pct, RENDER_SCALE_PCT_AUTO);
+        assert!(s.is_auto_render_scale());
         assert_eq!(s.draw_distance_pct, 200);
         assert!(s.clustered_lighting);
         assert_eq!(s.shadows, ShadowQuality::Ultra);
@@ -1120,6 +1155,7 @@ mod tests {
         s.map_icon_scale_pct = 125;
 
         let encoded = s.encode_ini();
+        assert!(encoded.contains("render_scale_pct=auto"));
         assert!(encoded.contains("clustered_lighting=1"));
         assert!(encoded.contains("shadows=ultra"));
         assert!(encoded.contains("reflections=ultra"));
@@ -1134,6 +1170,22 @@ mod tests {
         let parsed = OpenKorSettings::parse_openkor_ini(encoded.as_bytes());
         assert_eq!(parsed, s);
         assert!((parsed.zoom_xpyramid() - 1.35).abs() < 1e-4);
+
+        // Numeric `0` and case-insensitive `AUTO` both parse as `RENDER_SCALE_PCT_AUTO`.
+        assert_eq!(
+            OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\nrender_scale_pct=0\r\n")
+                .render_scale_pct,
+            RENDER_SCALE_PCT_AUTO
+        );
+        assert_eq!(
+            OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\nrender_scale_pct=AUTO\r\n")
+                .render_scale_pct,
+            RENDER_SCALE_PCT_AUTO
+        );
+        // Pre-7.1 INI without `render_scale_pct` preserves explicit `100` rather than forcing auto.
+        let legacy_high_rs = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=High\r\n");
+        assert_eq!(legacy_high_rs.render_scale_pct, 100);
+        assert!(!legacy_high_rs.is_auto_render_scale());
 
         // Legacy pre-Phase-6.2 INI files without Phase 6.2 keys derive cleanly from `preset`.
         let legacy_custom = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=Custom\r\n");
@@ -1273,7 +1325,10 @@ mod tests {
         );
         assert_eq!(disk.preset, GraphicsPreset::High);
         assert_eq!(disk.msaa_samples, 4);
-        assert_eq!(disk.render_scale_pct, 100);
+        assert_eq!(
+            disk.render_scale_pct, RENDER_SCALE_PCT_AUTO,
+            "CLI --render-scale 0.75 must preserve persisted Auto (0) without clamping to 50"
+        );
         assert!(disk.no_lod);
         assert_eq!(disk.shadows, ShadowQuality::High);
         assert_eq!(disk.reflections, ReflectionQuality::High);
@@ -1285,7 +1340,7 @@ mod tests {
         let disk2 = shadow.settings_for_disk(&active);
         assert_eq!(disk2.preset, GraphicsPreset::Medium);
         assert_eq!(disk2.msaa_samples, 2);
-        assert_eq!(disk2.render_scale_pct, 100);
+        assert_eq!(disk2.render_scale_pct, RENDER_SCALE_PCT_AUTO);
         assert!(!disk2.no_lod);
         assert_eq!(disk2.shadows, ShadowQuality::Medium);
         assert_eq!(disk2.reflections, ReflectionQuality::Medium);

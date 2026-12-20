@@ -1455,6 +1455,7 @@ impl LiveGameSession {
                 preset,
                 msaa_samples,
                 render_scale,
+                auto_render_scale,
                 no_lod,
                 draw_distance_scale,
                 clustered_lighting,
@@ -1475,11 +1476,14 @@ impl LiveGameSession {
                 };
                 self.ui.options.openkor.preset = preset;
                 self.ui.options.openkor.msaa_samples = norm_msaa;
-                self.ui.options.openkor.render_scale_pct = ((clamped_scale * 100.0).round() as u32)
-                    .clamp(
+                self.ui.options.openkor.render_scale_pct = if auto_render_scale {
+                    openkor_ui::RENDER_SCALE_PCT_AUTO
+                } else {
+                    ((clamped_scale * 100.0).round() as u32).clamp(
                         openkor_ui::RENDER_SCALE_PCT_MIN,
                         openkor_ui::RENDER_SCALE_PCT_MAX,
-                    );
+                    )
+                };
                 self.ui.options.openkor.no_lod = no_lod;
                 self.ui.options.openkor.draw_distance_pct = ((clamped_dd * 100.0).round() as u32)
                     .clamp(
@@ -1511,7 +1515,7 @@ impl LiveGameSession {
                 }
                 self.renderer.reflection_quality = render_rq;
                 self.pending_msaa_update = Some(norm_msaa);
-                self.pending_render_scale_update = Some(clamped_scale);
+                self.pending_render_scale_update = Some((auto_render_scale, clamped_scale));
                 self.pending_shadow_quality_update = Some(render_sq);
                 self.pending_reflection_quality_update = Some(render_rq);
                 self.pending_post_process_update = Some((bloom, ao, fxaa));

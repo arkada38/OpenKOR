@@ -23,7 +23,7 @@ use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atla
 use crate::types::{
     AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, ReflectionQuality,
     RenderConfig, RenderDebugView, RenderError, ScissorRect, ShadowQuality, StageState,
-    StaticBufferId, TextureId, sanitize_render_scale,
+    StaticBufferId, TextureId, resolve_auto_render_scale, sanitize_render_scale,
 };
 
 mod init;
@@ -45,6 +45,8 @@ use resources::create_tex_sampler_bg;
 use targets::{AoTargets, BloomTargets, FrameTargets, FxaaTarget, PrepassTargets, SsrTargets};
 
 const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Compact 32-bit Prepass normal/roughness/coverage format (Deviation DEV-041).
+pub(crate) const PREPASS_NORMAL_ROUGH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SCENE_LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Hardware Reversed-Z far depth (`1.0` near, `0.0` far).
@@ -810,6 +812,7 @@ impl RenderEngine {
             vsync: true,
             msaa_samples: 1,
             render_scale: 1.0,
+            auto_render_scale: false,
         };
         let mut engine =
             Self::init_common(instance, adapter, device, queue, adapter_info, None, cfg)?;
@@ -966,6 +969,7 @@ impl RenderEngine {
             scene_width,
             scene_height,
             render_scale,
+            config.auto_render_scale,
             msaa_samples,
             max_dim,
         );
@@ -1291,12 +1295,37 @@ impl RenderEngine {
         }
     }
 
+    /// Returns whether HiDPI automatic 3D internal render scaling is currently enabled.
+    pub fn auto_render_scale(&self) -> bool {
+        self.targets.auto_render_scale
+    }
+
+    /// Enables or disables HiDPI-aware automatic 3D internal render scaling. When enabled,
+    /// immediately resolves the effective scale from `scene_size()` via
+    /// [`resolve_auto_render_scale`] and updates HDR targets if dimensions change. Returns the
+    /// active effective 3D render scale.
+    pub fn set_auto_render_scale(&mut self, auto: bool) -> f32 {
+        self.targets.auto_render_scale = auto;
+        if auto {
+            let resolved =
+                resolve_auto_render_scale(self.targets.scene_width, self.targets.scene_height);
+            self.apply_effective_render_scale(resolved)
+        } else {
+            self.targets.render_scale
+        }
+    }
+
     /// Updates the decoupled 3D internal render scale (`0.50..=1.50`, non-finite -> `1.0`),
-    /// reallocating ONLY HDR/MSAA/depth targets and `scene_hdr_blit_bg` when scaled dimensions
-    /// change while leaving `scene_ldr`, `GrabbedScene`, textures, static slabs, and pipelines
-    /// intact. Returns the sanitized effective scale.
+    /// disabling automatic HiDPI scaling and reallocating ONLY HDR/MSAA/depth targets and
+    /// `scene_hdr_blit_bg` when scaled dimensions change while leaving `scene_ldr`, `GrabbedScene`,
+    /// textures, static slabs, and pipelines intact. Returns the sanitized effective scale.
     pub fn set_render_scale(&mut self, scale: f32) -> f32 {
+        self.targets.auto_render_scale = false;
         let clamped = sanitize_render_scale(scale);
+        self.apply_effective_render_scale(clamped)
+    }
+
+    fn apply_effective_render_scale(&mut self, clamped: f32) -> f32 {
         let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
         let (new_w, new_h) = scaled_hdr_dims(
             self.targets.scene_width,
@@ -1664,7 +1693,7 @@ impl RenderEngine {
         let hdr_h = self.targets.hdr_height;
         let msaa = self.targets.msaa_samples;
 
-        // 1. PrepassTargets (`normal_rough`, `scene_depth_1x`, `cab_1x`) shared by GTAO & SSR.
+        // 1. PrepassTargets (`normal_rough`, `scene_depth_1x`) shared by GTAO & SSR.
         if !self.desktop_prepass_active() {
             if self.targets.ao.take().is_some() {
                 self.buffers.frame_bg = None;
@@ -1686,8 +1715,6 @@ impl RenderEngine {
                     hdr_h,
                     msaa,
                     &self.targets.scene_depth_view,
-                    &self.pipeline.blit_tex_bgl,
-                    &self.blit_linear_sampler,
                     &self.pipeline.depth_resolve_bgl,
                 ));
                 self.targets.ao = None;
@@ -1759,6 +1786,8 @@ impl RenderEngine {
                         self.env_probe_targets.sampling_view(),
                         &self.ssr_ub,
                         &self.env_linear_sampler,
+                        &self.pipeline.blit_tex_bgl,
+                        &self.blit_linear_sampler,
                         &self.pipeline.depth_hiz_from_depth_bgl,
                         &self.pipeline.depth_hiz_from_hiz_bgl,
                         &self.pipeline.ssr_bgl,
@@ -1780,6 +1809,29 @@ impl RenderEngine {
         if let Some(ssr) = self.targets.ssr.as_mut() {
             ssr.ssr_history_valid = false;
         }
+    }
+
+    /// Exact estimated GPU VRAM footprint (in bytes) of all currently allocated scene, prepass,
+    /// AO, SSR, bloom, post-processing, environment probe, and shadow render targets.
+    pub fn estimated_target_vram_bytes(&self) -> u64 {
+        let mut total = self.targets.estimated_vram_bytes();
+        if let Some(probe) = &self.env_probe_targets.active {
+            let mut mip_bytes = 0u64;
+            for level in 0..probe.mip_count {
+                let m = (probe.resolution >> level).max(1) as u64;
+                mip_bytes += m * m * 8;
+            }
+            let res = probe.resolution as u64;
+            total += 6 * mip_bytes + res * res * 4;
+        }
+        if let Some(shadow) = &self.shadow_targets.active {
+            let res = shadow.resolution as u64;
+            total += (shadow.layers as u64) * res * res * 4;
+        }
+        if let Some(spot) = &self.spot_shadow_targets.active {
+            total += (spot.layout.width as u64) * (spot.layout.height as u64) * 4;
+        }
+        total
     }
 
     /// Updates dynamic environment cubemap & wet-road reflection quality, reallocating the
@@ -1863,6 +1915,7 @@ impl RenderEngine {
             self.shadow_quality != ShadowQuality::Off,
             self.reflection_quality.is_enabled(),
             self.desktop_prepass_active(),
+            self.desktop_ssr_active(),
         )
     }
 

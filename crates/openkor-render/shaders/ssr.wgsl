@@ -1,7 +1,7 @@
 // Optional Desktop Screen-Space Reflections (SSR) raymarch pass (`High` Half-Res / `Ultra` Full-Res).
 // - Zero SSBOs and zero storage textures.
-// - Reads `t_depth_1x`, `t_depth_hiz` (conservative Max-Z Reversed-Z pyramid), and `t_normal_rough`
-//   strictly via `textureLoad` at exact `full_coord = px * div`.
+// - Reads `t_depth_1x`, `t_depth_hiz_0`/`t_depth_hiz_1` (split single-mip conservative Max-Z
+//   Reversed-Z pyramid), and `t_normal_rough` strictly via `textureLoad` at `full_coord = px * div`.
 // - Reconstructs world position from exact full-res pixel center via CPU f64 `inv_view_proj`.
 // - Clip-space linear ray stepping (`clip_0 + clip_d * t`), conservative Hi-Z empty-space skipping,
 //   4-step binary refinement, seamless Phase 5.1 EnvProbe cubemap fallback, and rough-asphalt
@@ -27,7 +27,8 @@ struct SsrUniforms {
 @group(0) @binding(4) var t_env_cubemap: texture_cube<f32>;
 @group(0) @binding(5) var t_ssr_prev: texture_2d<f32>;
 @group(0) @binding(6) var s_linear: sampler;
-@group(0) @binding(7) var t_depth_hiz: texture_2d<f32>;
+@group(0) @binding(7) var t_depth_hiz_0: texture_2d<f32>;
+@group(0) @binding(8) var t_depth_hiz_1: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
@@ -82,7 +83,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let world_pos = wp_h.xyz / wp_h.w;
 
-    let n_vec = oct_decode(nr.xy);
+    let n_vec = oct_decode(nr.xy * 2.0 - vec2<f32>(1.0));
     let to_cam = u.cam_world_pos.xyz - world_pos;
     let cam_dist = length(to_cam);
     let v_vec = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / cam_dist, cam_dist > 1e-5);
@@ -173,8 +174,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var prev_t = 0.0;
     let max_dist = select(64.0, 76.0, is_ultra);
 
-    let hiz_levels = i32(textureNumLevels(t_depth_hiz));
-    let max_hiz_mip = min(hiz_levels - 1, 1);
+    let max_hiz_mip: i32 = 1;
     var mip: i32 = -1;
     var fine_steps_left: u32 = 2u;
     var prev_xy = full_coord;
@@ -208,15 +208,22 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         var sampled_z = 0.0;
         if (mip < 0) {
             sampled_z = textureLoad(t_depth_1x, s_xy, 0);
-        } else {
-            let shift = u32(mip + 1);
-            let mip_dims = vec2<i32>(textureDimensions(t_depth_hiz, mip));
+        } else if (mip == 0) {
+            let mip_dims = vec2<i32>(textureDimensions(t_depth_hiz_0, 0));
             let hiz_xy = clamp(
-                s_xy >> vec2<u32>(shift),
+                s_xy >> vec2<u32>(1u),
                 vec2<i32>(0),
                 max(mip_dims - vec2<i32>(1), vec2<i32>(0)),
             );
-            sampled_z = textureLoad(t_depth_hiz, hiz_xy, mip).r;
+            sampled_z = textureLoad(t_depth_hiz_0, hiz_xy, 0).r;
+        } else {
+            let mip_dims = vec2<i32>(textureDimensions(t_depth_hiz_1, 0));
+            let hiz_xy = clamp(
+                s_xy >> vec2<u32>(2u),
+                vec2<i32>(0),
+                max(mip_dims - vec2<i32>(1), vec2<i32>(0)),
+            );
+            sampled_z = textureLoad(t_depth_hiz_1, hiz_xy, 0).r;
         }
 
         if (sampled_z > 0.0 && s_ndc_z < sampled_z) {

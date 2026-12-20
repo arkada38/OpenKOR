@@ -49,6 +49,7 @@ fn new_test_engine_msaa(w: u32, h: u32, msaa_samples: u32) -> LockedEngine {
         vsync: false,
         msaa_samples,
         render_scale: 1.0,
+        ..RenderConfig::default()
     })
     .expect("offscreen wgpu engine (hardware or software fallback) must initialize");
     LockedEngine {
@@ -7976,4 +7977,501 @@ fn phase6_2_atmospheric_fog_altitude_horizon_sky_and_glass_droplet_modulation() 
         &dark_quad_valley,
     );
     assert_eq!(valley_restored, valley_classic);
+}
+
+#[test]
+fn phase7_1_compact_prepass_ssr_only_cab_and_split_hiz() {
+    let w = 256u32;
+    let h = 128u32;
+    let mut engine = new_test_engine_msaa(w, h, 4);
+    let msaa = engine.msaa_samples() as u64;
+    let hdr_px = (w as u64) * (h as u64);
+
+    // Baseline Off: only scene_hdr (8), scene_hdr_msaa (8*msaa if >1), scene_depth (4*msaa), scene_ldr (4).
+    let expected_base =
+        hdr_px * 8 + hdr_px * 4 * msaa + hdr_px * 4 + if msaa > 1 { hdr_px * 8 * msaa } else { 0 };
+    assert_eq!(engine.estimated_target_vram_bytes(), expected_base);
+
+    // 1. Standalone Desktop GTAO (`reflections = Medium`, `ao = true`):
+    //    - Allocates `PrepassTargets` with 32-bit `Rgba8Unorm` `normal_rough` (4 B/px, 50% smaller
+    //      than `Rgba16Float`) + `scene_depth_1x` (4 B/px if MSAA) + `AoTargets` (3 * half-res R8)
+    //      + EnvProbe cubemap (`Medium` = 64).
+    //    - Allocates ZERO `SsrTargets` and ZERO `cab_1x`.
+    engine.set_reflection_quality(ReflectionQuality::Medium);
+    engine.set_ao_enabled(true);
+    assert!(engine.has_prepass_targets());
+    assert!(engine.has_ao_targets());
+    assert!(!engine.has_ssr_targets());
+
+    let probe_bytes = |res: u32, mips: u32| -> u64 {
+        let mut mip_bytes = 0u64;
+        for level in 0..mips {
+            let m = (res >> level).max(1) as u64;
+            mip_bytes += m * m * 8;
+        }
+        6 * mip_bytes + (res as u64) * (res as u64) * 4
+    };
+    let prepass_bytes = hdr_px * 4
+        + if msaa > 1 {
+            hdr_px * 4 * msaa + hdr_px * 4
+        } else {
+            0
+        };
+    let ao_bytes = 3 * ((w / 2) as u64) * ((h / 2) as u64);
+    let probe_64_bytes = probe_bytes(64, 7);
+    let vram_gtao = engine.estimated_target_vram_bytes();
+    assert_eq!(
+        vram_gtao,
+        expected_base + prepass_bytes + ao_bytes + probe_64_bytes,
+        "standalone GTAO must use 32-bit Rgba8Unorm prepass and allocate zero cab_1x/SSR targets"
+    );
+
+    // Calling `begin_cab_msaa_pass()` inside `PostSsr1x` during standalone GTAO must return `false`
+    // while keeping `PostSsr1x` active (zero unwanted MSAA re-seed).
+    engine.begin_prepass();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR, [0.1, 0.2, 0.3, 1.0], 1.0, None);
+    engine.begin_post_ssr_scene_pass();
+    assert!(
+        !engine.begin_cab_msaa_pass(),
+        "standalone GTAO has no cab_1x so begin_cab_msaa_pass must return false"
+    );
+    engine.end_post_ssr_scene_pass();
+    engine.present().unwrap();
+    assert_eq!(engine.last_flush_stats().msaa_seed_blits, 0);
+
+    // 2. Full Desktop SSR (`ReflectionQuality::High`, `ao = true`): upgrades cubemap 64 -> 128 and
+    //    allocates split single-mip `depth_hiz_0` (1/2) + `depth_hiz_1` (1/4) + half-res
+    //    `ssr_ping/pong` + `cab_1x` (if MSAA).
+    engine.set_reflection_quality(ReflectionQuality::High);
+    assert!(engine.has_ssr_targets());
+    let ssr_w = (w / 2) as u64;
+    let ssr_h = (h / 2) as u64;
+    let hiz0 = ((w / 2) as u64) * ((h / 2) as u64) * 4;
+    let hiz1 = ((w / 4) as u64) * ((h / 4) as u64) * 4;
+    let cab_bytes = if msaa > 1 { hdr_px * 8 } else { 0 };
+    let probe_delta = probe_bytes(128, 8) - probe_64_bytes;
+    let expected_ssr_delta = 2 * ssr_w * ssr_h * 8 + hiz0 + hiz1 + cab_bytes + probe_delta;
+    assert_eq!(
+        engine.estimated_target_vram_bytes() - vram_gtao,
+        expected_ssr_delta,
+        "High SSR delta must match exact split Hi-Z + ping/pong + cab_1x + cubemap byte footprint"
+    );
+
+    // 3. Odd / tiny dimensions (`129×65` and `3×3`) execute split Hi-Z + SSR + Normals cleanly.
+    for (ow, oh) in [(129u32, 65u32), (3u32, 3u32)] {
+        engine.resize(ow, oh);
+        engine.set_surface_wetness(1.0, 1.0, 1.0);
+        engine.set_render_debug_view(RenderDebugView::Normals);
+        engine.begin_prepass();
+        engine.end_prepass();
+        engine.clear(ClearFlags::COLOR, [0.1, 0.2, 0.4, 1.0], 1.0, None);
+        engine.execute_ssr_pass();
+        engine.present().unwrap();
+    }
+    engine.set_render_debug_view(RenderDebugView::Off);
+}
+
+#[test]
+fn phase7_1_pass_fusion_ssr_cab_and_post_ssr_coalescing() {
+    let w = 128u32;
+    let h = 128u32;
+    let mut engine = new_test_engine_msaa(w, h, 4);
+    engine.set_reflection_quality(ReflectionQuality::High);
+    engine.set_surface_wetness(1.0, 0.5, 1.0);
+    let msaa = engine.msaa_samples();
+
+    // Camera looking slightly downward over a horizontal wet road at Z=0, with cab + mirror quads.
+    let view = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, -2.0, 0.0, 1.0, //
+    ];
+    let proj = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.001, 1.0, //
+        0.0, 0.0, -0.2, 0.0, //
+    ];
+    let mut road_st = Draw3DState {
+        pixel_viewport: PixelViewport::full(w, h),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, w as f32, h as f32),
+        view_matrix: view,
+        proj_matrix: proj,
+        cull_mode: CullMode::None,
+        lighting_enable: true,
+        fog_enable: false,
+        ..Draw3DState::default()
+    };
+    road_st.semantic_material.flags |= openkor_render::SurfaceFlags::WET_SURFACE;
+    road_st.semantic_material.roughness = 0.25;
+    let road_verts = [
+        Vertex3D::new(
+            [-20.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [60, 60, 65, 255],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [20.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [60, 60, 65, 255],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-20.0, 40.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [60, 60, 65, 255],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [20.0, 40.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [60, 60, 65, 255],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+
+    let mut cab_st = Draw3DState {
+        pixel_viewport: PixelViewport::full(w, h),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, w as f32, h as f32),
+        view_matrix: [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0, //
+        ],
+        proj_matrix: proj,
+        cull_mode: CullMode::None,
+        lighting_enable: false,
+        fog_enable: false,
+        unlit_tint_rgba: [0.2, 0.85, 0.2, 1.0],
+        ..Draw3DState::default()
+    };
+    let cab_verts = [
+        Vertex3D::new(
+            [-4.0, -4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-1.0, -4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-4.0, -1.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-1.0, -1.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+
+    let quad_idx: [u32; 6] = [0, 1, 2, 2, 1, 3];
+
+    // 1. Live-shaped frame: Prepass -> Pass 5 -> Pass 6 SSR -> Pass 7 PostSsr1x -> Pass 8 CabMsaa
+    //    -> trailing PostSsr1x top mirror. Both composites must fuse cleanly.
+    engine.begin_prepass();
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_prepass();
+
+    engine.clear(ClearFlags::COLOR, [0.15, 0.25, 0.55, 1.0], 1.0, None);
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.execute_ssr_pass();
+
+    engine.begin_post_ssr_scene_pass();
+    let mut trans_st = cab_st.clone();
+    trans_st.alpha_blend_enable = true;
+    trans_st.src_blend = BlendFactor::SrcAlpha;
+    trans_st.dst_blend = BlendFactor::InvSrcAlpha;
+    trans_st.z_write_enable = false;
+    trans_st.unlit_tint_rgba = [0.9, 0.1, 0.1, 0.4];
+    engine
+        .draw_3d(&trans_st, &cab_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_post_ssr_scene_pass();
+
+    let in_cab = engine.begin_cab_msaa_pass();
+    assert_eq!(in_cab, msaa > 1);
+    if !in_cab {
+        engine.begin_post_ssr_scene_pass();
+    }
+    cab_st.unlit_tint_rgba = [0.1, 0.9, 0.2, 1.0];
+    engine
+        .draw_3d(&cab_st, &cab_verts, Some(&quad_idx))
+        .unwrap();
+    if in_cab {
+        engine.end_cab_msaa_pass();
+    } else {
+        engine.end_post_ssr_scene_pass();
+    }
+
+    // Trailing PostSsr1x top mirror sub-rect.
+    engine.begin_post_ssr_scene_pass();
+    engine.clear(
+        ClearFlags::COLOR_AND_DEPTH,
+        [0.95, 0.85, 0.1, 1.0],
+        1.0,
+        Some(ScissorRect {
+            x: 32,
+            y: 4,
+            width: 64,
+            height: 20,
+        }),
+    );
+    engine.end_post_ssr_scene_pass();
+    engine.resolve_hdr_to_ldr();
+    engine.present().unwrap();
+
+    let stats_fused = engine.last_flush_stats();
+    assert_eq!(stats_fused.msaa_seed_blits, 0);
+    let expected_fused = if msaa > 1 { 2 } else { 1 };
+    assert_eq!(
+        stats_fused.fused_composite_passes, expected_fused,
+        "SSR composite and Cab composite must both fuse into their following PostSsr1x passes"
+    );
+    let fb_fused = read_rgba(&mut engine, ReadbackSource::Scene);
+    // Top mirror sub-rect pixel (64, 12) must show yellow clear on top of the frame.
+    let top_px = &fb_fused[((12 * w + 64) * 4) as usize..((12 * w + 64) * 4 + 4) as usize];
+    assert!(
+        top_px[0] > 180 && top_px[1] > 160 && top_px[2] < 80,
+        "trailing fused PostSsr1x top mirror must remain yellow: {top_px:?}"
+    );
+    // Cab quad pixel in lower-left must show bright green cab composited onto scene_hdr.
+    let cab_px = &fb_fused[((96 * w + 24) * 4) as usize..((96 * w + 24) * 4 + 4) as usize];
+    assert!(
+        cab_px[1] > cab_px[0] + 50 && cab_px[1] > 120,
+        "fused CabComposite must composite green cab onto scene_hdr: {cab_px:?}"
+    );
+
+    // 2. Standalone fallback: `execute_ssr_pass()` with NO following `PostSsr1x` must execute
+    //    standalone Pass 6b cleanly with `fused_composite_passes == 0`.
+    engine.begin_prepass();
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR, [0.15, 0.25, 0.55, 1.0], 1.0, None);
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.execute_ssr_pass();
+    engine.resolve_hdr_to_ldr();
+    engine.present().unwrap();
+    let stats_standalone = engine.last_flush_stats();
+    assert_eq!(stats_standalone.fused_composite_passes, 0);
+    assert_eq!(stats_standalone.msaa_seed_blits, 0);
+
+    // 3. Consecutive 1x `PostSsr1x` coalescing at 1x MSAA renders both distinct quads cleanly,
+    //    and an intervening `capture_glass_refraction` barrier splits them so capture sees only the first.
+    engine.set_msaa_samples(1);
+    let right_verts = [
+        Vertex3D::new(
+            [1.0, -4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [4.0, -4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [1.0, -1.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [4.0, -1.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    let mut red_opaque_st = cab_st.clone();
+    red_opaque_st.unlit_tint_rgba = [0.95, 0.1, 0.1, 1.0];
+    engine.begin_prepass();
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR, [0.15, 0.25, 0.55, 1.0], 1.0, None);
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.execute_ssr_pass();
+    engine.begin_post_ssr_scene_pass();
+    engine
+        .draw_3d(&cab_st, &cab_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_post_ssr_scene_pass();
+    engine.begin_post_ssr_scene_pass();
+    engine
+        .draw_3d(&red_opaque_st, &right_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_post_ssr_scene_pass();
+    engine.resolve_hdr_to_ldr();
+    engine.present().unwrap();
+    let stats_coalesced = engine.last_flush_stats();
+    assert_eq!(stats_coalesced.fused_composite_passes, 1);
+    assert_eq!(stats_coalesced.msaa_seed_blits, 0);
+    let fb_coalesced = read_rgba(&mut engine, ReadbackSource::Scene);
+    let left_px = &fb_coalesced[((96 * w + 24) * 4) as usize..((96 * w + 24) * 4 + 4) as usize];
+    let right_px = &fb_coalesced[((96 * w + 104) * 4) as usize..((96 * w + 104) * 4 + 4) as usize];
+    assert!(
+        left_px[1] > left_px[0] + 50 && left_px[1] > 120,
+        "first coalesced PostSsr1x green quad must render: {left_px:?}"
+    );
+    assert!(
+        right_px[0] > right_px[1] + 50 && right_px[0] > 120,
+        "second coalesced PostSsr1x red quad must render: {right_px:?}"
+    );
+
+    // 3b. Intervening `capture_glass_refraction` barrier between two `PostSsr1x` passes must NOT
+    //     coalesce across the capture: capture sees the first quad (green) and not the second (red).
+    let glass_tex = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[openkor_render::Rgba8MipLevel {
+                width: 64,
+                height: 64,
+                data: &[0u8; 64 * 64 * 4],
+            }],
+            false,
+            false,
+            openkor_render::TextureColorSpace::Srgb,
+        )
+        .unwrap();
+    let full_screen_verts = [
+        Vertex3D::new(
+            [-4.0, -4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [4.0, -4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 0.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [-4.0, 4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ),
+        Vertex3D::new(
+            [4.0, 4.0, 4.0],
+            [0.0, 0.0, -1.0],
+            [255; 4],
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ),
+    ];
+    engine.begin_prepass();
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR, [0.15, 0.25, 0.55, 1.0], 1.0, None);
+    engine
+        .draw_3d(&road_st, &road_verts, Some(&quad_idx))
+        .unwrap();
+    engine.execute_ssr_pass();
+    engine.begin_post_ssr_scene_pass();
+    engine
+        .draw_3d(&cab_st, &full_screen_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_post_ssr_scene_pass();
+    assert!(engine.capture_glass_refraction(glass_tex));
+    engine.begin_post_ssr_scene_pass();
+    engine
+        .draw_3d(&red_opaque_st, &full_screen_verts, Some(&quad_idx))
+        .unwrap();
+    engine.end_post_ssr_scene_pass();
+    engine.resolve_hdr_to_ldr();
+    engine.present().unwrap();
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    let mut glass_vis = cab_st.clone();
+    glass_vis.unlit_tint_rgba = [1.0, 1.0, 1.0, 1.0];
+    glass_vis.stages[0].texture = glass_tex;
+    glass_vis.stages[0].color_op = 2; // SelectArg1
+    glass_vis.stages[0].color_arg1 = 2; // Texture
+    engine
+        .draw_3d(&glass_vis, &full_screen_verts, Some(&quad_idx))
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.present().unwrap();
+    let fb_glass = read_rgba(&mut engine, ReadbackSource::Scene);
+    let g_px = &fb_glass[((64 * w + 64) * 4) as usize..((64 * w + 64) * 4 + 4) as usize];
+    assert!(
+        g_px[1] > g_px[0] + 50 && g_px[1] > 120,
+        "capture_glass_refraction barrier between PostSsr1x passes must capture green (first pass), not red (second pass): {g_px:?}"
+    );
+}
+
+#[test]
+fn phase7_1_auto_render_scale_adapts_across_resizes() {
+    let mut engine = new_test_engine(1920, 1080);
+    assert!(!engine.auto_render_scale());
+    assert_eq!(engine.hdr_size(), (1920, 1080));
+
+    let s1 = engine.set_auto_render_scale(true);
+    assert!(engine.auto_render_scale());
+    assert!((s1 - 1.00).abs() < 1e-5);
+    assert_eq!(engine.scene_size(), (1920, 1080));
+    assert_eq!(engine.hdr_size(), (1920, 1080));
+
+    engine.resize(2560, 1440);
+    assert!(engine.auto_render_scale());
+    assert!((engine.render_scale() - 0.85).abs() < 1e-5);
+    assert_eq!(engine.scene_size(), (2560, 1440));
+    assert_eq!(engine.hdr_size(), (2176, 1224));
+
+    engine.resize(3024, 1964);
+    assert!(engine.auto_render_scale());
+    assert!((engine.render_scale() - 0.67).abs() < 1e-5);
+    assert_eq!(engine.scene_size(), (3024, 1964));
+    assert_eq!(engine.hdr_size(), (2026, 1316));
+
+    // Explicit `set_render_scale` disables Auto and locks to 75% across resizes.
+    let explicit = engine.set_render_scale(0.75);
+    assert!(!engine.auto_render_scale());
+    assert!((explicit - 0.75).abs() < 1e-5);
+    engine.resize(1920, 1080);
+    assert!(!engine.auto_render_scale());
+    assert_eq!(engine.scene_size(), (1920, 1080));
+    assert_eq!(engine.hdr_size(), (1440, 810));
 }
