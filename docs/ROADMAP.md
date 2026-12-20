@@ -249,24 +249,28 @@ Each phase is self-contained, shippable, and gated by the full OpenKOR verificat
 
 ### Phase 6 — Post-Processing, High-Refresh Polish & UI Visuals
 
-*Cohesive finishing touches, full 120–240+ Hz visual smoothness, and quality-of-life visual upgrades.*
+*Cohesive finishing touches, full 120–240+ Hz visual smoothness, and quality-of-life visual upgrades. Delivered in two sequential shippable OpenSpec milestones (6.1 HDR Bloom, Desktop GTAO & 3D-Only FXAA, then 6.2 Atmospheric Fog/Beams, High-Refresh Interpolation, Map AA, Zoom & FX Polish).*
 
-- **HDR Bloom**: energy-conserving multi-mip downsample/upsample bloom focused on high-intensity emissives (headlights, brake lights, streetlamps, police beacons, lightning).
-- **Screen-Space Ambient Occlusion (GTAO / SSAO)**: runs after the optional Phase 5 Desktop Prepass + Depth Resolve and feeds directly into Pass 5 ambient/IBL lighting for grounded exterior contact shadows under chassis, wheel arches, and bridges (auto-disabled on Mobile/Low presets; 3D cabins render with `z_enable = false` in painter's order and are shaded via hemisphere ambient rather than screen-space GTAO).
-- **Volumetric Light Beams & Atmospheric Fog (Optional)**: soft depth-aware light shafts from headlights and streetlamps in rain/fog, plus smoother height/horizon fog blending across all 8 weather zones (`W1..W8`).
-- **`FXAA`**: lightweight post-AA fallback when `msaa = 1` is selected.
-- **Camera, High-Refresh Interpolation, Effects & Map Polish**:
-  - **Full `120–240+ Hz` Interpolation Audit**: extend existing sub-tick `alpha` interpolation (already covering camera, chassis, wheels, cab rock, gauges/wipers, sirens, and scene nodes) to newly added Phase 3–5 dynamic render entities (local vehicle lights, shadow cascade/spot transforms, particles, and reflective probe state) so high-refresh displays run with zero 60 Hz judder while simulation remains deterministic at 60 Hz.
-  - Anti-aliased full-map and minimap road lines with configurable thickness and icon/label scaling.
-  - Optional unified cabin + world zoom (`Home`/`End`) with wider zoom bounds.
-  - Wheel-slip tire smoke on asphalt skids/burnouts (opt-in visual enhancement) and improved windshield raindrop distortion.
+- **Milestone 6.1 — HDR Bloom, Desktop GTAO & 3D-Only FXAA** *(Done)*
+  - **HDR Bloom**: energy-conserving multi-mip downsample/upsample bloom (4 separate `Rgba16Float` mip textures capped at `<= 512 px` long edge to eliminate cross-mip hazard stalls on HiDPI/4K) focused on high-intensity emissives (headlights, brake lights, streetlamps, police beacons, lightning).
+  - **Screen-Space Ambient Occlusion (Desktop GTAO)**: runs after the shared Phase 5 Desktop Prepass + Depth Resolve (capped at `<= 640 px` long edge with separable bilateral blur) and feeds directly into Pass 5 exterior ambient/IBL lighting (`@group(0) @binding(10)`) for grounded contact shadows under chassis, wheel arches, and bridges (auto-disabled on Mobile/Low presets; 3D cabins render with `z_enable = false` in painter's order and are shaded via hemisphere ambient rather than screen-space GTAO), plus `RenderDebugView::AmbientOcclusion` (`"AO"`).
+  - **`FXAA`**: lightweight 3D-only FXAA 3.11 post-AA fallback when `msaa = 1` is selected (running strictly before 2D HUD/UI), plus `openkor.ini` `[GRAPHICS]` (`bloom`/`ao`/`fxaa`), Graphics Settings rows, CLI `--bloom`/`--ao`/`--fxaa`, PSO warmup stabilization, budgeted background texture pre-upload, idle `EnvProbe` throttling, and smoothed headlight beam cones.
+
+- **Milestone 6.2 — Atmospheric Fog & Depth-Soft Beams, High-Refresh Interpolation, Map AA, Zoom & FX Polish**
+  - **Atmospheric Height/Horizon Fog & Soft Volumetric Beams**: smoother per-pixel height/horizon fog blending across all 8 weather zones (`W1..W8`) in `scene_3d.wgsl` (classic linear/exp fog preserved under `Classic`), plus depth-softened volumetric light cones/glows for headlights and streetlamps in rain/fog when resolved depth is available (graceful distance/angle fade on `1×`/mobile paths).
+  - **Full `120–240+ Hz` Interpolation Audit**: extend existing sub-tick `alpha` interpolation (already covering camera, chassis, wheels, cab rock, gauges/wipers, sirens, and scene nodes) to Phase 3–5 dynamic render entities (vehicle local lights/headlight beams, spotlight shadow projector poses, precipitation/particle emitters, and smooth `EnvProbe`/CSM alignment) so high-refresh displays run with zero 60 Hz judder while simulation remains deterministic at 60 Hz.
+  - **Anti-Aliased Map & Minimap**: smooth anti-aliased road line rendering in `openkor-ui` / `UiRenderer` with configurable line thickness and icon/label scaling (`openkor.ini` `[HUD]`).
+  - **Optional Unified Cabin + World Zoom (`Home`/`End`)**: optional opt-in setting extending `Home`/`End` zoom bounds cleanly across cabin and exterior views without perturbing retail `TRUCK.INI` `xpyramid` range.
+  - **Tire Smoke & Windshield Raindrop Polish**: presentation-only wheel-slip tire smoke on dry asphalt skids/burnouts (opt-in visual enhancement, zero Oracle impact) and improved optical windshield raindrop refraction/highlight polish.
 
 ---
 
-### Phase 7 — Future-Proofing: GPU Instancing, PBR Modding & Platform Tuning
+### Phase 7 — Future-Proofing: Bandwidth Optimization, GPU Instancing, PBR Modding & Platform Tuning
 
 *Unlock modern performance ceilings and long-term community extensibility.*
 
+- **HiDPI / 4K MSAA Memory-Bandwidth Optimization & Profiling**
+  - Compact Prepass normal/roughness target format (`Rgba16Float` → 32-bit packed `Rgba8Unorm`/`Rgb10a2Unorm`, cutting MSAA 2×/4× Prepass VRAM and DRAM traffic by 50%), audit `StoreOp::Discard` / MSAA attachment reuse / Hi-Z scaling on 4K Retina displays, and calibrate HiDPI default MSAA / render-scale budgets so `High`/`Ultra` stay smooth even on 4K Retina laptops.
 - **GPU Instancing & Batch Consolidation**
   - Instance high-count world geometry via the `@group(2)` `VERTEX` storage buffer — procedural trees, terrain foliage, streetlamps, rain/snow particles, and skidmarks/debris — cutting CPU draw overhead on Android Vulkan and dense scenes (without over-complicating low-count unique traffic vehicles).
 - **PBR Texture & Material Overlays for Mods**
