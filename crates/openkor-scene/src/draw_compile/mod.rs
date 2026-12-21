@@ -303,8 +303,9 @@ use mesh::{
 };
 use sprites::{
     SpriteMaterialMod, build_sprite_strip_batch, collect_lamp_glow_emitters,
-    compile_people_billboard_batch, compile_unlit_point_material, compute_fx_glare_quad,
-    compute_fx_glow_dust_quad, effect_bound_radius, eval_render_sprite, select_sprite_lod_image,
+    compile_people_billboard_batch, compile_procedural_tree_batch_inner,
+    compile_unlit_point_material, compute_fx_glare_quad, compute_fx_glow_dust_quad,
+    effect_bound_radius, eval_render_sprite, resolve_tree_material_idx, select_sprite_lod_image,
 };
 
 /// Compiles visible scene packets, active [`EffectPool`] particles, and [`GlareEmitterDesc`]
@@ -437,7 +438,10 @@ where
     T: FnMut(ClusterId, usize) -> TextureSlotMeta,
     B: FnMut(ClusterId, usize) -> Option<(i32, i32)>,
 {
-    let mut out = CompiledSceneFrame::default();
+    let mut out = CompiledSceneFrame {
+        batches: Vec::with_capacity(vis.packets.len()),
+        sprites_2d: Vec::new(),
+    };
     let default_root_view =
         PortalViewState::from_camera(&crate::visibility::VisibilityCamera::default());
 
@@ -457,6 +461,11 @@ where
 
     let fixed_light_dir = fixed_vertex_light_dir();
     let mut callback_glares: Vec<GlareEmitterDesc> = Vec::new();
+    // Per-call caches avoiding repeated 768-byte `Palette256` copies, fog-ambient conversions,
+    // and O(materials) linear scans for `$$TreeGenerator1` variants across thousands of packets.
+    let mut last_pal: Option<(ClusterId, Palette256)> = None;
+    let mut last_fog: Option<(ClusterId, usize, CompiledFogAmbient)> = None;
+    let mut tree_mat_cache: Vec<(ClusterId, [Option<Option<usize>>; 16])> = Vec::new();
 
     for pkt in &vis.packets {
         let Some(node) = graph.node(pkt.node) else {
@@ -466,16 +475,29 @@ where
             continue;
         };
         let view = vis.views.get(pkt.view_idx).unwrap_or(&default_root_view);
-        let pal = cluster_palette(pkt.cluster);
-        let fog_scope = vis.fog_scopes.get(pkt.fog_idx).copied().unwrap_or(
-            crate::visibility::ScopedFogAmbient {
-                fog_start: 200.0,
-                fog_end: 800.0,
-                fog_palette_idx: -1,
-                ambient: [0.5, 0.5, 0.5],
-            },
-        );
-        let fog_ambient = compile_fog_ambient(&fog_scope, &pal);
+        let pal_ref = match &mut last_pal {
+            Some((cid, pal)) if *cid == pkt.cluster => pal,
+            slot => {
+                *slot = Some((pkt.cluster, cluster_palette(pkt.cluster)));
+                &slot.as_ref().expect("populated above").1
+            }
+        };
+        let fog_ambient = match last_fog {
+            Some((cid, fidx, fa)) if cid == pkt.cluster && fidx == pkt.fog_idx => fa,
+            _ => {
+                let fog_scope = vis.fog_scopes.get(pkt.fog_idx).copied().unwrap_or(
+                    crate::visibility::ScopedFogAmbient {
+                        fog_start: 200.0,
+                        fog_end: 800.0,
+                        fog_palette_idx: -1,
+                        ambient: [0.5, 0.5, 0.5],
+                    },
+                );
+                let fa = compile_fog_ambient(&fog_scope, pal_ref);
+                last_fog = Some((pkt.cluster, pkt.fog_idx, fa));
+                fa
+            }
+        };
         let room_env = pkt
             .room_env_idx
             .and_then(|ri| vis.room_envs.get(ri).copied());
@@ -488,18 +510,22 @@ where
                 let Some((vertex_kind, vg_verts)) = extract_vertex_group(graph, vg_id) else {
                     continue;
                 };
-                let world_sphere = BoundingSphere::new(
-                    node.sphere.center.transform_point(&pkt.world_mat),
-                    node.sphere.radius,
-                );
-                let active_lights = gather_packet_lights(
-                    pkt,
-                    world_sphere,
-                    &global_compiled,
-                    &scoped_compiled,
-                    opts.camera_world_pos,
-                    view.far_z,
-                );
+                let active_lights = if global_compiled.is_empty() && pkt.local_light_count == 0 {
+                    Vec::new()
+                } else {
+                    let world_sphere = BoundingSphere::new(
+                        node.sphere.center.transform_point(&pkt.world_mat),
+                        node.sphere.radius,
+                    );
+                    gather_packet_lights(
+                        pkt,
+                        world_sphere,
+                        &global_compiled,
+                        &scoped_compiled,
+                        opts.camera_world_pos,
+                        view.far_z,
+                    )
+                };
                 let eye_in_model = model_eye(&pkt.world_mat, &view.cam_view_mat);
                 let mvp_mat = pkt
                     .world_mat
@@ -519,7 +545,7 @@ where
                     eye_in_model,
                     &mvp_mat,
                     room_env,
-                    &pal,
+                    pal_ref,
                     &fog_ambient,
                     &active_lights,
                     opts,
@@ -561,7 +587,7 @@ where
                         &cluster.materials,
                         ff.aux_idx as usize,
                         view,
-                        &pal,
+                        pal_ref,
                         &fog_ambient,
                         opts.material_caps,
                         |tidx| tex_meta(pkt.cluster, tidx),
@@ -666,30 +692,49 @@ where
                 }
             }
             (DrawPacketKind::ProceduralTree, SceneNodeKind::Callback { info, .. }) => {
-                let extra_sway = tree_sway
-                    .and_then(|m| m.get(&pkt.node).copied())
-                    .unwrap_or([0.0, 0.0]);
-                if let Some(batch) = compile_procedural_tree_batch_with_sway(
-                    pkt.cluster,
-                    pkt.node,
-                    pkt.view_idx,
-                    pkt.world_mat,
-                    node.sphere.center,
-                    node.sphere.radius,
-                    info.a as u32,
-                    false,
-                    pkt.alpha,
-                    pkt.noz_override,
-                    extra_sway,
-                    &cluster.materials,
-                    view,
-                    &pal,
-                    &fog_ambient,
-                    &global_compiled,
-                    opts,
-                    |tidx| tex_meta(pkt.cluster, tidx),
-                ) {
-                    out.batches.push(batch);
+                let flags = info.a as u32;
+                let lv = (flags >> 4) & 15;
+                let lv_idx = lv as usize;
+                let mat_opt = if let Some((_, table)) = tree_mat_cache
+                    .iter_mut()
+                    .find(|(cid, _)| *cid == pkt.cluster)
+                {
+                    *table[lv_idx]
+                        .get_or_insert_with(|| resolve_tree_material_idx(&cluster.materials, lv))
+                } else {
+                    let mut table = [None; 16];
+                    let resolved = resolve_tree_material_idx(&cluster.materials, lv);
+                    table[lv_idx] = Some(resolved);
+                    tree_mat_cache.push((pkt.cluster, table));
+                    resolved
+                };
+                if let Some(mat_idx) = mat_opt {
+                    let extra_sway = tree_sway
+                        .and_then(|m| m.get(&pkt.node).copied())
+                        .unwrap_or([0.0, 0.0]);
+                    if let Some(batch) = compile_procedural_tree_batch_inner(
+                        pkt.cluster,
+                        pkt.node,
+                        pkt.view_idx,
+                        pkt.world_mat,
+                        node.sphere.center,
+                        node.sphere.radius,
+                        flags,
+                        false,
+                        pkt.alpha,
+                        pkt.noz_override,
+                        extra_sway,
+                        &cluster.materials,
+                        mat_idx,
+                        view,
+                        pal_ref,
+                        &fog_ambient,
+                        &global_compiled,
+                        opts,
+                        |tidx| tex_meta(pkt.cluster, tidx),
+                    ) {
+                        out.batches.push(batch);
+                    }
                 }
             }
             (DrawPacketKind::PeopleBillboard, SceneNodeKind::Callback { info, .. }) => {
@@ -699,7 +744,7 @@ where
                     info,
                     &cluster.materials,
                     view,
-                    &pal,
+                    pal_ref,
                     &fog_ambient,
                     opts,
                     |tidx| tex_meta(pkt.cluster, tidx),

@@ -33,8 +33,9 @@ pub const ENV_PROBE_STILLNESS_JUMP: f32 = 0.35;
 /// Minimum linear distance from probe origin for small room clutter culling (`15 m`).
 pub const ENV_PROBE_MIN_CLUTTER_DIST_M: f64 = 15.0;
 
-/// Maximum room distance from probe origin (`400 m`).
-pub const ENV_PROBE_MAX_ROOM_DIST_M: f64 = 400.0;
+/// Maximum room distance from probe origin (`250 m`; beyond this rooms are sub-pixel in `64²–128²`
+/// cubemaps while the sky dome and atmospheric fog still cover the horizon smoothly).
+pub const ENV_PROBE_MAX_ROOM_DIST_M: f64 = 250.0;
 
 /// Right-handed (`det = +1`) HT2 Z-up camera basis `(right, fwd, up)` for cube face `face` (`0..6`)
 /// matching WebGPU cube sampling under the `d_cube = (d_ws.x, d_ws.z, d_ws.y)` lookup swizzle.
@@ -163,6 +164,7 @@ const ENV_PROBE_IDLE_CADENCE: u32 = 4;
 pub struct EnvProbeCache {
     next_bg_slot: usize,
     ground_countdown: u32,
+    forward_turn: bool,
     stationary_frames: u32,
     initialized: bool,
     last_quality: ReflectionQuality,
@@ -185,6 +187,7 @@ impl EnvProbeCache {
         self.initialized = false;
         self.next_bg_slot = 0;
         self.ground_countdown = 0;
+        self.forward_turn = false;
         self.stationary_frames = 0;
         self.last_origin = None;
         self.last_cam_fwd = None;
@@ -193,14 +196,22 @@ impl EnvProbeCache {
         self.last_stillness = None;
     }
 
+    /// Marks the probe stale for smooth amortized refresh (waking from idle and restarting the
+    /// rotating face cursor without triggering a synchronous 6-face hitch on cluster streaming).
+    pub fn mark_stale_amortized(&mut self) {
+        if self.initialized {
+            self.stationary_frames = 0;
+            self.next_bg_slot = 0;
+            self.forward_turn = true;
+        }
+    }
+
     /// Schedules either `0` faces (`Off`), `6` faces synchronously (startup, invalidation,
-    /// quality change, `> 18 m` teleport, or abrupt day/night/stillness shift), or
-    /// camera-prioritized faces during normal driving:
-    /// - `High` / `Ultra`: updates the `1..=2` forward horizontal faces facing `cam_fwd` every
-    ///   frame (so road-puddle reflections ahead update smoothly at full framerate) plus `1`
-    ///   rotating sky/side/back face (total `2..=3` faces/frame).
-    /// - `Medium`: updates the primary forward horizontal face every frame plus `1` rotating
-    ///   sky/side/back face (`2` `64²` faces/frame).
+    /// quality change, `> 18 m` teleport, or abrupt day/night/stillness shift), or `1` amortized
+    /// face/frame during normal driving:
+    /// - `Medium` / `High` / `Ultra`: alternates between the primary forward horizontal face facing
+    ///   `cam_fwd` and `1` rotating sky/side/back face (plus periodic ground face on `High`/`Ultra`)
+    ///   so forward reflections stay fresh while bounding steady-state cubemap work to `1` face/frame.
     /// - `Low`: amortizes `1` face/frame across the 5 upper/horizontal faces (skipping the unused
     ///   straight-down ground face during steady driving).
     #[allow(clippy::too_many_arguments)]
@@ -280,6 +291,7 @@ impl EnvProbeCache {
         let faces: Vec<usize> = if sync_all {
             self.next_bg_slot = 0;
             self.ground_countdown = 12;
+            self.forward_turn = true;
             self.stationary_frames = 0;
             (0..ENV_PROBE_FACE_COUNT).collect()
         } else {
@@ -305,7 +317,7 @@ impl EnvProbeCache {
                     Vec::new()
                 }
             } else {
-                let mut out = Vec::with_capacity(3);
+                let mut out = Vec::with_capacity(1);
                 match quality {
                     ReflectionQuality::Off => {}
                     ReflectionQuality::Low => {
@@ -313,8 +325,9 @@ impl EnvProbeCache {
                         self.next_bg_slot = (self.next_bg_slot + 1) % UPPER_FACES.len();
                         out.push(f);
                     }
-                    ReflectionQuality::Medium => {
-                        // Primary forward horizontal face every frame + 1 rotating background face.
+                    ReflectionQuality::Medium
+                    | ReflectionQuality::High
+                    | ReflectionQuality::Ultra => {
                         let mut best_face = 4usize;
                         let mut best_dot = f64::NEG_INFINITY;
                         for &hf in &HORIZ_FACES {
@@ -325,43 +338,29 @@ impl EnvProbeCache {
                                 best_face = hf;
                             }
                         }
-                        out.push(best_face);
-                        let bg_pool: Vec<usize> = UPPER_FACES
-                            .into_iter()
-                            .filter(|&f| f != best_face)
-                            .collect();
-                        let bg = bg_pool[self.next_bg_slot % bg_pool.len()];
-                        self.next_bg_slot = (self.next_bg_slot + 1) % bg_pool.len();
-                        out.push(bg);
-                    }
-                    ReflectionQuality::High | ReflectionQuality::Ultra => {
-                        // Forward horizontal faces (`1` axis-aligned or `2` diagonal at 45°) every
-                        // frame so road-puddle reflections ahead update at full framerate, plus `1`
-                        // rotating sky/side/back (and periodic ground) face.
-                        let mut scored: [(f64, usize); 4] = [0; 4].map(|_| (0.0, 0));
-                        for (i, &hf) in HORIZ_FACES.iter().enumerate() {
-                            let (_, fwd, _) = env_probe_face_basis(hf);
-                            let d = f64::from(fwd.x) * fx + f64::from(fwd.y) * fy;
-                            scored[i] = (d, hf);
-                        }
-                        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        out.push(scored[0].1);
-                        if scored[1].0 > 0.25 {
-                            out.push(scored[1].1);
-                        }
-                        if self.ground_countdown == 0 {
+                        if self.forward_turn {
+                            out.push(best_face);
+                        } else if matches!(
+                            quality,
+                            ReflectionQuality::High | ReflectionQuality::Ultra
+                        ) && self.ground_countdown == 0
+                        {
                             self.ground_countdown = 12;
                             out.push(3);
                         } else {
-                            self.ground_countdown -= 1;
+                            if matches!(quality, ReflectionQuality::High | ReflectionQuality::Ultra)
+                            {
+                                self.ground_countdown = self.ground_countdown.saturating_sub(1);
+                            }
                             let bg_pool: Vec<usize> = UPPER_FACES
                                 .into_iter()
-                                .filter(|f| !out.contains(f))
+                                .filter(|&f| f != best_face)
                                 .collect();
                             let bg = bg_pool[self.next_bg_slot % bg_pool.len()];
                             self.next_bg_slot = (self.next_bg_slot + 1) % bg_pool.len();
                             out.push(bg);
                         }
+                        self.forward_turn = !self.forward_turn;
                     }
                 }
                 out
@@ -495,9 +494,11 @@ mod tests {
         assert_eq!(p0.resolution, 128);
         assert_eq!(p0.tasks.len(), 6);
 
-        // Steady driving on High facing +Y updates forward face 4 EVERY frame + 1 rotating bg face.
+        // Steady driving on High facing +Y alternates forward face 4 (even frames) and 1 rotating
+        // sky/side/back face (odd frames), strictly 1 face/frame.
+        let mut fwd_seen = Vec::new();
         let mut bg_seen = Vec::new();
-        for step in 0..4 {
+        for step in 0..8 {
             let p = cache.plan_frame(
                 ReflectionQuality::High,
                 2048,
@@ -511,20 +512,21 @@ mod tests {
                 amb,
             );
             assert!(!p.sync_all_faces);
-            assert_eq!(p.tasks.len(), 2);
-            assert_eq!(
-                p.tasks[0].face, 4,
-                "forward +Y face must update every frame"
-            );
-            bg_seen.push(p.tasks[1].face);
+            assert_eq!(p.tasks.len(), 1);
+            if step % 2 == 0 {
+                fwd_seen.push(p.tasks[0].face);
+            } else {
+                bg_seen.push(p.tasks[0].face);
+            }
         }
+        assert_eq!(fwd_seen, vec![4, 4, 4, 4]);
         assert_eq!(bg_seen, vec![0, 1, 2, 5]);
 
-        // Diagonal look (+X, +Y) updates BOTH forward faces (0 and 4) + 1 bg face.
+        // Diagonal look (+X, +Y) stays bounded to 1 face/frame.
         let p_diag = cache.plan_frame(
             ReflectionQuality::High,
             2048,
-            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(0.0, 9.0, 0.0),
             fwd_diag,
             false,
             0.0,
@@ -534,9 +536,25 @@ mod tests {
             amb,
         );
         assert!(!p_diag.sync_all_faces);
-        assert_eq!(p_diag.tasks.len(), 3);
-        assert!(p_diag.tasks.iter().any(|t| t.face == 0));
-        assert!(p_diag.tasks.iter().any(|t| t.face == 4));
+        assert_eq!(p_diag.tasks.len(), 1);
+
+        // Amortized stale refresh (cluster streaming) does NOT trigger a 6-face hitch.
+        cache.mark_stale_amortized();
+        let p_stream = cache.plan_frame(
+            ReflectionQuality::High,
+            2048,
+            Vec3::new(0.0, 9.5, 0.0),
+            fwd_y,
+            false,
+            0.0,
+            100.0,
+            600.0,
+            8,
+            amb,
+        );
+        assert!(!p_stream.sync_all_faces);
+        assert_eq!(p_stream.tasks.len(), 1);
+        assert_eq!(p_stream.tasks[0].face, 4);
 
         // Teleport > 18 m triggers synchronous 6-face rebuild.
         let p_tp = cache.plan_frame(
@@ -666,9 +684,10 @@ mod tests {
             8,
             amb,
         );
-        assert!(
-            p_wake.tasks.len() >= 2,
-            "moving camera must resume full EnvProbe cadence immediately"
+        assert_eq!(
+            p_wake.tasks.len(),
+            1,
+            "moving camera must resume steady 1-face/frame EnvProbe cadence immediately"
         );
     }
 }

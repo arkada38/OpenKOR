@@ -5,8 +5,7 @@
 override ALPHA_TO_COVERAGE: bool = false;
 override MAY_DISCARD: bool = true;
 override SHADING_MODE: u32 = 1u;
-override SHADOW_MODE: u32 = 0u;
-override HAS_STAGE1: bool = false;
+override SHADOWS_ON: bool = false;
 override DEBUG_VIEW_ON: bool = false;
 override REFLECTIONS_ON: bool = false;
 override FORCE_OPAQUE_ALPHA: bool = false;
@@ -661,7 +660,7 @@ fn eval_single_light(
         return SingleLightOut(vec3<f32>(0.0), vec3<f32>(0.0));
     }
     var light_shadow = 1.0;
-    if ((SHADOW_MODE & 2u) != 0u && can_receive_spot && ndotl > 0.0 && l.pos_dir.w >= 0.0 && l.ambient.w > 0.001) {
+    if (SHADOWS_ON && SHADING_MODE == 2u && can_receive_spot && ndotl > 0.0 && l.pos_dir.w >= 0.0 && l.ambient.w > 0.001) {
         let slot_i = i32(l.pos_dir.w + 0.5);
         var raw_vis = *last_spot_raw_vis;
         if (slot_i != *last_spot_slot) {
@@ -791,7 +790,7 @@ fn eval_per_pixel_lights(
         for (var i = 0u; i < count; i = i + 1u) {
             let l = lights[light_offset + i];
             var dir_shadow = 1.0;
-            if ((SHADOW_MODE & 1u) != 0u && can_receive_csm && !applied_dir_shadow && u32(l.spot_dir_type.w + 0.5) == 3u) {
+            if (SHADOWS_ON && can_receive_csm && !applied_dir_shadow && u32(l.spot_dir_type.w + 0.5) == 3u) {
                 applied_dir_shadow = true;
                 let dir_max = max(l.diffuse.r, max(l.diffuse.g, l.diffuse.b));
                 let l_len = length(l.pos_dir.xyz);
@@ -850,7 +849,7 @@ fn eval_per_pixel_lights(
     for (var d = 0u; d < dir_cnt; d = d + 1u) {
         let l = lights[dir_off + d];
         var dir_shadow = 1.0;
-        if ((SHADOW_MODE & 1u) != 0u && d == 0u && can_receive_csm && SHADING_MODE == 2u) {
+        if (SHADOWS_ON && d == 0u && can_receive_csm && SHADING_MODE == 2u) {
             let dir_max = max(l.diffuse.r, max(l.diffuse.g, l.diffuse.b));
             let l_len = length(l.pos_dir.xyz);
             let l_vec = select(vec3<f32>(0.0, 0.0, 1.0), -l.pos_dir.xyz / l_len, l_len > 1e-6);
@@ -963,7 +962,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Sample active textures in strictly uniform control flow before any discard.
     let t0_raw = textureSample(t_tex0, s_tex0, in.uv0);
     var t1_raw = vec4<f32>(1.0);
-    if (HAS_STAGE1) {
+    if (mat.stage0_op.x > 1u && mat.stage1_op.x > 1u) {
         var uv1 = in.uv1;
         if (mat.stage1_planar_refl.z > 0.5) {
             let d = frame.cam_world_pos.xyz - in.world_pos;
@@ -1032,8 +1031,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         && !is_sky
         && mat.flags0.x == 0u
         && (mat.flags2.w & SURFACE_RECEIVES_SHADOW) != 0u;
-    let can_receive_csm = (SHADOW_MODE & 1u) != 0u && base_receives_shadow && shadow.shadow_meta.z != 0u;
-    let can_receive_spot = (SHADOW_MODE & 2u) != 0u && base_receives_shadow && spot_shadow.spot_meta.z != 0u;
+    let can_receive_csm = SHADOWS_ON && base_receives_shadow && shadow.shadow_meta.z != 0u;
+    let can_receive_spot = SHADOWS_ON && SHADING_MODE == 2u && base_receives_shadow && spot_shadow.spot_meta.z != 0u;
     let view_z = select(0.0, frag_view_z(in.world_pos), SHADING_MODE == 2u || DEBUG_VIEW_ON);
 
     var base_roughness = clamp(mat.pbr_params.x, 0.04, 1.0);
@@ -1118,9 +1117,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     var cur = run_stage(mat.stage0_op, lit_diffuse, t0, has_tex0, lit_diffuse);
-    if (HAS_STAGE1 && mat.stage0_op.x > 1u && mat.stage1_op.x > 1u) {
+    if (mat.stage0_op.x > 1u && mat.stage1_op.x > 1u) {
         var t1 = select(vec4<f32>(1.0), t1_raw, has_tex1 != 0u);
-        if ((SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z != 0u && can_receive_csm && has_tex1 != 0u) {
+        if (SHADOWS_ON && is_water && mat.flags0.z != 0u && can_receive_csm && has_tex1 != 0u) {
             t1 = vec4<f32>(t1.rgb * mix(0.68, 1.0, primary_dir_shadow), t1.a);
         }
         // Deviation DEV-040: modulate cabin windshield `glass_env.txr` (`SelectArg1` `2u`) by
@@ -1135,7 +1134,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         cur = run_stage(mat.stage1_op, cur, t1, has_tex1, lit_diffuse);
     }
-    if (SHADING_MODE == 0u && (SHADOW_MODE & 1u) != 0u && is_water && mat.flags0.z == 0u && can_receive_csm) {
+    if (SHADING_MODE == 0u && SHADOWS_ON && is_water && mat.flags0.z == 0u && can_receive_csm) {
         let water_csm = sample_csm_shadow(
             in.world_pos,
             base_world_norm,
@@ -1361,7 +1360,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 && (mat.flags2.w & SURFACE_RECEIVES_SHADOW) != 0u
         ) {
             var tint = vec3<f32>(0.12, 0.20, 0.45);
-            if ((SHADOW_MODE & 1u) != 0u && shadow.shadow_meta.z != 0u) {
+            if (SHADOWS_ON && shadow.shadow_meta.z != 0u) {
                 let sel = select_csm_cascade(in.world_pos);
                 if (sel.w >= 0.0) {
                     let c = u32(sel.w);

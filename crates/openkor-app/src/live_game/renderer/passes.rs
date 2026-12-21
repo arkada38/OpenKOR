@@ -2981,15 +2981,37 @@ impl LiveWorldRenderer {
             );
         }
 
+        let far_lod_cam = if ctx.main_cam.lod_config.no_lod {
+            Some(VisibilityCamera {
+                lod_config: openkor_scene::LodConfig {
+                    no_lod: false,
+                    ..ctx.main_cam.lod_config
+                },
+                ..*ctx.main_cam
+            })
+        } else {
+            None
+        };
+        // Cache each vehicle's compiled CSM shadow frame once across all cascades sharing `light_view`.
+        let mut veh_shadow_cache: Vec<Option<Option<CompiledSceneFrame>>> =
+            vec![None; vehicle_items.len()];
         for task in &plan.cascades {
             if !task.render_this_frame {
                 continue;
             }
+            // Far cascades (`layer >= 2`, >= 55 m) use retail LOD even when `no_lod` is enabled
+            // so distant shadow texels (~0.25–0.5 m) do not compile max-detail meshes.
+            let cascade_lod_cam = if task.layer >= 2 {
+                far_lod_cam.as_ref().unwrap_or(ctx.main_cam)
+            } else {
+                ctx.main_cam
+            };
             engine.begin_shadow_cascade(task.layer, &task.light_view_proj);
             self.submit_shadow_casters_for_frustum(
                 engine,
                 host,
                 ctx,
+                cascade_lod_cam,
                 base_layered,
                 &exclude_clusters,
                 &task.ortho_planes,
@@ -3001,6 +3023,7 @@ impl LiveWorldRenderer {
                 None,
                 None,
                 vehicle_items,
+                Some(&mut veh_shadow_cache),
             )?;
             engine.end_shadow_cascade();
         }
@@ -3376,6 +3399,7 @@ impl LiveWorldRenderer {
         engine: &mut RenderEngine,
         host: &NativeWorldHost,
         ctx: &RenderFrameCtx<'_>,
+        lod_cam: &VisibilityCamera,
         base_layered: LayeredOverrides<'_>,
         exclude_clusters: &[ClusterId],
         frustum_planes: &[Plane; 6],
@@ -3387,6 +3411,7 @@ impl LiveWorldRenderer {
         terrain_cull_aabb: Option<(Vec3, Vec3)>,
         exclude_owner_key: Option<u64>,
         vehicle_items: &[VehicleRenderItem],
+        mut veh_shadow_cache: Option<&mut [Option<Option<CompiledSceneFrame>>]>,
     ) -> Result<(), RenderError> {
         let tree_sway_arg = (!self.tree_sway_offsets.is_empty()).then_some(&self.tree_sway_offsets);
 
@@ -3396,7 +3421,7 @@ impl LiveWorldRenderer {
             base_layered,
             exclude_clusters,
             frustum_planes,
-            ctx.main_cam,
+            lod_cam,
             ctx.eff_alpha,
             Some(&self.room_caster_spheres),
         );
@@ -3479,35 +3504,12 @@ impl LiveWorldRenderer {
                 }
             }
         }
-        let mut shadow_frames: Vec<&CompiledSceneFrame> = Vec::with_capacity(2);
-        if let Some(ref compiled) = room_compiled {
-            shadow_frames.push(compiled);
-        }
-        if !falling_tree_frame.batches.is_empty() {
-            shadow_frames.push(&falling_tree_frame);
-        }
-        if !shadow_frames.is_empty() {
-            let _ = self.submitter.submit_compiled_shadow_frames(
-                engine,
-                &mut self.assets,
-                &host.env.scene.graph,
-                &shadow_frames,
-                Some(ctx.vfs),
-            )?;
-        }
-
-        // 2. Heightfield terrain (optionally AABB-culled for local spots) + optional foliage.
-        let terrain_in_frustum = terrain_cull_aabb
-            .is_none_or(|(bmin, bmax)| frustum_intersects_aabb(frustum_planes, bmin, bmax));
-        if terrain_active_cluster.is_some()
-            && terrain_in_frustum
-            && let Some(terrain) = self.terrain.as_mut()
-        {
-            let _ = terrain.render_shadow_casters_prepared(engine, draw_terrain_foliage)?;
-        }
-
-        // 3. Live vehicles, trailers, police, helicopters (optionally skipping owning tractor).
-        for item in vehicle_items {
+        // 2. Compile (or reuse cached) live vehicles intersecting this frustum and batch-submit
+        //    rooms + falling trees + vehicles together so identical truck models hardware-instance.
+        let mut uncached_veh_frames: Vec<CompiledSceneFrame> = Vec::new();
+        let mut cached_veh_indices: Vec<usize> = Vec::new();
+        const UNBOUNDED_PLANES: [Plane; 6] = [Plane::new(Vec3::new(0.0, 0.0, 1.0), 1.0e9); 6];
+        for (veh_idx, item) in vehicle_items.iter().enumerate() {
             if exclude_owner_key == Some(item.owner_key) {
                 continue;
             }
@@ -3544,19 +3546,76 @@ impl LiveWorldRenderer {
                 matrix_overrides: &item.matrix_overrides,
                 shadow_mesh_verts: None,
             };
-            let _ = self.vehicles.render_world_vehicle_shadow_with_overrides(
-                &mut self.submitter,
+            if let Some(cache) = veh_shadow_cache.as_deref_mut()
+                && let Some(slot) = cache.get_mut(veh_idx)
+            {
+                if slot.is_none() {
+                    *slot = Some(self.vehicles.compile_world_vehicle_shadow_with_overrides(
+                        &self.assets,
+                        &host.env.scene.graph,
+                        ctx.base_overrides,
+                        &desc,
+                        &UNBOUNDED_PLANES,
+                        lod_cam,
+                        light_view,
+                        ctx.compile_opts,
+                    ));
+                }
+                if slot.as_ref().and_then(|o| o.as_ref()).is_some() {
+                    cached_veh_indices.push(veh_idx);
+                }
+            } else if let Some(compiled) =
+                self.vehicles.compile_world_vehicle_shadow_with_overrides(
+                    &self.assets,
+                    &host.env.scene.graph,
+                    ctx.base_overrides,
+                    &desc,
+                    frustum_planes,
+                    lod_cam,
+                    light_view,
+                    ctx.compile_opts,
+                )
+            {
+                uncached_veh_frames.push(compiled);
+            }
+        }
+
+        let mut shadow_frames: Vec<&CompiledSceneFrame> =
+            Vec::with_capacity(2 + cached_veh_indices.len() + uncached_veh_frames.len());
+        if let Some(ref compiled) = room_compiled {
+            shadow_frames.push(compiled);
+        }
+        if !falling_tree_frame.batches.is_empty() {
+            shadow_frames.push(&falling_tree_frame);
+        }
+        if let Some(cache) = veh_shadow_cache.as_deref() {
+            for &veh_idx in &cached_veh_indices {
+                if let Some(Some(Some(compiled))) = cache.get(veh_idx) {
+                    shadow_frames.push(compiled);
+                }
+            }
+        }
+        for compiled in &uncached_veh_frames {
+            shadow_frames.push(compiled);
+        }
+        if !shadow_frames.is_empty() {
+            let _ = self.submitter.submit_compiled_shadow_frames(
                 engine,
                 &mut self.assets,
                 &host.env.scene.graph,
-                ctx.base_overrides,
-                &desc,
-                frustum_planes,
-                ctx.main_cam,
-                light_view,
-                ctx.compile_opts,
+                &shadow_frames,
                 Some(ctx.vfs),
             )?;
+        }
+
+        // 3. Heightfield terrain (optionally AABB-culled for local spots) + optional foliage.
+        let terrain_in_frustum = terrain_cull_aabb
+            .is_none_or(|(bmin, bmax)| frustum_intersects_aabb(frustum_planes, bmin, bmax));
+        if terrain_active_cluster.is_some()
+            && terrain_in_frustum
+            && let Some(terrain) = self.terrain.as_mut()
+        {
+            let _ = terrain.render_shadow_casters_prepared(engine, draw_terrain_foliage)?;
         }
 
         Ok(())
@@ -3671,6 +3730,7 @@ impl LiveWorldRenderer {
                 engine,
                 host,
                 ctx,
+                ctx.main_cam,
                 base_layered,
                 &clustered.exclude_clusters,
                 &task.frustum_planes,
@@ -3682,6 +3742,7 @@ impl LiveWorldRenderer {
                 Some(terrain_bounds),
                 task.exclude_owner_key,
                 vehicle_items,
+                None,
             )?;
             engine.end_spot_shadow_tile();
         }

@@ -67,6 +67,9 @@ pub(super) fn gather_packet_lights(
     camera_pos: Vec3,
     far_clip: f64,
 ) -> Vec<SceneLightDesc> {
+    if global_lights.is_empty() && pkt.local_light_count == 0 {
+        return Vec::new();
+    }
     let mut candidates = Vec::with_capacity(global_lights.len() + pkt.local_light_count as usize);
     for l in global_lights {
         if light_reaches_sphere(l, world_sphere) {
@@ -677,6 +680,23 @@ pub(super) fn compile_mesh_packet<T>(
                 };
                 let flat_normal = derive_poly_normal(&face.vertices, vg_verts);
 
+                let stage0_spec = match mat_state.stages[0].source {
+                    StageTextureSource::ClusterTexture { .. } => {
+                        mat_state.stages[0].material_idx.and_then(|midx| {
+                            effective_material_spec(materials, Some(pkt.cluster), midx, overrides)
+                        })
+                    }
+                    _ => None,
+                };
+                let stage1_spec = match mat_state.stages[1].source {
+                    StageTextureSource::ClusterTexture { .. } => {
+                        mat_state.stages[1].material_idx.and_then(|midx| {
+                            effective_material_spec(materials, Some(pkt.cluster), midx, overrides)
+                        })
+                    }
+                    _ => None,
+                };
+
                 let mut verts = Vec::with_capacity(face.vertices.len());
                 let mut valid = true;
                 for fv in &face.vertices {
@@ -686,9 +706,7 @@ pub(super) fn compile_mesh_packet<T>(
                     };
                     let pos = Vec3::new(vk.pos[0], vk.pos[1], vk.pos[2]);
                     let uv0 = resolve_stage_uv(
-                        materials,
-                        Some(pkt.cluster),
-                        overrides,
+                        stage0_spec.as_deref(),
                         &mat_state.stages[0],
                         Some(fv),
                         vk,
@@ -701,9 +719,7 @@ pub(super) fn compile_mesh_packet<T>(
                         opts.frame_time,
                     );
                     let uv1 = resolve_stage_uv(
-                        materials,
-                        Some(pkt.cluster),
-                        overrides,
+                        stage1_spec.as_deref(),
                         &mat_state.stages[1],
                         Some(fv),
                         vk,
@@ -899,13 +915,27 @@ pub(super) fn compile_mesh_packet<T>(
             } else {
                 1.0
             };
+            let stage0_spec = match mat_state.stages[0].source {
+                StageTextureSource::ClusterTexture { .. } => {
+                    mat_state.stages[0].material_idx.and_then(|midx| {
+                        effective_material_spec(materials, Some(pkt.cluster), midx, overrides)
+                    })
+                }
+                _ => None,
+            };
+            let stage1_spec = match mat_state.stages[1].source {
+                StageTextureSource::ClusterTexture { .. } => {
+                    mat_state.stages[1].material_idx.and_then(|midx| {
+                        effective_material_spec(materials, Some(pkt.cluster), midx, overrides)
+                    })
+                }
+                _ => None,
+            };
             let mut verts = Vec::with_capacity(vg_verts.len());
             for vk in vg_verts {
                 let pos = Vec3::new(vk.pos[0], vk.pos[1], vk.pos[2]);
                 let uv0 = resolve_stage_uv(
-                    materials,
-                    Some(pkt.cluster),
-                    overrides,
+                    stage0_spec.as_deref(),
                     &mat_state.stages[0],
                     None,
                     vk,
@@ -918,9 +948,7 @@ pub(super) fn compile_mesh_packet<T>(
                     opts.frame_time,
                 );
                 let uv1 = resolve_stage_uv(
-                    materials,
-                    Some(pkt.cluster),
-                    overrides,
+                    stage1_spec.as_deref(),
                     &mat_state.stages[1],
                     None,
                     vk,
@@ -1008,9 +1036,7 @@ pub(super) fn compile_mesh_packet<T>(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_stage_uv(
-    materials: &[SceneMaterial],
-    cluster_id: Option<ClusterId>,
-    overrides: LayeredOverrides<'_>,
+    stage_spec: Option<&MaterialSpec>,
     stage: &crate::material::CompiledStageState,
     fv: Option<&B3dFaceVertex>,
     vk: &B3dVertexKey,
@@ -1033,11 +1059,9 @@ fn resolve_stage_uv(
         }
         StageTextureSource::ClusterTexture { .. } => {
             let base_uv = sample_vertex_uv(fv, vk, face_flags, stage.coord_index);
-            if let Some(midx) = stage.material_idx
-                && let Some(spec) = effective_material_spec(materials, cluster_id, midx, overrides)
-            {
+            if let Some(spec) = stage_spec {
                 eval_layer_uv(
-                    &spec,
+                    spec,
                     stage.force_wave_uv,
                     frame_time,
                     pos,
@@ -1187,8 +1211,12 @@ fn is_road_surface_material(name: &str) -> bool {
     if bytes.len() < 8 || !bytes[..4].eq_ignore_ascii_case(b"mat_") {
         return false;
     }
-    let lower = name.to_ascii_lowercase();
-    lower.contains("road") && !lower.contains("refl") && !lower.contains("fence")
+    let contains_ci = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    contains_ci(b"road") && !contains_ci(b"refl") && !contains_ci(b"fence")
 }
 
 /// Repairs grossly corrupted retail road vertex normals on lit `Triangles` (`kind 35`) meshes —

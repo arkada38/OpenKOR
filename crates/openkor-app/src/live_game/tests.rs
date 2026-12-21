@@ -9635,6 +9635,34 @@ fn phase7_3_stacked_mod_pbr_overlays_mode_aware_warmup_and_oracle_invariance() {
         "PBR warmup must be strictly idempotent"
     );
 
+    // Incremental queue API: already-warm preset queues 0 tasks; switching MSAA enqueues and drains cleanly.
+    assert_eq!(
+        engine.enqueue_warmup_pipelines(WarmupOptions {
+            classic_mode: false,
+            warm_pbr_maps: true,
+        }),
+        0,
+        "enqueue_warmup_pipelines must queue 0 tasks once preset PSOs are cached"
+    );
+    let _ = engine.set_msaa_samples(2);
+    let queued = engine.enqueue_warmup_pipelines(WarmupOptions {
+        classic_mode: false,
+        warm_pbr_maps: false,
+    });
+    assert!(queued > 0, "fresh MSAA preset must queue uncached PSOs");
+    let mut rem = queued;
+    while rem > 0 {
+        rem = engine.step_warmup_pipelines(4);
+    }
+    assert_eq!(
+        engine.enqueue_warmup_pipelines(WarmupOptions {
+            classic_mode: false,
+            warm_pbr_maps: false,
+        }),
+        0,
+        "drained warmup queue must leave zero uncached tasks"
+    );
+
     // 3. Retail bit-exact Oracle v2 invariance when retail game data is present alongside a mod dir.
     let Some(game_dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
         return;

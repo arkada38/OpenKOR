@@ -359,10 +359,9 @@ pub struct ScenePipelineKey {
     /// Compile-time fragment shading specialization: `0 = Unlit`, `1 = Classic`,
     /// `2 = ClusteredForward`, `3 = ForwardHemi`.
     pub shading_mode: u8,
-    /// Compile-time shadow specialization bitmask: bit 0 = CSM, bit 1 = SpotAtlas.
-    pub shadow_mode: u8,
-    /// `true` only when Stage 1 combiner (`stage0.color_op > 1 && stage1.color_op > 1`) is active.
-    pub has_stage1: bool,
+    /// Compile-time shadow specialization (`true` when dynamic CSM / Spot shadows are enabled
+    /// for this preset & view; per-material reception and active cascade counts remain uniform).
+    pub shadows_on: bool,
     /// `true` only while an F11 render debug overlay is active (`RenderDebugView != Off`).
     pub debug_view_on: bool,
     /// `true` only when Phase 5 dynamic cubemap / wet-road / GGX reflections are enabled for this draw.
@@ -434,8 +433,7 @@ impl ScenePipelineKey {
             dst_blend,
             may_discard: false,
             shading_mode: 1,
-            shadow_mode: 0,
-            has_stage1: false,
+            shadows_on: false,
             debug_view_on: false,
             reflections_on: false,
             has_pbr_maps: false,
@@ -443,6 +441,10 @@ impl ScenePipelineKey {
     }
 
     /// Attaches compile-time WGSL fragment specialization flags for pipeline dead-code elimination.
+    ///
+    /// For alpha-blended draws (`blend_enable == true`), hardware Early-Z/HSR does not apply and
+    /// uniform `mat.flags2.z` already gates `early_alpha_mode` / `alpha_test`, so `may_discard` is
+    /// normalized to `true` to halve blended PSO variants and avoid runtime compilation hitches.
     #[inline]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -450,16 +452,18 @@ impl ScenePipelineKey {
         mut self,
         may_discard: bool,
         shading_mode: u8,
-        shadow_mode: u8,
-        has_stage1: bool,
+        shadows_on: bool,
         debug_view_on: bool,
         reflections_on: bool,
         has_pbr_maps: bool,
     ) -> Self {
-        self.may_discard = may_discard && !self.alpha_to_coverage;
+        self.may_discard = if self.blend_enable {
+            true
+        } else {
+            may_discard && !self.alpha_to_coverage
+        };
         self.shading_mode = shading_mode;
-        self.shadow_mode = shadow_mode;
-        self.has_stage1 = has_stage1;
+        self.shadows_on = shadows_on;
         self.debug_view_on = debug_view_on;
         self.reflections_on = reflections_on;
         self.has_pbr_maps = has_pbr_maps;

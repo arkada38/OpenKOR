@@ -199,6 +199,7 @@ impl SurfaceWetnessState {
 pub struct LiveWorldRenderer {
     pub assets: SceneAssetBank,
     registered_clusters: BTreeSet<ClusterId>,
+    last_synced_cluster_sig: Option<(usize, u64)>,
     submitter: SceneSubmitter,
     pub(in crate::live_game) terrain: Option<TerrainRenderer>,
     terrain_loaded_subdir: Option<String>,
@@ -359,6 +360,7 @@ impl LiveWorldRenderer {
         Self {
             assets: SceneAssetBank::new(),
             registered_clusters: BTreeSet::new(),
+            last_synced_cluster_sig: None,
             submitter: SceneSubmitter::new(),
             terrain: None,
             terrain_loaded_subdir: None,
@@ -569,6 +571,7 @@ impl LiveWorldRenderer {
             terrain.clear_gpu_assets(engine);
         }
         self.registered_clusters.clear();
+        self.last_synced_cluster_sig = None;
         self.material_overrides_loaded = false;
         self.vehicles = VehicleVisuals::default();
         self.car_parts_cache.clear();
@@ -633,7 +636,11 @@ impl LiveWorldRenderer {
 
     /// Unloads GPU assets for any unmounted map cluster so room streaming never leaks VRAM.
     pub fn unload_stale_clusters(&mut self, engine: &mut RenderEngine, host: &NativeWorldHost) {
-        for cid in self.stale_gpu_clusters(host) {
+        let stale = self.stale_gpu_clusters(host);
+        if !stale.is_empty() {
+            self.last_synced_cluster_sig = None;
+        }
+        for cid in stale {
             self.assets.unload_cluster(engine, cid);
             self.registered_clusters.remove(&cid);
         }
@@ -684,15 +691,17 @@ impl LiveWorldRenderer {
         res_path: &str,
         is_base: bool,
     ) {
-        if self.registered_clusters.insert(cid)
-            && let Err(err) =
+        if self.registered_clusters.insert(cid) {
+            self.last_synced_cluster_sig = None;
+            if let Err(err) =
                 self.assets
                     .register_cluster_from_vfs(cid, host.env.vfs.as_ref(), res_path, is_base)
-        {
-            log::warn!(
-                "live_game: failed to register {}cluster {res_path}: {err}",
-                if is_base { "base " } else { "" }
-            );
+            {
+                log::warn!(
+                    "live_game: failed to register {}cluster {res_path}: {err}",
+                    if is_base { "base " } else { "" }
+                );
+            }
         }
     }
 
@@ -773,13 +782,36 @@ impl LiveWorldRenderer {
         }
     }
 
+    #[inline]
+    fn alive_cluster_sig(graph: &openkor_scene::SceneGraph) -> u64 {
+        graph
+            .clusters()
+            .iter()
+            .filter(|c| c.alive)
+            .fold(0u64, |acc, c| {
+                acc.wrapping_mul(131).wrapping_add(u64::from(c.id.0) + 1)
+            })
+    }
+
     pub fn sync_with_host(&mut self, engine: &mut RenderEngine, host: &NativeWorldHost) {
+        let cluster_sig = (
+            host.env.scene.graph.clusters().len(),
+            Self::alive_cluster_sig(&host.env.scene.graph),
+        );
+        if self.last_synced_cluster_sig == Some(cluster_sig)
+            && !self.needs_visuals_or_sky_discovery(host)
+            && !self.needs_terrain_unload(host)
+            && !self.needs_terrain_renderer_init(host)
+        {
+            return;
+        }
         self.unload_stale_clusters(engine, host);
         for (cid, res_path, is_base) in self.unregistered_mounted_clusters(host) {
             self.register_single_cluster(host, cid, &res_path, is_base);
         }
         self.discover_visuals_and_sky(host);
         self.init_terrain_renderer_if_needed(host);
+        self.last_synced_cluster_sig = Some(cluster_sig);
     }
 
     /// Copies the latest bounded [`PassProfiler`] timing samples from [`RenderEngine`] into
@@ -1520,44 +1552,79 @@ impl LiveWorldRenderer {
         // Presentation-only `SwitchAnimator("Faza8Key", 8, 1.0)` (`Wob5a3e00`, `effects.rs:1149`):
         // 8 frames per 1.0 s cycle (8 Hz) over cached `"Faza8Key"` switch nodes without mutating sim RNG.
         let faza_phase = faza8_phase_for_time(render_frame_time);
-        let alive_cluster_sig = host
-            .env
-            .scene
-            .graph
-            .clusters()
-            .iter()
-            .filter(|c| c.alive)
-            .fold(0u64, |acc, c| {
-                acc.wrapping_mul(131).wrapping_add(u64::from(c.id.0) + 1)
-            });
+        let alive_cluster_sig = Self::alive_cluster_sig(&host.env.scene.graph);
         let faza_sig = (
             host.env.scene.graph.nodes().len(),
             host.env.scene.graph.clusters().len(),
             alive_cluster_sig,
         );
         if self.faza8_cache_sig != faza_sig {
+            let (prev_nodes_len, prev_clusters_len, _) = self.faza8_cache_sig;
+            let incremental_stream = prev_clusters_len > 0
+                && faza_sig.0 >= prev_nodes_len
+                && faza_sig.1 >= prev_clusters_len;
             self.faza8_cache_sig = faza_sig;
-            self.tree_shadow_ground_cache.clear();
-            self.tree_springs.clear();
-            self.tree_sway_offsets.clear();
-            self.faza8_cached_nodes.clear();
-            self.faza8_cached_nodes
-                .extend(host.env.scene.graph.nodes().iter().filter_map(|n| {
-                    (n.alive
-                        && matches!(n.kind, openkor_scene::SceneNodeKind::Switch { .. })
-                        && n.name.eq_ignore_ascii_case("Faza8Key"))
-                    .then_some(n.id)
-                }));
-            self.room_caster_spheres.clear();
-            for &rid in host.env.scene.graph.rooms() {
-                if host.env.scene.graph.node(rid).is_some_and(|n| n.alive) {
-                    let sph = compute_conservative_room_caster_sphere(&host.env.scene.graph, rid);
-                    self.room_caster_spheres.insert(rid, sph);
+            let graph = &host.env.scene.graph;
+            if incremental_stream {
+                // Routine cluster stream-in / stream-out: keep surviving node caches intact and
+                // compute caster spheres only for newly mounted rooms to avoid multi-ms hitches.
+                let had_rooms = !self.room_caster_spheres.is_empty();
+                self.tree_shadow_ground_cache
+                    .retain(|&nid, _| graph.node(nid).is_some_and(|n| n.alive));
+                self.tree_springs
+                    .retain(|&nid, _| graph.node(nid).is_some_and(|n| n.alive));
+                self.tree_sway_offsets
+                    .retain(|&nid, _| graph.node(nid).is_some_and(|n| n.alive));
+                self.faza8_cached_nodes
+                    .retain(|&nid| graph.node(nid).is_some_and(|n| n.alive));
+                self.faza8_cached_nodes
+                    .extend(graph.nodes()[prev_nodes_len..].iter().filter_map(|n| {
+                        (n.alive
+                            && matches!(n.kind, openkor_scene::SceneNodeKind::Switch { .. })
+                            && n.name.eq_ignore_ascii_case("Faza8Key"))
+                        .then_some(n.id)
+                    }));
+                self.room_caster_spheres
+                    .retain(|&rid, _| graph.node(rid).is_some_and(|n| n.alive));
+                let any_room_survived = !self.room_caster_spheres.is_empty();
+                for &rid in graph.rooms() {
+                    if graph.node(rid).is_some_and(|n| n.alive) {
+                        self.room_caster_spheres
+                            .entry(rid)
+                            .or_insert_with(|| compute_conservative_room_caster_sphere(graph, rid));
+                    }
                 }
+                self.spot_cache.invalidate_tiles();
+                if had_rooms && !any_room_survived {
+                    // 100% of previously cached rooms were replaced (e.g. `slmap` teleport).
+                    self.spot_atlas_needs_invalidate = true;
+                    self.env_probe_cache.invalidate();
+                } else {
+                    self.env_probe_cache.mark_stale_amortized();
+                }
+            } else {
+                self.tree_shadow_ground_cache.clear();
+                self.tree_springs.clear();
+                self.tree_sway_offsets.clear();
+                self.faza8_cached_nodes.clear();
+                self.faza8_cached_nodes
+                    .extend(graph.nodes().iter().filter_map(|n| {
+                        (n.alive
+                            && matches!(n.kind, openkor_scene::SceneNodeKind::Switch { .. })
+                            && n.name.eq_ignore_ascii_case("Faza8Key"))
+                        .then_some(n.id)
+                    }));
+                self.room_caster_spheres.clear();
+                for &rid in graph.rooms() {
+                    if graph.node(rid).is_some_and(|n| n.alive) {
+                        let sph = compute_conservative_room_caster_sphere(graph, rid);
+                        self.room_caster_spheres.insert(rid, sph);
+                    }
+                }
+                self.spot_cache.invalidate_tiles();
+                self.spot_atlas_needs_invalidate = true;
+                self.env_probe_cache.invalidate();
             }
-            self.spot_cache.invalidate_tiles();
-            self.spot_atlas_needs_invalidate = true;
-            self.env_probe_cache.invalidate();
         }
         for &nid in &self.faza8_cached_nodes {
             base_overrides.set_switch(&host.env.scene.graph, nid, faza_phase);

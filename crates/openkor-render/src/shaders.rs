@@ -1720,8 +1720,7 @@ mod tests {
         assert!(s3d.contains("override ALPHA_TO_COVERAGE"));
         assert!(s3d.contains("override MAY_DISCARD"));
         assert!(s3d.contains("override SHADING_MODE"));
-        assert!(s3d.contains("override SHADOW_MODE"));
-        assert!(s3d.contains("override HAS_STAGE1"));
+        assert!(s3d.contains("override SHADOWS_ON"));
         assert!(s3d.contains("override DEBUG_VIEW_ON"));
         assert!(s3d.contains("override REFLECTIONS_ON"));
         assert!(s3d.contains("override FORCE_OPAQUE_ALPHA"));

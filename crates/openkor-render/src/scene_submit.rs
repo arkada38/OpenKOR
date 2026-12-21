@@ -772,8 +772,70 @@ pub enum SubmitPassMask {
     SoftTransparent,
 }
 
-/// Pure-Rust `openkor-scene` -> `openkor-render` submitter owning reusable vertex scratch buffers
-/// to avoid per-batch heap allocations in steady-state rendering.
+#[derive(Default)]
+struct Pass0Scratch {
+    static_map: BTreeMap<(StaticMeshKey, Draw3DGroupKey), usize>,
+    static_groups: Vec<StaticDrawGroup>,
+    dyn_map: BTreeMap<Draw3DGroupKey, usize>,
+    dyn_groups: Vec<DynamicDrawGroup>,
+    zwrite_order: Vec<Pass0ZWriteSlot>,
+    nozw_batches: Vec<(usize, usize, Draw3DState)>,
+    inst_vec_pool: Vec<Vec<InstanceTransform>>,
+    batch_vec_pool: Vec<Vec<(usize, usize)>>,
+}
+
+impl Pass0Scratch {
+    fn recycle(&mut self) {
+        self.static_map.clear();
+        for mut g in self.static_groups.drain(..) {
+            g.instances.clear();
+            if self.inst_vec_pool.len() < 512 {
+                self.inst_vec_pool.push(g.instances);
+            }
+        }
+        self.dyn_map.clear();
+        for mut g in self.dyn_groups.drain(..) {
+            g.batches.clear();
+            if self.batch_vec_pool.len() < 256 {
+                self.batch_vec_pool.push(g.batches);
+            }
+        }
+        self.zwrite_order.clear();
+        self.nozw_batches.clear();
+    }
+}
+
+#[derive(Default)]
+struct ShadowScratch {
+    static_map: BTreeMap<(StaticMeshKey, ShadowGroupKey), usize>,
+    static_groups: Vec<ShadowStaticGroup>,
+    dyn_map: BTreeMap<ShadowGroupKey, usize>,
+    dyn_groups: Vec<ShadowDynamicGroup>,
+    mat_vec_pool: Vec<Vec<[f32; 16]>>,
+    batch_vec_pool: Vec<Vec<(usize, usize)>>,
+}
+
+impl ShadowScratch {
+    fn recycle(&mut self) {
+        self.static_map.clear();
+        for mut g in self.static_groups.drain(..) {
+            g.world_matrices.clear();
+            if self.mat_vec_pool.len() < 512 {
+                self.mat_vec_pool.push(g.world_matrices);
+            }
+        }
+        self.dyn_map.clear();
+        for mut g in self.dyn_groups.drain(..) {
+            g.batches.clear();
+            if self.batch_vec_pool.len() < 256 {
+                self.batch_vec_pool.push(g.batches);
+            }
+        }
+    }
+}
+
+/// Pure-Rust `openkor-scene` -> `openkor-render` submitter owning reusable vertex and grouping
+/// scratch buffers to avoid per-batch and per-pass heap allocations in steady-state rendering.
 #[derive(Default)]
 pub struct SceneSubmitter {
     scratch_verts: Vec<Vertex3D>,
@@ -781,6 +843,8 @@ pub struct SceneSubmitter {
     scratch_indices: Vec<u32>,
     scratch_quads: Vec<Vertex2D>,
     scratch_people_order: Vec<(usize, usize, f32)>,
+    pass0_scratch: Pass0Scratch,
+    shadow_scratch: ShadowScratch,
     #[cfg(test)]
     pub(crate) force_dynamic_static_meshes: bool,
 }
@@ -928,13 +992,8 @@ impl SceneSubmitter {
             self.scratch_people_order.clear();
 
             if pass == 0 {
-                let mut static_map: BTreeMap<(StaticMeshKey, Draw3DGroupKey), usize> =
-                    BTreeMap::new();
-                let mut static_groups: Vec<StaticDrawGroup> = Vec::new();
-                let mut dyn_map: BTreeMap<Draw3DGroupKey, usize> = BTreeMap::new();
-                let mut dyn_groups: Vec<DynamicDrawGroup> = Vec::new();
-                let mut zwrite_order: Vec<Pass0ZWriteSlot> = Vec::new();
-                let mut nozw_batches: Vec<(usize, usize, Draw3DState)> = Vec::new();
+                let mut scratch = std::mem::take(&mut self.pass0_scratch);
+                scratch.recycle();
 
                 for (frame_idx, &(vis, frame)) in frames.iter().enumerate() {
                     let root_view = vis.views.first().unwrap_or(&default_root);
@@ -979,7 +1038,7 @@ impl SceneSubmitter {
                             engine, assets, graph, vis, root_view, batch, 0, false, params, vfs,
                         );
                         if !state.z_write_enable {
-                            nozw_batches.push((frame_idx, batch_idx, state));
+                            scratch.nozw_batches.push((frame_idx, batch_idx, state));
                             continue;
                         }
 
@@ -994,34 +1053,45 @@ impl SceneSubmitter {
                                     tint_rgba: state.unlit_tint_rgba,
                                 };
                                 let map_key = (*mesh_key, state_key);
-                                if let Some(&idx) = static_map.get(&map_key) {
-                                    static_groups[idx].instances.push(inst);
+                                if let Some(&idx) = scratch.static_map.get(&map_key) {
+                                    scratch.static_groups[idx].instances.push(inst);
                                 } else {
-                                    let idx = static_groups.len();
-                                    static_map.insert(map_key, idx);
-                                    static_groups.push(StaticDrawGroup {
+                                    let idx = scratch.static_groups.len();
+                                    scratch.static_map.insert(map_key, idx);
+                                    let mut instances = scratch
+                                        .inst_vec_pool
+                                        .pop()
+                                        .unwrap_or_else(|| Vec::with_capacity(1));
+                                    instances.push(inst);
+                                    scratch.static_groups.push(StaticDrawGroup {
                                         mesh_key: *mesh_key,
                                         state,
-                                        instances: vec![inst],
+                                        instances,
                                     });
-                                    zwrite_order.push(Pass0ZWriteSlot::Static(idx));
+                                    scratch.zwrite_order.push(Pass0ZWriteSlot::Static(idx));
                                 }
                             }
                             SceneBatchGeometry::Dynamic { .. } => {
                                 if is_dynamic_merge_eligible(batch, &state, 0, desktop_prepass) {
-                                    if let Some(&idx) = dyn_map.get(&state_key) {
-                                        dyn_groups[idx].batches.push((frame_idx, batch_idx));
+                                    if let Some(&idx) = scratch.dyn_map.get(&state_key) {
+                                        scratch.dyn_groups[idx]
+                                            .batches
+                                            .push((frame_idx, batch_idx));
                                     } else {
-                                        let idx = dyn_groups.len();
-                                        dyn_map.insert(state_key, idx);
-                                        dyn_groups.push(DynamicDrawGroup {
-                                            state,
-                                            batches: vec![(frame_idx, batch_idx)],
-                                        });
-                                        zwrite_order.push(Pass0ZWriteSlot::DynMerged(idx));
+                                        let idx = scratch.dyn_groups.len();
+                                        scratch.dyn_map.insert(state_key, idx);
+                                        let mut batches = scratch
+                                            .batch_vec_pool
+                                            .pop()
+                                            .unwrap_or_else(|| Vec::with_capacity(1));
+                                        batches.push((frame_idx, batch_idx));
+                                        scratch
+                                            .dyn_groups
+                                            .push(DynamicDrawGroup { state, batches });
+                                        scratch.zwrite_order.push(Pass0ZWriteSlot::DynMerged(idx));
                                     }
                                 } else {
-                                    zwrite_order.push(Pass0ZWriteSlot::Single {
+                                    scratch.zwrite_order.push(Pass0ZWriteSlot::Single {
                                         frame_idx,
                                         batch_idx,
                                         state: Box::new(state),
@@ -1032,67 +1102,71 @@ impl SceneSubmitter {
                     }
                 }
 
-                // 1. Emit all Pass 0 Z-writing groups in deterministic first-seen order.
-                for slot in zwrite_order {
-                    match slot {
-                        Pass0ZWriteSlot::Static(idx) => {
-                            let group = &static_groups[idx];
-                            self.emit_static_group(
-                                engine,
-                                assets,
-                                graph,
-                                group.mesh_key,
-                                &group.state,
-                                &group.instances,
-                                &mut stats,
-                            )?;
-                        }
-                        Pass0ZWriteSlot::DynMerged(idx) => {
-                            let group = &dyn_groups[idx];
-                            self.emit_dynamic_group(
-                                engine,
-                                frames,
-                                &group.state,
-                                &group.batches,
-                                &mut stats,
-                            )?;
-                        }
-                        Pass0ZWriteSlot::Single {
-                            frame_idx,
-                            batch_idx,
-                            state,
-                        } => {
-                            self.emit_single_dynamic_batch(
-                                engine,
-                                &frames[frame_idx].1.batches[batch_idx],
-                                &state,
-                                &mut stats,
-                            )?;
+                // 1. Emit all Pass 0 Z-writing groups in deterministic first-seen order,
+                //    then 2. `!z_write_enable` Pass 0 batches strictly AFTER Z-writers.
+                let pass0_res = (|| -> Result<(), RenderError> {
+                    for slot in scratch.zwrite_order.drain(..) {
+                        match slot {
+                            Pass0ZWriteSlot::Static(idx) => {
+                                let group = &scratch.static_groups[idx];
+                                self.emit_static_group(
+                                    engine,
+                                    assets,
+                                    graph,
+                                    group.mesh_key,
+                                    &group.state,
+                                    &group.instances,
+                                    &mut stats,
+                                )?;
+                            }
+                            Pass0ZWriteSlot::DynMerged(idx) => {
+                                let group = &scratch.dyn_groups[idx];
+                                self.emit_dynamic_group(
+                                    engine,
+                                    frames,
+                                    &group.state,
+                                    &group.batches,
+                                    &mut stats,
+                                )?;
+                            }
+                            Pass0ZWriteSlot::Single {
+                                frame_idx,
+                                batch_idx,
+                                state,
+                            } => {
+                                self.emit_single_dynamic_batch(
+                                    engine,
+                                    &frames[frame_idx].1.batches[batch_idx],
+                                    &state,
+                                    &mut stats,
+                                )?;
+                            }
                         }
                     }
-                }
 
-                // 2. Emit `!z_write_enable` Pass 0 batches strictly AFTER Z-writers in original
-                //    order (coalescing only consecutive identical keys).
-                let mut run = ConsecutiveRun::Empty;
-                for (frame_idx, batch_idx, state) in nozw_batches {
-                    let batch = &frames[frame_idx].1.batches[batch_idx];
-                    self.push_order_preserving_batch(
-                        engine,
-                        assets,
-                        graph,
-                        frames,
-                        frame_idx,
-                        batch_idx,
-                        batch,
-                        state,
-                        0,
-                        desktop_prepass,
-                        &mut run,
-                        &mut stats,
-                    )?;
-                }
-                self.flush_consecutive_run(engine, assets, graph, frames, &mut run, &mut stats)?;
+                    let mut run = ConsecutiveRun::Empty;
+                    for (frame_idx, batch_idx, state) in scratch.nozw_batches.drain(..) {
+                        let batch = &frames[frame_idx].1.batches[batch_idx];
+                        self.push_order_preserving_batch(
+                            engine,
+                            assets,
+                            graph,
+                            frames,
+                            frame_idx,
+                            batch_idx,
+                            batch,
+                            state,
+                            0,
+                            desktop_prepass,
+                            &mut run,
+                            &mut stats,
+                        )?;
+                    }
+                    self.flush_consecutive_run(engine, assets, graph, frames, &mut run, &mut stats)
+                })();
+                scratch.recycle();
+                self.pass0_scratch = scratch;
+                pass0_res?;
                 continue;
             }
 
@@ -1302,10 +1376,8 @@ impl SceneSubmitter {
             return Ok(0);
         }
 
-        let mut static_map: BTreeMap<(StaticMeshKey, ShadowGroupKey), usize> = BTreeMap::new();
-        let mut static_groups: Vec<ShadowStaticGroup> = Vec::new();
-        let mut dyn_map: BTreeMap<ShadowGroupKey, usize> = BTreeMap::new();
-        let mut dyn_groups: Vec<ShadowDynamicGroup> = Vec::new();
+        let mut scratch = std::mem::take(&mut self.shadow_scratch);
+        scratch.recycle();
 
         for (frame_idx, frame) in frames.iter().enumerate() {
             for (batch_idx, batch) in frame.batches.iter().enumerate() {
@@ -1390,153 +1462,167 @@ impl SceneSubmitter {
                 match &batch.geometry {
                     SceneBatchGeometry::Static(mesh_key) => {
                         let map_key = (*mesh_key, s_key);
-                        if let Some(&idx) = static_map.get(&map_key) {
-                            static_groups[idx].world_matrices.push(world_matrix);
+                        if let Some(&idx) = scratch.static_map.get(&map_key) {
+                            scratch.static_groups[idx].world_matrices.push(world_matrix);
                         } else {
-                            let idx = static_groups.len();
-                            static_map.insert(map_key, idx);
-                            static_groups.push(ShadowStaticGroup {
+                            let idx = scratch.static_groups.len();
+                            scratch.static_map.insert(map_key, idx);
+                            let mut world_matrices = scratch
+                                .mat_vec_pool
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(1));
+                            world_matrices.push(world_matrix);
+                            scratch.static_groups.push(ShadowStaticGroup {
                                 mesh_key: *mesh_key,
                                 desc,
-                                world_matrices: vec![world_matrix],
+                                world_matrices,
                             });
                         }
                     }
                     SceneBatchGeometry::Dynamic { .. } => {
-                        if let Some(&idx) = dyn_map.get(&s_key) {
-                            dyn_groups[idx].batches.push((frame_idx, batch_idx));
+                        if let Some(&idx) = scratch.dyn_map.get(&s_key) {
+                            scratch.dyn_groups[idx].batches.push((frame_idx, batch_idx));
                         } else {
-                            let idx = dyn_groups.len();
-                            dyn_map.insert(s_key, idx);
-                            dyn_groups.push(ShadowDynamicGroup {
-                                desc,
-                                batches: vec![(frame_idx, batch_idx)],
-                            });
+                            let idx = scratch.dyn_groups.len();
+                            scratch.dyn_map.insert(s_key, idx);
+                            let mut batches = scratch
+                                .batch_vec_pool
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(1));
+                            batches.push((frame_idx, batch_idx));
+                            scratch
+                                .dyn_groups
+                                .push(ShadowDynamicGroup { desc, batches });
                         }
                     }
                 }
             }
         }
 
-        let mut batches_submitted = 0usize;
+        let shadow_res = (|| -> Result<usize, RenderError> {
+            let mut batches_submitted = 0usize;
 
-        #[cfg(test)]
-        let skip_static = self.force_dynamic_static_meshes;
-        #[cfg(not(test))]
-        let skip_static = false;
+            #[cfg(test)]
+            let skip_static = self.force_dynamic_static_meshes;
+            #[cfg(not(test))]
+            let skip_static = false;
 
-        for group in &static_groups {
-            if !skip_static
-                && let Some((buf, first_index, index_count)) =
-                    assets.lookup_or_bake_static_mesh(engine, graph, group.mesh_key)
-            {
-                engine.draw_shadow_3d_static_instanced(
-                    &group.desc,
-                    buf,
-                    first_index,
-                    index_count,
-                    &group.world_matrices,
-                )?;
-                batches_submitted += 1;
-            } else {
-                let palette = assets.palette_for_cluster(group.mesh_key.cluster);
-                if !compile_static_mesh_into(
-                    graph,
-                    group.mesh_key,
-                    &palette,
-                    &mut self.scratch_scene_verts,
-                    &mut self.scratch_indices,
-                ) {
-                    continue;
-                }
-                self.scratch_verts.clear();
-                self.scratch_verts.reserve(self.scratch_scene_verts.len());
-                for v in &self.scratch_scene_verts {
-                    self.scratch_verts.push(Vertex3D::from_d3d_argb(
-                        v.pos, v.normal, v.color, v.uv0, v.uv1,
-                    ));
-                }
-                let idx_opt =
-                    (!self.scratch_indices.is_empty()).then_some(self.scratch_indices.as_slice());
-                for &world_matrix in &group.world_matrices {
-                    let desc = ShadowDrawDesc {
-                        world_matrix,
-                        ..group.desc
-                    };
-                    engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
+            for group in &scratch.static_groups {
+                if !skip_static
+                    && let Some((buf, first_index, index_count)) =
+                        assets.lookup_or_bake_static_mesh(engine, graph, group.mesh_key)
+                {
+                    engine.draw_shadow_3d_static_instanced(
+                        &group.desc,
+                        buf,
+                        first_index,
+                        index_count,
+                        &group.world_matrices,
+                    )?;
                     batches_submitted += 1;
-                }
-            }
-        }
-
-        for group in &dyn_groups {
-            if group.batches.len() == 1 {
-                let (frame_idx, batch_idx) = group.batches[0];
-                let batch = &frames[frame_idx].batches[batch_idx];
-                if let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry {
+                } else {
+                    let palette = assets.palette_for_cluster(group.mesh_key.cluster);
+                    if !compile_static_mesh_into(
+                        graph,
+                        group.mesh_key,
+                        &palette,
+                        &mut self.scratch_scene_verts,
+                        &mut self.scratch_indices,
+                    ) {
+                        continue;
+                    }
                     self.scratch_verts.clear();
-                    self.scratch_verts.reserve(vertices.len());
-                    for v in vertices {
+                    self.scratch_verts.reserve(self.scratch_scene_verts.len());
+                    for v in &self.scratch_scene_verts {
                         self.scratch_verts.push(Vertex3D::from_d3d_argb(
                             v.pos, v.normal, v.color, v.uv0, v.uv1,
                         ));
                     }
-                    let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
-                    engine.draw_shadow_3d(&group.desc, &self.scratch_verts, idx_opt);
-                    batches_submitted += 1;
-                }
-                continue;
-            }
-
-            let merged_desc = ShadowDrawDesc {
-                world_matrix: StageState::identity_matrix(),
-                ..group.desc
-            };
-            self.scratch_verts.clear();
-            self.scratch_indices.clear();
-            for &(frame_idx, batch_idx) in &group.batches {
-                let batch = &frames[frame_idx].batches[batch_idx];
-                let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry else {
-                    continue;
-                };
-                if !self.scratch_verts.is_empty()
-                    && self.scratch_verts.len() + vertices.len() > MAX_MERGED_DYNAMIC_VERTICES
-                {
-                    if !self.scratch_indices.is_empty() {
-                        engine.draw_shadow_3d(
-                            &merged_desc,
-                            &self.scratch_verts,
-                            Some(&self.scratch_indices),
-                        );
+                    let idx_opt = (!self.scratch_indices.is_empty())
+                        .then_some(self.scratch_indices.as_slice());
+                    for &world_matrix in &group.world_matrices {
+                        let desc = ShadowDrawDesc {
+                            world_matrix,
+                            ..group.desc
+                        };
+                        engine.draw_shadow_3d(&desc, &self.scratch_verts, idx_opt);
                         batches_submitted += 1;
                     }
-                    self.scratch_verts.clear();
-                    self.scratch_indices.clear();
                 }
-                let base_vtx = self.scratch_verts.len() as u32;
-                self.scratch_verts.reserve(vertices.len());
-                for v in vertices {
-                    self.scratch_verts
-                        .push(transform_scene_vertex_to_world(v, &batch.world_mat));
-                }
-                append_rebased_triangle_indices(
-                    &mut self.scratch_indices,
-                    base_vtx,
-                    vertices.len(),
-                    indices,
-                );
             }
-            if !self.scratch_indices.is_empty() {
-                engine.draw_shadow_3d(
-                    &merged_desc,
-                    &self.scratch_verts,
-                    Some(&self.scratch_indices),
-                );
-                batches_submitted += 1;
-            }
-        }
 
-        Ok(batches_submitted)
+            for group in &scratch.dyn_groups {
+                if group.batches.len() == 1 {
+                    let (frame_idx, batch_idx) = group.batches[0];
+                    let batch = &frames[frame_idx].batches[batch_idx];
+                    if let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry {
+                        self.scratch_verts.clear();
+                        self.scratch_verts.reserve(vertices.len());
+                        for v in vertices {
+                            self.scratch_verts.push(Vertex3D::from_d3d_argb(
+                                v.pos, v.normal, v.color, v.uv0, v.uv1,
+                            ));
+                        }
+                        let idx_opt = (!indices.is_empty()).then_some(indices.as_slice());
+                        engine.draw_shadow_3d(&group.desc, &self.scratch_verts, idx_opt);
+                        batches_submitted += 1;
+                    }
+                    continue;
+                }
+
+                let merged_desc = ShadowDrawDesc {
+                    world_matrix: StageState::identity_matrix(),
+                    ..group.desc
+                };
+                self.scratch_verts.clear();
+                self.scratch_indices.clear();
+                for &(frame_idx, batch_idx) in &group.batches {
+                    let batch = &frames[frame_idx].batches[batch_idx];
+                    let SceneBatchGeometry::Dynamic { vertices, indices } = &batch.geometry else {
+                        continue;
+                    };
+                    if !self.scratch_verts.is_empty()
+                        && self.scratch_verts.len() + vertices.len() > MAX_MERGED_DYNAMIC_VERTICES
+                    {
+                        if !self.scratch_indices.is_empty() {
+                            engine.draw_shadow_3d(
+                                &merged_desc,
+                                &self.scratch_verts,
+                                Some(&self.scratch_indices),
+                            );
+                            batches_submitted += 1;
+                        }
+                        self.scratch_verts.clear();
+                        self.scratch_indices.clear();
+                    }
+                    let base_vtx = self.scratch_verts.len() as u32;
+                    self.scratch_verts.reserve(vertices.len());
+                    for v in vertices {
+                        self.scratch_verts
+                            .push(transform_scene_vertex_to_world(v, &batch.world_mat));
+                    }
+                    append_rebased_triangle_indices(
+                        &mut self.scratch_indices,
+                        base_vtx,
+                        vertices.len(),
+                        indices,
+                    );
+                }
+                if !self.scratch_indices.is_empty() {
+                    engine.draw_shadow_3d(
+                        &merged_desc,
+                        &self.scratch_verts,
+                        Some(&self.scratch_indices),
+                    );
+                    batches_submitted += 1;
+                }
+            }
+
+            Ok(batches_submitted)
+        })();
+        scratch.recycle();
+        self.shadow_scratch = scratch;
+        shadow_res
     }
 
     #[allow(clippy::too_many_arguments)]

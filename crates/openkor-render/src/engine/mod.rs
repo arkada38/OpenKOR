@@ -1961,8 +1961,33 @@ impl RenderEngine {
             self.reflection_quality.is_enabled(),
             self.desktop_prepass_active(),
             self.desktop_ssr_active(),
+            self.ao_enabled,
+            self.bloom_enabled,
+            self.fxaa_enabled,
             opts,
         )
+    }
+
+    /// Populates the incremental PSO warmup queue for the active graphics preset without compiling
+    /// anything yet. Returns the number of uncached warmup tasks queued (`0` when already warm).
+    pub fn enqueue_warmup_pipelines(&mut self, opts: WarmupOptions) -> usize {
+        self.pipeline.enqueue_warmup_tasks(
+            self.targets.msaa_samples,
+            self.shadow_quality != ShadowQuality::Off,
+            self.reflection_quality.is_enabled(),
+            self.desktop_prepass_active(),
+            self.desktop_ssr_active(),
+            self.ao_enabled,
+            self.bloom_enabled,
+            self.fxaa_enabled,
+            opts,
+        )
+    }
+
+    /// Compiles up to `max_tasks` queued warmup PSOs and returns the number of tasks remaining.
+    pub fn step_warmup_pipelines(&mut self, max_tasks: usize) -> usize {
+        self.pipeline
+            .step_warmup_tasks(&self.device, self.targets.msaa_samples, max_tasks)
     }
 
     /// Returns the number of cached 3D scene `RenderPipeline` variants.

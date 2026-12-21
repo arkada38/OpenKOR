@@ -2866,3 +2866,32 @@ fn road_normal_repair_fixes_embankment_bleed_and_inverted_normals_only_on_road_s
         verts[1].normal
     );
 }
+
+#[test]
+fn resolve_tree_material_idx_matches_pair_single_and_default_fallbacks() {
+    let mk = |name: &str| SceneMaterial {
+        name: name.to_owned(),
+        spec: MaterialSpec::default(),
+    };
+    let mats = vec![
+        mk("mat_other"),
+        mk("tree01"),
+        mk("TREE45"),
+        mk("tree7"),
+        mk("tree1415"),
+    ];
+    // Pair matches (even/odd both map to pair name)
+    assert_eq!(resolve_tree_material_idx(&mats, 0), Some(1));
+    assert_eq!(resolve_tree_material_idx(&mats, 1), Some(1));
+    assert_eq!(resolve_tree_material_idx(&mats, 4), Some(2));
+    assert_eq!(resolve_tree_material_idx(&mats, 5), Some(2));
+    assert_eq!(resolve_tree_material_idx(&mats, 14), Some(4));
+    assert_eq!(resolve_tree_material_idx(&mats, 15), Some(4));
+    // Single-name fallback when pair `tree67` is absent
+    assert_eq!(resolve_tree_material_idx(&mats, 7), Some(3));
+    // Default `tree01` fallback when neither pair nor single exists
+    assert_eq!(resolve_tree_material_idx(&mats, 6), Some(1));
+    assert_eq!(resolve_tree_material_idx(&mats, 10), Some(1));
+    // Empty/unrelated material list returns None
+    assert_eq!(resolve_tree_material_idx(&[mk("mat_road")], 0), None);
+}

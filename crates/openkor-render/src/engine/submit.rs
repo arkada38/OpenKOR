@@ -1410,7 +1410,6 @@ impl RenderEngine {
         let prepass_key = PrepassPipelineKey::from_scene_key(base_key.with_shader_spec(
             packed_mat.may_discard(),
             0,
-            0,
             false,
             false,
             false,
@@ -1828,24 +1827,17 @@ impl RenderEngine {
             }
         };
         let is_water = (state.semantic_material.flags & SurfaceFlags::IS_WATER) != 0;
-        let base_receives_shadow = !in_env_probe
+        // Key `SHADOWS_ON` off static `shadow_quality` rather than per-frame day/night, headlight
+        // toggles, or per-material `RECEIVES_SHADOW` (all of which `scene_3d.wgsl` checks
+        // coherently via uniforms), eliminating mid-game PSO splits across material/weather changes
+        // while keeping `ShadowQuality::Off` at `false`.
+        let shadows_active = self.shadow_quality != crate::ShadowQuality::Off;
+        let shadows_on = !in_env_probe
             && lighting_pack.lighting_mode != 2
             && !is_sky
             && !state.is_rhw
-            && (state.semantic_material.flags & SurfaceFlags::RECEIVES_SHADOW) != 0;
-        // Key `SHADOW_MODE` off static `shadow_quality` rather than per-frame day/night or
-        // headlight uniform toggles (`shadow_meta.z` / `spot_meta.z` already short-circuit
-        // coherently inside `scene_3d.wgsl`), preventing mid-game PSO compilation hitches on
-        // time-of-day, weather, or headlight transitions while keeping `ShadowQuality::Off` at 0.
-        let shadows_active = self.shadow_quality != crate::ShadowQuality::Off;
-        let csm_on =
-            base_receives_shadow && shadows_active && (lighting_on || is_water || debug_view_on);
-        let spot_on = lighting_on
-            && lighting_pack.lighting_mode == 1
-            && base_receives_shadow
-            && shadows_active;
-        let shadow_mode = u8::from(csm_on) | (u8::from(spot_on) << 1);
-        let has_stage1 = state.stages[0].color_op > 1 && state.stages[1].color_op > 1;
+            && shadows_active
+            && (lighting_on || is_water || debug_view_on);
         let reflections_on = !in_env_probe
             && self.reflection_quality.is_enabled()
             && lighting_pack.lighting_mode != 2
@@ -1855,8 +1847,7 @@ impl RenderEngine {
         let mut pipeline_key = base_pipeline_key.with_shader_spec(
             packed_mat.may_discard(),
             shading_mode,
-            shadow_mode,
-            has_stage1,
+            shadows_on,
             debug_view_on,
             reflections_on,
             final_pbr_mask != 0,
@@ -3374,6 +3365,9 @@ impl RenderEngine {
 
         // Hoist all queued clustered light-culling dispatches into ONE compute pass before any
         // `ScenePass` so main world + mirrors + cab stay inside a single TBDR render pass.
+        if !cull_offsets.is_empty() && self.buffers.compute_bg.is_some() {
+            self.pipeline.ensure_light_cull_pipeline(&self.device);
+        }
         if !cull_offsets.is_empty()
             && let Some(compute_bg) = &self.buffers.compute_bg
         {
@@ -3384,7 +3378,12 @@ impl RenderEngine {
                     label: Some("openkor-light-cull-pass"),
                     timestamp_writes: self.profiler.compute_timestamp_writes(cull_ts),
                 });
-                cpass.set_pipeline(&self.pipeline.light_cull_pipeline);
+                cpass.set_pipeline(
+                    self.pipeline
+                        .light_cull_pipeline
+                        .as_ref()
+                        .expect("light cull pipeline ensured above"),
+                );
                 for &off in &cull_offsets {
                     cpass.set_bind_group(0, compute_bg, &[off]);
                     cpass.dispatch_workgroups(
@@ -3415,6 +3414,7 @@ impl RenderEngine {
                     start,
                     end,
                 } => {
+                    self.pipeline.ensure_shadow_pipelines(&self.device);
                     let ts_token = self.profiler.reserve_pass_timestamps(SHADOW_CSM_PASS_LABEL);
                     let cpu_start = std::time::Instant::now();
                     self.encode_shadow_cascade_pass(
@@ -3434,6 +3434,7 @@ impl RenderEngine {
                     start,
                     end,
                 } => {
+                    self.pipeline.ensure_shadow_pipelines(&self.device);
                     let ts_token = self
                         .profiler
                         .reserve_pass_timestamps(SHADOW_SPOT_PASS_LABEL);
@@ -3502,6 +3503,7 @@ impl RenderEngine {
                 }
                 PlannedSegment::DepthResolve => {
                     if has_msaa {
+                        self.pipeline.ensure_depth_resolve_pipeline(&self.device);
                         let ts_token = self
                             .profiler
                             .reserve_pass_timestamps(DEPTH_RESOLVE_PASS_LABEL);
@@ -3513,6 +3515,9 @@ impl RenderEngine {
                     }
                 }
                 PlannedSegment::ExecuteGtao => {
+                    if self.targets.ao.is_some() {
+                        self.pipeline.ensure_gtao_pipelines(&self.device);
+                    }
                     self.encode_gtao_passes(&mut encoder);
                 }
                 PlannedSegment::ExecuteSsr {
@@ -3520,6 +3525,9 @@ impl RenderEngine {
                     run_raymarch,
                     run_composite,
                 } => {
+                    if self.targets.ssr.is_some() && (run_raymarch || run_composite) {
+                        self.pipeline.ensure_ssr_pipelines(&self.device);
+                    }
                     let fuse_composite = run_composite
                         && self.targets.ssr.is_some()
                         && matches!(
@@ -3540,6 +3548,9 @@ impl RenderEngine {
                 }
                 PlannedSegment::PostSsr1xPass { closed, start, end } => {
                     let fused_prelude = pending_post_ssr_prelude.take();
+                    if fused_prelude.is_some() && self.targets.ssr.is_some() {
+                        self.pipeline.ensure_ssr_pipelines(&self.device);
+                    }
                     let mut depth_store = wgpu::StoreOp::Store;
                     if closed {
                         let mut keep_depth_1x = false;
@@ -3638,6 +3649,9 @@ impl RenderEngine {
                             pending_post_ssr_prelude = Some(FusedPostSsrPrelude::CabComposite);
                             stats.fused_composite_passes += 1;
                         } else {
+                            if has_cab_1x {
+                                self.pipeline.ensure_ssr_pipelines(&self.device);
+                            }
                             let comp_ts = self.profiler.reserve_pass_timestamps(CAB_3D_PASS_LABEL);
                             let comp_start = std::time::Instant::now();
                             self.encode_cab_composite_pass(&mut encoder, comp_ts);
@@ -3897,6 +3911,12 @@ impl RenderEngine {
                     end,
                     ..
                 } => {
+                    if self.render_debug_view == RenderDebugView::ShadowAtlas
+                        && self.spot_shadow_targets.active.is_some()
+                    {
+                        self.pipeline
+                            .ensure_spot_atlas_preview_pipeline(&self.device);
+                    }
                     let starts_with_resolve =
                         start < end && matches!(ops[start], PendingOp::ResolveHdrToLdr { .. });
                     if starts_with_resolve {
@@ -3907,10 +3927,12 @@ impl RenderEngine {
                             && self.render_debug_view == RenderDebugView::Off
                             && self.targets.bloom.is_some();
                         if run_bloom {
+                            self.pipeline.ensure_bloom_pipelines(&self.device);
                             self.encode_bloom_passes(&mut encoder);
                         }
                         if self.fxaa_active() {
                             self.ensure_fxaa_target();
+                            self.pipeline.ensure_fxaa_pipeline(&self.device);
                             let res_ts = self.profiler.reserve_pass_timestamps("Resolve");
                             let res_start = std::time::Instant::now();
                             self.encode_resolve_for_fxaa_pass(&mut encoder, run_bloom, res_ts);
@@ -4746,7 +4768,12 @@ impl RenderEngine {
             1.0,
         );
         pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
-        pass.set_pipeline(&self.pipeline.depth_resolve_pipeline);
+        pass.set_pipeline(
+            self.pipeline
+                .depth_resolve_pipeline
+                .as_ref()
+                .expect("depth resolve pipeline ensured"),
+        );
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -4780,7 +4807,14 @@ impl RenderEngine {
             });
             pass.set_viewport(0.0, 0.0, ao_w as f32, ao_h as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, ao_w, ao_h);
-            pass.set_pipeline(&self.pipeline.gtao_pipeline);
+            pass.set_pipeline(
+                &self
+                    .pipeline
+                    .gtao_pipelines
+                    .as_ref()
+                    .expect("gtao pipelines ensured")
+                    .gtao,
+            );
             pass.set_bind_group(0, &ao.gtao_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -4809,7 +4843,14 @@ impl RenderEngine {
             });
             pass.set_viewport(0.0, 0.0, ao_w as f32, ao_h as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, ao_w, ao_h);
-            pass.set_pipeline(&self.pipeline.gtao_blur_h_pipeline);
+            pass.set_pipeline(
+                &self
+                    .pipeline
+                    .gtao_pipelines
+                    .as_ref()
+                    .expect("gtao pipelines ensured")
+                    .blur_h,
+            );
             pass.set_bind_group(0, &ao.gtao_blur_h_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -4838,7 +4879,14 @@ impl RenderEngine {
             });
             pass.set_viewport(0.0, 0.0, ao_w as f32, ao_h as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, ao_w, ao_h);
-            pass.set_pipeline(&self.pipeline.gtao_blur_v_pipeline);
+            pass.set_pipeline(
+                &self
+                    .pipeline
+                    .gtao_pipelines
+                    .as_ref()
+                    .expect("gtao pipelines ensured")
+                    .blur_v,
+            );
             pass.set_bind_group(0, &ao.gtao_blur_v_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -4881,10 +4929,15 @@ impl RenderEngine {
                 });
                 pass.set_viewport(0.0, 0.0, mw as f32, mh as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, mw, mh);
+                let bloom_pl = self
+                    .pipeline
+                    .bloom_pipelines
+                    .as_ref()
+                    .expect("bloom pipelines ensured");
                 let pipeline = if k == 0 {
-                    &self.pipeline.bloom_downsample_first_pipeline
+                    &bloom_pl.downsample_first
                 } else {
-                    &self.pipeline.bloom_downsample_mip_pipeline
+                    &bloom_pl.downsample_mip
                 };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bloom.down_bgs[k], &[]);
@@ -4917,7 +4970,14 @@ impl RenderEngine {
                     });
                     pass.set_viewport(0.0, 0.0, mw as f32, mh as f32, 0.0, 1.0);
                     pass.set_scissor_rect(0, 0, mw, mh);
-                    pass.set_pipeline(&self.pipeline.bloom_upsample_pipeline);
+                    pass.set_pipeline(
+                        &self
+                            .pipeline
+                            .bloom_pipelines
+                            .as_ref()
+                            .expect("bloom pipelines ensured")
+                            .upsample,
+                    );
                     pass.set_bind_group(0, &bloom.up_bgs[k], &[]);
                     pass.draw(0..3, 0..1);
                 }
@@ -5003,7 +5063,12 @@ impl RenderEngine {
             1.0,
         );
         pass.set_scissor_rect(0, 0, self.targets.scene_width, self.targets.scene_height);
-        pass.set_pipeline(&self.pipeline.fxaa_pipeline);
+        pass.set_pipeline(
+            self.pipeline
+                .fxaa_pipeline
+                .as_ref()
+                .expect("fxaa pipeline ensured"),
+        );
         pass.set_bind_group(0, &fxaa.fxaa_bg, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -5040,19 +5105,24 @@ impl RenderEngine {
                 let hiz_start = std::time::Instant::now();
                 {
                     let ssr = self.targets.ssr.as_ref().expect("ssr targets checked");
+                    let ssr_pl = self
+                        .pipeline
+                        .ssr_pipelines
+                        .as_ref()
+                        .expect("ssr pipelines ensured");
                     let ((mw, mh), view, src_bg, pipeline) = if level == 0 {
                         (
                             ssr.hiz_0_dims,
                             &ssr.depth_hiz_0_view,
                             &ssr.hiz_src_0_bg,
-                            &self.pipeline.depth_hiz_from_depth_pipeline,
+                            &ssr_pl.depth_hiz_from_depth,
                         )
                     } else {
                         (
                             ssr.hiz_1_dims,
                             &ssr.depth_hiz_1_view,
                             &ssr.hiz_src_1_bg,
-                            &self.pipeline.depth_hiz_from_hiz_pipeline,
+                            &ssr_pl.depth_hiz_from_hiz,
                         )
                     };
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5107,7 +5177,14 @@ impl RenderEngine {
                 });
                 pass.set_viewport(0.0, 0.0, ssr_w as f32, ssr_h as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, ssr_w, ssr_h);
-                pass.set_pipeline(&self.pipeline.ssr_pipeline);
+                pass.set_pipeline(
+                    &self
+                        .pipeline
+                        .ssr_pipelines
+                        .as_ref()
+                        .expect("ssr pipelines ensured")
+                        .ssr,
+                );
                 pass.set_bind_group(0, &ssr.ssr_bgs[idx], &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -5138,7 +5215,14 @@ impl RenderEngine {
                 });
                 pass.set_viewport(0.0, 0.0, hdr_w as f32, hdr_h as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, hdr_w, hdr_h);
-                pass.set_pipeline(&self.pipeline.ssr_composite_pipeline);
+                pass.set_pipeline(
+                    &self
+                        .pipeline
+                        .ssr_pipelines
+                        .as_ref()
+                        .expect("ssr pipelines ensured")
+                        .ssr_composite,
+                );
                 pass.set_bind_group(0, &ssr.ssr_composite_bgs[idx], &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -5202,14 +5286,28 @@ impl RenderEngine {
             pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
             if is_ssr_composite {
                 if let Some(ssr) = &self.targets.ssr {
-                    pass.set_pipeline(&self.pipeline.ssr_composite_depth_pipeline);
+                    pass.set_pipeline(
+                        &self
+                            .pipeline
+                            .ssr_pipelines
+                            .as_ref()
+                            .expect("ssr pipelines ensured")
+                            .ssr_composite_depth,
+                    );
                     pass.set_bind_group(0, &ssr.ssr_composite_bgs[ssr_index & 1], &[]);
                     pass.draw(0..3, 0..1);
                 }
             } else if let Some(ssr) = &self.targets.ssr
                 && let Some((_, _, cab_bg)) = &ssr.cab_1x
             {
-                pass.set_pipeline(&self.pipeline.cab_composite_depth_pipeline);
+                pass.set_pipeline(
+                    &self
+                        .pipeline
+                        .ssr_pipelines
+                        .as_ref()
+                        .expect("ssr pipelines ensured")
+                        .cab_composite_depth,
+                );
                 pass.set_bind_group(0, &self.identity_blit_bg, &[self.identity_hdr_blit_offset]);
                 pass.set_bind_group(1, cab_bg, &[]);
                 pass.draw(0..3, 0..1);
@@ -5591,7 +5689,14 @@ impl RenderEngine {
             1.0,
         );
         pass.set_scissor_rect(0, 0, self.targets.hdr_width, self.targets.hdr_height);
-        pass.set_pipeline(&self.pipeline.cab_composite_pipeline);
+        pass.set_pipeline(
+            &self
+                .pipeline
+                .ssr_pipelines
+                .as_ref()
+                .expect("ssr pipelines ensured")
+                .cab_composite,
+        );
         pass.set_bind_group(0, &self.identity_blit_bg, &[self.identity_hdr_blit_offset]);
         pass.set_bind_group(1, cab_bg, &[]);
         pass.draw(0..3, 0..1);
@@ -6010,15 +6115,20 @@ impl RenderEngine {
                 .is_some();
         let pso_key = (eff_cutout, cull_cw);
         if state.last_pso != Some(pso_key) {
+            let sp = self
+                .pipeline
+                .shadow_pipelines
+                .as_ref()
+                .expect("shadow pipelines ensured");
             let pl = match (perspective, pso_key) {
-                (false, (false, false)) => &self.pipeline.shadow_opaque_none,
-                (false, (false, true)) => &self.pipeline.shadow_opaque_cw,
-                (false, (true, false)) => &self.pipeline.shadow_cutout_none,
-                (false, (true, true)) => &self.pipeline.shadow_cutout_cw,
-                (true, (false, false)) => &self.pipeline.spot_shadow_opaque_none,
-                (true, (false, true)) => &self.pipeline.spot_shadow_opaque_cw,
-                (true, (true, false)) => &self.pipeline.spot_shadow_cutout_none,
-                (true, (true, true)) => &self.pipeline.spot_shadow_cutout_cw,
+                (false, (false, false)) => &sp.opaque_none,
+                (false, (false, true)) => &sp.opaque_cw,
+                (false, (true, false)) => &sp.cutout_none,
+                (false, (true, true)) => &sp.cutout_cw,
+                (true, (false, false)) => &sp.spot_opaque_none,
+                (true, (false, true)) => &sp.spot_opaque_cw,
+                (true, (true, false)) => &sp.spot_cutout_none,
+                (true, (true, true)) => &sp.spot_cutout_cw,
             };
             pass.set_pipeline(pl);
             state.last_pso = Some(pso_key);
@@ -6104,7 +6214,14 @@ impl RenderEngine {
                     // Always clear dirty tiles when the atlas pass opened with LoadOp::Load,
                     // even if this tile has 0 casters or `shadow_obj_bg` is `None`.
                     if !full_clear && *clear_tile {
-                        pass.set_pipeline(&self.pipeline.spot_tile_clear_pipeline);
+                        pass.set_pipeline(
+                            &self
+                                .pipeline
+                                .shadow_pipelines
+                                .as_ref()
+                                .expect("shadow pipelines ensured")
+                                .spot_tile_clear,
+                        );
                         pass.draw(0..3, 0..1);
                     }
                     state.last_pso = None;
@@ -6227,7 +6344,12 @@ impl RenderEngine {
                         let py = sh.saturating_sub(ph.saturating_add(pad));
                         pass.set_viewport(px as f32, py as f32, pw as f32, ph as f32, 0.0, 1.0);
                         pass.set_scissor_rect(px, py, pw, ph);
-                        pass.set_pipeline(&self.pipeline.spot_atlas_preview_pipeline);
+                        pass.set_pipeline(
+                            self.pipeline
+                                .spot_atlas_preview_pipeline
+                                .as_ref()
+                                .expect("spot atlas preview pipeline ensured"),
+                        );
                         pass.set_bind_group(0, &self.spot_shadow_targets.preview_bg, &[]);
                         pass.draw(0..3, 0..1);
                     }

@@ -2437,12 +2437,13 @@ impl VehicleVisuals {
     /// the vehicle's wheel/cab/switch/hidden overrides via [`LayeredOverrides`], traverses the
     /// vehicle subtree with shadow-safe Euclidean LODs against `ortho_planes` (including the
     /// player's truck in interior cab view), and submits shadow batches into the active cascade.
+    /// Compiles a single world vehicle's shadow-caster frame without submitting it so callers can
+    /// reuse the compiled frame across multiple CSM cascades and batch-submit vehicles together.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_world_vehicle_shadow_with_overrides(
+    #[must_use]
+    pub fn compile_world_vehicle_shadow_with_overrides(
         &self,
-        submitter: &mut SceneSubmitter,
-        engine: &mut RenderEngine,
-        assets: &mut SceneAssetBank,
+        assets: &SceneAssetBank,
         graph: &SceneGraph,
         base_overrides: &SceneOverrides,
         desc: &WorldVehicleRenderDesc<'_>,
@@ -2450,8 +2451,7 @@ impl VehicleVisuals {
         lod_cam: &VisibilityCamera,
         light_view: PortalViewState,
         opts: &DrawCompileOptions,
-        vfs: Option<&dyn Vfs>,
-    ) -> Result<usize, RenderError> {
+    ) -> Option<openkor_scene::CompiledSceneFrame> {
         let model = desc.model_idx.and_then(|idx| self.models.get(idx));
         let mut veh_ov = SceneOverrides::default();
 
@@ -2506,10 +2506,10 @@ impl VehicleVisuals {
             1.0,
         );
         if casters.packets.is_empty() {
-            return Ok(0);
+            return None;
         }
         let vis = shadow_casters_to_visibility_frame(&casters.packets, light_view);
-        let compiled = compile_scene_draws_with_overrides(
+        Some(compile_scene_draws_with_overrides(
             graph,
             layered,
             &vis,
@@ -2522,7 +2522,37 @@ impl VehicleVisuals {
             |c| assets.palette_for_cluster(c),
             |c, idx| assets.tex_meta(c, idx),
             |c, idx| assets.mask_dims(c, idx),
-        );
+        ))
+    }
+
+    /// Compiles and submits one world vehicle into an active shadow pass (`CSM` or `ShadowSpot`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_vehicle_shadow_with_overrides(
+        &self,
+        submitter: &mut SceneSubmitter,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: &SceneOverrides,
+        desc: &WorldVehicleRenderDesc<'_>,
+        ortho_planes: &[Plane; 6],
+        lod_cam: &VisibilityCamera,
+        light_view: PortalViewState,
+        opts: &DrawCompileOptions,
+        vfs: Option<&dyn Vfs>,
+    ) -> Result<usize, RenderError> {
+        let Some(compiled) = self.compile_world_vehicle_shadow_with_overrides(
+            assets,
+            graph,
+            base_overrides,
+            desc,
+            ortho_planes,
+            lod_cam,
+            light_view,
+            opts,
+        ) else {
+            return Ok(0);
+        };
         submitter.submit_compiled_shadow_frame(engine, assets, graph, &compiled, vfs)
     }
 

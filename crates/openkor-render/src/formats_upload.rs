@@ -341,6 +341,7 @@ pub struct SceneAssetBank {
     masks: BTreeMap<(ClusterId, usize), MaskTexture>,
     backdrops: BTreeMap<(ClusterId, usize), BackdropTexture>,
     static_slabs: BTreeMap<(ClusterId, bool), ClusterStaticSlab>,
+    all_prewarmed: bool,
 }
 
 impl Default for SceneAssetBank {
@@ -364,6 +365,7 @@ impl SceneAssetBank {
             masks: BTreeMap::new(),
             backdrops: BTreeMap::new(),
             static_slabs: BTreeMap::new(),
+            all_prewarmed: true,
         }
     }
 
@@ -560,6 +562,7 @@ impl SceneAssetBank {
         }
         let prewarm_keys: Vec<(usize, Option<u16>)> = prewarm_set.into_iter().collect();
 
+        let has_prewarm_work = !prewarm_keys.is_empty();
         self.clusters.insert(
             cluster,
             ClusterResPack {
@@ -575,6 +578,9 @@ impl SceneAssetBank {
                 prewarm_cursor: 0,
             },
         );
+        if has_prewarm_work {
+            self.all_prewarmed = false;
+        }
     }
 
     /// Returns the resolved [`SemanticMaterial`] for `(cluster, mat_idx)`.
@@ -898,12 +904,15 @@ impl SceneAssetBank {
         max_textures: usize,
         max_budget: Duration,
     ) -> usize {
-        if max_textures == 0
-            || self
-                .clusters
-                .values()
-                .all(|p| p.prewarm_cursor >= p.prewarm_keys.len())
+        if max_textures == 0 || self.all_prewarmed {
+            return 0;
+        }
+        if self
+            .clusters
+            .values()
+            .all(|p| p.prewarm_cursor >= p.prewarm_keys.len())
         {
+            self.all_prewarmed = true;
             return 0;
         }
         let start = Instant::now();
@@ -939,6 +948,13 @@ impl SceneAssetBank {
                     break 'outer;
                 }
             }
+        }
+        if self
+            .clusters
+            .values()
+            .all(|p| p.prewarm_cursor >= p.prewarm_keys.len())
+        {
+            self.all_prewarmed = true;
         }
         uploaded
     }
@@ -1478,6 +1494,7 @@ impl SceneAssetBank {
             }
         }
         self.clusters.clear();
+        self.all_prewarmed = true;
     }
 }
 

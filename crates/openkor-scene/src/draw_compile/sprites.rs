@@ -300,6 +300,35 @@ where
     )
 }
 
+const TREE_PAIR_NAMES: [&str; 8] = [
+    "tree01", "tree23", "tree45", "tree67", "tree89", "tree1011", "tree1213", "tree1415",
+];
+const TREE_SINGLE_NAMES: [&str; 16] = [
+    "tree0", "tree1", "tree2", "tree3", "tree4", "tree5", "tree6", "tree7", "tree8", "tree9",
+    "tree10", "tree11", "tree12", "tree13", "tree14", "tree15",
+];
+
+/// Resolves the cluster material index for a `$$TreeGenerator1` variant `lv` (`0..16`) without
+/// heap-allocating lookup strings.
+pub(super) fn resolve_tree_material_idx(materials: &[SceneMaterial], lv: u32) -> Option<usize> {
+    let lv_idx = (lv & 15) as usize;
+    let pair_name = TREE_PAIR_NAMES[lv_idx >> 1];
+    let single_name = TREE_SINGLE_NAMES[lv_idx];
+    materials
+        .iter()
+        .position(|m| m.name.eq_ignore_ascii_case(pair_name))
+        .or_else(|| {
+            materials
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(single_name))
+        })
+        .or_else(|| {
+            materials
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case("tree01"))
+        })
+}
+
 /// Like [`compile_procedural_tree_batch`], adding presentation-only `extra_sway` (`[dx, dy]` m)
 /// from retail `Sign_Swing` damped-spring impacts.
 #[allow(clippy::too_many_arguments)]
@@ -321,6 +350,56 @@ pub fn compile_procedural_tree_batch_with_sway<T>(
     fog_ambient: &CompiledFogAmbient,
     global_lights: &[SceneLightDesc],
     opts: &DrawCompileOptions,
+    tex_meta: T,
+) -> Option<SceneDrawBatch>
+where
+    T: FnMut(usize) -> TextureSlotMeta,
+{
+    let lv = (flags >> 4) & 15;
+    let mat_idx = resolve_tree_material_idx(materials, lv)?;
+    compile_procedural_tree_batch_inner(
+        cluster,
+        node,
+        view_idx,
+        world_mat,
+        base,
+        height,
+        flags,
+        still,
+        alpha,
+        noz_override,
+        extra_sway,
+        materials,
+        mat_idx,
+        view,
+        palette,
+        fog_ambient,
+        global_lights,
+        opts,
+        tex_meta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_procedural_tree_batch_inner<T>(
+    cluster: ClusterId,
+    node: NodeId,
+    view_idx: usize,
+    world_mat: Mat3x4,
+    base: Vec3,
+    height: f32,
+    flags: u32,
+    still: bool,
+    alpha: u8,
+    noz_override: bool,
+    extra_sway: [f32; 2],
+    materials: &[SceneMaterial],
+    mat_idx: usize,
+    view: &PortalViewState,
+    palette: &Palette256,
+    fog_ambient: &CompiledFogAmbient,
+    global_lights: &[SceneLightDesc],
+    opts: &DrawCompileOptions,
     mut tex_meta: T,
 ) -> Option<SceneDrawBatch>
 where
@@ -331,22 +410,6 @@ where
     }
     let lv = (flags >> 4) & 15;
     let shape = (flags >> 8) & 15;
-    let even = lv & !1;
-    let pair_name = format!("tree{even}{}", even + 1);
-    let single_name = format!("tree{lv}");
-    let mat_idx = materials
-        .iter()
-        .position(|m| m.name.eq_ignore_ascii_case(&pair_name))
-        .or_else(|| {
-            materials
-                .iter()
-                .position(|m| m.name.eq_ignore_ascii_case(&single_name))
-        })
-        .or_else(|| {
-            materials
-                .iter()
-                .position(|m| m.name.eq_ignore_ascii_case("tree01"))
-        })?;
 
     let mut mat_state = compile_material_state(
         materials,

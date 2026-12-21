@@ -39,6 +39,11 @@ pub(in crate::live_game) enum GpuLoadStep {
     },
     DiscoverVisualsAndSky,
     InitTerrainRenderer,
+    WarmupPipelines {
+        enqueued: bool,
+        total: usize,
+        done: usize,
+    },
     WarmupGpuScene,
 }
 
@@ -48,7 +53,8 @@ impl GpuLoadStep {
 
     /// Calibrated against post-optimization release Metal timings (`~1.0` ≈ `1 ms`:
     /// `COMMON.RES` ~1.8 ms, `TRUCKS`/`CABINES` ~5 ms each, map `.res` ~0.3-1 ms,
-    /// `DiscoverVisualsAndSky` ~3.7 ms, `UnloadStaleClusters` ~5 ms, `WarmupGpuScene` ~24 ms).
+    /// `DiscoverVisualsAndSky` ~3.7 ms, `UnloadStaleClusters` ~5 ms, `WarmupPipelines` ~16 ms,
+    /// `WarmupGpuScene` ~8 ms).
     pub(in crate::live_game) fn weight(&self) -> f32 {
         match self {
             Self::UnloadStaleClusters => 5.0,
@@ -66,7 +72,8 @@ impl GpuLoadStep {
             }
             Self::DiscoverVisualsAndSky => 4.0,
             Self::InitTerrainRenderer => 5.0,
-            Self::WarmupGpuScene => 24.0,
+            Self::WarmupPipelines { .. } => 16.0,
+            Self::WarmupGpuScene => 8.0,
         }
     }
 }
@@ -248,7 +255,13 @@ impl LiveGameSession {
         if self.ui_renderer.is_none() {
             return 0.0;
         }
-        let mut weight = GpuLoadStep::WarmupGpuScene.weight();
+        let mut weight = GpuLoadStep::WarmupPipelines {
+            enqueued: false,
+            total: 0,
+            done: 0,
+        }
+        .weight()
+            + GpuLoadStep::WarmupGpuScene.weight();
         for (cid, res_path, is_base) in self.renderer.unregistered_mounted_clusters(&self.host) {
             weight += GpuLoadStep::RegisterClusterRes {
                 cluster: cid,
@@ -292,6 +305,11 @@ impl LiveGameSession {
         if self.renderer.needs_terrain_renderer_init(&self.host) {
             queue.push_back(GpuLoadStep::InitTerrainRenderer);
         }
+        queue.push_back(GpuLoadStep::WarmupPipelines {
+            enqueued: false,
+            total: 0,
+            done: 0,
+        });
         queue.push_back(GpuLoadStep::WarmupGpuScene);
         queue
     }
@@ -593,23 +611,97 @@ impl LiveGameSession {
             GpuLoadStep::InitTerrainRenderer => {
                 self.renderer.init_terrain_renderer_if_needed(&self.host);
             }
+            GpuLoadStep::WarmupPipelines {
+                enqueued,
+                total,
+                done,
+            } => {
+                const PSO_SLICE_BUDGET_MS: u128 = 16;
+                let mut total = *total;
+                let mut done = *done;
+                let mut remaining = if !*enqueued {
+                    let classic_mode = !self.renderer.clustered_lighting;
+                    let opts = openkor_render::WarmupOptions {
+                        classic_mode,
+                        warm_pbr_maps: !classic_mode && self.renderer.assets.has_pbr_sidecars(),
+                    };
+                    total = engine.enqueue_warmup_pipelines(opts);
+                    done = 0;
+                    total
+                } else {
+                    total.saturating_sub(done)
+                };
+                let slice_start = std::time::Instant::now();
+                let mut compiled_this_slice = 0usize;
+                while remaining > 0 {
+                    let next_remaining = engine.step_warmup_pipelines(1);
+                    compiled_this_slice += remaining.saturating_sub(next_remaining).max(1);
+                    remaining = next_remaining;
+                    if slice_start.elapsed().as_millis() >= PSO_SLICE_BUDGET_MS {
+                        break;
+                    }
+                }
+                done = done.saturating_add(compiled_this_slice).min(total);
+                if remaining > 0 {
+                    let step_weight = step.weight();
+                    if let Some(job) = self.pending_load.as_mut()
+                        && let LoadPipelineStage::Gpu { queue } = &mut job.stage
+                        && let Some(GpuLoadStep::WarmupPipelines {
+                            enqueued: q_enq,
+                            total: q_tot,
+                            done: q_done,
+                        }) = queue.front_mut()
+                    {
+                        let prev_frac = if total > 0 {
+                            (*q_done as f32) / (total as f32)
+                        } else {
+                            0.0
+                        };
+                        let next_frac = if total > 0 {
+                            (done as f32) / (total as f32)
+                        } else {
+                            1.0
+                        };
+                        *q_enq = true;
+                        *q_tot = total;
+                        *q_done = done;
+                        job.gpu_weight_done += (next_frac - prev_frac).max(0.0) * step_weight;
+                        let progress = job.compute_progress_gpu();
+                        self.ui.screen = UiScreen::Loading { progress };
+                    }
+                    log::debug!(
+                        "live_game: gpu warmup slice compiled {} PSOs ({}/{}) in {} ms",
+                        compiled_this_slice,
+                        done,
+                        total,
+                        step_t0.elapsed().as_millis()
+                    );
+                    return Ok(());
+                }
+                // All queued PSOs finished; advance only the remaining weight fraction when popping below.
+                if let Some(job) = self.pending_load.as_mut()
+                    && let LoadPipelineStage::Gpu { queue } = &mut job.stage
+                    && let Some(GpuLoadStep::WarmupPipelines {
+                        done: q_done,
+                        total: q_tot,
+                        ..
+                    }) = queue.front()
+                    && *q_tot > 0
+                {
+                    let already_counted = (*q_done as f32) / (*q_tot as f32) * step.weight();
+                    job.gpu_weight_done = (job.gpu_weight_done - already_counted).max(0.0);
+                }
+            }
             GpuLoadStep::WarmupGpuScene => {
                 let classic_mode = !self.renderer.clustered_lighting;
-                let initial_opts = openkor_render::WarmupOptions {
-                    classic_mode,
-                    warm_pbr_maps: !classic_mode && self.renderer.assets.has_pbr_sidecars(),
-                };
-                let _ = engine.warmup_core_pipelines_with(initial_opts);
+                let had_pbr = !classic_mode && self.renderer.assets.has_pbr_sidecars();
                 let batches = self.renderer.render_warmup(
                     engine,
                     &mut self.host,
                     Some(&mut self.windscreen),
                     self.ui_renderer.as_mut(),
                 )?;
-                if !classic_mode
-                    && !initial_opts.warm_pbr_maps
-                    && self.renderer.assets.has_pbr_sidecars()
-                {
+                if !classic_mode && !had_pbr && self.renderer.assets.has_pbr_sidecars() {
                     let _ = engine.warmup_core_pipelines_with(openkor_render::WarmupOptions {
                         classic_mode: false,
                         warm_pbr_maps: true,
