@@ -203,6 +203,37 @@ impl InterpPoseCache {
         self.game_time + (curr_time - self.game_time) * f64::from(alpha.clamp(0.0, 1.0))
     }
 
+    pub(super) fn interpolate_vehicle_pos(
+        &self,
+        car_id: TruckCarId,
+        curr_world_mat: Mat3x4,
+        alpha: f32,
+    ) -> Vec3 {
+        let cur_p = Vec3::new(
+            curr_world_mat.m[9],
+            curr_world_mat.m[10],
+            curr_world_mat.m[11],
+        );
+        if !self.valid || alpha >= 1.0 {
+            return cur_p;
+        }
+        let Some(prev) = self.vehicles.get(&car_id) else {
+            return cur_p;
+        };
+        if mat_translation_dist_sq(&prev.visual_world_mat, &curr_world_mat)
+            > INTERP_TELEPORT_SNAP_DIST_SQ
+        {
+            return cur_p;
+        }
+        let prev_p = Vec3::new(
+            prev.visual_world_mat.m[9],
+            prev.visual_world_mat.m[10],
+            prev.visual_world_mat.m[11],
+        );
+        let a = alpha.clamp(0.0, 1.0);
+        prev_p + (cur_p - prev_p) * a
+    }
+
     pub(super) fn interpolate_vehicle(
         &self,
         car_id: TruckCarId,

@@ -522,6 +522,12 @@ impl LiveGameSession {
         self.ui.dev_menu.on_world_unloaded();
         self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         self.free_cam.active = false;
+        let _ = self.photo_mode.exit();
+        self.active_cutscene = None;
+        self.last_stream_cam_pos = None;
+        self.touch_cam.clear();
+        self.renderer.cam_feel.reset_look();
+        self.renderer.cam_feel.reset_on_snap();
         self.reset_touch_input_session();
         self.prev_gear_shift_flag = 0;
         self.hit_slot_last_time = [-10.0; 11];

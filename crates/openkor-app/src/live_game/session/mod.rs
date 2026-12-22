@@ -34,14 +34,17 @@ use std::sync::Arc;
 
 use super::MAX_SUBSTEPS_PER_FRAME;
 use super::config::{
-    FreeCamState, LiveGameConfig, PresentationPacing, RadarDetectorState, discrete_cab_look_yaw,
-    format_race_notice, load_truck_ini_fullscreen, load_truck_ini_options, next_screenshot_path,
-    parse_truck_ini_render_and_music, resolution_from_video_flag, resolve_quickload_slot_in_vfs,
-    save_truck_ini_options, slew_cab_look_yaw,
+    FreeCamState, LiveGameConfig, PresentationPacing, RadarDetectorState, TouchCameraGesture,
+    TouchCameraState, discrete_cab_look_yaw, format_race_notice, load_truck_ini_fullscreen,
+    load_truck_ini_options, next_screenshot_path, parse_truck_ini_render_and_music,
+    resolution_from_video_flag, resolve_quickload_slot_in_vfs, save_truck_ini_options,
+    slew_cab_look_yaw,
 };
+use super::cutscenes::CutscenePlayer;
 use super::input_ffb::{
     ActiveReplayPlayback, ControllerProfile, RetailFfbState, sync_ui_keybindings,
 };
+use super::photo_mode::{PhotoCapturePhase, PhotoModeState};
 use super::renderer::LiveWorldRenderer;
 use super::windscreen::WindscreenRainState;
 use hud_bridge::{map_context_panel, map_exchange_screen};
@@ -63,6 +66,12 @@ pub struct LiveGameSession {
     pub audio: WorldAudioPresenter,
     pub gamepads: GamepadManager,
     pub free_cam: FreeCamState,
+    /// Interactive `F7` Photo Mode state (Deviation DEV-044).
+    pub photo_mode: PhotoModeState,
+    /// Active built-in showcase cutscene / benchmark tour (`F11` Tab 6, Deviation DEV-045).
+    pub active_cutscene: Option<CutscenePlayer>,
+    /// Last camera position passed to `sync_streaming_around`, skipping idle road-node scans.
+    pub(in crate::live_game) last_stream_cam_pos: Option<Vec3>,
     pub config: LiveGameConfig,
     pub(in crate::live_game) sim_accum: f64,
     pub(in crate::live_game) sim_now_ms: f64,
@@ -119,8 +128,13 @@ pub struct LiveGameSession {
     pub(in crate::live_game) water_splash_ema: f32,
     pub(in crate::live_game) hit_slot_last_time: [f64; 11],
     pub(in crate::live_game) radar_state: RadarDetectorState,
+    pub(in crate::live_game) left_mouse_down: bool,
     pub(in crate::live_game) right_mouse_down: bool,
     pub(in crate::live_game) last_mouse: Option<(f32, f32)>,
+    pub(in crate::live_game) mouse_drag_moved_px: f32,
+    pub(in crate::live_game) last_mouse_click: Option<(f64, f32, f32)>,
+    /// Multi-touch camera gesture tracker (open-viewport look/orbit, pinch zoom, Photo Mode pan).
+    pub(in crate::live_game) touch_cam: TouchCameraState,
     pub(in crate::live_game) last_status_note: Option<String>,
     pub(in crate::live_game) cached_context_panel: Option<ContextPanelSnapshot>,
     pub(in crate::live_game) cached_exchange: ExchangeScreenSnapshot,
@@ -188,6 +202,8 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_atmospheric_fog_update: Option<bool>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
+    /// Pending `F11` Tab 5 `materials.ini` & PBR sidecar hot reload, applied on next `render()`.
+    pub(in crate::live_game) pending_reload_materials: bool,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
     pub(in crate::live_game) msaa_synced_from_engine: bool,
     /// Last visual interpolation `alpha` held seamlessly across manual pause/freeze frames.
@@ -352,6 +368,7 @@ impl LiveGameSession {
         renderer.tire_smoke_enabled = ui.options.openkor.tire_smoke;
         renderer.unified_zoom = ui.options.openkor.unified_zoom;
         renderer.zoom_xpyramid = ui.options.openkor.zoom_xpyramid();
+        renderer.cam_feel.sync_from_openkor(&ui.options.openkor);
         let pacing = PresentationPacing {
             vsync: ui.options.openkor.vsync,
             max_fps: ui.options.openkor.max_fps.min(1000),
@@ -419,6 +436,9 @@ impl LiveGameSession {
             audio,
             gamepads,
             free_cam: FreeCamState::default(),
+            photo_mode: PhotoModeState::default(),
+            active_cutscene: None,
+            last_stream_cam_pos: None,
             config,
             sim_accum: 0.0,
             sim_now_ms: 0.0,
@@ -471,8 +491,12 @@ impl LiveGameSession {
             water_splash_ema: 0.0,
             hit_slot_last_time: [-10.0; 11],
             radar_state: RadarDetectorState::default(),
+            left_mouse_down: false,
             right_mouse_down: false,
             last_mouse: None,
+            mouse_drag_moved_px: 0.0,
+            last_mouse_click: None,
+            touch_cam: TouchCameraState::default(),
             last_status_note: None,
             cached_context_panel: None,
             cached_exchange: ExchangeScreenSnapshot::default(),
@@ -520,6 +544,7 @@ impl LiveGameSession {
             pending_post_process_update: Some(init_post_process),
             pending_atmospheric_fog_update: Some(init_atmospheric_fog),
             pending_render_debug_view: None,
+            pending_reload_materials: false,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
             in_step_sim: false,
@@ -630,8 +655,12 @@ impl LiveGameSession {
                 .input
                 .set_touch_driving(false, false, false, false, false, false, true);
         }
+        self.left_mouse_down = false;
         self.right_mouse_down = false;
         self.last_mouse = None;
+        self.mouse_drag_moved_px = 0.0;
+        self.last_mouse_click = None;
+        self.touch_cam.clear();
     }
 
     fn open_end_game_dialog(&mut self, mode: EndGameMode) {
@@ -1020,25 +1049,103 @@ impl LiveGameSession {
     /// teleports, vehicle swaps, or world loads take effect immediately without visual stretch.
     fn snap_interp_after_mutation(&mut self) {
         self.renderer.clear_interp_poses();
+        self.renderer.cam_feel.reset_on_snap();
         self.renderer.invalidate_shadow_caches();
         self.host.env.scene.graph.snap_dynamic_poses();
         self.last_render_alpha = 1.0;
     }
 
-    /// Slews smooth interior cab left/right look (`cab_look_yaw`) at real render `dt`
-    /// so look speed stays invariant across 60, 144, and 240+ Hz and redraws never double-step.
+    /// Returns the active presentation override camera (`Photo Mode` > `Cutscene` > `Free Cam`).
+    #[inline]
+    #[must_use]
+    pub(in crate::live_game) fn active_override_cam(&self) -> Option<&FreeCamState> {
+        if self.photo_mode.active {
+            Some(&self.photo_mode.cam)
+        } else if let Some(ref cs) = self.active_cutscene {
+            Some(&cs.cam)
+        } else if self.free_cam.active {
+            Some(&self.free_cam)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when Photo Mode, a built-in cutscene, or Free Cam currently owns the camera.
+    #[inline]
+    #[must_use]
+    pub(in crate::live_game) fn has_override_cam(&self) -> bool {
+        self.active_override_cam().is_some()
+    }
+
+    /// Slews smooth interior cab left/right look (`cab_look_yaw`) and presentation-only camera
+    /// feel (`cam_feel`: multi-turn steering wheel, look-to-apex, mouse auto-return, cab inertia)
+    /// at real render `dt` so pace stays invariant across 60, 144, and 240+ Hz.
     pub(in crate::live_game) fn step_cab_look_yaw(&mut self, dt_secs: f32) {
-        if !self.free_cam.active && self.host.world.core.player_view.camera_mode_1400 == 0 {
+        let override_cam = self.has_override_cam();
+        let in_cab = !override_cam && self.host.world.core.player_view.camera_mode_1400 == 0;
+        let clamped_dt = dt_secs.clamp(0.0, 0.05);
+        if in_cab {
             let target_yaw = discrete_cab_look_yaw(self.host.world.core.player_view.look_dir_1396);
             if !self.paused && !self.host.env.paused {
-                self.renderer.cab_look_yaw = slew_cab_look_yaw(
-                    self.renderer.cab_look_yaw,
-                    target_yaw,
-                    dt_secs.clamp(0.0, 0.05),
-                );
+                self.renderer.cab_look_yaw =
+                    slew_cab_look_yaw(self.renderer.cab_look_yaw, target_yaw, clamped_dt);
             }
         } else {
             self.renderer.cab_look_yaw = 0.0;
+        }
+        if !self.paused && !self.host.env.paused && !override_cam {
+            let (steer_pedal, truck_world, truck_vel, fwd_speed) = self
+                .host
+                .world
+                .core
+                .player_view
+                .validated_player_car(&self.host.world.core.vehicles)
+                .and_then(|pcar| {
+                    let v = self.host.world.core.vehicles.get(pcar)?;
+                    let steer = v
+                        .cab
+                        .and_then(|cid| self.host.world.core.cabs.get(cid))
+                        .map_or(0.0, |c| c.engine.pedal_10720);
+                    let tw = self
+                        .host
+                        .world
+                        .core
+                        .fleet
+                        .get(v.body)
+                        .map(|b| b.item.mat692.mul_mat(&b.item.mat500));
+                    let dash = self.host.world.core.vehicles.dash_snapshot(
+                        pcar,
+                        &self.host.world.core.fleet,
+                        &self.host.world.core.cabs,
+                    );
+                    let vel = Vec3::new(dash.vel[0], dash.vel[1], dash.vel[2]);
+                    let fwd = self
+                        .host
+                        .world
+                        .vehicle_sound_snapshot(pcar)
+                        .map_or(0.0, |ss| ss.cab_fwd_speed_13104);
+                    Some((steer, tw, vel, fwd))
+                })
+                .unwrap_or((0.0, None, Vec3::ZERO, 0.0));
+            let cab_xpyr = if self.renderer.unified_zoom {
+                self.renderer.zoom_xpyramid
+            } else {
+                self.renderer.cab_xpyramid
+            };
+            let aspect =
+                (self.viewport_size.0.max(1) as f32) / (self.viewport_size.1.max(1) as f32);
+            self.renderer
+                .cam_feel
+                .sync_cab_view_geometry(cab_xpyr, aspect);
+            self.renderer.cam_feel.step(
+                clamped_dt,
+                steer_pedal,
+                truck_world,
+                truck_vel,
+                fwd_speed,
+                in_cab,
+                self.left_mouse_down || self.right_mouse_down || self.touch_cam.is_active(),
+            );
         }
     }
 
@@ -1098,7 +1205,18 @@ impl LiveGameSession {
         }
     }
 
-    /// Routes a physical-pixel [`TouchEvent`] (Android / touchscreen) into `openkor-ui`.
+    #[inline]
+    fn allow_world_touch_cam(&self) -> bool {
+        self.world_loaded
+            && !self.ui.is_front_end()
+            && !self.ui.captures_gameplay_input()
+            && self.active_cutscene.is_none()
+            && (self.free_cam.active || self.renderer.cam_feel.mouse_look_enabled)
+    }
+
+    /// Routes a physical-pixel [`TouchEvent`] (Android / touchscreen) into Photo Mode,
+    /// `openkor-ui`, and open-viewport multi-touch camera controls (1-finger look/orbit,
+    /// 2-finger pinch-to-zoom & pan, double-tap recenter; Deviations DEV-043 / DEV-044).
     pub fn handle_touch(&mut self, touch: TouchEvent) {
         if self.active_movie.is_some() {
             if touch.phase == AppTouchPhase::Started {
@@ -1106,6 +1224,30 @@ impl LiveGameSession {
             }
             return;
         }
+        let now_ms = self.mp.lobby_now_ms;
+        let vh = self.viewport_size.1 as f32;
+
+        // `F7` Photo Mode owns the full touch viewport (no virtual driving controls).
+        if self.photo_mode.active {
+            let g = self
+                .touch_cam
+                .on_touch(touch.id, touch.phase, touch.x, touch.y, vh, now_ms);
+            self.apply_photo_mode_touch_gesture(g);
+            return;
+        }
+
+        // Fingers already claimed by open-viewport camera look stay owned by `touch_cam` until
+        // lifted so dragging down over the bottom HUD never accidentally triggers pedals.
+        if !self.allow_world_touch_cam() {
+            self.touch_cam.clear();
+        } else if self.touch_cam.tracks(touch.id) {
+            let g = self
+                .touch_cam
+                .on_touch(touch.id, touch.phase, touch.x, touch.y, vh, now_ms);
+            self.apply_world_touch_camera_gesture(g);
+            return;
+        }
+
         let phase = match touch.phase {
             AppTouchPhase::Started => UiTouchPhase::Started,
             AppTouchPhase::Moved => UiTouchPhase::Moved,
@@ -1120,9 +1262,69 @@ impl LiveGameSession {
         };
         let snap = self.build_hud_snapshot();
         let vfs = Arc::clone(&self.host.env.vfs);
-        let (vw, vh) = self.viewport_size;
-        let (_, actions) = self.ui.handle_input(&ev, vw, vh, &snap, vfs.as_ref());
+        let (vw, vh_u32) = self.viewport_size;
+        let (consumed, actions) = self.ui.handle_input(&ev, vw, vh_u32, &snap, vfs.as_ref());
         self.execute_ui_actions(actions);
+
+        if !self.allow_world_touch_cam() {
+            self.touch_cam.clear();
+        } else if !consumed {
+            let g = self
+                .touch_cam
+                .on_touch(touch.id, touch.phase, touch.x, touch.y, vh, now_ms);
+            self.apply_world_touch_camera_gesture(g);
+        }
+    }
+
+    fn apply_photo_mode_touch_gesture(&mut self, g: TouchCameraGesture) {
+        if g.drag_dx.abs() > 1e-4 || g.drag_dy.abs() > 1e-4 {
+            self.photo_mode.apply_mouse_drag(g.drag_dx, g.drag_dy);
+        }
+        if g.pinch_delta.abs() > 1e-4 {
+            self.photo_mode.adjust_fov(-g.pinch_delta * 0.10);
+        }
+        if g.pan_dx.abs() > 1e-4 || g.pan_dy.abs() > 1e-4 {
+            self.photo_mode.apply_touch_pan(g.pan_dx, g.pan_dy);
+        }
+        if g.double_tap {
+            self.photo_mode.reset_camera_lens();
+        }
+    }
+
+    fn apply_world_touch_camera_gesture(&mut self, g: TouchCameraGesture) {
+        if self.free_cam.active {
+            if g.drag_dx.abs() > 1e-4 || g.drag_dy.abs() > 1e-4 {
+                self.free_cam.yaw -= g.drag_dx * 0.004;
+                self.free_cam.pitch = (self.free_cam.pitch - g.drag_dy * 0.004).clamp(-1.45, 1.45);
+            }
+            if g.pinch_delta.abs() > 1e-4 || g.pan_dx.abs() > 1e-4 || g.pan_dy.abs() > 1e-4 {
+                let rot = Mat3x4::rotation_x(self.free_cam.pitch)
+                    .mul_mat(&Mat3x4::rotation_z(self.free_cam.yaw));
+                let right = Vec3::new(rot.m[0], rot.m[1], rot.m[2]);
+                let fwd = Vec3::new(rot.m[3], rot.m[4], rot.m[5]);
+                let up = Vec3::new(rot.m[6], rot.m[7], rot.m[8]);
+                let speed = self.free_cam.speed.clamp(5.0, 400.0);
+                self.free_cam.pos += fwd * (g.pinch_delta * speed * 0.12)
+                    + right * (-g.pan_dx * speed * 0.003)
+                    + up * (g.pan_dy * speed * 0.003);
+            }
+            return;
+        }
+        if !self.renderer.cam_feel.mouse_look_enabled {
+            return;
+        }
+        let in_cab = self.host.world.core.player_view.camera_mode_1400 == 0;
+        if g.drag_dx.abs() > 1e-4 || g.drag_dy.abs() > 1e-4 {
+            self.renderer
+                .cam_feel
+                .apply_mouse_drag(g.drag_dx, g.drag_dy, in_cab);
+        }
+        if !in_cab && g.pinch_delta.abs() > 1e-4 {
+            self.renderer.cam_feel.apply_chase_zoom(g.pinch_delta);
+        }
+        if g.double_tap {
+            self.renderer.cam_feel.reset_camera_view();
+        }
     }
 
     /// Processes a translated [`AppEvent`] (keyboard, mouse, text input, resize, close/quit).
@@ -1132,6 +1334,14 @@ impl LiveGameSession {
             && height > 0
         {
             self.viewport_size = (width, height);
+            let cab_xpyr = if self.renderer.unified_zoom {
+                self.renderer.zoom_xpyramid
+            } else {
+                self.renderer.cab_xpyramid
+            };
+            self.renderer
+                .cam_feel
+                .sync_cab_view_geometry(cab_xpyr, (width as f32) / (height as f32));
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
             }
@@ -1173,6 +1383,113 @@ impl LiveGameSession {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        // Intercept all input while `F7` Photo Mode is active (Deviation DEV-044) so flight
+        // controls never leak into the paused vehicle or ESC menus.
+        if self.photo_mode.active {
+            match *event {
+                AppEvent::Key {
+                    code,
+                    pressed: true,
+                    repeat,
+                    ..
+                } => {
+                    self.held_keys.insert(code as u32);
+                    if !repeat && self.photo_mode.handle_key_press(code) {
+                        self.exit_photo_mode();
+                    }
+                }
+                AppEvent::Key {
+                    code,
+                    pressed: false,
+                    ..
+                } => {
+                    self.held_keys.remove(&(code as u32));
+                }
+                AppEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed,
+                    x,
+                    y,
+                } => {
+                    self.right_mouse_down = pressed;
+                    if pressed {
+                        self.last_mouse = Some((x, y));
+                        self.mouse_drag_moved_px = 0.0;
+                    } else if !self.left_mouse_down {
+                        self.last_mouse = None;
+                    }
+                }
+                AppEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed,
+                    x,
+                    y,
+                } => {
+                    let was_down = self.left_mouse_down;
+                    self.left_mouse_down = pressed;
+                    if pressed {
+                        self.last_mouse = Some((x, y));
+                        self.mouse_drag_moved_px = 0.0;
+                    } else {
+                        if !self.right_mouse_down {
+                            self.last_mouse = None;
+                        }
+                        if was_down && self.record_mouse_click_is_double(x, y) {
+                            self.photo_mode.reset_camera_lens();
+                        }
+                    }
+                }
+                AppEvent::MouseMove { x, y } => {
+                    if self.right_mouse_down || self.left_mouse_down {
+                        if let Some((lx, ly)) = self.last_mouse {
+                            let dx = x - lx;
+                            let dy = y - ly;
+                            self.mouse_drag_moved_px += dx.hypot(dy);
+                            self.photo_mode.apply_mouse_drag(dx, dy);
+                        }
+                        self.last_mouse = Some((x, y));
+                    }
+                }
+                AppEvent::MouseWheel { delta_y, .. } => {
+                    self.photo_mode.adjust_fov(-delta_y * 0.08);
+                }
+                AppEvent::TrackpadPan { dx, dy } => {
+                    self.photo_mode.apply_mouse_drag(dx * 0.75, dy * 0.75);
+                }
+                AppEvent::PinchGesture { delta } => {
+                    self.photo_mode.adjust_fov(-delta * 0.65);
+                }
+                AppEvent::DoubleTapGesture => {
+                    self.photo_mode.reset_camera_lens();
+                }
+                AppEvent::FocusChanged(false) => {
+                    self.held_keys.clear();
+                    self.left_mouse_down = false;
+                    self.right_mouse_down = false;
+                    self.last_mouse = None;
+                    self.mouse_drag_moved_px = 0.0;
+                    self.last_mouse_click = None;
+                    self.touch_cam.clear();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Allow `Escape` to stop an active showcase cutscene immediately when Dev Menu is closed.
+        if let AppEvent::Key {
+            code: KeyCode::Escape,
+            pressed: true,
+            repeat: false,
+            ..
+        } = *event
+            && self.active_cutscene.is_some()
+            && !self.ui.dev_menu.open
+        {
+            self.stop_active_cutscene();
             return;
         }
 
@@ -1250,17 +1567,45 @@ impl LiveGameSession {
             }
             self.execute_ui_actions(actions);
             if consumed || self.ui.captures_gameplay_input() {
-                if let AppEvent::Key {
-                    code,
-                    vk,
-                    pressed: false,
-                    ..
-                } = *event
-                {
-                    self.held_keys.remove(&(code as u32));
-                    if (1..256).contains(&vk) {
-                        self.host.env.input.set_key(vk as usize, false);
+                match *event {
+                    AppEvent::Key {
+                        code,
+                        vk,
+                        pressed: false,
+                        ..
+                    } => {
+                        self.held_keys.remove(&(code as u32));
+                        if (1..256).contains(&vk) {
+                            self.host.env.input.set_key(vk as usize, false);
+                        }
                     }
+                    AppEvent::MouseButton {
+                        button: MouseButton::Left,
+                        pressed: false,
+                        ..
+                    } => {
+                        self.left_mouse_down = false;
+                        if !self.right_mouse_down {
+                            self.last_mouse = None;
+                        }
+                    }
+                    AppEvent::MouseButton {
+                        button: MouseButton::Right,
+                        pressed: false,
+                        ..
+                    } => {
+                        self.right_mouse_down = false;
+                        if !self.left_mouse_down {
+                            self.last_mouse = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if self.ui.captures_gameplay_input() {
+                    self.left_mouse_down = false;
+                    self.right_mouse_down = false;
+                    self.last_mouse = None;
+                    self.last_mouse_click = None;
                 }
                 return;
             }
@@ -1301,7 +1646,7 @@ impl LiveGameSession {
                 if !repeat {
                     self.handle_discrete_key(code, vk, modifiers.ctrl);
                 }
-                if !self.free_cam.active && (1..256).contains(&vk) {
+                if !self.has_override_cam() && (1..256).contains(&vk) {
                     let vk_u8 = vk as u8;
                     let vk_usize = usize::from(vk_u8);
                     // Retail actions 20 (`V` camera toggle), 38 (`W` wipers), and 41 (`Space` ignition)
@@ -1315,6 +1660,7 @@ impl LiveGameSession {
                             self.pending_one_frame_vks.push(vk_usize);
                             if is_cam_key {
                                 self.pending_replay_edges |= 1 << 4;
+                                self.renderer.cam_feel.reset_look();
                             }
                             if is_wiper_key {
                                 self.pending_replay_edges |= 1 << 3;
@@ -1346,22 +1692,143 @@ impl LiveGameSession {
                 }
             }
             AppEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed,
+                x,
+                y,
+            } => {
+                let was_down = self.left_mouse_down;
+                self.left_mouse_down = pressed;
+                if pressed {
+                    self.last_mouse = Some((x, y));
+                    self.mouse_drag_moved_px = 0.0;
+                } else {
+                    if !self.right_mouse_down {
+                        self.last_mouse = None;
+                    }
+                    if was_down
+                        && self.record_mouse_click_is_double(x, y)
+                        && self.world_loaded
+                        && !self.ui.is_front_end()
+                        && !self.ui.captures_gameplay_input()
+                        && !self.has_override_cam()
+                        && self.renderer.cam_feel.mouse_look_enabled
+                    {
+                        self.renderer.cam_feel.reset_camera_view();
+                    }
+                }
+            }
+            AppEvent::MouseButton {
                 button: MouseButton::Right,
                 pressed,
                 x,
                 y,
             } => {
                 self.right_mouse_down = pressed;
-                self.last_mouse = if pressed { Some((x, y)) } else { None };
+                if pressed {
+                    self.last_mouse = Some((x, y));
+                    self.mouse_drag_moved_px = 0.0;
+                } else if !self.left_mouse_down {
+                    self.last_mouse = None;
+                }
+            }
+            AppEvent::MouseButton {
+                button: MouseButton::Middle,
+                pressed: true,
+                ..
+            } => {
+                if self.world_loaded
+                    && !self.ui.is_front_end()
+                    && !self.ui.captures_gameplay_input()
+                    && !self.has_override_cam()
+                {
+                    self.renderer.cam_feel.reset_camera_view();
+                }
             }
             AppEvent::MouseMove { x, y } => {
-                if self.free_cam.active && self.right_mouse_down {
+                if self.left_mouse_down || self.right_mouse_down {
                     if let Some((lx, ly)) = self.last_mouse {
-                        self.free_cam.yaw -= (x - lx) * 0.004;
-                        self.free_cam.pitch =
-                            (self.free_cam.pitch - (y - ly) * 0.004).clamp(-1.45, 1.45);
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        self.mouse_drag_moved_px += dx.hypot(dy);
+                        if self.free_cam.active {
+                            self.free_cam.yaw -= dx * 0.004;
+                            self.free_cam.pitch =
+                                (self.free_cam.pitch - dy * 0.004).clamp(-1.45, 1.45);
+                        } else if self.world_loaded
+                            && !self.ui.is_front_end()
+                            && !self.ui.captures_gameplay_input()
+                            && !self.has_override_cam()
+                            && self.renderer.cam_feel.mouse_look_enabled
+                        {
+                            let in_cab = self.host.world.core.player_view.camera_mode_1400 == 0;
+                            self.renderer.cam_feel.apply_mouse_drag(dx, dy, in_cab);
+                        }
                     }
                     self.last_mouse = Some((x, y));
+                }
+            }
+            AppEvent::MouseWheel { delta_y, .. } => {
+                if self.world_loaded
+                    && !self.ui.is_front_end()
+                    && !self.ui.captures_gameplay_input()
+                {
+                    if self.free_cam.active {
+                        let factor = if delta_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                        self.free_cam.speed = (self.free_cam.speed * factor).clamp(5.0, 400.0);
+                    } else if !self.has_override_cam()
+                        && self.host.world.core.player_view.camera_mode_1400 != 0
+                        && self.renderer.cam_feel.mouse_look_enabled
+                    {
+                        self.renderer.cam_feel.apply_chase_zoom(delta_y);
+                    }
+                }
+            }
+            AppEvent::TrackpadPan { dx, dy } => {
+                if self.world_loaded
+                    && !self.ui.is_front_end()
+                    && !self.ui.captures_gameplay_input()
+                {
+                    let sdx = dx * 0.75;
+                    let sdy = dy * 0.75;
+                    if self.free_cam.active {
+                        self.free_cam.yaw -= sdx * 0.004;
+                        self.free_cam.pitch =
+                            (self.free_cam.pitch - sdy * 0.004).clamp(-1.45, 1.45);
+                    } else if !self.has_override_cam() && self.renderer.cam_feel.mouse_look_enabled
+                    {
+                        let in_cab = self.host.world.core.player_view.camera_mode_1400 == 0;
+                        self.renderer.cam_feel.apply_mouse_drag(sdx, sdy, in_cab);
+                    }
+                }
+            }
+            AppEvent::PinchGesture { delta } => {
+                if self.world_loaded
+                    && !self.ui.is_front_end()
+                    && !self.ui.captures_gameplay_input()
+                {
+                    if self.free_cam.active {
+                        let rot = Mat3x4::rotation_x(self.free_cam.pitch)
+                            .mul_mat(&Mat3x4::rotation_z(self.free_cam.yaw));
+                        let fwd = Vec3::new(rot.m[3], rot.m[4], rot.m[5]);
+                        let speed = self.free_cam.speed.clamp(5.0, 400.0);
+                        self.free_cam.pos += fwd * (delta * speed * 1.5);
+                    } else if !self.has_override_cam()
+                        && self.host.world.core.player_view.camera_mode_1400 != 0
+                        && self.renderer.cam_feel.mouse_look_enabled
+                    {
+                        self.renderer.cam_feel.apply_chase_zoom(delta * 6.0);
+                    }
+                }
+            }
+            AppEvent::DoubleTapGesture => {
+                if self.world_loaded
+                    && !self.ui.is_front_end()
+                    && !self.ui.captures_gameplay_input()
+                    && !self.has_override_cam()
+                    && self.renderer.cam_feel.mouse_look_enabled
+                {
+                    self.renderer.cam_feel.reset_camera_view();
                 }
             }
             AppEvent::FocusChanged(false) => {
@@ -1370,8 +1837,12 @@ impl LiveGameSession {
                 self.host.env.input.clear_keys();
                 self.host.env.input.clear_analog_axes();
                 self.ui.clear_touches();
+                self.touch_cam.clear();
+                self.left_mouse_down = false;
                 self.right_mouse_down = false;
                 self.last_mouse = None;
+                self.mouse_drag_moved_px = 0.0;
+                self.last_mouse_click = None;
             }
             _ => {}
         }
@@ -1386,6 +1857,35 @@ impl LiveGameSession {
             profile_path,
             &self.config.quicksave_name,
         )
+    }
+
+    fn record_mouse_click_is_double(&mut self, x: f32, y: f32) -> bool {
+        let scale = (self.viewport_size.1.max(1) as f32 / 720.0).clamp(0.75, 3.0);
+        if self.mouse_drag_moved_px >= 16.0 * scale {
+            self.last_mouse_click = None;
+            return false;
+        }
+        let now_ms = self.mp.lobby_now_ms;
+        if let Some((prev_ms, px, py)) = self.last_mouse_click
+            && (now_ms - prev_ms) >= 0.0
+            && (now_ms - prev_ms) <= 350.0
+            && (x - px).hypot(y - py) <= 48.0 * scale
+        {
+            self.last_mouse_click = None;
+            true
+        } else {
+            self.last_mouse_click = Some((now_ms, x, y));
+            false
+        }
+    }
+
+    fn is_vk_bound_to_any_action(&self, vk: u32) -> bool {
+        if !(1..256).contains(&vk) {
+            return false;
+        }
+        let k = vk as i32;
+        self.host.env.input.bindings.primary_keys.contains(&k)
+            || self.host.env.input.bindings.secondary_keys.contains(&k)
     }
 
     pub(in crate::live_game) fn matches_action_key(&self, action: usize, vk: u32) -> bool {
@@ -1403,10 +1903,19 @@ impl LiveGameSession {
             self.pending_screenshot = true;
             return;
         }
+        // `F7` Photo Mode toggle (Deviation DEV-044); blocked while frozen overlays (`F1`-`F3`/ESC) own the backdrop.
+        if code == KeyCode::F7
+            && self.world_loaded
+            && !self.ui.is_front_end()
+            && !self.ui.freezes_world_with_backdrop()
+        {
+            self.toggle_photo_mode();
+            return;
+        }
         let is_mp = self.host.env.mp_sync.is_some();
         // Retail `VK_PAUSE` (`startup.cpp:707`): ONLY `Pause` pauses/resumes the game (`P` is Pager);
         // disabled in multiplayer.
-        if code == KeyCode::Pause && !self.free_cam.active && !is_mp {
+        if code == KeyCode::Pause && !self.has_override_cam() && !is_mp {
             self.paused = !self.paused;
             self.host.env.paused = self.paused;
             return;
@@ -1434,7 +1943,7 @@ impl LiveGameSession {
             }
             return;
         }
-        if !self.free_cam.active {
+        if !self.has_override_cam() {
             if self.matches_action_key(23, vk) || (vk == 0 && code == KeyCode::L) {
                 let ctrl_held = ctrl_mod
                     || self.key_held(KeyCode::LCtrl)
@@ -1451,6 +1960,15 @@ impl LiveGameSession {
             }
             if self.matches_action_key(43, vk) || (vk == 0 && code == KeyCode::P) {
                 self.cycle_radio_pager();
+                return;
+            }
+            // Quick camera recenter (`C` when unbound to any retail action; Deviation DEV-043).
+            if code == KeyCode::C
+                && self.world_loaded
+                && !self.ui.is_front_end()
+                && !self.is_vk_bound_to_any_action(vk)
+            {
+                self.renderer.cam_feel.reset_camera_view();
             }
         }
     }
@@ -1523,6 +2041,53 @@ impl LiveGameSession {
             return (0, 1.0);
         }
 
+        if self.photo_mode.active {
+            self.photo_mode.step(clamped_dt as f32, &self.held_keys);
+            let ppos = self.photo_mode.cam.pos;
+            self.sync_streaming_around(ppos);
+            if self.host.env.mp_sync.is_none() {
+                self.audio.update(None, &WorldAudioFrameInput::default());
+                self.ffb_state.set_paused(
+                    &mut self.gamepads,
+                    true,
+                    self.sim_now_ms.max(0.0) as u64,
+                );
+                return (0, self.last_render_alpha);
+            }
+        }
+
+        if self.active_cutscene.is_some() && !self.paused && !self.ui.freezes_world_with_backdrop()
+        {
+            let player_pos = self.player_truck_world_pos();
+            let mut finished_summary = None;
+            let mut next_cam_pos = None;
+            if let Some(cs) = self.active_cutscene.as_mut() {
+                cs.step(clamped_dt, player_pos);
+                self.dev_scenario_status = cs.status_line();
+                next_cam_pos = Some(cs.cam.pos);
+                if cs.finished {
+                    let st = cs.benchmark.summary();
+                    finished_summary = Some(format!(
+                        "Завершено: {} | Avg {:.1} FPS | 1% Low {:.1} | Max {:.1} ms ({} кадров)",
+                        cs.def.title, st.avg_fps, st.one_pct_low_fps, st.max_ms, st.frames
+                    ));
+                }
+            }
+            if let Some(pos) = next_cam_pos {
+                self.sync_streaming_around(pos);
+            }
+            if let Some(msg) = finished_summary {
+                self.active_cutscene = None;
+                self.last_stream_cam_pos = None;
+                self.host.env.scene.clear_free_cam_modules();
+                self.dev_scenario_error = false;
+                self.dev_scenario_status = msg.clone();
+                self.active_screen_notice = Some((msg, 5000.0));
+                self.renderer.surface_wetness.snap_next();
+                self.renderer.invalidate_env_probe_cache();
+            }
+        }
+
         if self.paused || self.ui.freezes_world_with_backdrop() {
             if self.host.env.mp_sync.is_some() {
                 self.pump_and_sync_multiplayer(dt_ms);
@@ -1544,7 +2109,10 @@ impl LiveGameSession {
         if self.free_cam.active {
             self.step_free_cam(clamped_dt as f32);
             self.sync_free_cam_streaming();
-        } else if !self.ui.captures_gameplay_input() && self.playing_replay.is_none() {
+        } else if !self.has_override_cam()
+            && !self.ui.captures_gameplay_input()
+            && self.playing_replay.is_none()
+        {
             self.poll_gamepad_driving();
         }
 
@@ -1747,7 +2315,7 @@ impl LiveGameSession {
         // Retail Cab-view `Home` (`action 24`) / `End` (`action 25`) FOV adjustment (`xpyramid`, `1.2..=2.0`),
         // or Deviation DEV-040 opt-in `unified_zoom` (`1.00..=2.40` accumulated continuously in `f32`
         // and persisted strictly to `openkor.ini`, leaving `TRUCK.INI` and chase dolly untouched).
-        if !self.free_cam.active
+        if !self.has_override_cam()
             && self.host.world.core.player_view.camera_mode_1400 == 0
             && !self.ui.captures_gameplay_input()
         {
@@ -1824,7 +2392,7 @@ impl LiveGameSession {
                 .as_ref()
                 .is_some_and(|w| w.sky.clear_windscreen_rain);
         let in_cab_view =
-            !self.free_cam.active && self.host.world.core.player_view.camera_mode_1400 == 0;
+            !self.has_override_cam() && self.host.world.core.player_view.camera_mode_1400 == 0;
         if self.windscreen.step(
             self.config.fixed_dt_secs,
             wave,
@@ -2153,6 +2721,39 @@ impl LiveGameSession {
             self.step_pending_gpu_load(engine)?;
         }
 
+        if std::mem::take(&mut self.pending_reload_materials) {
+            let vfs = Arc::clone(&self.host.env.vfs);
+            let (rules, evicted_pbr) = self.renderer.reload_materials_and_pbr(engine, vfs.as_ref());
+            let note = format!("Материалы обновлены: правил {rules}, PBR-наборов {evicted_pbr}");
+            self.active_screen_notice = Some((note.clone(), 3000.0));
+            self.last_status_note = Some(note);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        if let PhotoCapturePhase::RestoreScale { auto_scale, scale } = self.photo_mode.capture_phase
+        {
+            if auto_scale {
+                engine.set_auto_render_scale(true);
+            } else {
+                engine.set_render_scale(scale);
+            }
+            self.photo_mode.capture_phase = PhotoCapturePhase::Idle;
+        }
+        let photo_capture_armed = self.photo_mode.active
+            && self.photo_mode.capture_phase == PhotoCapturePhase::ArmedNative;
+        let photo_capture_prev_scale = if photo_capture_armed {
+            let prev_auto = self.ui.options.openkor.is_auto_render_scale();
+            let prev_scale = self.ui.options.openkor.render_scale();
+            if prev_auto || prev_scale < 0.999 {
+                engine.set_render_scale(1.0);
+                Some((prev_auto, prev_scale))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if std::mem::take(&mut self.pending_stale_cluster_unload) {
             self.renderer.unload_stale_clusters(engine, &self.host);
         }
@@ -2175,11 +2776,20 @@ impl LiveGameSession {
         if self.world_loaded && !self.ui.is_front_end() {
             self.renderer.top_hud = self.ui.options.top_hud;
             if !frozen || self.needs_scene_grab || !engine.has_grabbed_scene() {
-                let free_cam = self.free_cam.active.then_some(&self.free_cam);
-                batches = self.renderer.render(
+                let (override_cam, env_override) = if self.photo_mode.active {
+                    (Some(&self.photo_mode.cam), self.photo_mode.env_override())
+                } else if let Some(ref cs) = self.active_cutscene {
+                    (Some(&cs.cam), Some(cs.env))
+                } else if self.free_cam.active {
+                    (Some(&self.free_cam), None)
+                } else {
+                    (None, None)
+                };
+                batches = self.renderer.render_with_env(
                     engine,
                     &mut self.host,
-                    free_cam,
+                    override_cam,
+                    env_override,
                     eff_alpha,
                     Some(&mut self.windscreen),
                     self.ui_renderer.as_mut(),
@@ -2223,8 +2833,12 @@ impl LiveGameSession {
             self.loading_frame_presented = true;
         }
 
-        // Deviation DEV-029: `F6` saves lossless 24-bit RGB PNG (`screenshots/ddphotoNNNN.png` + `photoSound`).
-        if std::mem::take(&mut self.pending_screenshot) && vw > 0 && vh > 0 {
+        // Deviation DEV-029 / DEV-044: `F6` or Photo Mode 100%-native capture saves lossless
+        // 24-bit RGB PNG (`screenshots/ddphotoNNNN.png` + `photoSound`).
+        let do_screenshot = (std::mem::take(&mut self.pending_screenshot) || photo_capture_armed)
+            && vw > 0
+            && vh > 0;
+        if do_screenshot {
             let mut rgba = vec![0u8; (vw as usize) * (vh as usize) * 4];
             match engine.readback(
                 ReadbackSource::Scene,
@@ -2243,8 +2857,13 @@ impl LiveGameSession {
                         match vfs.write(&path, &png) {
                             Ok(()) => {
                                 self.audio.trigger_event(WorldAudioEvent::CameraShutter);
-                                self.active_screen_notice =
-                                    Some((format!("Снимок: {path}"), 2000.0));
+                                if photo_capture_armed {
+                                    self.photo_mode.last_saved_banner =
+                                        Some((format!("Снимок 100%: {path}"), 3.0));
+                                } else {
+                                    self.active_screen_notice =
+                                        Some((format!("Снимок: {path}"), 2000.0));
+                                }
                                 self.last_status_note = Some(format!("Saved {path}"));
                             }
                             Err(err) => {
@@ -2261,6 +2880,12 @@ impl LiveGameSession {
                 }
             }
         }
+        if photo_capture_armed {
+            self.photo_mode.capture_phase = match photo_capture_prev_scale {
+                Some((auto_scale, scale)) => PhotoCapturePhase::RestoreScale { auto_scale, scale },
+                None => PhotoCapturePhase::Idle,
+            };
+        }
         Ok(batches)
     }
 
@@ -2272,6 +2897,12 @@ impl LiveGameSession {
         self.ffb_state
             .reset(&mut self.gamepads, self.sim_now_ms.max(0.0) as u64);
         self.ui.clear_touches();
+        self.touch_cam.clear();
+        self.left_mouse_down = false;
+        self.right_mouse_down = false;
+        self.last_mouse = None;
+        self.mouse_drag_moved_px = 0.0;
+        self.last_mouse_click = None;
         self.host.env.input.clear_touch_driving();
         if let Some(movie) = self.active_movie.as_mut() {
             movie.on_suspend();
@@ -2420,7 +3051,11 @@ impl LiveGameSession {
             .map_or((0.0, 0, 0.0), |s| {
                 (s.speed_20960.abs() * 3.6, s.gear_20996, s.rpm_20968)
             });
-        let cam_label = if self.free_cam.active {
+        let cam_label = if self.photo_mode.active {
+            "Photo"
+        } else if self.active_cutscene.is_some() {
+            "Cutscene"
+        } else if self.free_cam.active {
             "FreeCam"
         } else if self.host.world.core.player_view.camera_mode_1400 == 0 {
             "Cab"
@@ -2454,9 +3089,24 @@ impl LiveGameSession {
     /// `AiWorld` road-node module map so Free Cam can explore the entire world without
     /// altering simulation-owned `map_clusters` or vehicle state.
     pub fn sync_free_cam_streaming(&mut self) {
+        let cam = self.free_cam.pos;
+        self.sync_streaming_around(cam);
+    }
+
+    /// Streams presentation-only map modules around an arbitrary camera world position
+    /// (shared by Free Cam, `F7` Photo Mode, and built-in showcase cutscenes).
+    /// Skips re-scanning the global road graph while the camera stays within 25 m of the last sync.
+    pub(in crate::live_game) fn sync_streaming_around(&mut self, cam: Vec3) {
         const STREAM_RADIUS: f64 = 2400.0;
         const MAX_FREE_CAM_MODULES: usize = 6;
-        let cam = self.free_cam.pos;
+        const RESYNC_DIST_SQ: f32 = 25.0 * 25.0;
+        if let Some(prev) = self.last_stream_cam_pos {
+            let d = cam - prev;
+            if d.x * d.x + d.y * d.y + d.z * d.z < RESYNC_DIST_SQ {
+                return;
+            }
+        }
+        self.last_stream_cam_pos = Some(cam);
         let (cx, cy, cz) = (f64::from(cam.x), f64::from(cam.y), f64::from(cam.z));
         let mut best_by_mod: BTreeMap<String, f64> = BTreeMap::new();
         for node in &self.host.world.ai.road_net.nodes {
@@ -2495,6 +3145,111 @@ impl LiveGameSession {
             .env
             .scene
             .sync_free_cam_modules(vfs.as_ref(), &desired);
+    }
+
+    /// Returns the player vehicle's current world matrix when spawned.
+    fn player_truck_world_mat(&self) -> Option<Mat3x4> {
+        let pcar = self
+            .host
+            .world
+            .core
+            .player_view
+            .validated_player_car(&self.host.world.core.vehicles)?;
+        let v = self.host.world.core.vehicles.get(pcar)?;
+        let b = self.host.world.core.fleet.get(v.body)?;
+        Some(b.item.mat692.mul_mat(&b.item.mat500))
+    }
+
+    /// Returns the player vehicle's current world position (falling back to camera position).
+    pub(in crate::live_game) fn player_truck_world_pos(&self) -> Vec3 {
+        self.player_truck_world_mat()
+            .map(|m| Vec3::new(m.m[9], m.m[10], m.m[11]))
+            .unwrap_or_else(|| {
+                let m = self.host.env.scene.camera_matrix;
+                Vec3::new(m.m[9], m.m[10], m.m[11])
+            })
+    }
+
+    /// Toggles interactive `F7` Photo Mode (Deviation DEV-044).
+    pub fn toggle_photo_mode(&mut self) {
+        if self.photo_mode.active {
+            self.exit_photo_mode();
+        } else if self.world_loaded && !self.ui.is_front_end() {
+            let from_cab = self.active_override_cam().is_none()
+                && self.host.world.core.player_view.camera_mode_1400 == 0;
+            let cam_world = if let Some(fc) = self.active_override_cam() {
+                fc.view_matrix().inverse()
+            } else {
+                self.renderer
+                    .resolve_live_camera_world(&self.host, self.last_render_alpha)
+            };
+            self.stop_active_cutscene();
+            self.free_cam.active = false;
+            self.ui.dev_menu.open = false;
+            let cur_hour = self.host.world.core.weather.active_hour();
+            let cur_weather = self.host.world.core.weather.state.wave_value(0.0) as f32;
+            let was_paused = self.paused;
+            self.photo_mode
+                .enter(&cam_world, cur_hour, cur_weather, was_paused);
+            // When entering Photo Mode from inside the 3D cab, spawning at the driver's eye would
+            // trap the camera inside the hollow back-face-culled exterior cab mesh (`near_z = 1.0`).
+            // Frame the truck cleanly from an exterior rear-3/4 vantage so the full cab is visible.
+            if from_cab && let Some(tw) = self.player_truck_world_mat() {
+                let truck_pos = Vec3::new(tw.m[9], tw.m[10], tw.m[11]);
+                let right = Vec3::new(tw.m[0], tw.m[1], tw.m[2]);
+                let fwd = Vec3::new(tw.m[3], tw.m[4], tw.m[5]);
+                let target = truck_pos + Vec3::new(0.0, 0.0, 2.0);
+                let (back, side, height) = if self.host.env.roof_cover_active {
+                    (6.0, 3.0, 2.4)
+                } else {
+                    (7.5, 4.2, 3.4)
+                };
+                let ext_pos = truck_pos - fwd * back + right * side + Vec3::new(0.0, 0.0, height);
+                self.photo_mode.cam.look_at(ext_pos, target);
+            }
+            self.clear_held_driving_inputs();
+            if self.host.env.mp_sync.is_none() {
+                self.paused = true;
+                self.host.env.paused = true;
+            }
+            self.last_stream_cam_pos = None;
+            let pos = self.photo_mode.cam.pos;
+            self.sync_streaming_around(pos);
+        }
+    }
+
+    /// Exits `F7` Photo Mode cleanly, restoring pause state, streaming modules, and render scale.
+    pub fn exit_photo_mode(&mut self) {
+        if !self.photo_mode.active {
+            return;
+        }
+        let restore_paused = self.photo_mode.exit();
+        self.clear_held_driving_inputs();
+        if self.host.env.mp_sync.is_none() {
+            self.paused = restore_paused;
+            self.host.env.paused = restore_paused;
+        }
+        if let PhotoCapturePhase::RestoreScale { auto_scale, scale } = self.photo_mode.capture_phase
+        {
+            self.pending_render_scale_update = Some((auto_scale, scale));
+        }
+        self.photo_mode.capture_phase = PhotoCapturePhase::Idle;
+        self.last_stream_cam_pos = None;
+        self.host.env.scene.clear_free_cam_modules();
+        self.renderer.surface_wetness.snap_next();
+        self.renderer.invalidate_env_probe_cache();
+        self.renderer.invalidate_shadow_caches();
+    }
+
+    /// Stops any running built-in showcase cutscene and restores live camera & streaming.
+    pub fn stop_active_cutscene(&mut self) {
+        if self.active_cutscene.take().is_some() {
+            self.last_stream_cam_pos = None;
+            self.host.env.scene.clear_free_cam_modules();
+            self.renderer.surface_wetness.snap_next();
+            self.renderer.invalidate_env_probe_cache();
+            self.renderer.invalidate_shadow_caches();
+        }
     }
 
     fn push_pager_message(&mut self, msg: String) {
@@ -2991,6 +3746,9 @@ pub(super) fn translate_app_event_to_ui(event: &AppEvent) -> Option<UiInputEvent
             })
         }
         AppEvent::MouseWheel { delta_y, .. } => Some(UiInputEvent::Wheel { delta_y: *delta_y }),
+        AppEvent::TrackpadPan { dy, .. } if dy.abs() > 1e-4 => Some(UiInputEvent::Wheel {
+            delta_y: *dy / 40.0,
+        }),
         _ => None,
     }
 }

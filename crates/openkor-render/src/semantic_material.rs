@@ -256,6 +256,13 @@ impl MaterialOverrides {
         self.exact.is_empty() && self.prefixes.is_empty()
     }
 
+    /// Total number of exact and prefix override rules currently loaded.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.exact.len() + self.prefixes.len()
+    }
+
     /// Merges all rules from a higher-priority [`MaterialOverrides`] table onto `self`.
     pub fn merge_from(&mut self, higher: &Self) {
         for (name, rule) in &higher.exact {

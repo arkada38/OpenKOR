@@ -62,11 +62,11 @@ impl LiveGameSession {
         }
         self.host.env.log.diagnostics.clear();
 
-        // 1b. Build 3D audio listener from active camera basis (Free Cam or world camera) + velocity.
-        let cam_world = if self.free_cam.active {
-            self.free_cam.view_matrix().inverse()
+        // 1b. Build 3D audio listener from active camera basis (Free Cam / Photo Mode / Cutscene or world camera) + velocity.
+        let (has_override_cam, cam_world) = if let Some(fc) = self.active_override_cam() {
+            (true, fc.view_matrix().inverse())
         } else {
-            self.host.env.scene.camera_matrix
+            (false, self.host.env.scene.camera_matrix)
         };
         let cam_m = cam_world.m;
         let cam_pos = Vec3::new(cam_m[9], cam_m[10], cam_m[11]);
@@ -76,7 +76,7 @@ impl LiveGameSession {
             .core
             .player_view
             .validated_player_car(&self.host.world.core.vehicles);
-        let listener_vel = if self.free_cam.active {
+        let listener_vel = if has_override_cam {
             [0.0; 3]
         } else {
             pcar_opt
@@ -292,8 +292,7 @@ impl LiveGameSession {
             self.water_splash_ema *= 0.90;
         }
         frame_in.water_splash_level = self.water_splash_ema;
-        let in_sea_audio = (active_sea_cluster(&self.host, self.free_cam.active, cam_pos)
-            .is_some()
+        let in_sea_audio = (active_sea_cluster(&self.host, has_override_cam, cam_pos).is_some()
             && !MarineRenderer::is_excluded_land(cam_pos.x, cam_pos.y))
             || self.host.env.coastal_surf_timer > 0.0;
         if in_sea_audio {
@@ -379,7 +378,7 @@ impl LiveGameSession {
         {
             frame_in.has_player_vehicle = true;
             let external_cam =
-                self.host.world.core.player_view.camera_mode_1400 != 0 || self.free_cam.active;
+                self.host.world.core.player_view.camera_mode_1400 != 0 || has_override_cam;
             let player_world_pos = self
                 .host
                 .world

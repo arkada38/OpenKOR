@@ -35,9 +35,9 @@ pub use hud::{
     ActiveOrderHud, CarListRow, ContextPanelSnapshot, DevCatalogRow, DevLightInspectRow,
     DevProjectedLabel, DevScenarioBanner, HudLightsData, HudSnapshot, HudState, MapMode,
     MapObstacle, MapPresentKind, MapPresentMarker, MapRoadSegment, MapServiceKind, MapServiceNode,
-    MapTownMarker, MapVehicleMarker, NoticeCardSnapshot, PassTimingEntry, PromptKeyBindings,
-    RadioPagerState, ReplayHudSnapshot, ScoreRow, SideMirrorOverlay, TopDashBarLayout,
-    TopHudConfig, TownBoardRow, bind_key_hints, draw_car_list_rows, draw_hud,
+    MapTownMarker, MapVehicleMarker, NoticeCardSnapshot, PassTimingEntry, PhotoModeOverlay,
+    PromptKeyBindings, RadioPagerState, ReplayHudSnapshot, ScoreRow, SideMirrorOverlay,
+    TopDashBarLayout, TopHudConfig, TownBoardRow, bind_key_hints, draw_car_list_rows, draw_hud,
     top_dash_bar_layout_ex,
 };
 pub use input::{
@@ -63,14 +63,17 @@ pub use menus::{
 };
 pub use mess::{MessEntry, MessTable};
 pub use openkor_settings::{
-    DRAW_DISTANCE_PCT_MAX, DRAW_DISTANCE_PCT_MIN, DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS,
-    GraphicsPreset, MAP_ICON_SCALE_PCT_MAX, MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PRESETS_PCT,
-    MAP_LINE_WIDTH_PCT_MAX, MAP_LINE_WIDTH_PCT_MIN, MAP_LINE_WIDTH_PRESETS_PCT, OPENKOR_INI_PATH,
-    OpenKorCliShadow, OpenKorSettings, RENDER_SCALE_PCT_AUTO, RENDER_SCALE_PCT_MAX,
-    RENDER_SCALE_PCT_MIN, RENDER_SCALE_PRESETS_PCT, ReflectionQuality, ShadowQuality,
+    CAB_INERTIA_PCT_DEFAULT, CAB_INERTIA_PCT_MAX, CAB_INERTIA_PRESETS_PCT, DRAW_DISTANCE_PCT_MAX,
+    DRAW_DISTANCE_PCT_MIN, DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS, GraphicsPreset,
+    MAP_ICON_SCALE_PCT_MAX, MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PRESETS_PCT,
+    MAP_LINE_WIDTH_PCT_MAX, MAP_LINE_WIDTH_PCT_MIN, MAP_LINE_WIDTH_PRESETS_PCT,
+    MOUSE_LOOK_SENS_PCT_MAX, MOUSE_LOOK_SENS_PCT_MIN, MOUSE_LOOK_SENS_PRESETS_PCT,
+    OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, RENDER_SCALE_PCT_AUTO,
+    RENDER_SCALE_PCT_MAX, RENDER_SCALE_PCT_MIN, RENDER_SCALE_PRESETS_PCT, ReflectionQuality,
+    STEERING_WHEEL_DEG_DEFAULT, STEERING_WHEEL_DEG_PRESETS, ShadowQuality,
     ZOOM_XPYRAMID_CENTI_DEFAULT, ZOOM_XPYRAMID_CENTI_MAX, ZOOM_XPYRAMID_CENTI_MIN,
-    clamp_msaa_to_supported, fps_cap_label, msaa_label, normalize_msaa_samples, step_preset_u32,
-    step_supported_msaa,
+    clamp_msaa_to_supported, fps_cap_label, msaa_label, normalize_msaa_samples,
+    normalize_steering_wheel_deg, step_preset_u32, step_supported_msaa,
 };
 pub use widgets::{
     ButtonAssetExt, CursorContext, HeldListScroll, HeldSliderArrow, ListPressResult,

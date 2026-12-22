@@ -758,7 +758,8 @@ impl LiveWorldRenderer {
         veh_snap: &VehicleSnapshotResult,
         curr_wiper_rot_y: f32,
         eff_alpha: f32,
-        cab_look_delta: Option<f32>,
+        in_cab_view: bool,
+        cab_local_head: Option<Mat3x4>,
     ) -> PlayerCabSnapshot {
         let interp_gauges = veh_snap.player_car.and_then(|pcar| {
             let v = host.world.core.vehicles.get(pcar)?;
@@ -792,7 +793,7 @@ impl LiveWorldRenderer {
 
         // Snapshot player 3D interior cabin parameters (`COMMON/CABINES.B3D`, `Cab_Update` in
         // `src/truck/vehicle.cpp:1129-1174`) when Cab view (`camera_mode_1400 == 0`) is active.
-        let cab_info = if let Some(cab_look_delta) = cab_look_delta
+        let cab_info = if in_cab_view
             && let Some(pcar) = veh_snap.player_car
             && let Some(v) = host.world.core.vehicles.get(pcar)
         {
@@ -903,8 +904,8 @@ impl LiveWorldRenderer {
             let cam_origin = Vec3::new(o[0], o[1], o[2]);
             cab_root.map(|root| {
                 let mut cab_view_mat = self.interp.interpolate_eye_frame(host, eff_alpha).inverse();
-                if cab_look_delta.abs() > 1e-5 {
-                    cab_view_mat = cab_view_mat.mul_mat(&Mat3x4::rotation_z(-cab_look_delta));
+                if let Some(local_head) = cab_local_head {
+                    cab_view_mat = cab_view_mat.mul_mat(&local_head.inverse());
                 }
                 CabRenderInfo {
                     cab_root: root,
@@ -2360,7 +2361,8 @@ impl LiveWorldRenderer {
         let (vw_f, vh_f) = (ctx.native_w as f32, ctx.native_h as f32);
         let sx = (ctx.w as f32) / vw_f.max(1.0);
         let sy = (ctx.h as f32) / vh_f.max(1.0);
-        let prefer_left = self.cab_look_yaw >= -0.15;
+        let eff_look_yaw = self.effective_cab_look_yaw();
+        let prefer_left = eff_look_yaw >= -0.15;
         let candidates = if prefer_left {
             [(true, pm.p0), (false, pm.p2)]
         } else {
@@ -2387,7 +2389,7 @@ impl LiveWorldRenderer {
                     fy,
                     is_left,
                     ctx.xpyr,
-                    self.cab_look_yaw,
+                    eff_look_yaw,
                 )
             {
                 let mirror_rect = scale_scissor_rect(native_mirror_rect, sx, sy, ctx.w, ctx.h);
@@ -2483,7 +2485,14 @@ impl LiveWorldRenderer {
         if let Some(rid) = cab.rule_node
             && let Some(rest_rule) = graph.node_local_matrix(rid)
         {
-            let rz = Mat3x4::rotation_z(cab.steer_pedal * core::f32::consts::FRAC_PI_2);
+            // Deviation DEV-043: configurable multi-turn steering wheel (540/720/900 deg);
+            // 180 deg preserves exact retail ±90 deg pedal mapping.
+            let wheel_ang = if self.cam_feel.steering_wheel_deg <= 180 {
+                cab.steer_pedal * core::f32::consts::FRAC_PI_2
+            } else {
+                self.cam_feel.steer_visual * self.cam_feel.steering_wheel_half_lock_rad()
+            };
+            let rz = Mat3x4::rotation_z(wheel_ang);
             cab_ov.set_matrix(graph, rid, rz.mul_mat(&rest_rule));
         }
         for (nid_opt, angle) in [
@@ -2850,11 +2859,9 @@ impl LiveWorldRenderer {
         mirror_ctx: &MirrorPassCtx<'_>,
     ) -> Result<usize, RenderError> {
         let mut total_batches = 0usize;
-        if !ctx.in_free_cam
-            && host.world.core.player_view.camera_mode_1400 == 0
-            && self.show_mirror
-            && self.cab_look_yaw.abs() < 0.15
-            && ctx.native_w >= 160
+        if self.should_show_top_mirror(
+            !ctx.in_free_cam && host.world.core.player_view.camera_mode_1400 == 0,
+        ) && ctx.native_w >= 160
             && ctx.native_h >= 120
         {
             let (mirror_forward_world, hide_player) = if let Some(pm) = mirror_ctx.player_mirror {

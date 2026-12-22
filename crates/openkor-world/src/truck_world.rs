@@ -333,6 +333,37 @@ impl WeatherRuntime {
         }
     }
 
+    /// Evaluates a strictly presentation-only [`WeatherFrameOutput`] with optional time-of-day
+    /// (`0..24`) and rain/weather intensity (`0..1`) overrides on a temporary clone, leaving
+    /// simulation weather state and RNG completely untouched (Photo Mode / Cutscenes, DEV-044/045).
+    #[must_use]
+    pub fn preview_presentation_weather(
+        &self,
+        hour_override: Option<f64>,
+        weather_level_override: Option<f32>,
+        main_view_time: f64,
+    ) -> (WeatherFrameOutput, f64, f32) {
+        let mut tmp = self.clone();
+        if let Some(h) = hour_override
+            && h.is_finite()
+        {
+            tmp.state.hour = h.rem_euclid(24.0);
+        }
+        if let Some(lvl) = weather_level_override
+            && lvl.is_finite()
+        {
+            let clamped = lvl.clamp(0.0, 1.0);
+            let s = (f64::from(clamped) * 2.0 - 1.0).clamp(-1.0, 1.0);
+            tmp.state.wave_scale = 0.5;
+            tmp.state.moon_angle = 0.0;
+            tmp.state.sun_angle = s.asin() + core::f64::consts::FRAC_PI_2;
+        }
+        let eff_hour = tmp.state.hour;
+        let out = tmp.step_frame(0.0, main_view_time, 0, true);
+        let wave = tmp.state.wave_value(0.0) as f32;
+        (out, eff_hour, wave)
+    }
+
     #[must_use]
     pub fn dev_day_len(&self) -> f64 {
         if self.has_dev_obj() {

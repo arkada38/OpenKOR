@@ -541,13 +541,28 @@ fn translate_window_event(
             if role == WindowRole::Splash {
                 return;
             }
-            let delta_y = match delta {
-                MouseScrollDelta::LineDelta(_, y) => *y,
-                MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
-            };
-            if delta_y != 0.0 {
-                out.push(AppEvent::MouseWheel { delta_y });
+            match delta {
+                MouseScrollDelta::LineDelta(_, y) if *y != 0.0 => {
+                    out.push(AppEvent::MouseWheel { delta_y: *y });
+                }
+                MouseScrollDelta::PixelDelta(p) if p.x != 0.0 || p.y != 0.0 => {
+                    out.push(AppEvent::TrackpadPan {
+                        dx: p.x as f32,
+                        dy: p.y as f32,
+                    });
+                }
+                _ => {}
             }
+        }
+        WindowEvent::PinchGesture { delta, .. }
+            if role != WindowRole::Splash && delta.is_finite() && *delta != 0.0 =>
+        {
+            out.push(AppEvent::PinchGesture {
+                delta: *delta as f32,
+            });
+        }
+        WindowEvent::DoubleTapGesture { .. } if role != WindowRole::Splash => {
+            out.push(AppEvent::DoubleTapGesture);
         }
         _ => {}
     }
@@ -897,7 +912,7 @@ mod tests {
             out,
             vec![
                 AppEvent::MouseWheel { delta_y: 2.0 },
-                AppEvent::MouseWheel { delta_y: -2.0 },
+                AppEvent::TrackpadPan { dx: 0.0, dy: -80.0 },
             ]
         );
 

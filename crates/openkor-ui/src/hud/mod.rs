@@ -467,6 +467,18 @@ pub struct PassTimingEntry {
     pub gpu_ms: Option<f32>,
 }
 
+/// Read-only `F7` Photo Mode overlay snapshot rendered by `openkor-ui` (Deviation DEV-044).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhotoModeOverlay {
+    pub show_ui: bool,
+    pub show_grid: bool,
+    pub fov_xpyramid: f32,
+    pub roll_deg: f32,
+    pub hour: f32,
+    pub weather_pct: u32,
+    pub saved_notice: Option<String>,
+}
+
 /// Read-only snapshot populated by `openkor-app` from `NativeWorldHost` before UI input/draw.
 /// Reading this snapshot never mutates simulation state (Oracle invariance).
 #[derive(Debug, Clone, Default)]
@@ -615,6 +627,12 @@ pub struct HudSnapshot {
     pub map_line_width_pct: u32,
     /// Full-map and minimap icon and label scale percentage (`75..=175`; `0` treated as `100` for `Default`).
     pub map_icon_scale_pct: u32,
+    /// True while `F7` Photo Mode is active (hides gameplay HUD & mirrors cleanly, DEV-044).
+    pub photo_mode_active: bool,
+    /// True while a built-in Dev Menu showcase cutscene is running (hides driving HUD, DEV-045).
+    pub cutscene_active: bool,
+    /// Active Photo Mode overlay (`None` when hidden or during the 1-frame native capture).
+    pub photo_mode: Option<PhotoModeOverlay>,
 }
 
 /// Persistent in-game HUD toggles (`F1`–`F3`, map mode `M`) plus the retail non-pausing
@@ -865,6 +883,19 @@ pub(crate) fn draw_hud_ex(
     let (vw, vh) = dl.canvas.size();
     let blink = ((snap.game_time_secs * 2.0).floor() as i64 & 1) != 0;
 
+    // Deviation DEV-044: `F7` Photo Mode suppresses gameplay HUD/mirrors and renders only
+    // its optional 3x3 rule-of-thirds composition grid and compact control bar (both hidden
+    // automatically during the 100%-resolution capture frame).
+    if snap.photo_mode_active {
+        if let Some(ref pm) = snap.photo_mode {
+            draw_photo_mode_overlay(dl, vw, vh, pm);
+        }
+        return;
+    }
+    if snap.cutscene_active {
+        return;
+    }
+
     if show_hud {
         // 1. Rear-view mirror bezels (`m16\mirrT[L|H].msk` top + `m16\mirr[L|R][L|H].msk` side)
         let hi_res = vh >= 900.0;
@@ -1061,4 +1092,88 @@ fn draw_bottom_notice_strip(
             l2,
         );
     }
+}
+
+/// Renders the `F7` Photo Mode rule-of-thirds composition grid and compact bottom control strip
+/// (Deviation DEV-044). Completely skipped during the 1-frame 100%-resolution PNG capture.
+fn draw_photo_mode_overlay(dl: &mut UiDrawList, vw: f32, vh: f32, pm: &PhotoModeOverlay) {
+    if pm.show_grid {
+        let grid_col = UiColor::rgba(255, 255, 255, 76);
+        let x1 = (vw / 3.0).round();
+        let x2 = (vw * 2.0 / 3.0).round();
+        let y1 = (vh / 3.0).round();
+        let y2 = (vh * 2.0 / 3.0).round();
+        dl.rect(UiRect::new(x1, 0.0, 1.0, vh), grid_col);
+        dl.rect(UiRect::new(x2, 0.0, 1.0, vh), grid_col);
+        dl.rect(UiRect::new(0.0, y1, vw, 1.0), grid_col);
+        dl.rect(UiRect::new(0.0, y2, vw, 1.0), grid_col);
+    }
+
+    if let Some(ref notice) = pm.saved_notice {
+        let nw = (vw - 40.0).clamp(200.0, 460.0);
+        let nx = ((vw - nw) * 0.5).floor();
+        let ny = if pm.show_ui { vh - 102.0 } else { vh - 46.0 };
+        let nr = UiRect::new(nx, ny, nw, 28.0);
+        dl.panel(
+            nr,
+            UiColor::rgba(14, 42, 24, 232),
+            UiColor::rgba(92, 224, 134, 240),
+        );
+        dl.text_clipped(
+            UiFontId::Mono8x16,
+            nr.x + nr.w * 0.5,
+            nr.y + 6.0,
+            1.0,
+            UiColor::rgba(185, 252, 204, 255),
+            TextAlign::Center,
+            nr.w - 16.0,
+            notice,
+        );
+    }
+
+    if !pm.show_ui {
+        return;
+    }
+
+    let bar_h = 56.0;
+    let bar_w = (vw - 24.0).clamp(320.0, 1140.0);
+    let bx = ((vw - bar_w) * 0.5).floor();
+    let by = (vh - bar_h - 12.0).max(8.0).floor();
+    let bar = UiRect::new(bx, by, bar_w, bar_h);
+    dl.panel(
+        bar,
+        UiColor::rgba(12, 16, 22, 224),
+        UiColor::rgba(82, 168, 120, 220),
+    );
+
+    let total_mins = (pm.hour.rem_euclid(24.0) * 60.0).round() as u32 % (24 * 60);
+    let hh = total_mins / 60;
+    let mm = total_mins % 60;
+    let grid_lbl = if pm.show_grid { "Вкл" } else { "Выкл" };
+    let line1 = format!(
+        "ФОТОРЕЖИМ [F7/Esc]  |  Время: {hh:02}:{mm:02} (,/.)  |  Погода: {}% (-/=)  |  FOV: {:.2} ([/]/Колесо)  |  Крен: {:+.0}° (Q/E)  |  Сетка: {grid_lbl} (G)",
+        pm.weather_pct, pm.fov_xpyramid, pm.roll_deg
+    );
+    let line2 = "WASD/Space/C: полёт  |  ЛКМ/ПКМ: обзор  |  Shift/Alt: скорость  |  H: скрыть UI  |  R: сброс  |  Enter/F6: снимок 100%";
+
+    dl.text_clipped(
+        UiFontId::Mono8x16,
+        bar.x + 12.0,
+        bar.y + 8.0,
+        1.0,
+        UiColor::rgba(220, 246, 228, 255),
+        TextAlign::Left,
+        bar.w - 24.0,
+        line1,
+    );
+    dl.text_clipped(
+        UiFontId::Mono8x16,
+        bar.x + 12.0,
+        bar.y + 30.0,
+        1.0,
+        UiColor::rgba(165, 188, 205, 255),
+        TextAlign::Left,
+        bar.w - 24.0,
+        line2,
+    );
 }

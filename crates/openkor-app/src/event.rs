@@ -355,6 +355,17 @@ pub enum AppEvent {
     MouseWheel {
         delta_y: f32,
     },
+    /// Smooth two-finger trackpad pan/scroll (`MouseScrollDelta::PixelDelta`, macOS/Wayland/precision touchpads).
+    TrackpadPan {
+        dx: f32,
+        dy: f32,
+    },
+    /// Trackpad two-finger pinch gesture (`> 0` spreading fingers -> zoom in; macOS/Wayland).
+    PinchGesture {
+        delta: f32,
+    },
+    /// Trackpad smart-zoom double-tap gesture (macOS).
+    DoubleTapGesture,
 }
 
 /// Return control signal from a single frame update step.

@@ -493,6 +493,7 @@ fn live_render_submits_foreground_lens_flare_and_restores_observer() {
         yaw: extract_camera_yaw(sun_dir),
         pitch: el as f32,
         speed: 40.0,
+        ..FreeCamState::default()
     };
 
     let clear_batches = live.render(&mut engine, 1.0).expect("clear flare render");
@@ -2096,6 +2097,9 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         audio: WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true),
         gamepads: GamepadManager::new(true),
         free_cam: FreeCamState::default(),
+        photo_mode: PhotoModeState::default(),
+        active_cutscene: None,
+        last_stream_cam_pos: None,
         config: cfg,
         sim_accum: 0.0,
         sim_now_ms: 0.0,
@@ -2148,8 +2152,12 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         water_splash_ema: 0.0,
         hit_slot_last_time: [-10.0; 11],
         radar_state: RadarDetectorState::default(),
+        left_mouse_down: false,
         right_mouse_down: false,
         last_mouse: None,
+        mouse_drag_moved_px: 0.0,
+        last_mouse_click: None,
+        touch_cam: TouchCameraState::default(),
         last_status_note: None,
         cached_context_panel: None,
         cached_exchange: ExchangeScreenSnapshot::default(),
@@ -2197,6 +2205,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_reload_materials: false,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -3627,6 +3636,9 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         audio: WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true),
         gamepads: GamepadManager::new(true),
         free_cam: FreeCamState::default(),
+        photo_mode: PhotoModeState::default(),
+        active_cutscene: None,
+        last_stream_cam_pos: None,
         config: LiveGameConfig {
             silent_audio: true,
             music_enabled: false,
@@ -3684,8 +3696,12 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         water_splash_ema: 0.0,
         hit_slot_last_time: [-10.0; 11],
         radar_state: RadarDetectorState::default(),
+        left_mouse_down: false,
         right_mouse_down: false,
         last_mouse: None,
+        mouse_drag_moved_px: 0.0,
+        last_mouse_click: None,
+        touch_cam: TouchCameraState::default(),
         last_status_note: None,
         cached_context_panel: None,
         cached_exchange: ExchangeScreenSnapshot::default(),
@@ -3733,6 +3749,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_reload_materials: false,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -5174,6 +5191,9 @@ fn test_live_session(
         audio: WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true),
         gamepads: GamepadManager::new(true),
         free_cam: FreeCamState::default(),
+        photo_mode: PhotoModeState::default(),
+        active_cutscene: None,
+        last_stream_cam_pos: None,
         config,
         sim_accum: 0.0,
         sim_now_ms: 0.0,
@@ -5226,8 +5246,12 @@ fn test_live_session(
         water_splash_ema: 0.0,
         hit_slot_last_time: [-10.0; 11],
         radar_state: RadarDetectorState::default(),
+        left_mouse_down: false,
         right_mouse_down: false,
         last_mouse: None,
+        mouse_drag_moved_px: 0.0,
+        last_mouse_click: None,
+        touch_cam: TouchCameraState::default(),
         last_status_note: None,
         cached_context_panel: None,
         cached_exchange: ExchangeScreenSnapshot::default(),
@@ -5275,6 +5299,7 @@ fn test_live_session(
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_reload_materials: false,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -9695,4 +9720,674 @@ fn phase7_3_stacked_mod_pbr_overlays_mode_aware_warmup_and_oracle_invariance() {
         "Mod PBR/materials.ini overlay must preserve bit-exact Oracle v2 invariance"
     );
     let _ = std::fs::remove_dir_all(&tmp_mod);
+}
+
+#[test]
+fn camera_feel_900_deg_wheel_mouselook_and_cab_inertia() {
+    let mut feel = CameraFeelState::default();
+    assert_eq!(feel.steering_wheel_deg, 900);
+    assert!(
+        (feel.steering_wheel_half_lock_rad() - 2.5 * core::f32::consts::PI).abs() < 1e-4,
+        "900 deg wheel must span +-450 deg (2.5 * pi rad)"
+    );
+    feel.steering_wheel_deg = 180;
+    assert!((feel.steering_wheel_half_lock_rad() - core::f32::consts::FRAC_PI_2).abs() < 1e-4);
+
+    // In-cab mouse drag, middle-click reset, and auto-return while driving.
+    feel.apply_mouse_drag(-100.0, -40.0, true);
+    assert!(feel.cab_mouse_yaw > 0.3);
+    assert!(feel.cab_mouse_pitch > 0.1);
+    assert!(feel.cab_local_head_matrix(0.0).is_some());
+
+    // Advance driving 3.5 s without RMB held -> auto-returns toward center.
+    let mut look_a = feel;
+    for _ in 0..210 {
+        look_a.step(
+            1.0 / 60.0,
+            0.0,
+            Some(Mat3x4::IDENTITY),
+            Vec3::new(0.0, 15.0, 0.0),
+            15.0,
+            true,
+            false,
+        );
+    }
+    assert!(
+        look_a.cab_mouse_yaw.abs() < 0.05 && look_a.cab_mouse_pitch.abs() < 0.05,
+        "cab mouse look should smoothly auto-return while driving"
+    );
+
+    feel.reset_look();
+    assert_eq!(feel.cab_mouse_yaw, 0.0);
+    assert_eq!(feel.cab_mouse_pitch, 0.0);
+
+    // Exterior chase orbit & wheel zoom preserve retail base_cam when zero, orbit when non-zero.
+    let base_cam = Mat3x4 {
+        m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -12.0, 5.0],
+    };
+    let truck_pos = Vec3::ZERO;
+    assert_eq!(feel.apply_chase_orbit(&base_cam, truck_pos), base_cam);
+    feel.apply_mouse_drag(180.0, 50.0, false);
+    feel.apply_chase_zoom(2.0);
+    let orbited = feel.apply_chase_orbit(&base_cam, truck_pos);
+    assert_ne!(orbited, base_cam);
+
+    // Look-to-apex + cab inertia respond smoothly and clear on snap.
+    feel.look_to_apex = true;
+    feel.cab_inertia_scale = 1.0;
+    feel.step(
+        1.0 / 60.0,
+        1.0,
+        Some(Mat3x4::IDENTITY),
+        Vec3::new(0.0, 10.0, 0.0),
+        10.0,
+        true,
+        false,
+    );
+    for _ in 0..30 {
+        feel.step(
+            1.0 / 60.0,
+            1.0,
+            Some(Mat3x4::IDENTITY),
+            Vec3::new(0.0, 14.0, 0.0),
+            14.0,
+            true,
+            false,
+        );
+    }
+    assert!(
+        feel.steer_visual > 0.9,
+        "steering wheel should slew toward full lock"
+    );
+    assert!(
+        feel.cab_apex_yaw > 0.05,
+        "look-to-apex should turn into left turn"
+    );
+    feel.reset_on_snap();
+    assert_eq!(feel.inertia_offset_local, Vec3::ZERO);
+    assert_eq!(feel.cab_apex_yaw, 0.0);
+}
+
+#[test]
+fn photo_mode_f7_state_and_cutscenes_and_benchmark_stats() {
+    let mut pm = PhotoModeState::default();
+    let cam = Mat3x4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 100.0, 200.0, 15.0,
+        ],
+    };
+    pm.enter(&cam, 14.0, 0.2, false);
+    assert!(pm.active);
+    assert!(pm.env_override().is_none());
+    assert!(!pm.handle_key_press(KeyCode::G));
+    assert!(pm.show_grid);
+    assert!(!pm.handle_key_press(KeyCode::H));
+    assert!(!pm.show_ui);
+    assert!(!pm.handle_key_press(KeyCode::Period));
+    assert!((pm.effective_hour() - 14.5).abs() < 1e-4);
+    assert!(!pm.handle_key_press(KeyCode::Equal));
+    assert!((pm.effective_weather() - 0.3).abs() < 1e-4);
+    assert!(pm.env_override().is_some());
+    assert!(!pm.handle_key_press(KeyCode::Enter));
+    assert_eq!(pm.capture_phase, PhotoCapturePhase::ArmedNative);
+    assert!(
+        pm.build_overlay().is_none(),
+        "Photo Mode overlay must hide automatically during native 100% capture frame"
+    );
+    assert!(pm.handle_key_press(KeyCode::F7));
+    assert!(!pm.exit());
+    assert!(!pm.active);
+
+    // Built-in showcase cutscenes catalog & benchmark stats.
+    assert!(BUILTIN_CUTSCENES.len() >= 7);
+    let ges = find_builtin_cutscene("builtin:yuzhny_ges").expect("yuzhny_ges cutscene");
+    let mut player = CutscenePlayer::start(ges, Vec3::new(0.0, 0.0, 10.0));
+    let start_pos = player.cam.pos;
+    for _ in 0..120 {
+        player.step(1.0 / 60.0, Vec3::new(0.0, 0.0, 10.0));
+    }
+    assert!((player.cam.pos - start_pos).length() > 5.0);
+    let st = player.benchmark.summary();
+    assert_eq!(st.frames, 120);
+    assert!((st.avg_fps - 60.0).abs() < 1.0);
+    assert!((st.one_pct_low_fps - 60.0).abs() < 1.0);
+
+    let orbit = find_builtin_cutscene("builtin:truck_orbit_360").expect("truck_orbit_360");
+    let mut orb_player = CutscenePlayer::start(orbit, Vec3::new(50.0, -30.0, 12.0));
+    orb_player.step(4.0, Vec3::new(50.0, -30.0, 12.0));
+    assert!(orb_player.env.hour.is_some());
+
+    // Review regression tests:
+    // 1. Top mirror visibility stays synced across 2D HUD and 3D passes under mouse look.
+    let mut r = LiveWorldRenderer::new(true);
+    assert!(r.should_show_top_mirror(true));
+    assert!(!r.should_show_top_mirror(false));
+    r.cam_feel.apply_mouse_drag(-150.0, 0.0, true);
+    assert!(
+        !r.should_show_top_mirror(true),
+        "turning head with mouse look must hide both 2D bezel and 3D top mirror pass"
+    );
+    r.cam_feel.reset_look();
+    r.cam_feel.apply_mouse_drag(0.0, -120.0, true);
+    assert!(
+        !r.should_show_top_mirror(true),
+        "pitching camera up/down with mouse look must hide top mirror"
+    );
+
+    // 2. BenchmarkStats O(1) throttled live_summary + spike 1% low accuracy.
+    let mut stats = BenchmarkStats::default();
+    for i in 0..100 {
+        // 99 frames at 10 ms (100 FPS), 1 spike at 50 ms (20 FPS) -> 1% low = 20 FPS, max = 50 ms.
+        stats.record_frame(if i == 50 { 0.050 } else { 0.010 });
+    }
+    let exact = stats.summary();
+    assert_eq!(exact.frames, 100);
+    assert!((exact.one_pct_low_fps - 20.0).abs() < 0.2);
+    assert!((exact.max_ms - 50.0).abs() < 0.2);
+    assert!(stats.live_summary().frames > 0);
+
+    // 3. WeatherRuntime::preview_presentation_weather leaves simulation weather strictly untouched.
+    let mut wr = openkor_world::truck_world::WeatherRuntime::default();
+    wr.bind_world_presenter();
+    wr.bind_active_presenter();
+    wr.dev_set_hour(12.0);
+    let orig_hour = wr.state.hour;
+    let orig_sun = wr.state.sun_angle;
+    let (_, prev_hour, prev_wave) = wr.preview_presentation_weather(Some(23.0), Some(0.95), 10.0);
+    assert!((prev_hour - 23.0).abs() < 1e-6);
+    assert!(prev_wave > 0.8);
+    assert_eq!(wr.state.hour, orig_hour);
+    assert_eq!(wr.state.sun_angle, orig_sun);
+}
+
+#[test]
+fn touch_camera_look_pinch_zoom_double_tap_and_photo_mode_pan() {
+    let mut tc = TouchCameraState::default();
+    let mut feel = CameraFeelState::default();
+
+    // 1. 1-finger drag rotates in-cab look, and holding finger keeps `is_active() == true`.
+    let g0 = tc.on_touch(1, AppTouchPhase::Started, 640.0, 300.0, 720.0, 100.0);
+    assert_eq!(g0, TouchCameraGesture::default());
+    assert!(tc.is_active());
+    let g1 = tc.on_touch(1, AppTouchPhase::Moved, 540.0, 260.0, 720.0, 120.0);
+    assert!((g1.drag_dx + 100.0).abs() < 1e-4);
+    assert!((g1.drag_dy + 40.0).abs() < 1e-4);
+    feel.apply_mouse_drag(g1.drag_dx, g1.drag_dy, true);
+    assert!(feel.cab_mouse_yaw > 0.3 && feel.cab_mouse_pitch > 0.1);
+    let _ = tc.on_touch(1, AppTouchPhase::Ended, 540.0, 260.0, 720.0, 140.0);
+    assert!(!tc.is_active());
+
+    // 2. Quick double-tap recenters camera look cleanly, including HiDPI 1440p viewport scaling.
+    let _ = tc.on_touch(2, AppTouchPhase::Started, 1200.0, 500.0, 1440.0, 500.0);
+    let _ = tc.on_touch(2, AppTouchPhase::Moved, 1220.0, 504.0, 1440.0, 520.0); // 20 phys px = 10 scaled px < 16
+    let t1 = tc.on_touch(2, AppTouchPhase::Ended, 1220.0, 504.0, 1440.0, 540.0);
+    assert!(!t1.double_tap);
+    let _ = tc.on_touch(3, AppTouchPhase::Started, 1230.0, 508.0, 1440.0, 700.0);
+    let t2 = tc.on_touch(3, AppTouchPhase::Ended, 1232.0, 508.0, 1440.0, 730.0);
+    assert!(
+        t2.double_tap,
+        "quick double-tap must trigger camera recenter across HiDPI viewports"
+    );
+    feel.reset_look();
+    assert_eq!(feel.cab_mouse_yaw, 0.0);
+
+    // 3. 2-finger pinch zooms chase camera / Photo Mode FOV + centroid pan moves Photo Mode cam,
+    //    and lifting a stationary anchor finger after pinch must NOT arm double-tap.
+    let _ = tc.on_touch(10, AppTouchPhase::Started, 400.0, 300.0, 720.0, 1000.0);
+    let _ = tc.on_touch(11, AppTouchPhase::Started, 500.0, 300.0, 720.0, 1010.0);
+    let gp = tc.on_touch(11, AppTouchPhase::Moved, 596.0, 340.0, 720.0, 1030.0);
+    assert!(
+        gp.pinch_delta > 1.5,
+        "spreading fingers must produce positive pinch_delta"
+    );
+    assert!(gp.pan_dx > 40.0 && gp.pan_dy > 15.0);
+    let _ = tc.on_touch(11, AppTouchPhase::Ended, 596.0, 340.0, 720.0, 1040.0);
+    let _ = tc.on_touch(10, AppTouchPhase::Ended, 400.0, 300.0, 720.0, 1050.0);
+    let _ = tc.on_touch(12, AppTouchPhase::Started, 400.0, 300.0, 720.0, 1150.0);
+    let after_pinch = tc.on_touch(12, AppTouchPhase::Ended, 400.0, 300.0, 720.0, 1180.0);
+    assert!(
+        !after_pinch.double_tap,
+        "stationary finger lifted after 2-finger pinch must not poison double-tap"
+    );
+    feel.apply_chase_zoom(gp.pinch_delta);
+    assert!(
+        feel.chase_zoom_delta < -1.0,
+        "positive pinch must zoom chase camera closer"
+    );
+
+    // 4. End-to-end `LiveGameSession::handle_touch` routing:
+    //    - open-viewport finger stays owned by touch_cam even when dragged over gas pedal,
+    //    - simultaneous second finger on gas pedal drives normally,
+    //    - disabling mouse_look or losing focus in Photo Mode clears touch_cam cleanly,
+    //    - Photo Mode double-tap resets roll/FOV while preserving time/weather preview.
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(Arc::clone(&vfs));
+    host.env.world_loaded = true;
+    host.env.queue_tick = 1;
+    let mut ui = UiController::new(false, "Driver.pl1");
+    ui.screen = UiScreen::InGame;
+    ui.options.show_touch_controls = true;
+    let mut live = test_live_session(host, ui, LiveGameConfig::default(), true);
+    live.world_loaded = true;
+    live.viewport_size = (1280, 720);
+
+    let (_, _, gas_r) =
+        openkor_ui::touch_control_rects_ex(1280.0, 720.0, live.ui.options.touch_hud);
+    let gas_cx = gas_r.x + gas_r.w * 0.5;
+    let gas_cy = gas_r.y + gas_r.h * 0.5;
+
+    // Start finger 1 in open viewport, drag it straight onto the gas pedal -> camera turns, gas stays 0.
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Started,
+        x: 640.0,
+        y: 260.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Moved,
+        x: gas_cx,
+        y: gas_cy,
+    });
+    assert!(live.touch_cam.tracks(1));
+    assert!(live.renderer.cam_feel.cab_mouse_yaw.abs() > 0.2);
+    assert_eq!(
+        live.ui.touch_drive.gas, 0.0,
+        "camera drag over gas pedal must not engage throttle"
+    );
+
+    // Simultaneous finger 2 on gas pedal engages throttle without dropping finger 1 camera look.
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Started,
+        x: gas_cx,
+        y: gas_cy,
+    });
+    assert!(live.ui.touch_drive.gas > 0.5);
+    assert!(live.touch_cam.tracks(1));
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Ended,
+        x: gas_cx,
+        y: gas_cy,
+    });
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Ended,
+        x: gas_cx,
+        y: gas_cy,
+    });
+    assert!(!live.touch_cam.is_active());
+    assert_eq!(live.ui.touch_drive.gas, 0.0);
+
+    // Disabling mouse/touch look prevents touch_cam from claiming fingers.
+    live.renderer.cam_feel.mouse_look_enabled = false;
+    live.handle_touch(TouchEvent {
+        id: 3,
+        phase: AppTouchPhase::Started,
+        x: 640.0,
+        y: 260.0,
+    });
+    assert!(!live.touch_cam.is_active());
+    live.renderer.cam_feel.mouse_look_enabled = true;
+
+    // Photo Mode touch pan/pinch, double-tap lens reset preserving env overrides, and focus-loss clear.
+    live.toggle_photo_mode();
+    assert!(live.photo_mode.active);
+    live.photo_mode.adjust_hour(4.0);
+    live.photo_mode.adjust_weather(0.7);
+    live.photo_mode.cam.roll = 0.35;
+    let saved_hour = live.photo_mode.override_hour;
+    let saved_weather = live.photo_mode.override_weather;
+    let start_pos = live.photo_mode.cam.pos;
+    let start_fov = live.photo_mode.effective_fov_xpyramid();
+    live.handle_touch(TouchEvent {
+        id: 20,
+        phase: AppTouchPhase::Started,
+        x: 400.0,
+        y: 300.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 21,
+        phase: AppTouchPhase::Started,
+        x: 500.0,
+        y: 300.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 21,
+        phase: AppTouchPhase::Moved,
+        x: 596.0,
+        y: 340.0,
+    });
+    assert!(live.photo_mode.effective_fov_xpyramid() < start_fov);
+    assert!((live.photo_mode.cam.pos - start_pos).length() > 0.5);
+    // Focus loss during Photo Mode must clear active touch_cam fingers so no ghost finger remains.
+    live.handle_event(&AppEvent::FocusChanged(false));
+    assert!(
+        !live.touch_cam.is_active(),
+        "FocusChanged(false) in Photo Mode must clear active touch_cam fingers"
+    );
+
+    // Quick double-tap in Photo Mode resets roll & FOV while preserving time/weather preview.
+    live.mp.lobby_now_ms = 2000.0;
+    live.handle_touch(TouchEvent {
+        id: 30,
+        phase: AppTouchPhase::Started,
+        x: 600.0,
+        y: 300.0,
+    });
+    live.mp.lobby_now_ms = 2040.0;
+    live.handle_touch(TouchEvent {
+        id: 30,
+        phase: AppTouchPhase::Ended,
+        x: 601.0,
+        y: 301.0,
+    });
+    live.mp.lobby_now_ms = 2180.0;
+    live.handle_touch(TouchEvent {
+        id: 31,
+        phase: AppTouchPhase::Started,
+        x: 602.0,
+        y: 302.0,
+    });
+    live.mp.lobby_now_ms = 2210.0;
+    live.handle_touch(TouchEvent {
+        id: 31,
+        phase: AppTouchPhase::Ended,
+        x: 603.0,
+        y: 302.0,
+    });
+    assert_eq!(live.photo_mode.cam.roll, 0.0);
+    assert!(
+        (live.photo_mode.effective_fov_xpyramid() - super::photo_mode::PHOTO_DEFAULT_FOV_XPYRAMID)
+            .abs()
+            < 1e-4
+    );
+    assert_eq!(
+        live.photo_mode.override_hour, saved_hour,
+        "Photo Mode double-tap must not wipe time-of-day override"
+    );
+    assert_eq!(
+        live.photo_mode.override_weather, saved_weather,
+        "Photo Mode double-tap must not wipe weather override"
+    );
+}
+
+#[test]
+fn lmb_trackpad_gestures_recenter_and_cab_photo_mode_framing() {
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let mut host = NativeWorldHost::new(Arc::clone(&vfs));
+    host.env.world_loaded = true;
+    host.env.queue_tick = 1;
+    let mut ui = UiController::new(false, "Driver.pl1");
+    ui.screen = UiScreen::InGame;
+    let mut live = test_live_session(host, ui, LiveGameConfig::default(), true);
+    live.world_loaded = true;
+    live.viewport_size = (1280, 720);
+
+    // 1. LMB drag rotates exterior chase camera, trackpad PinchGesture zooms it,
+    //    and LMB double-click / `C` / DoubleTapGesture instantly resets both orbit & zoom.
+    live.host.world.core.player_view.camera_mode_1400 = 1;
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 640.0,
+        y: 360.0,
+    });
+    live.handle_event(&AppEvent::MouseMove { x: 520.0, y: 310.0 });
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: false,
+        x: 520.0,
+        y: 310.0,
+    });
+    assert!(
+        live.renderer.cam_feel.chase_orbit_yaw.abs() > 0.3,
+        "LMB drag must orbit exterior chase camera"
+    );
+    live.handle_event(&AppEvent::PinchGesture { delta: 0.4 });
+    assert!(
+        live.renderer.cam_feel.chase_zoom_delta < -1.0,
+        "trackpad PinchGesture must zoom exterior chase camera"
+    );
+    assert!(live.renderer.cam_feel.has_chase_offset());
+
+    // Quick LMB double-click resets both orbit angles and chase zoom back to default view.
+    live.mp.lobby_now_ms = 1000.0;
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 640.0,
+        y: 360.0,
+    });
+    live.mp.lobby_now_ms = 1030.0;
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: false,
+        x: 641.0,
+        y: 360.0,
+    });
+    live.mp.lobby_now_ms = 1180.0;
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 642.0,
+        y: 361.0,
+    });
+    live.mp.lobby_now_ms = 1210.0;
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: false,
+        x: 642.0,
+        y: 361.0,
+    });
+    assert!(
+        !live.renderer.cam_feel.has_chase_offset(),
+        "LMB double-click must reset chase orbit and zoom"
+    );
+
+    // 2. `C` key resets camera view when unbound, and DoubleTapGesture also resets camera view.
+    live.renderer.cam_feel.apply_mouse_drag(-100.0, 20.0, false);
+    live.renderer.cam_feel.apply_chase_zoom(1.5);
+    assert!(live.renderer.cam_feel.has_chase_offset());
+    live.handle_event(&AppEvent::Key {
+        code: KeyCode::C,
+        vk: b'C' as u32,
+        cp1251_char: b'c',
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    });
+    assert!(
+        !live.renderer.cam_feel.has_chase_offset(),
+        "C key must recenter camera view when unbound"
+    );
+
+    live.renderer.cam_feel.apply_mouse_drag(80.0, 0.0, true);
+    live.handle_event(&AppEvent::DoubleTapGesture);
+    assert_eq!(live.renderer.cam_feel.cab_mouse_yaw, 0.0);
+
+    // 3. Trackpad PinchGesture & DoubleTapGesture inside `F7` Photo Mode zoom FOV and reset lens.
+    live.toggle_photo_mode();
+    assert!(live.photo_mode.active);
+    let base_fov = live.photo_mode.effective_fov_xpyramid();
+    live.handle_event(&AppEvent::PinchGesture { delta: 0.5 });
+    assert!(live.photo_mode.effective_fov_xpyramid() < base_fov);
+    live.photo_mode.cam.roll = 0.25;
+    live.handle_event(&AppEvent::DoubleTapGesture);
+    assert_eq!(live.photo_mode.cam.roll, 0.0);
+    assert!(
+        (live.photo_mode.effective_fov_xpyramid() - super::photo_mode::PHOTO_DEFAULT_FOV_XPYRAMID)
+            .abs()
+            < 1e-4
+    );
+    live.exit_photo_mode();
+
+    // 3b. Two-finger trackpad pan (`TrackpadPan`) rotates cab/chase camera without 3-finger drag,
+    //     and FOV/aspect-aware in-cab look bounds stay tighter on 16:10 / 21:9 widescreens and wide FOV.
+    live.host.world.core.player_view.camera_mode_1400 = 0;
+    live.renderer
+        .cam_feel
+        .sync_cab_view_geometry(1.6, 16.0 / 10.0);
+    live.handle_event(&AppEvent::TrackpadPan {
+        dx: -4000.0,
+        dy: 4000.0,
+    });
+    let (min_yaw_16_10, max_yaw_16_10, min_pitch_16_10, max_pitch_16_10) =
+        super::config::cab_safe_look_bounds(1.6, 16.0 / 10.0);
+    let (_, max_yaw_21_9, _, _) = super::config::cab_safe_look_bounds(1.6, 21.0 / 9.0);
+    let (_, max_yaw_4_3, _, _) = super::config::cab_safe_look_bounds(1.6, 4.0 / 3.0);
+    assert!(
+        max_yaw_21_9 < max_yaw_16_10 && max_yaw_16_10 < max_yaw_4_3,
+        "wider aspect ratios must tighten in-cab yaw limit to avoid exposing cab gaps"
+    );
+    assert!(
+        (live.renderer.cam_feel.cab_mouse_yaw - max_yaw_16_10).abs() < 1e-4,
+        "TrackpadPan left must clamp cleanly at safe 16:10 left B-pillar limit"
+    );
+    assert!(
+        live.renderer.cam_feel.cab_mouse_pitch >= min_pitch_16_10
+            && live.renderer.cam_feel.cab_mouse_pitch <= max_pitch_16_10,
+        "downward cab pitch must stay above open dashboard floor"
+    );
+    // Widening viewport to 21:9 immediately tightens existing cab look offset.
+    live.renderer
+        .cam_feel
+        .sync_cab_view_geometry(1.6, 21.0 / 9.0);
+    assert!(live.renderer.cam_feel.cab_mouse_yaw <= max_yaw_21_9 + 1e-4);
+    assert!(min_yaw_16_10 < 0.0 && max_pitch_16_10 > 0.15);
+
+    // 4. Entering `F7` Photo Mode from cab view (`camera_mode_1400 == 0`) with a spawned retail
+    //    truck places the camera cleanly outside the truck (> 5 m away) instead of inside the cab.
+    let Some(game_dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let retail_vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::HostFs::with_root(&game_dir));
+    let mut retail_live = LiveGameSession::open(
+        retail_vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("init retail live session");
+    retail_live.host.world.core.player_view.camera_mode_1400 = 0;
+    let truck_pos = retail_live.player_truck_world_pos();
+    retail_live.toggle_photo_mode();
+    assert!(retail_live.photo_mode.active);
+    let dist = (retail_live.photo_mode.cam.pos - truck_pos).length();
+    assert!(
+        dist > 5.0 && dist < 15.0,
+        "Photo Mode entered from cab view must frame truck externally (dist={dist:.2} m)"
+    );
+}
+
+#[test]
+#[ignore = "Manual visual dump of built-in iconic cutscenes & Photo Mode on local Metal/Vulkan GPU"]
+fn dump_iconic_cutscene_and_photo_mode_screenshots() {
+    let Some(game_dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let out_dir = std::env::var_os("OPENKOR_CUTSCENE_DUMP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("openkor_cutscene_dumps"));
+    std::fs::create_dir_all(&out_dir).expect("create dump dir");
+
+    let vfs: Arc<dyn openkor_vfs::Vfs> = Arc::new(openkor_vfs::HostFs::with_root(&game_dir));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live session");
+    let mut engine = RenderEngine::new_offscreen(RenderConfig {
+        width: 1280,
+        height: 720,
+        ..RenderConfig::default()
+    })
+    .expect("offscreen GPU engine");
+    engine.set_shadow_quality(openkor_render::ShadowQuality::High);
+    engine.set_reflection_quality(openkor_render::ReflectionQuality::High);
+    engine.set_bloom_enabled(true);
+    engine.set_atmospheric_fog_enabled(true);
+    live.renderer.clustered_lighting = true;
+    live.renderer.shadow_quality = openkor_render::ShadowQuality::High;
+    live.renderer.reflection_quality = openkor_render::ReflectionQuality::High;
+    live.renderer.atmospheric_fog_enabled = true;
+    live.renderer.no_lod = true;
+    live.step_one_fixed_frame();
+
+    let shots = [
+        ("bukhta_bridge", 0.30_f32),
+        ("yuzhny_ges", 0.45_f32),
+        ("klyuchi_waterfall", 0.35_f32),
+        ("almazny_quarry", 0.35_f32),
+        ("nizhnegorsk_bridge", 0.35_f32),
+        ("yuzhny_night_rain", 0.35_f32),
+        ("truck_orbit_360", 0.15_f32),
+    ];
+    let (w, h) = (1280u32, 720u32);
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for (id, frac) in shots {
+        let def = find_builtin_cutscene(&format!("builtin:{id}")).expect("cutscene id");
+        let ppos = live.player_truck_world_pos();
+        let mut cs = CutscenePlayer::start(def, ppos);
+        let t = cs.total_duration_secs * frac;
+        cs.evaluate(t, ppos);
+        let cam_pos = cs.cam.pos;
+        live.active_cutscene = Some(cs);
+        live.sync_streaming_around(cam_pos);
+        live.renderer.surface_wetness.snap_next();
+        live.renderer.invalidate_env_probe_cache();
+        live.renderer.invalidate_shadow_caches();
+        // Warm 3 frames so async env/wetness/SSR settle cleanly.
+        for _ in 0..3 {
+            let _ = live.render(&mut engine, 1.0).expect("cutscene render");
+        }
+        engine
+            .readback(
+                openkor_render::ReadbackSource::Scene,
+                None,
+                &mut rgba,
+                w,
+                h,
+                (w as usize) * 4,
+                openkor_render::ReadbackFormat::Rgba8,
+            )
+            .expect("readback");
+        let png = openkor_formats::png::encode_rgb_png(w, h, &rgba).expect("encode png");
+        std::fs::write(out_dir.join(format!("{id}.png")), png).expect("write png");
+    }
+    // Also dump Photo Mode UI + 3x3 grid over Bukhta Bridge.
+    live.stop_active_cutscene();
+    live.toggle_photo_mode();
+    let bukhta = find_builtin_cutscene("builtin:bukhta_bridge").unwrap();
+    let mut tmp = CutscenePlayer::start(bukhta, Vec3::ZERO);
+    tmp.evaluate(2.0, Vec3::ZERO);
+    live.photo_mode.cam = tmp.cam;
+    live.photo_mode.show_grid = true;
+    live.photo_mode.override_hour = Some(6.5);
+    live.sync_streaming_around(live.photo_mode.cam.pos);
+    for _ in 0..2 {
+        let _ = live.render(&mut engine, 1.0).expect("photo mode render");
+    }
+    engine
+        .readback(
+            openkor_render::ReadbackSource::Scene,
+            None,
+            &mut rgba,
+            w,
+            h,
+            (w as usize) * 4,
+            openkor_render::ReadbackFormat::Rgba8,
+        )
+        .expect("photo readback");
+    let png = openkor_formats::png::encode_rgb_png(w, h, &rgba).expect("encode photo png");
+    std::fs::write(out_dir.join("photo_mode_ui.png"), png).expect("write photo png");
+    live.exit_photo_mode();
 }

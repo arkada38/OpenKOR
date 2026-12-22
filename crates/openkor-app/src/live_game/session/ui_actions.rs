@@ -21,6 +21,7 @@ use openkor_world::ui_hooks::{UiHitchOutcome, UiServiceOutcome, UiWarehouseInter
 use std::sync::Arc;
 
 use super::super::config::{PresentationPacing, current_utc_thumb_hdr, save_truck_ini_options};
+use super::super::cutscenes::{CutscenePlayer, find_builtin_cutscene};
 use super::super::input_ffb::{ActiveReplayPlayback, ControllerProfile, sync_ui_keybindings};
 use super::LiveGameSession;
 use super::hud_bridge::map_exchange_screen;
@@ -140,7 +141,9 @@ impl LiveGameSession {
                 | UiAction::SetMsaaSamples(_)
                 | UiAction::SetOpenKorGraphics { .. }
                 | UiAction::SetOpenKorDisplayHudPolish { .. }
+                | UiAction::SetOpenKorCameraSettings { .. }
                 | UiAction::SetRenderDebugView(_)
+                | UiAction::DevReloadMaterials
                 | UiAction::DevRunScenarioFile { .. }
                 | UiAction::DevStopScenario => self.exec_dev_action(act),
 
@@ -199,6 +202,8 @@ impl LiveGameSession {
                 driver_name,
                 options,
             } => {
+                self.exit_photo_mode();
+                self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
                 self.reset_touch_input_session();
@@ -223,6 +228,8 @@ impl LiveGameSession {
                 let _ = self.try_start_movie(&filename, mm);
             }
             UiAction::RestartGame => {
+                self.exit_photo_mode();
+                self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
                 self.reset_touch_input_session();
@@ -237,6 +244,8 @@ impl LiveGameSession {
                 profile_path,
                 save_name,
             } => {
+                self.exit_photo_mode();
+                self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
                 self.reset_touch_input_session();
@@ -602,7 +611,11 @@ impl LiveGameSession {
                 self.was_frozen_backdrop = false;
                 self.cached_esc_thumbnail = None;
                 self.pending_load = None;
+                self.exit_photo_mode();
+                self.stop_active_cutscene();
                 self.free_cam.active = false;
+                self.renderer.cam_feel.reset_look();
+                self.renderer.cam_feel.reset_on_snap();
                 self.renderer.reset_transient_fx();
                 self.host.env.scene.graph.snap_dynamic_poses();
                 self.sim_accum = 0.0;
@@ -697,6 +710,7 @@ impl LiveGameSession {
         match act {
             UiAction::ToggleCameraMode => {
                 self.pending_replay_edges |= 1 << 4;
+                self.renderer.cam_feel.reset_look();
                 self.host.env.input.pulse_touch_action(20);
             }
             UiAction::ToggleHeadlights => {
@@ -1552,6 +1566,34 @@ impl LiveGameSession {
                     self.needs_scene_grab = true;
                 }
             }
+            UiAction::SetOpenKorCameraSettings {
+                steering_wheel_deg,
+                mouse_look,
+                mouse_look_sensitivity_pct,
+                look_to_apex,
+                cab_inertia_pct,
+            } => {
+                self.ui.options.openkor.steering_wheel_deg =
+                    openkor_ui::normalize_steering_wheel_deg(steering_wheel_deg);
+                self.ui.options.openkor.mouse_look = mouse_look;
+                self.ui.options.openkor.mouse_look_sensitivity_pct = mouse_look_sensitivity_pct
+                    .clamp(
+                        openkor_ui::MOUSE_LOOK_SENS_PCT_MIN,
+                        openkor_ui::MOUSE_LOOK_SENS_PCT_MAX,
+                    );
+                self.ui.options.openkor.look_to_apex = look_to_apex;
+                self.ui.options.openkor.cab_inertia_pct =
+                    cab_inertia_pct.min(openkor_ui::CAB_INERTIA_PCT_MAX);
+                self.renderer
+                    .cam_feel
+                    .sync_from_openkor(&self.ui.options.openkor);
+                if self.was_frozen_backdrop {
+                    self.needs_scene_grab = true;
+                }
+            }
+            UiAction::DevReloadMaterials => {
+                self.pending_reload_materials = true;
+            }
             UiAction::SetRenderDebugView(view) => {
                 self.ui.dev_menu.render_debug_view = view;
                 self.pending_render_debug_view = Some(match view {
@@ -1589,23 +1631,46 @@ impl LiveGameSession {
                 }
             }
             UiAction::DevRunScenarioFile { path } => {
-                let vfs = Arc::clone(&self.host.env.vfs);
-                match openkor_oracle::scenario::load_from_vfs(vfs.as_ref(), &path) {
-                    Ok(script) => {
-                        let name = script.name.clone();
-                        self.dev_scenario_runner =
-                            Some((name.clone(), ScenarioRunner::new(script, false, true, 1)));
-                        self.dev_scenario_error = false;
-                        self.dev_scenario_status = format!("Запущен {name}");
+                if let Some(def) = find_builtin_cutscene(&path) {
+                    if self.photo_mode.active {
+                        self.exit_photo_mode();
                     }
-                    Err(err) => {
-                        self.dev_scenario_runner = None;
-                        self.dev_scenario_error = true;
-                        self.dev_scenario_status = format!("Ошибка: {err}");
+                    self.free_cam.active = false;
+                    self.dev_scenario_runner = None;
+                    let player_pos = self.player_truck_world_pos();
+                    let cs = CutscenePlayer::start(def, player_pos);
+                    let start_pos = cs.cam.pos;
+                    self.dev_scenario_error = false;
+                    self.dev_scenario_status = cs.status_line();
+                    self.active_cutscene = Some(cs);
+                    self.touch_cam.clear();
+                    self.ui.dev_menu.open = false;
+                    self.last_stream_cam_pos = None;
+                    self.sync_streaming_around(start_pos);
+                    self.renderer.surface_wetness.snap_next();
+                    self.renderer.invalidate_env_probe_cache();
+                    self.renderer.invalidate_shadow_caches();
+                } else {
+                    self.stop_active_cutscene();
+                    let vfs = Arc::clone(&self.host.env.vfs);
+                    match openkor_oracle::scenario::load_from_vfs(vfs.as_ref(), &path) {
+                        Ok(script) => {
+                            let name = script.name.clone();
+                            self.dev_scenario_runner =
+                                Some((name.clone(), ScenarioRunner::new(script, false, true, 1)));
+                            self.dev_scenario_error = false;
+                            self.dev_scenario_status = format!("Запущен {name}");
+                        }
+                        Err(err) => {
+                            self.dev_scenario_runner = None;
+                            self.dev_scenario_error = true;
+                            self.dev_scenario_status = format!("Ошибка: {err}");
+                        }
                     }
                 }
             }
             UiAction::DevStopScenario => {
+                self.stop_active_cutscene();
                 self.dev_scenario_runner = None;
                 self.dev_scenario_error = false;
                 self.dev_scenario_status = "Остановлен".to_owned();
@@ -1615,6 +1680,7 @@ impl LiveGameSession {
     }
 
     fn toggle_free_cam(&mut self) {
+        self.touch_cam.clear();
         self.free_cam.active = !self.free_cam.active;
         if self.free_cam.active {
             self.free_cam
@@ -1622,8 +1688,10 @@ impl LiveGameSession {
             self.pending_one_frame_vks.clear();
             self.host.env.input.clear_keys();
             self.host.env.input.clear_analog_axes();
+            self.last_stream_cam_pos = None;
             self.sync_free_cam_streaming();
         } else {
+            self.last_stream_cam_pos = None;
             self.host.env.scene.clear_free_cam_modules();
         }
     }

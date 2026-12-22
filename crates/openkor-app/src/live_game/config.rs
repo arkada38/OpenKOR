@@ -11,6 +11,7 @@ use openkor_ui::UiOptions;
 use openkor_vfs::Vfs;
 use openkor_world::native_host::NativeWorldHost;
 use openkor_world::pl1_save::{Pl1Profile, THUMB_HEIGHT, THUMB_WIDTH};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{FIXED_SIM_DT_SECS, MAX_STEP_DT_SECS};
@@ -116,7 +117,7 @@ impl Default for LiveGameConfig {
     }
 }
 
-/// Optional diagnostic Free Cam override (toggled with `F2`) that inspects the live world
+/// Optional diagnostic Free Cam / Photo Mode / Cutscene override that inspects the live world
 /// without mutating `NativeWorldHost` camera or vehicle simulation state.
 #[derive(Debug, Clone, Copy)]
 pub struct FreeCamState {
@@ -124,7 +125,11 @@ pub struct FreeCamState {
     pub pos: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Optional roll angle in radians around the camera forward axis (Photo Mode `Q`/`E`).
+    pub roll: f32,
     pub speed: f32,
+    /// Optional perspective `xpyramid` override (`Some(0.85..=2.4)` in Photo Mode / cutscenes).
+    pub fov_xpyramid: Option<f32>,
 }
 
 impl Default for FreeCamState {
@@ -134,7 +139,9 @@ impl Default for FreeCamState {
             pos: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.0,
             speed: 40.0,
+            fov_xpyramid: None,
         }
     }
 }
@@ -147,13 +154,631 @@ impl FreeCamState {
         self.yaw = extract_camera_yaw(fwd);
         let horiz = (f64::from(fwd.x).hypot(f64::from(fwd.y))) as f32;
         self.pitch = fwd.z.atan2(horiz.max(1e-4)).clamp(-1.45, 1.45);
+        self.roll = 0.0;
+    }
+
+    /// Points the camera from `pos` toward `target` with zero roll.
+    pub fn look_at(&mut self, pos: Vec3, target: Vec3) {
+        self.pos = pos;
+        let d = target - pos;
+        let horiz = (f64::from(d.x).hypot(f64::from(d.y))) as f32;
+        if horiz > 1e-4 || d.z.abs() > 1e-4 {
+            self.yaw = extract_camera_yaw(d);
+            self.pitch = d.z.atan2(horiz.max(1e-4)).clamp(-1.45, 1.45);
+        }
+        self.roll = 0.0;
     }
 
     #[must_use]
     pub fn view_matrix(&self) -> Mat3x4 {
-        Mat3x4::translation(-self.pos)
+        let mut vm = Mat3x4::translation(-self.pos)
             .mul_mat(&Mat3x4::rotation_z(-self.yaw))
-            .mul_mat(&Mat3x4::rotation_x(-self.pitch))
+            .mul_mat(&Mat3x4::rotation_x(-self.pitch));
+        if self.roll.abs() > 1e-5 {
+            vm = vm.mul_mat(&Mat3x4::rotation_y(-self.roll));
+        }
+        vm
+    }
+}
+
+/// Strictly presentation-only driving feel & camera state (`openkor.ini` `[CAMERA]`, Deviation DEV-043).
+///
+/// Stepped solely inside `step_sim` at real render `dt` and read immutably during `render()`.
+/// Never mutates simulation, vehicle physics, `.pl1`, `.tr`, `TRUCK.INI`, or Oracle v2 state.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraFeelState {
+    pub steering_wheel_deg: u32,
+    pub mouse_look_enabled: bool,
+    pub mouse_look_sensitivity: f32,
+    pub look_to_apex: bool,
+    pub cab_inertia_scale: f32,
+
+    pub steer_visual: f32,
+    pub cab_mouse_yaw: f32,
+    pub cab_mouse_pitch: f32,
+    pub cab_apex_yaw: f32,
+    pub cab_mouse_idle_secs: f32,
+    pub chase_orbit_yaw: f32,
+    pub chase_orbit_pitch: f32,
+    pub chase_zoom_delta: f32,
+    pub chase_mouse_idle_secs: f32,
+    pub inertia_prev_vel: Option<Vec3>,
+    pub inertia_offset_local: Vec3,
+    pub inertia_pitch_rad: f32,
+    pub inertia_roll_rad: f32,
+    /// Active cab projection `xpyramid` (`1.0..=2.4`) used to clamp in-cab look within modeled interior bounds.
+    pub cab_xpyr: f32,
+    /// Active viewport aspect ratio (`width / height`) used to tighten in-cab look on widescreens.
+    pub viewport_aspect: f32,
+}
+
+impl Default for CameraFeelState {
+    fn default() -> Self {
+        Self {
+            steering_wheel_deg: openkor_ui::STEERING_WHEEL_DEG_DEFAULT,
+            mouse_look_enabled: true,
+            mouse_look_sensitivity: 1.0,
+            look_to_apex: false,
+            cab_inertia_scale: (openkor_ui::CAB_INERTIA_PCT_DEFAULT as f32) / 100.0,
+            steer_visual: 0.0,
+            cab_mouse_yaw: 0.0,
+            cab_mouse_pitch: 0.0,
+            cab_apex_yaw: 0.0,
+            cab_mouse_idle_secs: 0.0,
+            chase_orbit_yaw: 0.0,
+            chase_orbit_pitch: 0.0,
+            chase_zoom_delta: 0.0,
+            chase_mouse_idle_secs: 0.0,
+            inertia_prev_vel: None,
+            inertia_offset_local: Vec3::ZERO,
+            inertia_pitch_rad: 0.0,
+            inertia_roll_rad: 0.0,
+            cab_xpyr: 1.6,
+            viewport_aspect: 4.0 / 3.0,
+        }
+    }
+}
+
+/// Computes FOV- and aspect-aware safe in-cab look limits `(min_yaw, max_yaw, min_pitch, max_pitch)`
+/// in radians (`+yaw` = left, `-yaw` = right, `+pitch` = up, `-pitch` = down) so the outer edges
+/// of the Hor+ widescreen frustum stay inside the modeled `CABINES.B3D` interior walls/dash/roof
+/// without exposing empty void behind the B-pillar, back wall, or dashboard floor.
+#[must_use]
+pub fn cab_safe_look_bounds(xpyramid: f32, aspect: f32) -> (f32, f32, f32, f32) {
+    let xpyr = if xpyramid.is_finite() {
+        xpyramid.clamp(1.0, 2.4)
+    } else {
+        1.6
+    };
+    let asp = if aspect.is_finite() {
+        aspect.clamp(1.0, 3.5)
+    } else {
+        4.0 / 3.0
+    };
+    let widescreen_scale = if asp > 1.34 { asp / (4.0 / 3.0) } else { 1.0 };
+    let half_hfov = (xpyr * 0.5 * widescreen_scale).atan();
+    let half_vfov = (xpyr * 0.375).atan();
+
+    // Modeled angular coverage of retail `COMMON/CABINES.B3D` from the driver's eye:
+    // left door B-pillar (~88 deg), passenger back wall (~96 deg), dash floor (~33.5 deg), roof (~45 deg).
+    const CAB_LEFT_WALL_RAD: f32 = 88.0_f32.to_radians();
+    const CAB_RIGHT_WALL_RAD: f32 = 96.0_f32.to_radians();
+    const CAB_FLOOR_RAD: f32 = 33.5_f32.to_radians();
+    const CAB_ROOF_RAD: f32 = 45.0_f32.to_radians();
+
+    let max_left_yaw = (CAB_LEFT_WALL_RAD - half_hfov).clamp(0.14, 1.05);
+    let max_right_yaw = (CAB_RIGHT_WALL_RAD - half_hfov).clamp(0.18, 1.15);
+    let max_down_pitch = (CAB_FLOOR_RAD - half_vfov).clamp(0.0, 0.20);
+    let max_up_pitch = (CAB_ROOF_RAD - half_vfov).clamp(0.05, 0.34);
+
+    (-max_right_yaw, max_left_yaw, -max_down_pitch, max_up_pitch)
+}
+
+impl CameraFeelState {
+    /// Synchronizes user preferences from `openkor.ini` `[CAMERA]`.
+    pub fn sync_from_openkor(&mut self, cfg: &openkor_ui::OpenKorSettings) {
+        self.steering_wheel_deg = openkor_ui::normalize_steering_wheel_deg(cfg.steering_wheel_deg);
+        self.mouse_look_enabled = cfg.mouse_look;
+        self.mouse_look_sensitivity = (cfg.mouse_look_sensitivity_pct.clamp(
+            openkor_ui::MOUSE_LOOK_SENS_PCT_MIN,
+            openkor_ui::MOUSE_LOOK_SENS_PCT_MAX,
+        ) as f32)
+            / 100.0;
+        self.look_to_apex = cfg.look_to_apex;
+        self.cab_inertia_scale =
+            (cfg.cab_inertia_pct.min(openkor_ui::CAB_INERTIA_PCT_MAX) as f32) / 100.0;
+        if !self.mouse_look_enabled {
+            self.reset_look();
+            self.chase_zoom_delta = 0.0;
+        }
+        if !self.look_to_apex {
+            self.cab_apex_yaw = 0.0;
+        }
+        if self.cab_inertia_scale <= 1e-4 {
+            self.reset_inertia();
+        }
+    }
+
+    /// Half-lock steering wheel angle in radians (`180° -> pi/2`, `900° -> 2.5*pi`).
+    #[inline]
+    #[must_use]
+    pub fn steering_wheel_half_lock_rad(&self) -> f32 {
+        (openkor_ui::normalize_steering_wheel_deg(self.steering_wheel_deg) as f32).to_radians()
+            * 0.5
+    }
+
+    /// Updates active cab projection FOV (`xpyramid`) and viewport aspect ratio, re-clamping
+    /// any active in-cab look offset so widening the window or zooming out never exposes cab gaps.
+    pub fn sync_cab_view_geometry(&mut self, cab_xpyr: f32, viewport_aspect: f32) {
+        if cab_xpyr.is_finite() {
+            self.cab_xpyr = cab_xpyr.clamp(1.0, 2.4);
+        }
+        if viewport_aspect.is_finite() {
+            self.viewport_aspect = viewport_aspect.clamp(1.0, 3.5);
+        }
+        let (min_yaw, max_yaw, min_pitch, max_pitch) =
+            cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect);
+        self.cab_mouse_yaw = self.cab_mouse_yaw.clamp(min_yaw, max_yaw);
+        self.cab_mouse_pitch = self.cab_mouse_pitch.clamp(min_pitch, max_pitch);
+    }
+
+    /// Applies mouse/trackpad/touch drag delta `(dx, dy)` in pixels to cab look or exterior chase orbit.
+    pub fn apply_mouse_drag(&mut self, dx: f32, dy: f32, in_cab: bool) {
+        if !self.mouse_look_enabled || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let sens = 0.0042 * self.mouse_look_sensitivity.clamp(0.25, 2.0);
+        if in_cab {
+            let (min_yaw, max_yaw, min_pitch, max_pitch) =
+                cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect);
+            self.cab_mouse_yaw = (self.cab_mouse_yaw - dx * sens).clamp(min_yaw, max_yaw);
+            // Side door panels have slightly higher bottom borders than the center dashboard;
+            // taper downward pitch gently toward 0 near the side look limits.
+            let side_frac = if self.cab_mouse_yaw >= 0.0 {
+                (self.cab_mouse_yaw / max_yaw.max(1e-4)).clamp(0.0, 1.0)
+            } else {
+                (-self.cab_mouse_yaw / (-min_yaw).max(1e-4)).clamp(0.0, 1.0)
+            };
+            let eff_min_pitch = min_pitch * (1.0 - 0.8 * side_frac);
+            self.cab_mouse_pitch =
+                (self.cab_mouse_pitch - dy * sens).clamp(eff_min_pitch, max_pitch);
+            self.cab_mouse_idle_secs = 0.0;
+        } else {
+            let mut y = self.chase_orbit_yaw - dx * sens;
+            let tau = core::f32::consts::TAU;
+            while y > core::f32::consts::PI {
+                y -= tau;
+            }
+            while y < -core::f32::consts::PI {
+                y += tau;
+            }
+            self.chase_orbit_yaw = y;
+            self.chase_orbit_pitch = (self.chase_orbit_pitch + dy * sens).clamp(-0.28, 0.85);
+            self.chase_mouse_idle_secs = 0.0;
+        }
+    }
+
+    /// Applies mouse wheel zoom delta to the exterior chase camera.
+    pub fn apply_chase_zoom(&mut self, delta_y: f32) {
+        if !self.mouse_look_enabled || !delta_y.is_finite() {
+            return;
+        }
+        self.chase_zoom_delta = (self.chase_zoom_delta - delta_y * 0.85).clamp(-4.5, 9.0);
+    }
+
+    /// Instantly recenters cab mouse look and exterior chase orbit angles (preserving chase zoom).
+    pub fn reset_look(&mut self) {
+        self.cab_mouse_yaw = 0.0;
+        self.cab_mouse_pitch = 0.0;
+        self.cab_mouse_idle_secs = 0.0;
+        self.chase_orbit_yaw = 0.0;
+        self.chase_orbit_pitch = 0.0;
+        self.chase_mouse_idle_secs = 0.0;
+    }
+
+    /// Instantly returns the camera to the exact default retail view (angles + exterior chase zoom).
+    pub fn reset_camera_view(&mut self) {
+        self.reset_look();
+        self.chase_zoom_delta = 0.0;
+    }
+
+    /// Clears transient acceleration-derived inertia state (e.g. on teleport or world load).
+    pub fn reset_inertia(&mut self) {
+        self.inertia_prev_vel = None;
+        self.inertia_offset_local = Vec3::ZERO;
+        self.inertia_pitch_rad = 0.0;
+        self.inertia_roll_rad = 0.0;
+    }
+
+    /// Clears transient feel state after teleports, vehicle swaps, or world reloads.
+    pub fn reset_on_snap(&mut self) {
+        self.reset_inertia();
+        self.cab_apex_yaw = 0.0;
+        self.steer_visual = 0.0;
+    }
+
+    /// Advances smooth steering slew, look-to-apex, driving auto-center, and cab head inertia
+    /// at real render `dt` so behavior stays invariant across 60 / 144 / 240+ Hz.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        dt_secs: f32,
+        steer_pedal: f32,
+        truck_world: Option<Mat3x4>,
+        truck_vel: Vec3,
+        fwd_speed_mps: f32,
+        in_cab: bool,
+        rmb_held: bool,
+    ) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        let dt = dt_secs.min(0.05);
+
+        // 1. Slewed multi-turn steering wheel visual angle (`[-1, 1]` pedal).
+        let target_steer = if steer_pedal.is_finite() {
+            steer_pedal.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let steer_diff = target_steer - self.steer_visual;
+        if steer_diff.abs() <= 1e-4 {
+            self.steer_visual = target_steer;
+        } else {
+            self.steer_visual += steer_diff * (1.0 - (-16.0 * dt).exp());
+        }
+
+        // 2. Opt-in Look-to-Apex yaw bias when driving forward in cab view.
+        let target_apex = if self.look_to_apex && in_cab && fwd_speed_mps > 1.5 {
+            let speed_fac = ((fwd_speed_mps - 1.5) / 14.0).clamp(0.0, 1.0);
+            self.steer_visual * 0.22 * speed_fac
+        } else {
+            0.0
+        };
+        let apex_diff = target_apex - self.cab_apex_yaw;
+        if apex_diff.abs() <= 1e-4 {
+            self.cab_apex_yaw = target_apex;
+        } else {
+            self.cab_apex_yaw += apex_diff * (1.0 - (-7.5 * dt).exp());
+        }
+
+        // 3. Gentle auto-return for mouse look while driving without RMB held.
+        if !rmb_held {
+            if in_cab {
+                if self.cab_mouse_yaw.abs() > 1e-4 || self.cab_mouse_pitch.abs() > 1e-4 {
+                    if fwd_speed_mps.abs() > 2.5 {
+                        self.cab_mouse_idle_secs += dt;
+                    }
+                    if self.cab_mouse_idle_secs >= 1.8 {
+                        let decay = (-4.5 * dt).exp();
+                        self.cab_mouse_yaw *= decay;
+                        self.cab_mouse_pitch *= decay;
+                        if self.cab_mouse_yaw.abs() < 1e-3 && self.cab_mouse_pitch.abs() < 1e-3 {
+                            self.cab_mouse_yaw = 0.0;
+                            self.cab_mouse_pitch = 0.0;
+                            self.cab_mouse_idle_secs = 0.0;
+                        }
+                    }
+                } else {
+                    self.cab_mouse_idle_secs = 0.0;
+                }
+            } else if self.chase_orbit_yaw.abs() > 1e-4 || self.chase_orbit_pitch.abs() > 1e-4 {
+                if fwd_speed_mps.abs() > 3.5 {
+                    self.chase_mouse_idle_secs += dt;
+                }
+                if self.chase_mouse_idle_secs >= 2.2 {
+                    let decay = (-3.5 * dt).exp();
+                    self.chase_orbit_yaw *= decay;
+                    self.chase_orbit_pitch *= decay;
+                    if self.chase_orbit_yaw.abs() < 1e-3 && self.chase_orbit_pitch.abs() < 1e-3 {
+                        self.chase_orbit_yaw = 0.0;
+                        self.chase_orbit_pitch = 0.0;
+                        self.chase_mouse_idle_secs = 0.0;
+                    }
+                }
+            } else {
+                self.chase_mouse_idle_secs = 0.0;
+            }
+        }
+
+        // 4. Presentation-only acceleration-driven cab camera inertia.
+        if in_cab
+            && self.cab_inertia_scale > 1e-4
+            && let Some(tw) = truck_world
+        {
+            if let Some(prev_vel) = self.inertia_prev_vel {
+                let inv_dt = 1.0 / dt.max(1.0 / 240.0);
+                let accel_w = (truck_vel - prev_vel) * inv_dt;
+                let right = Vec3::new(tw.m[0], tw.m[1], tw.m[2]);
+                let fwd = Vec3::new(tw.m[3], tw.m[4], tw.m[5]);
+                let up = Vec3::new(tw.m[6], tw.m[7], tw.m[8]);
+                let a_lat = (accel_w.dot(right) as f32).clamp(-16.0, 16.0);
+                let a_lon = (accel_w.dot(fwd) as f32).clamp(-16.0, 16.0);
+                let a_ver = (accel_w.dot(up) as f32).clamp(-16.0, 16.0);
+                let s = self.cab_inertia_scale.clamp(0.0, 1.0);
+                let target_off = Vec3::new(
+                    (-a_lat * 0.0028 * s).clamp(-0.040, 0.040),
+                    (-a_lon * 0.0032 * s).clamp(-0.045, 0.045),
+                    (-a_ver * 0.0022 * s).clamp(-0.030, 0.030),
+                );
+                let target_pitch = (a_lon * 0.0018 * s).clamp(-0.025, 0.025);
+                let target_roll = (-a_lat * 0.0016 * s).clamp(-0.022, 0.022);
+                let k = 1.0 - (-8.0 * dt).exp();
+                self.inertia_offset_local =
+                    self.inertia_offset_local + (target_off - self.inertia_offset_local) * k;
+                self.inertia_pitch_rad += (target_pitch - self.inertia_pitch_rad) * k;
+                self.inertia_roll_rad += (target_roll - self.inertia_roll_rad) * k;
+            }
+            self.inertia_prev_vel = Some(truck_vel);
+        } else {
+            self.reset_inertia();
+        }
+    }
+
+    /// Builds the local cab head transform `R_roll * R_pitch * R_yaw * T_shift` applied identically
+    /// to world `cam_world` (forward) and 3D `cab_view_mat` (inverse) so cabin pillars stay locked.
+    #[must_use]
+    pub fn cab_local_head_matrix(&self, discrete_yaw_delta: f32) -> Option<Mat3x4> {
+        let (min_yaw, max_yaw, min_pitch, max_pitch) =
+            cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect);
+        let free_yaw = (self.cab_mouse_yaw + self.cab_apex_yaw).clamp(min_yaw, max_yaw);
+        let total_yaw = discrete_yaw_delta + free_yaw;
+        let total_pitch = self.cab_mouse_pitch.clamp(min_pitch, max_pitch) + self.inertia_pitch_rad;
+        let total_roll = self.inertia_roll_rad;
+        let shift = self.inertia_offset_local;
+        let has_rot = total_yaw.abs() > 1e-5 || total_pitch.abs() > 1e-5 || total_roll.abs() > 1e-5;
+        let has_shift = shift.x.abs() > 1e-5 || shift.y.abs() > 1e-5 || shift.z.abs() > 1e-5;
+        if !has_rot && !has_shift {
+            return None;
+        }
+        let mut m = Mat3x4::IDENTITY;
+        if total_roll.abs() > 1e-5 {
+            m = m.mul_mat(&Mat3x4::rotation_y(total_roll));
+        }
+        if total_pitch.abs() > 1e-5 {
+            m = m.mul_mat(&Mat3x4::rotation_x(total_pitch));
+        }
+        if total_yaw.abs() > 1e-5 {
+            m = m.mul_mat(&Mat3x4::rotation_z(total_yaw));
+        }
+        if has_shift {
+            m = m.mul_mat(&Mat3x4::translation(shift));
+        }
+        Some(m)
+    }
+
+    /// Returns `true` when any exterior chase mouse orbit or zoom offset is active.
+    #[inline]
+    #[must_use]
+    pub fn has_chase_offset(&self) -> bool {
+        self.chase_orbit_yaw.abs() > 1e-4
+            || self.chase_orbit_pitch.abs() > 1e-4
+            || self.chase_zoom_delta.abs() > 1e-4
+    }
+
+    /// Applies presentation-only orbital rotation and wheel zoom around the player truck pivot
+    /// in exterior chase views while preserving exact retail `base_cam` when offsets are zero.
+    #[must_use]
+    pub fn apply_chase_orbit(&self, base_cam: &Mat3x4, truck_world_pos: Vec3) -> Mat3x4 {
+        if !self.has_chase_offset() {
+            return *base_cam;
+        }
+        let pivot = truck_world_pos + Vec3::new(0.0, 0.0, 2.3);
+        let base_pos = Vec3::new(base_cam.m[9], base_cam.m[10], base_cam.m[11]);
+        let rel = base_pos - pivot;
+        let base_dist = rel.length() as f32;
+        if base_dist < 2.2 {
+            return *base_cam;
+        }
+        let horiz = (rel.x * rel.x + rel.y * rel.y).sqrt().max(1e-4);
+        let base_az = rel.y.atan2(rel.x);
+        let base_el = rel.z.atan2(horiz);
+        let az = base_az + self.chase_orbit_yaw;
+        let el = (base_el + self.chase_orbit_pitch).clamp(-0.18, 1.15);
+        let dist = (base_dist + self.chase_zoom_delta).clamp(3.2, 28.0);
+        let cos_el = el.cos();
+        let cam_pos = pivot
+            + Vec3::new(
+                az.cos() * cos_el * dist,
+                az.sin() * cos_el * dist,
+                el.sin() * dist,
+            );
+        let fwd = (pivot - cam_pos).normalized();
+        let mut right = fwd.cross(Vec3::new(0.0, 0.0, 1.0));
+        if right.length() < 1e-4 {
+            right = Vec3::new(1.0, 0.0, 0.0);
+        } else {
+            right = right.normalized();
+        }
+        let up = right.cross(fwd).normalized();
+        Mat3x4 {
+            m: [
+                right.x, right.y, right.z, fwd.x, fwd.y, fwd.z, up.x, up.y, up.z, cam_pos.x,
+                cam_pos.y, cam_pos.z,
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TouchCamFinger {
+    x: f32,
+    y: f32,
+    moved_px: f32,
+}
+
+/// Multi-touch camera gesture emitted by [`TouchCameraState::on_touch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TouchCameraGesture {
+    /// 1-finger drag delta in pixels (rotate camera yaw/pitch).
+    pub drag_dx: f32,
+    pub drag_dy: f32,
+    /// 2-finger pinch delta in wheel-equivalent units (`> 0` spreading fingers -> zoom in).
+    pub pinch_delta: f32,
+    /// 2-finger centroid pan delta in pixels (Photo Mode / Free Cam touch panning).
+    pub pan_dx: f32,
+    pub pan_dy: f32,
+    /// Quick double-tap in the open viewport (recenters camera look).
+    pub double_tap: bool,
+}
+
+/// Deterministic `BTreeMap`-backed multi-touch camera gesture tracker for Android / touchscreens
+/// (1-finger look/orbit, 2-finger pinch-to-zoom & pan, double-tap recenter; Deviation DEV-043/044).
+#[derive(Debug, Clone, Default)]
+pub struct TouchCameraState {
+    fingers: BTreeMap<u64, TouchCamFinger>,
+    had_multi_touch: bool,
+    last_pinch_dist: Option<f32>,
+    last_centroid: Option<(f32, f32)>,
+    last_tap: Option<(f64, f32, f32)>,
+}
+
+impl TouchCameraState {
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.fingers.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn tracks(&self, id: u64) -> bool {
+        self.fingers.contains_key(&id)
+    }
+
+    pub fn clear(&mut self) {
+        self.fingers.clear();
+        self.had_multi_touch = false;
+        self.last_pinch_dist = None;
+        self.last_centroid = None;
+        self.last_tap = None;
+    }
+
+    fn pair_metrics(&self) -> Option<(f32, (f32, f32))> {
+        if self.fingers.len() != 2 {
+            return None;
+        }
+        let mut it = self.fingers.values();
+        let a = *it.next()?;
+        let b = *it.next()?;
+        let dist = (a.x - b.x).hypot(a.y - b.y);
+        let centroid = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        Some((dist, centroid))
+    }
+
+    /// Processes a physical-pixel touch event owned by the open viewport camera layer,
+    /// normalizing coordinates against `viewport_h` (`720p = 1.0x`) so drag speed, pinch zoom,
+    /// and double-tap slop stay consistent across 720p, 1080p, HiDPI phones, and 4K screens.
+    pub fn on_touch(
+        &mut self,
+        id: u64,
+        phase: crate::event::AppTouchPhase,
+        x: f32,
+        y: f32,
+        viewport_h: f32,
+        now_ms: f64,
+    ) -> TouchCameraGesture {
+        let mut out = TouchCameraGesture::default();
+        if !x.is_finite() || !y.is_finite() {
+            return out;
+        }
+        let scale = if viewport_h.is_finite() && viewport_h > 0.0 {
+            (viewport_h / 720.0).clamp(0.75, 3.0)
+        } else {
+            1.0
+        };
+        let nx = x / scale;
+        let ny = y / scale;
+        match phase {
+            crate::event::AppTouchPhase::Started => {
+                self.fingers.insert(
+                    id,
+                    TouchCamFinger {
+                        x: nx,
+                        y: ny,
+                        moved_px: 0.0,
+                    },
+                );
+                if self.fingers.len() >= 2 {
+                    self.had_multi_touch = true;
+                    self.last_tap = None;
+                }
+                if self.fingers.len() == 2 {
+                    if let Some((dist, centroid)) = self.pair_metrics() {
+                        self.last_pinch_dist = Some(dist);
+                        self.last_centroid = Some(centroid);
+                    }
+                } else {
+                    self.last_pinch_dist = None;
+                    self.last_centroid = None;
+                }
+            }
+            crate::event::AppTouchPhase::Moved => {
+                let Some(f) = self.fingers.get_mut(&id) else {
+                    return out;
+                };
+                let dx = nx - f.x;
+                let dy = ny - f.y;
+                f.x = nx;
+                f.y = ny;
+                f.moved_px += dx.hypot(dy);
+                if self.fingers.len() == 1 {
+                    out.drag_dx = dx;
+                    out.drag_dy = dy;
+                } else if self.fingers.len() == 2
+                    && let Some((dist, centroid)) = self.pair_metrics()
+                {
+                    if let Some(prev_dist) = self.last_pinch_dist {
+                        out.pinch_delta = (dist - prev_dist) / 48.0;
+                    }
+                    if let Some((pcx, pcy)) = self.last_centroid {
+                        out.pan_dx = centroid.0 - pcx;
+                        out.pan_dy = centroid.1 - pcy;
+                    }
+                    self.last_pinch_dist = Some(dist);
+                    self.last_centroid = Some(centroid);
+                }
+            }
+            crate::event::AppTouchPhase::Ended => {
+                let removed = self.fingers.remove(&id);
+                self.last_pinch_dist = None;
+                self.last_centroid = None;
+                if self.fingers.is_empty() {
+                    let was_multi = self.had_multi_touch;
+                    self.had_multi_touch = false;
+                    if !was_multi
+                        && let Some(f) = removed
+                        && f.moved_px < 16.0
+                    {
+                        if let Some((prev_ms, px, py)) = self.last_tap
+                            && (now_ms - prev_ms) >= 0.0
+                            && (now_ms - prev_ms) <= 350.0
+                            && (nx - px).hypot(ny - py) <= 48.0
+                        {
+                            out.double_tap = true;
+                            self.last_tap = None;
+                        } else {
+                            self.last_tap = Some((now_ms, nx, ny));
+                        }
+                    }
+                } else if self.fingers.len() == 2
+                    && let Some((dist, centroid)) = self.pair_metrics()
+                {
+                    self.last_pinch_dist = Some(dist);
+                    self.last_centroid = Some(centroid);
+                }
+            }
+            crate::event::AppTouchPhase::Cancelled => {
+                self.fingers.remove(&id);
+                if self.fingers.is_empty() {
+                    self.had_multi_touch = false;
+                }
+                self.last_pinch_dist = None;
+                self.last_centroid = None;
+                self.last_tap = None;
+            }
+        }
+        out
     }
 }
 

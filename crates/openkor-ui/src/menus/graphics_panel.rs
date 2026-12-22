@@ -7,9 +7,11 @@ use openkor_vfs::Vfs;
 use crate::draw_list::{TextAlign, UiColor, UiDrawList, UiFontId, UiImageRef, UiPackId, UiRect};
 use crate::input::{UiAction, UiOptions};
 use crate::openkor_settings::{
-    DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS, GraphicsPreset, MAP_ICON_SCALE_PRESETS_PCT,
-    MAP_LINE_WIDTH_PRESETS_PCT, RENDER_SCALE_PCT_AUTO, RENDER_SCALE_PRESETS_PCT,
-    ZOOM_XPYRAMID_CENTI_DEFAULT, fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
+    CAB_INERTIA_PCT_DEFAULT, CAB_INERTIA_PRESETS_PCT, DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS,
+    GraphicsPreset, MAP_ICON_SCALE_PRESETS_PCT, MAP_LINE_WIDTH_PRESETS_PCT,
+    MOUSE_LOOK_SENS_PRESETS_PCT, RENDER_SCALE_PCT_AUTO, RENDER_SCALE_PRESETS_PCT,
+    STEERING_WHEEL_DEG_DEFAULT, STEERING_WHEEL_DEG_PRESETS, ZOOM_XPYRAMID_CENTI_DEFAULT,
+    fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
 };
 use crate::widgets::RetailButtonSpec;
 
@@ -33,8 +35,8 @@ pub(super) const ID_GFX_PRESET_BOX: i32 = 326;
 /// Row left/right/body IDs: `340 + row * 3 + {0: body, 1: left, 2: right}`.
 pub(super) const ID_GFX_ROW_BASE: i32 = 340;
 
-/// Number of scrollable settings rows (`0..=19`).
-pub const GFX_ROW_COUNT: usize = 20;
+/// Number of scrollable settings rows (`0..=24`).
+pub const GFX_ROW_COUNT: usize = 25;
 /// Number of simultaneously visible settings rows in the viewport.
 pub const GFX_VISIBLE_ROWS: usize = 7;
 
@@ -424,9 +426,41 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
             "Толщина дорог карты",
             format!("{}%", options.openkor.map_line_width_pct),
         ),
-        _ => (
+        19 => (
             "Масштаб иконок карты",
             format!("{}%", options.openkor.map_icon_scale_pct),
+        ),
+        20 => (
+            "Угол поворота руля",
+            format!("{}°", options.openkor.steering_wheel_deg),
+        ),
+        21 => (
+            "Обзор мышью / тачем",
+            if options.openkor.mouse_look {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        22 => (
+            "Чувств. обзора",
+            format!("{}%", options.openkor.mouse_look_sensitivity_pct),
+        ),
+        23 => (
+            "Взгляд в поворот",
+            if options.openkor.look_to_apex {
+                "Вкл".to_owned()
+            } else {
+                "Выкл".to_owned()
+            },
+        ),
+        _ => (
+            "Инерция кабины",
+            if options.openkor.cab_inertia_pct == 0 {
+                "Выкл".to_owned()
+            } else {
+                format!("{}%", options.openkor.cab_inertia_pct)
+            },
         ),
     }
 }
@@ -618,6 +652,43 @@ pub(super) fn step_graphics_row(
             options.save_openkor_ini(vfs);
             actions.push(options.display_hud_polish_action());
         }
+        20 => {
+            options.openkor.steering_wheel_deg = step_preset_u32(
+                options.openkor.steering_wheel_deg,
+                &STEERING_WHEEL_DEG_PRESETS,
+                dir,
+            );
+            options.save_openkor_ini(vfs);
+            actions.push(options.camera_settings_action());
+        }
+        21 => {
+            options.openkor.mouse_look = !options.openkor.mouse_look;
+            options.save_openkor_ini(vfs);
+            actions.push(options.camera_settings_action());
+        }
+        22 => {
+            options.openkor.mouse_look_sensitivity_pct = step_preset_u32(
+                options.openkor.mouse_look_sensitivity_pct,
+                &MOUSE_LOOK_SENS_PRESETS_PCT,
+                dir,
+            );
+            options.save_openkor_ini(vfs);
+            actions.push(options.camera_settings_action());
+        }
+        23 => {
+            options.openkor.look_to_apex = !options.openkor.look_to_apex;
+            options.save_openkor_ini(vfs);
+            actions.push(options.camera_settings_action());
+        }
+        24 => {
+            options.openkor.cab_inertia_pct = step_preset_u32(
+                options.openkor.cab_inertia_pct,
+                &CAB_INERTIA_PRESETS_PCT,
+                dir,
+            );
+            options.save_openkor_ini(vfs);
+            actions.push(options.camera_settings_action());
+        }
         _ => {}
     }
 }
@@ -638,6 +709,11 @@ pub(super) fn reset_graphics_defaults(
     options.openkor.zoom_xpyramid_centi = ZOOM_XPYRAMID_CENTI_DEFAULT;
     options.openkor.map_line_width_pct = 100;
     options.openkor.map_icon_scale_pct = 100;
+    options.openkor.steering_wheel_deg = STEERING_WHEEL_DEG_DEFAULT;
+    options.openkor.mouse_look = true;
+    options.openkor.mouse_look_sensitivity_pct = 100;
+    options.openkor.look_to_apex = false;
+    options.openkor.cab_inertia_pct = CAB_INERTIA_PCT_DEFAULT;
     options.openkor_cli_shadow.clear_graphics_shadows();
     options.openkor_cli_shadow.vsync = None;
     options.openkor_cli_shadow.max_fps = None;
@@ -648,6 +724,7 @@ pub(super) fn reset_graphics_defaults(
     actions.push(options.graphics_action());
     actions.push(options.pacing_action());
     actions.push(options.display_hud_polish_action());
+    actions.push(options.camera_settings_action());
     actions.push(UiAction::ApplyOptions(options.clone()));
 }
 

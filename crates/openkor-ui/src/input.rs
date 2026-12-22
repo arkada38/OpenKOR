@@ -375,6 +375,18 @@ impl UiOptions {
         }
     }
 
+    /// Builds a [`UiAction::SetOpenKorCameraSettings`] reflecting the active `[CAMERA]` feel settings.
+    #[must_use]
+    pub fn camera_settings_action(&self) -> UiAction {
+        UiAction::SetOpenKorCameraSettings {
+            steering_wheel_deg: self.openkor.steering_wheel_deg,
+            mouse_look: self.openkor.mouse_look,
+            mouse_look_sensitivity_pct: self.openkor.mouse_look_sensitivity_pct,
+            look_to_apex: self.openkor.look_to_apex,
+            cab_inertia_pct: self.openkor.cab_inertia_pct,
+        }
+    }
+
     /// Builds a [`UiAction::SetPresentationPacing`] reflecting the active `openkor` display settings.
     #[must_use]
     pub fn pacing_action(&self) -> UiAction {
@@ -702,8 +714,18 @@ pub enum UiAction {
         map_line_width_pct: u32,
         map_icon_scale_pct: u32,
     },
+    /// Update OpenKOR v0.3 presentation-only camera & steering feel (`openkor.ini` `[CAMERA]`, Deviation DEV-043).
+    SetOpenKorCameraSettings {
+        steering_wheel_deg: u32,
+        mouse_look: bool,
+        mouse_look_sensitivity_pct: u32,
+        look_to_apex: bool,
+        cab_inertia_pct: u32,
+    },
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),
+    /// Hot-reload `materials.ini` layers & PBR sidecar maps via `Vfs` without restarting (`dev_menu` Tab 5, Deviation DEV-045).
+    DevReloadMaterials,
     /// Run a `.scn` scenario file inside the live session (`dev_menu` Tab 6).
     DevRunScenarioFile { path: String },
     /// Stop any running live `.scn` scenario (`dev_menu` Tab 6).
@@ -1259,6 +1281,13 @@ pub fn touch_bottom_prompt_rect(
 }
 
 impl VirtualTouchControls {
+    /// Returns `true` when pointer `id` is currently owned by a virtual driving control.
+    #[inline]
+    #[must_use]
+    pub fn tracks_touch(&self, id: u64) -> bool {
+        self.touches.contains_key(&id)
+    }
+
     /// Updates touch state for an in-game touch event using full HUD/touch config and live
     /// telemetry, returning the new [`TouchDriveState`] plus any edge-triggered [`TouchHudHit`].
     #[allow(clippy::too_many_arguments)]
@@ -1362,17 +1391,10 @@ impl VirtualTouchControls {
                                 .contains(x, y)
                         {
                             hit = Some(TouchHudHit::BottomPromptZone);
-                        } else {
-                            // Still track unhandled touch so dragging into a pedal/steer zone works.
-                            self.touches.insert(
-                                id,
-                                ActiveTouch {
-                                    x,
-                                    y,
-                                    binding: TouchBinding::Driving,
-                                },
-                            );
                         }
+                        // Unhandled open-viewport touches stay unclaimed so `openkor-app` can
+                        // route them to touch camera look / pinch-zoom / double-tap recenter
+                        // without accidentally triggering pedals.
                     }
                 }
             }

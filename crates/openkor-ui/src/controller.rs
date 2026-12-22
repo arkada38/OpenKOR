@@ -604,7 +604,11 @@ impl UiController {
                     }
                     return (true, Vec::new());
                 }
+                if !self.options.show_touch_controls {
+                    return (false, Vec::new());
+                }
                 // In-game virtual touch driving controls (3-layer HUD + interactive zones)
+                let was_tracked = self.touch.tracks_touch(*id);
                 let (drive, hit) = self.touch.handle_touch_ex(
                     *id,
                     *phase,
@@ -617,6 +621,8 @@ impl UiController {
                     snap,
                     self.hud.map_mode,
                 );
+                let is_tracked = self.touch.tracks_touch(*id);
+                let consumed = was_tracked || is_tracked || hit.is_some();
                 self.touch_drive = drive;
                 let mut acts = Vec::new();
                 if let Some(hit) = hit {
@@ -736,8 +742,10 @@ impl UiController {
                 }
                 // Emit TouchDrive *after* quick/drawer handling so modal opens that call
                 // `clear_touches()` flush a cleared TouchDriveState instead of stuck pedals.
-                acts.insert(0, UiAction::TouchDrive(self.touch_drive));
-                (true, acts)
+                if consumed {
+                    acts.insert(0, UiAction::TouchDrive(self.touch_drive));
+                }
+                (consumed, acts)
             }
             UiInputEvent::TextInput(s) => {
                 self.tooltip.note_activity();
@@ -1165,8 +1173,11 @@ impl UiController {
                 s,
             );
         }
-        // Always call `dev_menu.draw` so persistent Mini-HUD / 3D labels / Scenario banner render even when closed
-        self.dev_menu.draw(&mut dl, snap, &self.options);
+        // Always call `dev_menu.draw` so persistent Mini-HUD / 3D labels / Scenario banner render
+        // even when closed, except during `F7` Photo Mode where only the Photo Mode overlay is shown.
+        if !snap.photo_mode_active {
+            self.dev_menu.draw(&mut dl, snap, &self.options);
+        }
         dl
     }
 
@@ -2161,6 +2172,7 @@ mod tests {
 
         // Touch quick buttons in MP must obey the same restrictions (no SP EscMenu/pause/F4/F5,
         // and no Map in Truckball).
+        ui.options.show_touch_controls = true;
         ui.economy = None;
         ui.screen = UiScreen::InGame;
         ui.hud.map_mode = crate::hud::MapMode::Off;
@@ -2865,5 +2877,77 @@ mod tests {
                 "missing expected touch HUD label {expected:?} in {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn touch_open_viewport_unconsumed_for_camera_while_pedals_consume() {
+        let mut ui = UiController::new(true, "Driver.pl1");
+        ui.screen = UiScreen::InGame;
+        let snap = HudSnapshot::default();
+        let vfs = MemoryVfs::new();
+
+        // 1. With virtual touch controls visible, open viewport touches stay unconsumed so
+        // the live session can drive touch camera look/pinch without tripping gas/brake.
+        ui.options.show_touch_controls = true;
+        let (consumed_open, acts_open) = ui.handle_input(
+            &UiInputEvent::Touch {
+                id: 10,
+                phase: crate::input::TouchPhase::Started,
+                x: 640.0,
+                y: 320.0,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(
+            !consumed_open && acts_open.is_empty(),
+            "open viewport touch must not be consumed by virtual driving HUD"
+        );
+        assert!(!ui.touch.tracks_touch(10));
+
+        // Touching the throttle pedal region must be consumed and emit TouchDrive.
+        let (_, _, gas) = crate::input::touch_control_rects_ex(1280.0, 720.0, ui.options.touch_hud);
+        let (consumed_gas, acts_gas) = ui.handle_input(
+            &UiInputEvent::Touch {
+                id: 11,
+                phase: crate::input::TouchPhase::Started,
+                x: gas.x + gas.w * 0.5,
+                y: gas.y + gas.h * 0.5,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(consumed_gas, "gas pedal touch must be consumed by HUD");
+        assert!(
+            acts_gas
+                .iter()
+                .any(|a| matches!(a, UiAction::TouchDrive(_)))
+        );
+        assert!(ui.touch.tracks_touch(11));
+
+        // 2. With virtual touch controls hidden (desktop touchscreen), even the pedal region
+        // must remain unconsumed so invisible pedals never steal touch camera gestures.
+        ui.clear_touches();
+        ui.options.show_touch_controls = false;
+        let (consumed_hidden, acts_hidden) = ui.handle_input(
+            &UiInputEvent::Touch {
+                id: 12,
+                phase: crate::input::TouchPhase::Started,
+                x: gas.x + gas.w * 0.5,
+                y: gas.y + gas.h * 0.5,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(
+            !consumed_hidden && acts_hidden.is_empty(),
+            "hidden touch HUD must not consume touches"
+        );
     }
 }

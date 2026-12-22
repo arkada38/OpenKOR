@@ -19,8 +19,10 @@ pub const MAX_STEP_DT_SECS: f64 = 0.25;
 const MAX_SUBSTEPS_PER_FRAME: u32 = 8;
 
 mod config;
+mod cutscenes;
 mod input_ffb;
 mod interp;
+mod photo_mode;
 mod renderer;
 mod session;
 mod windscreen;
@@ -29,10 +31,16 @@ mod windscreen;
 mod tests;
 
 pub use config::{
-    FreeCamState, LiveGameConfig, PresentationPacing, extract_camera_yaw, next_screenshot_path,
-    rain_sound_gain_for_altitude, resolution_from_video_flag,
+    CameraFeelState, FreeCamState, LiveGameConfig, PresentationPacing, TouchCameraGesture,
+    TouchCameraState, extract_camera_yaw, next_screenshot_path, rain_sound_gain_for_altitude,
+    resolution_from_video_flag,
+};
+pub use cutscenes::{
+    BUILTIN_CUTSCENES, BenchmarkStats, BenchmarkSummary, CutsceneDef, CutsceneKind, CutscenePlayer,
+    find_builtin_cutscene,
 };
 pub use input_ffb::ControllerProfile;
+pub use photo_mode::{PhotoCapturePhase, PhotoModeState, PresentationEnvOverride};
 pub use renderer::{LiveWorldRenderer, build_live_weather_params, retail_top_mirror_rects};
 pub use session::LiveGameSession;
 pub use windscreen::WindscreenRainState;

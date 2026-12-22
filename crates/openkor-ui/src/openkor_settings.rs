@@ -39,6 +39,35 @@ pub const MAP_LINE_WIDTH_PCT_MAX: u32 = 200;
 pub const MAP_ICON_SCALE_PCT_MIN: u32 = 75;
 /// Maximum map/minimap icon and label scale percentage (`175%`).
 pub const MAP_ICON_SCALE_PCT_MAX: u32 = 175;
+/// Default full lock-to-lock 3D cabin steering wheel rotation in degrees (`900°` = 2.5 turns).
+pub const STEERING_WHEEL_DEG_DEFAULT: u32 = 900;
+/// Discrete UI presets for full lock-to-lock 3D cabin steering wheel rotation (`180°` = Classic retail).
+pub const STEERING_WHEEL_DEG_PRESETS: [u32; 4] = [180, 540, 720, 900];
+/// Minimum mouse-look sensitivity percentage (`25%`).
+pub const MOUSE_LOOK_SENS_PCT_MIN: u32 = 25;
+/// Maximum mouse-look sensitivity percentage (`200%`).
+pub const MOUSE_LOOK_SENS_PCT_MAX: u32 = 200;
+/// Discrete UI presets for mouse-look sensitivity (`%`).
+pub const MOUSE_LOOK_SENS_PRESETS_PCT: [u32; 6] = [50, 75, 100, 125, 150, 200];
+/// Maximum presentation-only cab camera inertia percentage (`100%`).
+pub const CAB_INERTIA_PCT_MAX: u32 = 100;
+/// Default presentation-only cab camera inertia percentage (`50%`).
+pub const CAB_INERTIA_PCT_DEFAULT: u32 = 50;
+/// Discrete UI presets for cab camera inertia (`0%` = Classic rigid cab).
+pub const CAB_INERTIA_PRESETS_PCT: [u32; 5] = [0, 25, 50, 75, 100];
+
+/// Clamps steering wheel lock-to-lock angle to the valid range `[180, 900]` degrees.
+#[inline]
+#[must_use]
+pub const fn normalize_steering_wheel_deg(deg: u32) -> u32 {
+    if deg < 180 {
+        180
+    } else if deg > 900 {
+        900
+    } else {
+        deg
+    }
+}
 
 /// Discrete UI presets for 3D Render Scale (`0` = HiDPI Auto, otherwise explicit `%`).
 pub const RENDER_SCALE_PRESETS_PCT: [u32; 9] =
@@ -415,6 +444,17 @@ pub struct OpenKorSettings {
     pub map_line_width_pct: u32,
     /// Full-map and minimap icon/label scale (`75..=175`, default `100`).
     pub map_icon_scale_pct: u32,
+    // [CAMERA] (Deviation DEV-043: strictly presentation-only driving feel & camera controls)
+    /// Full lock-to-lock 3D cabin steering wheel rotation in degrees (`180` Classic .. `900`, default `900`).
+    pub steering_wheel_deg: u32,
+    /// Enables RMB-drag mouse look in cab & exterior chase views + mouse-wheel chase zoom.
+    pub mouse_look: bool,
+    /// Mouse-look sensitivity percentage (`25..=200`, default `100`).
+    pub mouse_look_sensitivity_pct: u32,
+    /// Gently turns the in-cab camera into the steering direction when driving forward.
+    pub look_to_apex: bool,
+    /// Presentation-only cab head inertia intensity (`0..=100`, `0` = Classic rigid cab, default `50`).
+    pub cab_inertia_pct: u32,
     // [TOUCH]
     pub touch_hud: TouchHudConfig,
 }
@@ -443,6 +483,11 @@ impl Default for OpenKorSettings {
             top_hud: TopHudConfig::default(),
             map_line_width_pct: 100,
             map_icon_scale_pct: 100,
+            steering_wheel_deg: STEERING_WHEEL_DEG_DEFAULT,
+            mouse_look: true,
+            mouse_look_sensitivity_pct: 100,
+            look_to_apex: false,
+            cab_inertia_pct: CAB_INERTIA_PCT_DEFAULT,
             touch_hud: TouchHudConfig {
                 steer_mode: TouchSteerMode::Buttons,
                 safe_inset_px: if cfg!(target_os = "android") { 36 } else { 0 },
@@ -693,6 +738,23 @@ impl OpenKorSettings {
             s.map_icon_scale_pct = v.clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX);
         }
 
+        if let Some(v) = parse_u32_field(&doc, "CAMERA", "steering_wheel_deg") {
+            s.steering_wheel_deg = normalize_steering_wheel_deg(v);
+        }
+        if let Some(v) = parse_bool_field(&doc, "CAMERA", "mouse_look") {
+            s.mouse_look = v;
+        }
+        if let Some(v) = parse_u32_field(&doc, "CAMERA", "mouse_look_sensitivity_pct") {
+            s.mouse_look_sensitivity_pct =
+                v.clamp(MOUSE_LOOK_SENS_PCT_MIN, MOUSE_LOOK_SENS_PCT_MAX);
+        }
+        if let Some(v) = parse_bool_field(&doc, "CAMERA", "look_to_apex") {
+            s.look_to_apex = v;
+        }
+        if let Some(v) = parse_u32_field(&doc, "CAMERA", "cab_inertia_pct") {
+            s.cab_inertia_pct = v.min(CAB_INERTIA_PCT_MAX);
+        }
+
         if let Some(v) = doc.get_utf8("TOUCH", "steer_mode") {
             let trimmed = v.trim();
             if trimmed.eq_ignore_ascii_case("slider") {
@@ -822,6 +884,25 @@ impl OpenKorSettings {
             "map_icon_scale_pct={}\r\n",
             self.map_icon_scale_pct
                 .clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX)
+        ));
+        out.push_str("\r\n[CAMERA]\r\n");
+        out.push_str(&format!(
+            "steering_wheel_deg={}\r\n",
+            normalize_steering_wheel_deg(self.steering_wheel_deg)
+        ));
+        out.push_str(&format!("mouse_look={}\r\n", i32::from(self.mouse_look)));
+        out.push_str(&format!(
+            "mouse_look_sensitivity_pct={}\r\n",
+            self.mouse_look_sensitivity_pct
+                .clamp(MOUSE_LOOK_SENS_PCT_MIN, MOUSE_LOOK_SENS_PCT_MAX)
+        ));
+        out.push_str(&format!(
+            "look_to_apex={}\r\n",
+            i32::from(self.look_to_apex)
+        ));
+        out.push_str(&format!(
+            "cab_inertia_pct={}\r\n",
+            self.cab_inertia_pct.min(CAB_INERTIA_PCT_MAX)
         ));
         out.push_str("\r\n[TOUCH]\r\n");
         out.push_str(&format!("steer_mode={steer_str}\r\n"));
@@ -1346,5 +1427,32 @@ mod tests {
         assert_eq!(disk2.reflections, ReflectionQuality::Medium);
         assert!(disk2.bloom && !disk2.ao && disk2.fxaa);
         assert!(disk2.vsync, "unrelated --no-vsync shadow remains intact");
+    }
+
+    #[test]
+    fn camera_feel_settings_roundtrip_and_clamp() {
+        let mut s = OpenKorSettings::default();
+        assert_eq!(s.steering_wheel_deg, STEERING_WHEEL_DEG_DEFAULT);
+        assert!(s.mouse_look);
+        assert_eq!(s.mouse_look_sensitivity_pct, 100);
+        assert!(!s.look_to_apex);
+        assert_eq!(s.cab_inertia_pct, CAB_INERTIA_PCT_DEFAULT);
+
+        s.steering_wheel_deg = 720;
+        s.mouse_look = false;
+        s.mouse_look_sensitivity_pct = 150;
+        s.look_to_apex = true;
+        s.cab_inertia_pct = 75;
+        let ini = s.encode_ini();
+        assert!(ini.contains("[CAMERA]"));
+        let parsed = OpenKorSettings::parse_openkor_ini(ini.as_bytes());
+        assert_eq!(parsed, s);
+
+        let clamped = OpenKorSettings::parse_openkor_ini(
+            b"[CAMERA]\r\nsteering_wheel_deg=9999\r\nmouse_look_sensitivity_pct=5\r\ncab_inertia_pct=500\r\n",
+        );
+        assert_eq!(clamped.steering_wheel_deg, 900);
+        assert_eq!(clamped.mouse_look_sensitivity_pct, MOUSE_LOOK_SENS_PCT_MIN);
+        assert_eq!(clamped.cab_inertia_pct, CAB_INERTIA_PCT_MAX);
     }
 }

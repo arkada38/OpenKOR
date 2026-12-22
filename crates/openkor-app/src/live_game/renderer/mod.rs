@@ -32,8 +32,11 @@ use openkor_world::weather::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use super::config::{FreeCamState, active_sea_cluster, discrete_cab_look_yaw, extract_camera_yaw};
+use super::config::{
+    CameraFeelState, FreeCamState, active_sea_cluster, discrete_cab_look_yaw, extract_camera_yaw,
+};
 use super::interp::InterpPoseCache;
+use super::photo_mode::PresentationEnvOverride;
 use super::windscreen::WindscreenRainState;
 use fx::{
     BulletDustFx, BurningDebrisFx, DebrisChunkFx, FireFlashLightFx, GasPumpBurstFx,
@@ -48,6 +51,7 @@ use passes::{MirrorPassCtx, MirrorSubviewSpec, RenderFrameCtx};
 enum RenderPassMode<'a> {
     Live {
         free_cam: Option<&'a FreeCamState>,
+        env_override: Option<PresentationEnvOverride>,
         alpha: f32,
     },
     Warmup,
@@ -212,6 +216,8 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) cab_dash_cache: BTreeMap<NodeId, CabDashboardParts>,
     pub(in crate::live_game) chase_panel_parts: Option<ChasePanelParts>,
     pub(in crate::live_game) cab_look_yaw: f32,
+    /// Presentation-only 900-deg steering wheel, mouse look, look-to-apex, and cab inertia (DEV-043).
+    pub cam_feel: CameraFeelState,
     pub(in crate::live_game) interp: InterpPoseCache,
     pub(in crate::live_game) sky_root: Option<NodeId>,
     sky_space: Option<NodeId>,
@@ -373,6 +379,7 @@ impl LiveWorldRenderer {
             cab_dash_cache: BTreeMap::new(),
             chase_panel_parts: None,
             cab_look_yaw: 0.0,
+            cam_feel: CameraFeelState::default(),
             interp: InterpPoseCache::default(),
             sky_root: None,
             sky_space: None,
@@ -1297,6 +1304,75 @@ impl LiveWorldRenderer {
         Ok(batches)
     }
 
+    /// Combined interior cab look yaw (`cab_look_yaw` + mouse look + look-to-apex, Deviation DEV-043).
+    #[inline]
+    #[must_use]
+    pub fn effective_cab_look_yaw(&self) -> f32 {
+        self.cab_look_yaw + self.cam_feel.cab_mouse_yaw + self.cam_feel.cab_apex_yaw
+    }
+
+    /// Single source of truth for top rear-view mirror visibility across 2D HUD bezel,
+    /// SSR trailing pass, and TBDR pass so bezel and 3D mirror never desync during mouse look.
+    #[inline]
+    #[must_use]
+    pub fn should_show_top_mirror(&self, in_cab_view: bool) -> bool {
+        in_cab_view
+            && self.show_mirror
+            && self.effective_cab_look_yaw().abs() < 0.25
+            && self.cam_feel.cab_mouse_pitch.abs() < 0.16
+    }
+
+    /// Resolves the live presentation camera-to-world matrix (including interior mouse-look/inertia
+    /// or exterior chase mouse orbit/zoom) without mutating simulation state.
+    #[must_use]
+    pub fn resolve_live_camera_world(&self, host: &NativeWorldHost, eff_alpha: f32) -> Mat3x4 {
+        let in_cab_view = host.world.core.player_view.camera_mode_1400 == 0;
+        let base_cam = self.interp.interpolate_camera(host, eff_alpha);
+        if in_cab_view {
+            let target_yaw = discrete_cab_look_yaw(host.world.core.player_view.look_dir_1396);
+            if let Some(local_head) = self
+                .cam_feel
+                .cab_local_head_matrix(self.cab_look_yaw - target_yaw)
+            {
+                return local_head.mul_mat(&base_cam);
+            }
+            return base_cam;
+        }
+        if self.cam_feel.has_chase_offset()
+            && let Some(pp) = host
+                .world
+                .core
+                .player_view
+                .validated_player_car(&host.world.core.vehicles)
+                .and_then(|pcar| {
+                    let v = host.world.core.vehicles.get(pcar)?;
+                    let b = host.world.core.fleet.get(v.body)?;
+                    let curr = b.item.mat692.mul_mat(&b.item.mat500);
+                    Some(self.interp.interpolate_vehicle_pos(pcar, curr, eff_alpha))
+                })
+        {
+            return self.cam_feel.apply_chase_orbit(&base_cam, pp);
+        }
+        base_cam
+    }
+
+    /// Hot-reloads stacked `materials.ini` rules via `vfs`, reclassifies mounted clusters, and
+    /// evicts cached PBR sidecar GPU textures so modified PNG maps reload on the next frame
+    /// (Deviation DEV-045). Returns `(override_rule_count, evicted_pbr_sets)`.
+    pub fn reload_materials_and_pbr(
+        &mut self,
+        engine: &mut RenderEngine,
+        vfs: &dyn openkor_vfs::Vfs,
+    ) -> (usize, usize) {
+        let res = self
+            .assets
+            .reload_materials_and_pbr(engine, vfs, "materials.ini");
+        self.material_overrides_loaded = true;
+        self.invalidate_env_probe_cache();
+        self.invalidate_shadow_caches();
+        res
+    }
+
     /// Renders one complete frame of the live world into `engine` while unconditionally restoring
     /// every temporary `SceneGraph` mutation before returning (strict Oracle invariance).
     pub fn render(
@@ -1308,10 +1384,30 @@ impl LiveWorldRenderer {
         windscreen: Option<&mut WindscreenRainState>,
         ui_renderer: Option<&mut UiRenderer>,
     ) -> Result<usize, RenderError> {
+        self.render_with_env(engine, host, free_cam, None, alpha, windscreen, ui_renderer)
+    }
+
+    /// Renders one live world frame with an optional presentation-only environment override
+    /// (`Photo Mode` / `Cutscenes`, Deviations DEV-044 / DEV-045) without mutating simulation state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_env(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &mut NativeWorldHost,
+        free_cam: Option<&FreeCamState>,
+        env_override: Option<PresentationEnvOverride>,
+        alpha: f32,
+        windscreen: Option<&mut WindscreenRainState>,
+        ui_renderer: Option<&mut UiRenderer>,
+    ) -> Result<usize, RenderError> {
         self.render_inner(
             engine,
             host,
-            RenderPassMode::Live { free_cam, alpha },
+            RenderPassMode::Live {
+                free_cam,
+                env_override,
+                alpha,
+            },
             windscreen,
             ui_renderer,
         )
@@ -1344,9 +1440,13 @@ impl LiveWorldRenderer {
         mut windscreen: Option<&mut WindscreenRainState>,
         mut ui_renderer: Option<&mut UiRenderer>,
     ) -> Result<usize, RenderError> {
-        let (free_cam, alpha, skip_terrain_solid_trees) = match mode {
-            RenderPassMode::Live { free_cam, alpha } => (free_cam, alpha, false),
-            RenderPassMode::Warmup => (None, 1.0, true),
+        let (free_cam, env_override, alpha, skip_terrain_solid_trees) = match mode {
+            RenderPassMode::Live {
+                free_cam,
+                env_override,
+                alpha,
+            } => (free_cam, env_override, alpha, false),
+            RenderPassMode::Warmup => (None, None, 1.0, true),
         };
         self.sync_with_host(engine, host);
         let (prewarm_max, prewarm_budget) = if skip_terrain_solid_trees {
@@ -1371,11 +1471,13 @@ impl LiveWorldRenderer {
         let in_free_cam = free_cam.is_some_and(|fc| fc.active);
         let dt_f32 = (host.env.clock.main_view_dt as f32).max(1.0 / 60.0);
 
-        // Read-only interior cab left/right look delta (`cab_look_yaw` is slewed in `step_sim`
-        // at real render `dt` so redraws never double-step and 60/144/240 Hz match identically).
-        let cab_look_delta = if !in_free_cam && host.world.core.player_view.camera_mode_1400 == 0 {
+        // Read-only interior cab head transform (`cab_look_yaw` + mouse look + apex + inertia,
+        // all stepped strictly in `step_sim` at real render `dt`; Deviation DEV-043).
+        let in_cab_view = !in_free_cam && host.world.core.player_view.camera_mode_1400 == 0;
+        let cab_local_head = if in_cab_view {
             let target_yaw = discrete_cab_look_yaw(host.world.core.player_view.look_dir_1396);
-            Some(self.cab_look_yaw - target_yaw)
+            self.cam_feel
+                .cab_local_head_matrix(self.cab_look_yaw - target_yaw)
         } else {
             None
         };
@@ -1387,12 +1489,7 @@ impl LiveWorldRenderer {
                 let vm = fc.view_matrix();
                 (fc.pos, fc.yaw, vm.inverse(), vm)
             } else {
-                let base_cam = self.interp.interpolate_camera(host, eff_alpha);
-                let cw = if let Some(delta) = cab_look_delta.filter(|d| d.abs() > 1e-5) {
-                    Mat3x4::rotation_z(delta).mul_mat(&base_cam)
-                } else {
-                    base_cam
-                };
+                let cw = self.resolve_live_camera_world(host, eff_alpha);
                 let pos = Vec3::new(cw.m[9], cw.m[10], cw.m[11]);
                 let fwd = Vec3::new(cw.m[3], cw.m[4], cw.m[5]);
                 let yaw = extract_camera_yaw(fwd);
@@ -1402,25 +1499,41 @@ impl LiveWorldRenderer {
         let sim_game_time = host.env.clock.game_time;
         let render_frame_time = self.interp.interpolate_game_time(sim_game_time, eff_alpha);
 
-        // 2. Build live weather parameters from `NativeHostEnv::last_weather`.
-        let weather_wave = host.world.core.weather.state.wave_value(0.0) as f32;
-        let under_roof = host.env.roof_cover_active
-            || host
-                .env
-                .last_weather
-                .as_ref()
-                .is_some_and(|w| w.sky.clear_windscreen_rain);
-        let rain_wind_y = host
-            .env
-            .last_weather
-            .as_ref()
-            .map_or(0.0, |w| w.advance.lamp_level);
-        let mut live_weather = if let Some(ref w_out) = host.env.last_weather {
+        // 2. Build live weather parameters from `NativeHostEnv::last_weather` or a strictly
+        //    presentation-only cloned `WeatherRuntime` preview (Photo Mode / Cutscenes, DEV-044/045).
+        let preview_weather = env_override
+            .filter(|ov| ov.hour.is_some() || ov.weather_level.is_some())
+            .map(|ov| {
+                host.world.core.weather.preview_presentation_weather(
+                    ov.hour,
+                    ov.weather_level,
+                    host.env.clock.main_view_time,
+                )
+            });
+        let (active_w_out, weather_hour, weather_wave): (Option<&SimWeatherFrameOutput>, f64, f32) =
+            if let Some((ref w_out, eff_hour, wave)) = preview_weather {
+                (Some(w_out), eff_hour, wave)
+            } else {
+                (
+                    host.env.last_weather.as_ref(),
+                    host.world.core.weather.active_hour(),
+                    host.world.core.weather.state.wave_value(0.0) as f32,
+                )
+            };
+        let under_roof = !in_free_cam
+            && (host.env.roof_cover_active
+                || active_w_out.is_some_and(|w| w.sky.clear_windscreen_rain));
+        let rain_wind_y = active_w_out.map_or(0.0, |w| w.advance.lamp_level);
+        let mut live_weather = if let Some(w_out) = active_w_out {
             build_live_weather_params(
                 w_out,
-                host.world.core.weather.active_hour(),
+                weather_hour,
                 weather_wave,
-                host.env.lightning_flags,
+                if preview_weather.is_some() {
+                    0
+                } else {
+                    host.env.lightning_flags
+                },
                 render_frame_time,
             )
         } else {
@@ -1472,7 +1585,12 @@ impl LiveWorldRenderer {
         // to both cab (`0`) and exterior chase/bumper (`1`) views; otherwise preserve exact retail
         // cab-only `cab_xpyramid` (`1.2..=2.0`) and chase `2.0`.
         let cam_mode = host.world.core.player_view.camera_mode_1400;
-        let xpyr = if !in_free_cam && self.unified_zoom && (cam_mode == 0 || cam_mode == 1) {
+        let xpyr = if let Some(fc_fov) = free_cam
+            .filter(|fc| fc.active)
+            .and_then(|fc| fc.fov_xpyramid)
+        {
+            fc_fov.clamp(0.85, 2.4)
+        } else if !in_free_cam && self.unified_zoom && (cam_mode == 0 || cam_mode == 1) {
             self.zoom_xpyramid.clamp(1.0, 2.4)
         } else if !in_free_cam && cam_mode == 0 {
             self.cab_xpyramid.clamp(1.2, 2.0)
@@ -1488,7 +1606,7 @@ impl LiveWorldRenderer {
         // Retail `Sun_FlareStep` (`TaskLightOnGlass::Process`): always update `sun_s0` day & night
         // so `sun_g0`, `moon_g0`, and `sky_lamp*` track the sun/moon ephemeris around the camera;
         // `sun_obj_hide_128` (`kFlagInvertGate`) gates ONLY `sun_g1`.
-        if let Some(ref w_out) = host.env.last_weather {
+        if let Some(w_out) = active_w_out {
             let fwd = Vec3::new(cam_world.m[3], cam_world.m[4], cam_world.m[5]);
             let cam_pitch = f64::from(fwd.z.clamp(-1.0, 1.0)).asin();
             let flare_flags = if w_out.sky.sun_obj_hide_128 {
@@ -1526,8 +1644,14 @@ impl LiveWorldRenderer {
             csm_strength,
         );
         let curr_wiper_rot_y = windscreen.as_deref().map_or(0.0, |ws| ws.wiper_rot_y());
-        let cab_snap =
-            self.snapshot_player_cab(host, &veh_snap, curr_wiper_rot_y, eff_alpha, cab_look_delta);
+        let cab_snap = self.snapshot_player_cab(
+            host,
+            &veh_snap,
+            curr_wiper_rot_y,
+            eff_alpha,
+            in_cab_view,
+            cab_local_head,
+        );
         let player_car = veh_snap.player_car;
         let player_interp_world = veh_snap.player_interp_world;
         let vehicle_items = veh_snap.items;
@@ -1751,10 +1875,13 @@ impl LiveWorldRenderer {
             // Collect visible room graphs across active roots so `all_seen_rooms` and
             // `main_visible_trees` are available for both CSM phantom-tree suppression and
             // once-per-frame terrain foliage preparation without splitting the main `ScenePass`.
+            // Use multi-room visibility whenever Free Cam / Photo Mode / Cutscene OR exterior
+            // chase orbit/zoom shifts the camera away from retail's `camera_room`, preventing
+            // portal back-side culling from slicing adjacent rooms along a room seam.
             let active_roots = select_live_roots(
                 host,
                 cam_pos,
-                in_free_cam,
+                in_free_cam || self.cam_feel.has_chase_offset(),
                 &main_mvp,
                 main_cam.near_z,
                 main_cam.far_z,
@@ -2461,10 +2588,9 @@ impl LiveWorldRenderer {
                 // (`PostSsr1x` with fused CabComposite when `ssr_active`, or unbroken MSAA
                 // `ScenePass` during standalone Desktop GTAO).
                 let want_top_mirror = !active_roots.is_empty()
-                    && !in_free_cam
-                    && host.world.core.player_view.camera_mode_1400 == 0
-                    && self.show_mirror
-                    && self.cab_look_yaw.abs() < 0.15
+                    && self.should_show_top_mirror(
+                        !in_free_cam && host.world.core.player_view.camera_mode_1400 == 0,
+                    )
                     && native_w >= 160
                     && native_h >= 120;
                 if want_top_mirror && let Some(&mirror_root) = active_roots.first() {
@@ -2990,9 +3116,21 @@ pub(super) fn select_live_roots(
 ) -> Vec<NodeId> {
     let mut roots: Vec<NodeId> = Vec::new();
     if !in_free_cam
-        && let Some(cam_rid) = NativeSceneAdapter::decode_node(host.env.scene.camera_room)
+        && let Some(mut cam_rid) = NativeSceneAdapter::decode_node(host.env.scene.camera_room)
         && host.env.scene.graph.node(cam_rid).is_some_and(|n| n.alive)
     {
+        let base_m = host.env.scene.camera_matrix;
+        let base_pos = Vec3::new(base_m.m[9], base_m.m[10], base_m.m[11]);
+        if (cam_pos - base_pos).length_sq() > 1e-4
+            && let Some(crossed) = host
+                .env
+                .scene
+                .graph
+                .query_room_transition(cam_rid, base_pos, cam_pos, None)
+            && host.env.scene.graph.node(crossed).is_some_and(|n| n.alive)
+        {
+            cam_rid = crossed;
+        }
         roots.push(cam_rid);
         return roots;
     }

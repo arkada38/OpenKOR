@@ -12,6 +12,7 @@ use openkor_ui::{
 use openkor_world::ui_hooks::{UiContextPanelData, UiExchangeScreenData};
 
 use super::super::config::extract_camera_yaw;
+use super::super::cutscenes::BUILTIN_CUTSCENES;
 use super::super::input_ffb::format_f1_binding_label;
 use super::super::renderer::{project_world_to_screen, retail_top_mirror_rects};
 use super::LiveGameSession;
@@ -147,9 +148,14 @@ impl LiveGameSession {
         } else {
             self.cached_map_bounds = [-1000.0, -1000.0, 1000.0, 1000.0];
         }
-        // Discover any `.scn` scenarios via VFS if present.
+        // Populate built-in showcase cutscenes & benchmark tours first (Deviation DEV-045),
+        // followed by any `.scn` test scenarios discovered via VFS (`tests/scenarios`).
+        let mut scns: Vec<String> = BUILTIN_CUTSCENES
+            .iter()
+            .map(|c| c.title.to_owned())
+            .collect();
         if let Ok(entries) = self.host.env.vfs.list_dir("tests/scenarios") {
-            let mut scns: Vec<String> = entries
+            let mut file_scns: Vec<String> = entries
                 .into_iter()
                 .filter_map(|e| {
                     e.name
@@ -157,9 +163,10 @@ impl LiveGameSession {
                         .then(|| format!("tests/scenarios/{}", e.name))
                 })
                 .collect();
-            scns.sort();
-            self.cached_scenarios = Arc::from(scns);
+            file_scns.sort();
+            scns.extend(file_scns);
         }
+        self.cached_scenarios = Arc::from(scns);
         // Populate `dev_menu` Tab 1 vehicle & semitrailer catalogs from `TruckWorld`.
         let dm_cat = self.host.ui_dm_catalog();
         self.cached_dm_vehicles = dm_cat
@@ -198,13 +205,13 @@ impl LiveGameSession {
         let (vw, vh) = self.viewport_size;
         let world_ready = self.is_world_ready();
         let in_cab_view = self.host.world.core.player_view.camera_mode_1400 == 0;
+        let override_cam_active = self.has_override_cam();
         let mirror_frame_rect = if world_ready
-            && self.renderer.show_mirror
-            && !self.free_cam.active
-            && in_cab_view
+            && self
+                .renderer
+                .should_show_top_mirror(!override_cam_active && in_cab_view)
             && vw >= 160
             && vh >= 120
-            && self.renderer.cab_look_yaw.abs() < 0.15
         {
             self.renderer
                 .last_top_mirror_rect
@@ -212,7 +219,7 @@ impl LiveGameSession {
         } else {
             None
         };
-        let side_mirrors = if world_ready && !self.free_cam.active && in_cab_view {
+        let side_mirrors = if world_ready && !override_cam_active && in_cab_view {
             self.renderer.last_side_mirrors.clone()
         } else {
             Vec::new()
@@ -236,7 +243,7 @@ impl LiveGameSession {
             raining: !self.host.world.core.weather.active_stillness().is_nan()
                 && self.host.world.core.weather.active_stillness() > 0.08,
             camera_chase: !in_cab_view,
-            free_cam_active: self.free_cam.active,
+            free_cam_active: override_cam_active,
             fps: self.last_fps,
             pager: self.pager_state.clone(),
             mirror_frame_rect,
@@ -249,6 +256,9 @@ impl LiveGameSession {
             scenario_files: Arc::clone(&self.cached_scenarios),
             map_line_width_pct: self.ui.options.openkor.map_line_width_pct,
             map_icon_scale_pct: self.ui.options.openkor.map_icon_scale_pct,
+            photo_mode_active: self.photo_mode.active,
+            cutscene_active: self.active_cutscene.is_some(),
+            photo_mode: self.photo_mode.build_overlay(),
             ..HudSnapshot::default()
         };
 
@@ -869,7 +879,16 @@ impl LiveGameSession {
                 }
             }
         }
-        if let Some((name, runner)) = &self.dev_scenario_runner {
+        if let Some(cs) = &self.active_cutscene {
+            snap.dev_scenario_banner = Some(DevScenarioBanner {
+                running: !cs.finished,
+                error: false,
+                name: cs.def.title.to_owned(),
+                current_step: cs.current_segment,
+                total_steps: cs.total_segments,
+                status_line: cs.status_line(),
+            });
+        } else if let Some((name, runner)) = &self.dev_scenario_runner {
             snap.dev_scenario_banner = Some(DevScenarioBanner {
                 running: !runner.finished,
                 error: self.dev_scenario_error,

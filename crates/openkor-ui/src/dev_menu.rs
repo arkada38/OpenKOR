@@ -1362,7 +1362,7 @@ impl DevMenuState {
             self.set_status("Ближайший ИИ-трафик сброшен");
             return;
         }
-        if UiRect::new(cx, cy + 158.0, 340.0, 26.0).contains(lx, ly) {
+        if UiRect::new(cx, cy + 158.0, 166.0, 26.0).contains(lx, ly) {
             let mask = options.supported_msaa_mask | 0b001;
             let next = step_supported_msaa(options.openkor.msaa_samples, mask, 1);
             if next == options.openkor.msaa_samples && (mask & 0b110) == 0 {
@@ -1377,6 +1377,11 @@ impl DevMenuState {
                 options.save_openkor_ini(vfs);
                 self.set_status(format!("MSAA: {}", msaa_label(next)));
             }
+            return;
+        }
+        if UiRect::new(cx + 174.0, cy + 158.0, 166.0, 26.0).contains(lx, ly) {
+            actions.push(UiAction::DevReloadMaterials);
+            self.set_status("Перезагрузка materials.ini и PBR-карт...");
         }
     }
 
@@ -2459,14 +2464,22 @@ impl DevMenuState {
             false,
             clr.contains(px, py),
         );
-        let msaa_rect = UiRect::new(cx, cy + 158.0, 340.0, 26.0);
-        let msaa_btn_lbl = format!("MSAA (сглаживание 3D): {}", msaa_label(self.msaa_samples));
+        let msaa_rect = UiRect::new(cx, cy + 158.0, 166.0, 26.0);
+        let msaa_btn_lbl = format!("MSAA: {}", msaa_label(self.msaa_samples));
         dm_button(
             dl,
             msaa_rect,
             &msaa_btn_lbl,
             false,
             msaa_rect.contains(px, py),
+        );
+        let reload_pbr_rect = UiRect::new(cx + 174.0, cy + 158.0, 166.0, 26.0);
+        dm_button(
+            dl,
+            reload_pbr_rect,
+            "Hot-Reload PBR",
+            false,
+            reload_pbr_rect.contains(px, py),
         );
 
         let bottom_gap = 10.0;
@@ -2603,7 +2616,7 @@ impl DevMenuState {
             1.0,
             UiColor::rgba(180, 215, 250, 255),
             TextAlign::Left,
-            "Тестовые сценарии (.scn):",
+            "Кат-сцены, бенчмарк и сценарии (.scn):",
         );
         let slist = UiRect::new(cx, cy + 22.0, left_w, (ch_in - 28.0).max(120.0));
         dl.panel(
@@ -2696,7 +2709,7 @@ impl DevMenuState {
             Some(b) => ("Статус: ГОТОВ".to_owned(), b.status_line.as_str()),
             None => (
                 "Статус: ГОТОВ".to_owned(),
-                "Выберите .scn файл и нажмите Запустить",
+                "Выберите кат-сцену или .scn и нажмите Запустить",
             ),
         };
         dl.text(

@@ -376,6 +376,40 @@ impl SceneAssetBank {
         self.set_material_overrides(overrides);
     }
 
+    /// Hot-reloads `materials.ini` across all `vfs` layers, reclassifies mounted clusters,
+    /// destroys uploaded PBR sidecar GPU textures, and clears sidecar directory caches so edited
+    /// `*_normal`/`*_roughness`/`*_metallic`/`*_emissive.png` maps reload on the next frame
+    /// (Deviation DEV-045). Returns `(override_rule_count, evicted_pbr_sets)`.
+    pub fn reload_materials_and_pbr(
+        &mut self,
+        engine: &mut RenderEngine,
+        vfs: &dyn Vfs,
+        path: &str,
+    ) -> (usize, usize) {
+        let overrides = MaterialOverrides::load_from_vfs(vfs, path);
+        let rule_count = overrides.len();
+        self.set_material_overrides(overrides);
+        let sidecars = std::mem::take(&mut self.pbr_sidecars);
+        let mut evicted_sets = 0usize;
+        for (_, maps) in sidecars {
+            if !maps.is_empty() {
+                evicted_sets += 1;
+            }
+            if maps.normal.is_valid() {
+                engine.destroy_texture(maps.normal);
+            }
+            if maps.roughness_metallic.is_valid() {
+                engine.destroy_texture(maps.roughness_metallic);
+            }
+            if maps.emissive.is_valid() {
+                engine.destroy_texture(maps.emissive);
+            }
+        }
+        self.pbr_sidecar_count = 0;
+        self.pbr_dir_pngs.clear();
+        (rule_count, evicted_sets)
+    }
+
     /// Replaces the active `materials.ini` override table and reclassifies registered clusters.
     pub fn set_material_overrides(&mut self, overrides: MaterialOverrides) {
         self.material_overrides = overrides;
