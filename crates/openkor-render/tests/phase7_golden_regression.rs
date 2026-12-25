@@ -1094,3 +1094,517 @@ fn golden_6_pbr_mod_sidecars_and_stacked_materials_modern_vs_classic() {
     engine.destroy_texture(albedo_tex);
     assert_eq!(bank.cached_texture_count(), 0);
 }
+
+#[test]
+fn golden_7_dynamic_emissive_gain_and_cab_msaa_pbr_warmup() {
+    use openkor_render::{ForwardHemiViewDesc, PBR_MAP_EMISSIVE, WarmupOptions};
+
+    let _lock = GOLDEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (w, h) = (128u32, 96u32);
+    let mut engine = RenderEngine::new_offscreen(RenderConfig {
+        width: w,
+        height: h,
+        ..Default::default()
+    })
+    .expect("offscreen RenderEngine");
+
+    // 1. PSO warmup for `ForwardHemi + HAS_PBR_MAPS + alpha_blend` must be clean & idempotent.
+    let n1 = engine.warmup_core_pipelines_with(WarmupOptions {
+        classic_mode: false,
+        warm_pbr_maps: true,
+    });
+    let n2 = engine.warmup_core_pipelines_with(WarmupOptions {
+        classic_mode: false,
+        warm_pbr_maps: true,
+    });
+    assert_eq!(n1, n2, "PBR + cabin PSO warmup must be idempotent");
+
+    // 2. Dynamic `emissive_gain`: `<= 0.0` defaults to `1.0`, while `0.25` dims smoothly.
+    let albedo_tex = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[Rgba8MipLevel {
+                width: 2,
+                height: 2,
+                data: &[20, 20, 20, 255].repeat(4),
+            }],
+            false,
+            false,
+            TextureColorSpace::Srgb,
+        )
+        .unwrap();
+    let em_tex = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[Rgba8MipLevel {
+                width: 2,
+                height: 2,
+                data: &[240, 160, 40, 255].repeat(4),
+            }],
+            false,
+            false,
+            TextureColorSpace::Srgb,
+        )
+        .unwrap();
+    let view = look_at_z_up([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let proj = perspective_d3d7(w as f32 / h as f32, 60.0_f32.to_radians(), 0.05, 50.0);
+    let quad = make_vertical_quad_y(-2.0, 2.0, 2.0, -2.0, 2.0, [1.0, 1.0, 1.0, 1.0]);
+    let render_em = |eng: &mut RenderEngine, gain: f32| {
+        eng.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+        eng.begin_forward_hemi_view(&ForwardHemiViewDesc {
+            sky_ambient: [0.02, 0.02, 0.02, 1.0],
+            ground_ambient: [0.02, 0.02, 0.02, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[],
+        });
+        let mut st = base_lit_state(
+            w,
+            h,
+            view,
+            proj,
+            SemanticMaterial {
+                class: SurfaceClass::CabInterior,
+                roughness: 0.72,
+                metallic: 0.0,
+                clearcoat: 0.0,
+                emissive_gain: gain,
+                flags: SurfaceFlags::NONE,
+            },
+        );
+        st.stages[0] = StageState::default_stage(0);
+        st.stages[0].texture = albedo_tex;
+        st.pbr_maps.emissive = em_tex;
+        st.pbr_maps.mask = PBR_MAP_EMISSIVE;
+        eng.draw_3d(&st, &quad, None).unwrap();
+        eng.end_forward_hemi_view();
+        eng.resolve_hdr_to_ldr();
+        read_scene_rgba(eng)
+    };
+    let img_zero = render_em(&mut engine, 0.0);
+    let img_one = render_em(&mut engine, 1.0);
+    let img_dim = render_em(&mut engine, 0.25);
+    assert_eq!(
+        img_zero, img_one,
+        "emissive_gain == 0.0 must preserve Phase 7.3 default 1.0x gain verbatim"
+    );
+    let luma_full = luma(region_mean_rgb(&img_one, w, 40, 30, 88, 66));
+    let luma_dim = luma(region_mean_rgb(&img_dim, w, 40, 30, 88, 66));
+    assert!(
+        luma_full > luma_dim + 30.0 && luma_dim > 30.0,
+        "fractional emissive_gain=0.25 must dim smoothly: full={luma_full:.1} dim={luma_dim:.1}"
+    );
+    engine.destroy_texture(albedo_tex);
+    engine.destroy_texture(em_tex);
+
+    // 3. Desktop `CabMsaa` 4x pass exercises cleanly under High reflections.
+    if !cfg!(target_os = "android") {
+        let mut msaa_engine = RenderEngine::new_offscreen(RenderConfig {
+            width: w,
+            height: h,
+            msaa_samples: 4,
+            ..RenderConfig::default()
+        })
+        .expect("offscreen MSAA engine");
+        msaa_engine.set_reflection_quality(ReflectionQuality::High);
+        msaa_engine.begin_prepass();
+        msaa_engine.end_prepass();
+        msaa_engine.clear(
+            ClearFlags::COLOR_AND_DEPTH,
+            [0.10, 0.75, 0.95, 1.0],
+            1.0,
+            None,
+        );
+        msaa_engine.execute_ssr_pass();
+        let did_cab = msaa_engine.begin_cab_msaa_pass();
+        let eff_msaa = msaa_engine.msaa_samples();
+        assert_eq!(
+            did_cab,
+            eff_msaa > 1,
+            "Desktop High-reflection MSAA={eff_msaa}x must enter CabMsaa pass"
+        );
+        if did_cab {
+            msaa_engine.end_cab_msaa_pass();
+        }
+        msaa_engine.resolve_hdr_to_ldr();
+        let _ = read_scene_rgba(&mut msaa_engine);
+    }
+}
+
+/// Minimal pure-Rust synthetic `.glb` builder for GPU integration tests (zero external deps).
+fn build_test_cabin_glb(dash_color: [f32; 4]) -> Vec<u8> {
+    // Helper: push a flat vertical quad in glTF Y-up space (`X` right, `Y` up, `Z` toward viewer;
+    // after `C = R_x(+90°)`: `(x, -z, y)_ok` so `z_gltf = -y_ok`, `y_gltf = z_ok`).
+    let mut bin: Vec<u8> = Vec::new();
+    let mut push_f32s = |vals: &[f32]| -> (usize, usize) {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let off = bin.len();
+        for &f in vals {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        (off, bin.len() - off)
+    };
+
+    // Unit quad in glTF Y-up at z = 0 (maps to OpenKOR y = 0, facing -Y toward viewer):
+    // CCW from +Z_gltf (viewer at +Z_gltf -> -Y_ok): (-0.5,-0.5), (0.5,-0.5), (0.5,0.5), (-0.5,0.5).
+    let (pos_off, pos_len) = push_f32s(&[
+        -0.5, -0.5, 0.0, // v0
+        0.5, -0.5, 0.0, // v1
+        0.5, 0.5, 0.0, // v2
+        -0.5, 0.5, 0.0, // v3
+    ]);
+    let (norm_off, norm_len) = push_f32s(&[
+        0.0, 0.0, 1.0, //
+        0.0, 0.0, 1.0, //
+        0.0, 0.0, 1.0, //
+        0.0, 0.0, 1.0, //
+    ]);
+    let (uv0_off, uv0_len) = push_f32s(&[
+        0.0, 1.0, //
+        1.0, 1.0, //
+        1.0, 0.0, //
+        0.0, 0.0, //
+    ]);
+    // Multi-wiper 3-sector UV0 (u in 0..3) without TEXCOORD_1 to test automatic uv1 normalization.
+    let (glass_uv_off, glass_uv_len) = push_f32s(&[
+        0.0, 1.0, //
+        3.0, 1.0, //
+        3.0, 0.0, //
+        0.0, 0.0, //
+    ]);
+    drop(push_f32s);
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let idx_off = bin.len();
+    for u in [0u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&u.to_le_bytes());
+    }
+    let idx_len = bin.len() - idx_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    // Materials:
+    // 0: Textureless `baseColorFactor` + `emissiveFactor` (dash)
+    // 1: Indicator bright green unlit/emissive
+    // 2: Wiper / Prop dark opaque
+    let json = format!(
+        r#"{{
+  "asset": {{ "version": "2.0" }},
+  "scene": 0,
+  "scenes": [{{ "nodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }}],
+  "nodes": [
+    {{ "name": "Dash", "mesh": 0, "translation": [0.0, -0.2, -2.0], "scale": [1.8, 0.9, 1.0] }},
+    {{ "name": "BehindDash", "mesh": 2, "translation": [0.0, -0.2, -2.8], "scale": [1.8, 0.9, 1.0] }},
+    {{ "name": "Wiper0", "mesh": 2, "translation": [-0.5, 0.2, -1.7], "scale": [0.08, 0.45, 1.0] }},
+    {{ "name": "Wiper1", "mesh": 2, "translation": [0.0, 0.2, -1.7], "scale": [0.08, 0.45, 1.0] }},
+    {{ "name": "Wiper2", "mesh": 2, "translation": [0.5, 0.2, -1.7], "scale": [0.08, 0.45, 1.0] }},
+    {{ "name": "Glass", "mesh": 1, "translation": [0.0, 0.4, -1.6], "scale": [1.6, 0.7, 1.0] }},
+    {{ "name": "MirrorGlassL", "mesh": 0, "translation": [-0.85, 0.15, -1.5], "scale": [0.35, 0.55, 1.0] }},
+    {{ "name": "Indicator_Handbrake", "mesh": 3, "translation": [0.0, -0.2, -1.45], "scale": [0.28, 0.28, 1.0] }},
+    {{ "name": "Prop_Radar", "mesh": 3, "translation": [0.55, 0.15, -1.45], "scale": [0.28, 0.28, 1.0] }},
+    {{ "name": "Wheel", "mesh": 4, "translation": [-0.85, -0.55, -1.5], "scale": [-0.30, 0.30, 1.0] }},
+    {{ "name": "BackfaceCullCheck", "mesh": 5, "translation": [0.85, -0.55, -1.5], "rotation": [0.0, 1.0, 0.0, 0.0], "scale": [0.30, 0.30, 1.0] }}
+  ],
+  "meshes": [
+    {{ "name": "Quad0", "primitives": [{{ "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }}, "indices": 4, "material": 0 }}] }},
+    {{ "name": "GlassMesh", "primitives": [{{ "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 3 }}, "indices": 4, "material": 0 }}] }},
+    {{ "name": "QuadDark", "primitives": [{{ "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }}, "indices": 4, "material": 2 }}] }},
+    {{ "name": "QuadInd", "primitives": [{{ "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }}, "indices": 4, "material": 1 }}] }},
+    {{ "name": "QuadMirrorScaleSingle", "primitives": [{{ "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }}, "indices": 4, "material": 3 }}] }},
+    {{ "name": "QuadBackfaceSingle", "primitives": [{{ "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }}, "indices": 4, "material": 4 }}] }}
+  ],
+  "materials": [
+    {{ "name": "DashMat", "pbrMetallicRoughness": {{ "baseColorFactor": [{}, {}, {}, {}], "roughnessFactor": 0.7, "metallicFactor": 0.0 }}, "emissiveFactor": [0.9, 0.55, 0.1], "doubleSided": false }},
+    {{ "name": "IndMat", "pbrMetallicRoughness": {{ "baseColorFactor": [0.1, 1.0, 0.2, 1.0], "roughnessFactor": 0.5, "metallicFactor": 0.0 }}, "emissiveFactor": [0.1, 1.0, 0.2], "doubleSided": true }},
+    {{ "name": "DarkMat", "pbrMetallicRoughness": {{ "baseColorFactor": [0.9, 0.05, 0.05, 1.0], "roughnessFactor": 0.8, "metallicFactor": 0.0 }}, "doubleSided": true }},
+    {{ "name": "MirrorScaleSingleMat", "pbrMetallicRoughness": {{ "baseColorFactor": [0.95, 0.08, 0.95, 1.0], "roughnessFactor": 0.7, "metallicFactor": 0.0 }}, "doubleSided": false }},
+    {{ "name": "BackfaceYellowSingleMat", "pbrMetallicRoughness": {{ "baseColorFactor": [1.0, 1.0, 0.0, 1.0], "roughnessFactor": 0.7, "metallicFactor": 0.0 }}, "doubleSided": false }}
+  ],
+  "bufferViews": [
+    {{ "buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len} }},
+    {{ "buffer": 0, "byteOffset": {norm_off}, "byteLength": {norm_len} }},
+    {{ "buffer": 0, "byteOffset": {uv0_off}, "byteLength": {uv0_len} }},
+    {{ "buffer": 0, "byteOffset": {glass_uv_off}, "byteLength": {glass_uv_len} }},
+    {{ "buffer": 0, "byteOffset": {idx_off}, "byteLength": {idx_len} }}
+  ],
+  "accessors": [
+    {{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }},
+    {{ "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" }},
+    {{ "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2" }},
+    {{ "bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC2" }},
+    {{ "bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR" }}
+  ],
+  "buffers": [{{ "byteLength": {} }}]
+}}"#,
+        dash_color[0],
+        dash_color[1],
+        dash_color[2],
+        dash_color[3],
+        bin.len()
+    );
+    let mut json_bytes = json.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+#[test]
+fn golden_8_modular_3d_glb_cabin_depth_pbr_wipers_glass_mirrors_backlight_and_reload() {
+    use openkor_render::{Cabin3dBank, Cabin3dFrameState, ForwardHemiViewDesc, SideMirrorSlot};
+    use openkor_vfs::HostFs;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("openkor_cabin3d_golden8_{}", std::process::id()));
+    let cab_dir = tmp_dir.join("cabins").join("Zil");
+    std::fs::create_dir_all(&cab_dir).expect("create temp cabin dir");
+    let glb_path = cab_dir.join("cabin.glb");
+    let ini_path = cab_dir.join("cabin.ini");
+    std::fs::write(&glb_path, build_test_cabin_glb([0.15, 0.20, 0.35, 1.0])).unwrap();
+    std::fs::write(
+        &ini_path,
+        "[CABIN]\nschema_version = 1\n[LIGHTING]\nbacklight_gain = 1.6\n[WIPERS]\nmode = glb\n",
+    )
+    .unwrap();
+
+    let vfs = HostFs::with_root(&tmp_dir);
+    let w = 160u32;
+    let h = 120u32;
+    let mut engine = new_engine(w, h, 4);
+    engine.set_bloom_enabled(false);
+    let mut bank = Cabin3dBank::new();
+    assert!(bank.ensure_loaded(&mut engine, &vfs, "Zil"));
+    assert!(bank.has_active_cabin());
+    assert_eq!(bank.active_mirror_glass_flags(), (true, false));
+    assert!(bank.active_texture_count() >= 4);
+
+    // Prepare live SideMirrorSlot::Left RTT (bright cyan).
+    let hemi_bright = ForwardHemiViewDesc {
+        sky_ambient: [1.0, 1.0, 1.0, 1.0],
+        ground_ambient: [1.0, 1.0, 1.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[],
+    };
+    engine.begin_forward_hemi_view(&hemi_bright);
+    engine.begin_side_mirror_pass(SideMirrorSlot::Left, 64, 128, [0.0, 0.9, 0.9, 1.0]);
+    engine.end_side_mirror_pass();
+    engine.end_forward_hemi_view();
+    let mirror_l_tex = engine.side_mirror_texture_id(SideMirrorSlot::Left).unwrap();
+
+    // Prepare glass.txr (half transparent, half solid raindrop) and glass_env.txr (bright blue).
+    let glass_tex = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[Rgba8MipLevel {
+                width: 2,
+                height: 2,
+                data: &[
+                    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+                ],
+            }],
+            false,
+            false,
+            TextureColorSpace::Srgb,
+        )
+        .unwrap();
+    let glass_env_tex = engine
+        .upload_rgba8_mips_with_space(
+            TextureId::INVALID,
+            &[Rgba8MipLevel {
+                width: 2,
+                height: 2,
+                data: &[
+                    20, 60, 240, 255, 20, 60, 240, 255, 20, 60, 240, 255, 20, 60, 240, 255,
+                ],
+            }],
+            false,
+            false,
+            TextureColorSpace::Srgb,
+        )
+        .unwrap();
+
+    let view = look_at_z_up([0.0, 0.0, 0.0], [0.0, 2.0, 0.0]);
+    let proj = perspective_d3d7(w as f32 / h as f32, 65.0_f32.to_radians(), 0.1, 50.0);
+
+    let render_cab = |eng: &mut RenderEngine,
+                      bank: &mut Cabin3dBank,
+                      dark_ambient: bool,
+                      frame: &Cabin3dFrameState|
+     -> Vec<u8> {
+        eng.clear(
+            ClearFlags::COLOR_AND_DEPTH,
+            [0.02, 0.02, 0.03, 1.0],
+            1.0,
+            None,
+        );
+        let amb = if dark_ambient {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.55, 0.55, 0.58, 1.0]
+        };
+        eng.begin_forward_hemi_view(&ForwardHemiViewDesc {
+            sky_ambient: amb,
+            ground_ambient: amb,
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[],
+        });
+        eng.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
+        bank.render_opaque_and_cutout(eng, frame).unwrap();
+        bank.render_translucent(eng, frame).unwrap();
+        eng.end_forward_hemi_view();
+        eng.resolve_hdr_to_ldr();
+        read_scene_rgba(eng)
+    };
+
+    let base_frame = Cabin3dFrameState {
+        view_matrix: view,
+        proj_matrix: proj,
+        pixel_viewport: PixelViewport::full(w, h),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, w as f32, h as f32),
+        mirror_l_tex: Some(mirror_l_tex),
+        glass_tex: Some(glass_tex),
+        glass_env_tex: Some(glass_env_tex),
+        ..Cabin3dFrameState::default()
+    };
+
+    // 1. Pitch-black ambient, backlight OFF -> `PBR_MAP_EMISSIVE` cleared -> Dash stays pitch black!
+    let img_dark_off = render_cab(&mut engine, &mut bank, true, &base_frame);
+    let dash_off = region_mean_rgb(&img_dark_off, w, 68, 66, 92, 82);
+    assert!(
+        luma(dash_off) < 8.0,
+        "backlight_intensity=0 must clear PBR_MAP_EMISSIVE so dash stays dark: {dash_off:?}"
+    );
+    // MirrorGlassL samples live cyan RTT even in pitch-black cabin!
+    let mir_rgb = region_mean_rgb(&img_dark_off, w, 24, 42, 42, 62);
+    assert!(
+        mir_rgb[1] > 140.0 && mir_rgb[2] > 140.0 && mir_rgb[0] < 60.0,
+        "MirrorGlassL must sample live cyan RTT texture: {mir_rgb:?}"
+    );
+
+    // 2. Backlight DIM (0.25) vs FULL (1.0) -> smooth warm glow on textureless emissiveFactor Dash!
+    let mut f_dim = base_frame.clone();
+    f_dim.backlight_intensity = 0.25;
+    let img_dim = render_cab(&mut engine, &mut bank, true, &f_dim);
+    let mut f_full = base_frame.clone();
+    f_full.backlight_intensity = 1.0;
+    let img_full = render_cab(&mut engine, &mut bank, true, &f_full);
+    let dash_dim = region_mean_rgb(&img_dim, w, 68, 66, 92, 82);
+    let dash_full = region_mean_rgb(&img_full, w, 68, 66, 92, 82);
+    assert!(
+        luma(dash_full) > luma(dash_dim) + 25.0 && luma(dash_dim) > 25.0,
+        "backlight dim/full must scale emissive smoothly: dim={dash_dim:?} full={dash_full:?}"
+    );
+
+    // 3. Indicator_Handbrake glows bright green with Bloom OFF; Prop_Radar toggles on radar_installed;
+    //    Daytime Reversed-Z depth keeps bluish Dash in front of red BehindDash!
+    let mut f_ind = base_frame.clone();
+    f_ind.handbrake = true;
+    f_ind.radar_installed = true;
+    let img_ind = render_cab(&mut engine, &mut bank, false, &f_ind);
+    let ind_rgb = region_mean_rgb(&img_ind, w, 74, 66, 86, 78);
+    assert!(
+        ind_rgb[1] > 180.0 && ind_rgb[0] < 80.0,
+        "Indicator_Handbrake must glow green even with Bloom OFF: {ind_rgb:?}"
+    );
+    let radar_on = region_mean_rgb(&img_ind, w, 108, 42, 124, 58);
+    let img_no_radar = render_cab(&mut engine, &mut bank, false, &base_frame);
+    let radar_off = region_mean_rgb(&img_no_radar, w, 108, 42, 124, 58);
+    assert!(
+        radar_on[1] > radar_off[1] + 80.0,
+        "Prop_Radar must toggle cleanly with radar_installed: on={radar_on:?} off={radar_off:?}"
+    );
+    // Daytime single-sided Dash (blue-ish, closer at y=2.0, doubleSided=false) occludes red BehindDash (y=2.8).
+    let dash_day = region_mean_rgb(&img_no_radar, w, 68, 66, 92, 82);
+    assert!(
+        dash_day[2] > dash_day[0],
+        "closer single-sided Dash must render and occlude farther red BehindDash: {dash_day:?}"
+    );
+    // Single-sided negative-det animated Wheel (doubleSided=false, scale.x < 0) must render magenta,
+    // while single-sided back-facing BackfaceCullCheck (rotated 180 deg) must be culled.
+    let mirrored_rgb = region_mean_rgb(&img_no_radar, w, 20, 88, 34, 102);
+    assert!(
+        mirrored_rgb[0] > 110.0 && mirrored_rgb[2] > 110.0 && mirrored_rgb[1] < 60.0,
+        "single-sided negative-det animated mesh must keep front faces (CullMode::Ccw): {mirrored_rgb:?}"
+    );
+    let culled_rgb = region_mean_rgb(&img_no_radar, w, 126, 88, 140, 102);
+    assert!(
+        culled_rgb[0] < 40.0 && culled_rgb[1] < 40.0,
+        "single-sided back-facing mesh must be culled (CullMode::Cw): {culled_rgb:?}"
+    );
+
+    // 4. Glass with 3-sector u in 0..3 and no TEXCOORD_1 renders blue glass_env refraction cleanly,
+    //    and 3 wipers move when wiper_rot_y sweeps.
+    let mut f_rain_a = base_frame.clone();
+    f_rain_a.show_glass = true;
+    f_rain_a.wiper_rot_y = 0.0;
+    let img_rain_a = render_cab(&mut engine, &mut bank, false, &f_rain_a);
+    let glass_rgb = region_mean_rgb(&img_rain_a, w, 60, 20, 100, 42);
+    assert!(
+        glass_rgb[2] > 140.0 && glass_rgb[0] < 80.0,
+        "Glass with auto-normalized uv1 must sample blue glass_env.txr via Stage 1 SelectArg2: {glass_rgb:?}"
+    );
+    let mut f_rain_b = f_rain_a.clone();
+    f_rain_b.wiper_rot_y = -1.2;
+    let img_rain_b = render_cab(&mut engine, &mut bank, false, &f_rain_b);
+    assert_ne!(
+        img_rain_a, img_rain_b,
+        "Wiper0..2 pivots must animate when wiper_rot_y changes"
+    );
+
+    // 5. Hot reload: failed mid-save write keeps previous cabin active & recovers on next valid write,
+    //    and clean reload tears down old resources with zero leaks.
+    assert!(!bank.has_changed_on_disk(&vfs));
+    let before_sb = engine.active_static_buffer_count();
+    let before_tex = bank.active_texture_count();
+    // Simulate half-written Blender export (truncated GLB): reload must keep previous cabin active!
+    std::fs::write(&glb_path, b"glTF\x02\x00\x00\x00").unwrap();
+    assert!(bank.has_changed_on_disk(&vfs));
+    assert!(bank.reload_active(&mut engine, &vfs));
+    assert!(bank.has_active_cabin());
+    assert_eq!(engine.active_static_buffer_count(), before_sb);
+    assert_eq!(bank.active_texture_count(), before_tex);
+    assert!(
+        !bank.has_changed_on_disk(&vfs),
+        "failed reload must refresh tracked metadata so auto-reload waits for next completed save"
+    );
+
+    // Completed export lands -> auto-reload detects it and swaps in the new cabin cleanly.
+    std::fs::write(&glb_path, build_test_cabin_glb([0.9, 0.9, 0.9, 1.0])).unwrap();
+    // Ensure distinct file size by appending a comment to cabin.ini so size changes even on 1s FS mtimes.
+    std::fs::write(
+        &ini_path,
+        "[CABIN]\nschema_version = 1\n[LIGHTING]\nbacklight_gain = 1.6\n[WIPERS]\nmode = glb\n; updated\n",
+    )
+    .unwrap();
+    assert!(bank.has_changed_on_disk(&vfs));
+    assert!(bank.reload_active(&mut engine, &vfs));
+    assert_eq!(engine.active_static_buffer_count(), before_sb);
+    assert_eq!(bank.active_texture_count(), before_tex);
+
+    bank.unload_all(&mut engine);
+    assert!(!bank.has_active_cabin());
+    assert_eq!(bank.active_texture_count(), 0);
+    assert_eq!(engine.active_static_buffer_count(), 0);
+
+    engine.clear_side_mirror_targets();
+    engine.destroy_texture(glass_tex);
+    engine.destroy_texture(glass_env_tex);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

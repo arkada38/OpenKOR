@@ -1721,9 +1721,7 @@ impl CabFleet {
             }
             let inp = CarPlaceOnGroundInput {
                 wheel_count: cab.wheels.wheel_count_3540,
-                car_type_2252: cab.pose.car_type_2252,
-                special_type_lo_6ce33c: catalog.types.type_groups[4],
-                special_type_hi_6ce340: catalog.types.type_groups[5],
+                is_semitrailer: catalog.types.category_of(cab.pose.car_type_2252) == Some(3),
                 axle_flat_0_2236: cab.wheels.axle_flat_2236[0],
                 axle_flat_2_2244: cab.wheels.axle_flat_2236[2],
                 fwd_speed_3528: cab.pose.fwd_speed_3528,

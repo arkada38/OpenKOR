@@ -775,9 +775,29 @@ impl UiController {
                 key,
                 vk,
                 pressed: true,
-                shift: _,
+                shift,
+                ctrl,
             } => {
                 self.tooltip.note_activity();
+                // Unified PBR + 3D cabin hot-reload shortcut (`Ctrl+F5`) works globally ahead of
+                // `dev_menu.open` and bare `F5` (`CbRadio`).
+                if *ctrl && *key == UiKey::F5 {
+                    self.dev_menu.set_status("Перезагрузка PBR и 3D-кабины...");
+                    return (true, vec![UiAction::DevReloadMaterials]);
+                }
+                // Named 3D cabin camera preset shortcuts (`Ctrl+F6` cycle, `Ctrl+Shift+F6` lean-out,
+                // `Ctrl+Home` reset to `Cam_Driver`), keeping bare `F6` (screenshot) untouched.
+                if *ctrl && *key == UiKey::F6 && self.screen == UiScreen::InGame {
+                    let act = if *shift {
+                        UiAction::ToggleCabinLeanOut
+                    } else {
+                        UiAction::CycleCabinCamera
+                    };
+                    return (true, vec![act]);
+                }
+                if *ctrl && *key == UiKey::Home && self.screen == UiScreen::InGame {
+                    return (true, vec![UiAction::ResetCabinSeatOffset]);
+                }
                 // Dev menu toggle (`F11` / `~`) works on any screen (`dev_menu.cpp:2757-2763`)
                 if *key == UiKey::F11
                     || (*key == UiKey::Grave
@@ -1254,6 +1274,7 @@ mod tests {
                 vk: 0x0D,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1266,6 +1287,7 @@ mod tests {
                 vk: 0x0D,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1294,6 +1316,7 @@ mod tests {
                 vk: 0x74,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1312,6 +1335,7 @@ mod tests {
                 vk: 0x74,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1345,6 +1369,7 @@ mod tests {
                 vk: 0x70,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1371,6 +1396,7 @@ mod tests {
                 vk: 0x1B,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1389,6 +1415,7 @@ mod tests {
                 vk: 0x1B,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1481,6 +1508,7 @@ mod tests {
                 key: UiKey::F1,
                 vk: 0x70,
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1531,6 +1559,7 @@ mod tests {
                 key: UiKey::NumAdd,
                 vk: 0x6B,
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1554,6 +1583,7 @@ mod tests {
                 key: UiKey::F4,
                 vk: 0x73,
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1570,6 +1600,7 @@ mod tests {
                 key: UiKey::F4,
                 vk: 0x73,
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1586,6 +1617,7 @@ mod tests {
                 key: UiKey::F5,
                 vk: 0x74,
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1614,6 +1646,7 @@ mod tests {
                 key: UiKey::Char('m'),
                 vk: b'M',
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1634,6 +1667,7 @@ mod tests {
                 key: UiKey::Tab,
                 vk: 0x09,
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1653,6 +1687,7 @@ mod tests {
                 key: UiKey::Char('m'),
                 vk: b'M',
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1668,6 +1703,7 @@ mod tests {
                 key: UiKey::Char('k'),
                 vk: b'K',
                 shift: false,
+                ctrl: false,
                 pressed: true,
             },
             1280,
@@ -1823,6 +1859,7 @@ mod tests {
                 vk: 0xBB,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1847,6 +1884,7 @@ mod tests {
                 vk: 0xBD,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1868,6 +1906,7 @@ mod tests {
                 vk: 0xBB,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -1881,6 +1920,7 @@ mod tests {
                 vk: 0xBD,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1280,
             720,
@@ -2051,6 +2091,7 @@ mod tests {
                     vk: 0,
                     pressed: true,
                     shift: false,
+                    ctrl: false,
                 },
                 1024,
                 768,
@@ -2076,6 +2117,7 @@ mod tests {
                 vk: 0,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1024,
             768,
@@ -2099,6 +2141,7 @@ mod tests {
                 vk: 0,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1024,
             768,
@@ -2112,6 +2155,7 @@ mod tests {
                 vk: 0,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1024,
             768,
@@ -2134,6 +2178,7 @@ mod tests {
                 vk: 0,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1024,
             768,
@@ -2147,6 +2192,7 @@ mod tests {
                 vk: 0,
                 pressed: true,
                 shift: false,
+                ctrl: false,
             },
             1024,
             768,
@@ -2949,5 +2995,148 @@ mod tests {
             !consumed_hidden && acts_hidden.is_empty(),
             "hidden touch HUD must not consume touches"
         );
+    }
+
+    #[test]
+    fn ctrl_f5_dispatches_reload_globally_while_bare_f5_stays_cb_radio() {
+        let mut ui = UiController {
+            screen: UiScreen::InGame,
+            ..UiController::default()
+        };
+        let snap = HudSnapshot::default();
+        let vfs = MemoryVfs::new();
+
+        // 1. Ctrl+F5 in-game emits DevReloadMaterials and does NOT open CbRadio.
+        let (consumed, acts) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::F5,
+                vk: 0x74,
+                pressed: true,
+                shift: false,
+                ctrl: true,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(consumed);
+        assert_eq!(acts, vec![UiAction::DevReloadMaterials]);
+        assert!(!ui.freezes_world_with_backdrop());
+
+        // 2. Ctrl+F5 even while dev_menu is open still emits DevReloadMaterials cleanly.
+        ui.dev_menu.open = true;
+        let (consumed_dm, acts_dm) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::F5,
+                vk: 0x74,
+                pressed: true,
+                shift: false,
+                ctrl: true,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(consumed_dm);
+        assert_eq!(acts_dm, vec![UiAction::DevReloadMaterials]);
+        ui.dev_menu.open = false;
+
+        // 3. Bare F5 (ctrl: false) toggles retail CbRadio and never emits DevReloadMaterials.
+        let (consumed_f5, acts_f5) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::F5,
+                vk: 0x74,
+                pressed: true,
+                shift: false,
+                ctrl: false,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(consumed_f5);
+        assert_eq!(acts_f5, vec![UiAction::RequestCbRadioScan]);
+        assert!(ui.freezes_world_with_backdrop());
+    }
+
+    #[test]
+    fn cabin_camera_shortcuts_leave_bare_f6_untouched() {
+        let mut ui = UiController {
+            screen: UiScreen::InGame,
+            ..UiController::default()
+        };
+        let snap = HudSnapshot::default();
+        let vfs = MemoryVfs::new();
+
+        // Bare F6 is NOT consumed by UiController (stays free for retail screenshot).
+        let (c_bare, a_bare) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::F6,
+                vk: 0x75,
+                pressed: true,
+                shift: false,
+                ctrl: false,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(!c_bare);
+        assert!(a_bare.is_empty());
+
+        // Ctrl+F6 cycles cabin camera presets.
+        let (c_cyc, a_cyc) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::F6,
+                vk: 0x75,
+                pressed: true,
+                shift: false,
+                ctrl: true,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(c_cyc);
+        assert_eq!(a_cyc, vec![UiAction::CycleCabinCamera]);
+
+        // Ctrl+Shift+F6 toggles lean-out preset.
+        let (c_lean, a_lean) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::F6,
+                vk: 0x75,
+                pressed: true,
+                shift: true,
+                ctrl: true,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(c_lean);
+        assert_eq!(a_lean, vec![UiAction::ToggleCabinLeanOut]);
+
+        // Ctrl+Home resets cabin seat/preset back to Driver.
+        let (c_home, a_home) = ui.handle_input(
+            &UiInputEvent::Key {
+                key: UiKey::Home,
+                vk: 0x24,
+                pressed: true,
+                shift: false,
+                ctrl: true,
+            },
+            1280,
+            720,
+            &snap,
+            &vfs,
+        );
+        assert!(c_home);
+        assert_eq!(a_home, vec![UiAction::ResetCabinSeatOffset]);
     }
 }

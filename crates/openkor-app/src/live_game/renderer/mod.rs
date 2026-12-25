@@ -1,16 +1,17 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
-    CabDashboardParts, ChasePanelParts, ClearFlags, ClusteredViewDesc, CsmCascadeCache,
-    EffectsQualityTable, EnvProbeCache, FrameRenderParams, LightDesc, LightType,
-    MAX_PROFILED_PASSES, MarineRenderer, PixelViewport, PrecipitationLiveInput,
-    PrecipitationVisuals, ReflectionQuality, RenderEngine, RenderError, SceneAssetBank,
-    SceneSubmitStats, SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache,
-    SpotShadowKey, SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, TerrainRenderer,
-    UiRenderer, VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
-    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
-    WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
-    build_mirror_camera, build_perspective_proj, compute_csm_strength_for_light, map_scene_light,
-    resolve_chase_panel_parts, room_geometry_bounds,
+    CabDashboardParts, Cabin3dBank, ChasePanelParts, ClearFlags, ClusteredViewDesc,
+    CsmCascadeCache, CubeMapCabinBank, CubeMapFace, EffectsQualityTable, EnvProbeCache,
+    ForwardHemiViewDesc, FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES,
+    MarineRenderer, PixelViewport, PrecipitationLiveInput, PrecipitationVisuals, ReflectionQuality,
+    RenderEngine, RenderError, SceneAssetBank, SceneSubmitStats, SceneSubmitter, ScissorRect,
+    ShadowQuality, SpotShadowAtlasCache, SpotShadowKey, SpotShadowUniforms, SubmitPassMask,
+    TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer, Vehicle3dBank, VehicleCarParts,
+    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
+    WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera,
+    WorldVehicleRenderDesc, build_mirror_camera, build_perspective_proj,
+    build_storm_lightning_directional_light, compute_csm_strength_for_light,
+    compute_hemisphere_ambient, map_scene_light, resolve_chase_panel_parts, room_geometry_bounds,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, FrustumClipFlags,
@@ -33,7 +34,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use super::config::{
-    CameraFeelState, FreeCamState, active_sea_cluster, discrete_cab_look_yaw, extract_camera_yaw,
+    CabLookLimits, CameraFeelState, FreeCamState, active_sea_cluster, cab_safe_look_bounds,
+    discrete_cab_look_yaw, extract_camera_yaw, wrap_angle_pi,
 };
 use super::interp::InterpPoseCache;
 use super::photo_mode::PresentationEnvOverride;
@@ -45,8 +47,12 @@ use fx::{
 };
 
 pub(super) mod fx;
-mod passes;
+pub(super) mod passes;
 use passes::{MirrorPassCtx, MirrorSubviewSpec, RenderFrameCtx};
+#[cfg(test)]
+pub(super) use passes::{
+    aabb_intersects_clip_frustum, build_retail_3d_side_mirror_quad, side_mirror_rtt_size,
+};
 
 enum RenderPassMode<'a> {
     Live {
@@ -91,6 +97,10 @@ struct VehicleRenderItem {
     switch_overrides: Vec<(NodeId, i32)>,
     hidden_overrides: Vec<(NodeId, bool)>,
     matrix_overrides: Vec<(NodeId, Mat3x4)>,
+    /// Active modular vehicle ID when rendered via [`Vehicle3dBank`] (None for vanilla B3D).
+    mod_vehicle_id: Option<String>,
+    /// Front/rear/left/right damage levels (`0..=2`) for optional `*_dmg1`/`*_dmg2` meshes.
+    damage_steps: [i32; 4],
 }
 
 /// Immutable per-frame presentation overrides populated ahead of read-only `SceneGraph` passes.
@@ -202,6 +212,23 @@ impl SurfaceWetnessState {
 /// into [`RenderEngine`] without perturbing simulation state.
 pub struct LiveWorldRenderer {
     pub assets: SceneAssetBank,
+    /// True when `GraphicsPreset::Classic` is active (bypasses loose `.png` albedo overrides,
+    /// 3D RTT side mirrors, and modular 3D `.glb` cabins).
+    pub classic_mode: bool,
+    /// Active OpenKOR graphics preset driving adaptive side-mirror RTT resolution (Deviation DEV-047).
+    pub graphics_preset: openkor_ui::GraphicsPreset,
+    /// GPU-resident modular 3D `.glb` cabin bank (`vehicles/<id>/cabin.glb` or `cabins/<Prefix>/cabin.glb`, Deviation DEV-047).
+    pub(in crate::live_game) cabin_3d: Cabin3dBank,
+    /// GPU-resident native CubeMap retail cabin bank (`COMMON/cabs/<Prefix>/`, Deviation DEV-051).
+    pub(in crate::live_game) cubemap_cabin: CubeMapCabinBank,
+    /// GPU-resident modular 3D `.glb` exterior vehicle bank (`vehicles/<id>/exterior.glb`, Deviation DEV-048).
+    pub(in crate::live_game) vehicle_3d: Vehicle3dBank,
+    /// Active `Cam_*` interior camera preset index for the loaded 3D cabin.
+    pub(in crate::live_game) active_cabin_cam_idx: usize,
+    /// Previous `Cam_*` preset index remembered for lean-out toggle (`Ctrl+Shift+F6`).
+    pub(in crate::live_game) prev_cabin_cam_idx: usize,
+    /// Last cabin prefix for which camera preset state was initialized (detects truck swaps).
+    active_cabin_cam_prefix: Option<String>,
     registered_clusters: BTreeSet<ClusterId>,
     last_synced_cluster_sig: Option<(usize, u64)>,
     submitter: SceneSubmitter,
@@ -214,6 +241,10 @@ pub struct LiveWorldRenderer {
     vehicles: VehicleVisuals,
     car_parts_cache: BTreeMap<i32, VehicleCarParts>,
     pub(in crate::live_game) cab_dash_cache: BTreeMap<NodeId, CabDashboardParts>,
+    pub(in crate::live_game) cab_hybrid_roots_cache: BTreeMap<NodeId, (Vec<NodeId>, Vec<NodeId>)>,
+    /// Deviation DEV-050: read-only per-`cab_root` retail cylinder arc & curved `32×8` rain-glass cache.
+    pub(in crate::live_game) retail_cylinder_cache:
+        BTreeMap<NodeId, passes::CachedRetailCylinderInfo>,
     pub(in crate::live_game) chase_panel_parts: Option<ChasePanelParts>,
     pub(in crate::live_game) cab_look_yaw: f32,
     /// Presentation-only 900-deg steering wheel, mouse look, look-to-apex, and cab inertia (DEV-043).
@@ -365,6 +396,14 @@ impl LiveWorldRenderer {
     pub fn new(show_mirror: bool) -> Self {
         Self {
             assets: SceneAssetBank::new(),
+            classic_mode: false,
+            graphics_preset: openkor_ui::GraphicsPreset::High,
+            cabin_3d: Cabin3dBank::new(),
+            cubemap_cabin: CubeMapCabinBank::new(),
+            vehicle_3d: Vehicle3dBank::new(),
+            active_cabin_cam_idx: 0,
+            prev_cabin_cam_idx: 0,
+            active_cabin_cam_prefix: None,
             registered_clusters: BTreeSet::new(),
             last_synced_cluster_sig: None,
             submitter: SceneSubmitter::new(),
@@ -377,6 +416,8 @@ impl LiveWorldRenderer {
             vehicles: VehicleVisuals::default(),
             car_parts_cache: BTreeMap::new(),
             cab_dash_cache: BTreeMap::new(),
+            cab_hybrid_roots_cache: BTreeMap::new(),
+            retail_cylinder_cache: BTreeMap::new(),
             chase_panel_parts: None,
             cab_look_yaw: 0.0,
             cam_feel: CameraFeelState::default(),
@@ -501,6 +542,8 @@ impl LiveWorldRenderer {
         self.last_top_mirror_rect = None;
         self.last_side_mirrors.clear();
         self.cab_dash_cache.clear();
+        self.cab_hybrid_roots_cache.clear();
+        self.retail_cylinder_cache.clear();
         self.chase_panel_parts = None;
         self.marine.reset();
         self.precipitation.reset();
@@ -574,6 +617,14 @@ impl LiveWorldRenderer {
     /// Releases all GPU-cached cluster textures/masks/backdrops/static slabs and terrain slabs cleanly.
     pub fn clear_gpu_assets(&mut self, engine: &mut RenderEngine) {
         self.assets.unload_all(engine);
+        self.cabin_3d.unload_all(engine);
+        self.cubemap_cabin.unload_all(engine);
+        self.vehicle_3d.unload_all(engine);
+        engine.clear_side_mirror_targets();
+        self.active_cabin_cam_idx = 0;
+        self.prev_cabin_cam_idx = 0;
+        self.active_cabin_cam_prefix = None;
+        self.cam_feel.set_custom_cab_limits(None);
         if let Some(terrain) = self.terrain.as_mut() {
             terrain.clear_gpu_assets(engine);
         }
@@ -583,6 +634,8 @@ impl LiveWorldRenderer {
         self.vehicles = VehicleVisuals::default();
         self.car_parts_cache.clear();
         self.cab_dash_cache.clear();
+        self.cab_hybrid_roots_cache.clear();
+        self.retail_cylinder_cache.clear();
         self.chase_panel_parts = None;
         self.cab_look_yaw = 0.0;
         self.sky_root = None;
@@ -853,6 +906,7 @@ impl LiveWorldRenderer {
             unclipped_glass,
             unclipped_fov_w,
             hide_player,
+            use_forward_hemi,
         } = spec;
         if mirror_rect.width == 0 || mirror_rect.height == 0 {
             return Ok(0);
@@ -871,12 +925,15 @@ impl LiveWorldRenderer {
         let vehicle_items = mirror_ctx.vehicle_items;
         // Raw scene-graph vehicle instances are already hidden in `ctx.base_overrides` so
         // mirrored world passes never double-draw static instances alongside live animated vehicles.
-        engine.clear(
-            ClearFlags::COLOR_AND_DEPTH,
-            sky_clear_color,
-            1.0,
-            Some(mirror_rect),
-        );
+        // Offscreen `ForwardHemi` RTT targets already clear color+depth via `begin_side_mirror_pass`.
+        if !use_forward_hemi {
+            engine.clear(
+                ClearFlags::COLOR_AND_DEPTH,
+                sky_clear_color,
+                1.0,
+                Some(mirror_rect),
+            );
+        }
 
         let mirror_forward_view = mirror_forward_world.inverse();
         let mirror_cam_pos = Vec3::new(
@@ -918,13 +975,14 @@ impl LiveWorldRenderer {
             wireframe: self.wireframe,
             fog_override_disabled: self.fog_disabled,
             is_sky_pass: false,
-            disable_shadows: false,
+            disable_shadows: use_forward_hemi,
+            emissive_gain_override: None,
         };
         let mirror_compile_opts = DrawCompileOptions {
             frame_time,
             camera_world_pos: mirror_cam_pos,
             camera_yaw: mirror_cam_yaw,
-            lit_procedural_trees: self.clustered_lighting,
+            lit_procedural_trees: use_forward_hemi || self.clustered_lighting,
             ..DrawCompileOptions::default()
         };
         let mirror_emit_ctx = WorldEmitterCamera {
@@ -1001,9 +1059,74 @@ impl LiveWorldRenderer {
             }
         }
 
-        // 2. Begin per-mirror Clustered Forward+ view strictly AFTER mirrored sky dome (DEV-034).
+        // 2. Begin per-mirror lighting strictly AFTER mirrored sky dome:
+        //    - Offscreen Pass 1.5 side-mirror RTTs ALWAYS use `ForwardHemi` (never `Clustered`
+        //      compute dispatch or main-pass split, Deviation DEV-047).
+        //    - Inline Classic / Top mirrors use `Clustered` when enabled (Deviation DEV-034).
         let base_layered = LayeredOverrides::single(ctx.base_overrides);
-        let mirror_clustered_active = if let Some(cl) = mirror_ctx.clustered {
+        let mut mirror_hemi_active = false;
+        let mirror_clustered_active = if use_forward_hemi {
+            let (sky_amb, gnd_amb, dir_lights, local_lights) = if let Some(cl) =
+                mirror_ctx.clustered
+            {
+                let mut candidates: Vec<(f64, usize, LightDesc)> = Vec::new();
+                for (i, &l) in cl.dynamic_lights.iter().enumerate() {
+                    if l.range <= 0.0 {
+                        continue;
+                    }
+                    let d = Vec3::new(
+                        l.position[0] - mirror_cam_pos.x,
+                        l.position[1] - mirror_cam_pos.y,
+                        l.position[2] - mirror_cam_pos.z,
+                    );
+                    let max_d = f64::from(l.range) + 180.0;
+                    let dist_sq = d.length_sq();
+                    if dist_sq <= max_d * max_d {
+                        candidates.push((dist_sq, i, l));
+                    }
+                }
+                candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let top_locals: Vec<LightDesc> = candidates
+                    .into_iter()
+                    .take(16)
+                    .map(|(_, _, mut l)| {
+                        l.shadow_slot = -1;
+                        l.shadow_strength = 0.0;
+                        l
+                    })
+                    .collect();
+                (
+                    cl.sky_ambient,
+                    cl.ground_ambient,
+                    cl.directional_lights.clone(),
+                    top_locals,
+                )
+            } else {
+                let (sa, ga) = compute_hemisphere_ambient(
+                    ctx.live_weather.sky_amb_rgb,
+                    ctx.live_weather.env_amb_rgb,
+                    ctx.live_weather.is_night,
+                    ctx.live_weather.lightning_flash,
+                );
+                let mut dirs = Vec::with_capacity(2);
+                dirs.push(map_scene_light(&ctx.weather_out.directional_light));
+                if let Some(ll) =
+                    build_storm_lightning_directional_light(ctx.live_weather.lightning_flash, None)
+                {
+                    dirs.push(ll);
+                }
+                (sa, ga, dirs, Vec::new())
+            };
+            engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+                sky_ambient: sky_amb,
+                ground_ambient: gnd_amb,
+                hemi_up: [0.0, 0.0, 1.0],
+                directional_lights: &dir_lights,
+                local_lights: &local_lights,
+            });
+            mirror_hemi_active = true;
+            false
+        } else if let Some(cl) = mirror_ctx.clustered {
             let mirror_scene_lamps = collect_cluster_lights_in_frustum(
                 &host.env.scene.graph,
                 base_layered,
@@ -1164,6 +1287,15 @@ impl LiveWorldRenderer {
 
             // 5. Mirrored live vehicles (keeping player tractor + hitched semitrailer when `!hide_player`).
             let mirror_mvp = mirror_cam.view_mat.mul_mat(&mirror_cam.proj_mat);
+            let mirror_root_view = PortalViewState::from_camera(&mirror_cam);
+            let mirror_dev_vp =
+                mirror_root_view.to_device_viewport(&mirror_root_view, mirror_params.win_rect);
+            let (mirror_view_4x4, _) = build_d3d_camera_matrices(
+                &mirror_root_view.cam_view_mat,
+                &mirror_root_view.proj_mat,
+                mirror_root_view.near_z,
+                None,
+            );
             for item in vehicle_items {
                 let is_own_rig = item.is_player || item.is_player_trailer;
                 if is_own_rig && hide_player {
@@ -1186,6 +1318,37 @@ impl LiveWorldRenderer {
                         BoundingSphere::new(car_pos, 18.0),
                     ) == FrustumClipFlags::OUTSIDE
                 {
+                    continue;
+                }
+                if let Some((mod_id, entry)) = self.ready_mod_vehicle(host, item) {
+                    let st = self.build_vehicle_3d_draw_state(
+                        host,
+                        item,
+                        entry,
+                        mirror_view_4x4,
+                        mirror_dev_vp.proj_4x4,
+                        PixelViewport {
+                            x: mirror_dev_vp.rect[0],
+                            y: mirror_dev_vp.rect[1],
+                            width: mirror_dev_vp.rect[2],
+                            height: mirror_dev_vp.rect[3],
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        },
+                        openkor_render::LogicalViewport::new(
+                            0.0,
+                            0.0,
+                            mirror_params.logical_size.0 as f32,
+                            mirror_params.logical_size.1 as f32,
+                        ),
+                        None,
+                        true,
+                        true,
+                        extra_lights,
+                        ctx.live_weather.env_amb_rgb,
+                    );
+                    world_batches += self.vehicle_3d.render_opaque(engine, mod_id, &st)?;
+                    world_batches += self.vehicle_3d.render_translucent(engine, mod_id, &st)?;
                     continue;
                 }
                 let parts = self.car_parts_cache.get(&item.car_type);
@@ -1297,6 +1460,9 @@ impl LiveWorldRenderer {
             }
             Ok(world_batches)
         })();
+        if mirror_hemi_active {
+            engine.end_forward_hemi_view();
+        }
         if mirror_clustered_active {
             engine.end_clustered_view();
         }
@@ -1304,11 +1470,11 @@ impl LiveWorldRenderer {
         Ok(batches)
     }
 
-    /// Combined interior cab look yaw (`cab_look_yaw` + mouse look + look-to-apex, Deviation DEV-043).
+    /// Combined interior cab look yaw (`cab_look_yaw` + mouse look + look-to-apex, Deviations DEV-043/DEV-050).
     #[inline]
     #[must_use]
     pub fn effective_cab_look_yaw(&self) -> f32 {
-        self.cab_look_yaw + self.cam_feel.cab_mouse_yaw + self.cam_feel.cab_apex_yaw
+        self.cam_feel.effective_cab_yaw(self.cab_look_yaw)
     }
 
     /// Single source of truth for top rear-view mirror visibility across 2D HUD bezel,
@@ -1318,7 +1484,7 @@ impl LiveWorldRenderer {
     pub fn should_show_top_mirror(&self, in_cab_view: bool) -> bool {
         in_cab_view
             && self.show_mirror
-            && self.effective_cab_look_yaw().abs() < 0.25
+            && wrap_angle_pi(self.effective_cab_look_yaw()).abs() < 0.25
             && self.cam_feel.cab_mouse_pitch.abs() < 0.16
     }
 
@@ -1329,10 +1495,11 @@ impl LiveWorldRenderer {
         let in_cab_view = host.world.core.player_view.camera_mode_1400 == 0;
         let base_cam = self.interp.interpolate_camera(host, eff_alpha);
         if in_cab_view {
-            let target_yaw = discrete_cab_look_yaw(host.world.core.player_view.look_dir_1396);
+            let retail_target_yaw =
+                discrete_cab_look_yaw(host.world.core.player_view.look_dir_1396);
             if let Some(local_head) = self
                 .cam_feel
-                .cab_local_head_matrix(self.cab_look_yaw - target_yaw)
+                .cab_local_head_matrix_for(self.cab_look_yaw, retail_target_yaw)
             {
                 return local_head.mul_mat(&base_cam);
             }
@@ -1363,14 +1530,124 @@ impl LiveWorldRenderer {
         &mut self,
         engine: &mut RenderEngine,
         vfs: &dyn openkor_vfs::Vfs,
+        host: &NativeWorldHost,
     ) -> (usize, usize) {
         let res = self
             .assets
             .reload_materials_and_pbr(engine, vfs, "materials.ini");
         self.material_overrides_loaded = true;
+        if self.classic_mode {
+            self.cabin_3d.unload_all(engine);
+            self.cabin_3d.invalidate_missing_cache();
+            self.cubemap_cabin.unload_all(engine);
+            self.cubemap_cabin.invalidate_missing_cache();
+            self.active_cabin_cam_idx = 0;
+            self.prev_cabin_cam_idx = 0;
+            self.active_cabin_cam_prefix = None;
+        } else {
+            let _ = self.cabin_3d.reload_active(engine, vfs);
+            let cab_prefix = Self::resolve_player_cab_prefix(host);
+            if !self.cabin_3d.has_active_cabin()
+                && let Some(ref prefix) = cab_prefix
+            {
+                let player_mod_cabin = host
+                    .world
+                    .core
+                    .player_view
+                    .validated_player_car(&host.world.core.vehicles)
+                    .and_then(|pcar| host.world.core.vehicles.get(pcar))
+                    .and_then(|v| host.mod_vehicles.get_by_car_type(v.car_type))
+                    .map(|e| {
+                        (
+                            e.id.clone(),
+                            e.manifest.cabin_model.clone(),
+                            e.manifest.cabin_ini.clone(),
+                        )
+                    });
+                let player_mod_id = player_mod_cabin.as_ref().map(|(id, _, _)| id.as_str());
+                let player_cabin_model =
+                    player_mod_cabin.as_ref().and_then(|(_, m, _)| m.as_deref());
+                let player_cabin_ini = player_mod_cabin.as_ref().and_then(|(_, _, i)| i.as_deref());
+                let _ = self.cabin_3d.ensure_loaded_for_vehicle_with_overrides(
+                    engine,
+                    vfs,
+                    player_mod_id,
+                    player_cabin_model,
+                    player_cabin_ini,
+                    prefix,
+                );
+            }
+            if self.cabin_3d.has_active_cabin() {
+                self.cubemap_cabin.unload_all(engine);
+                self.cubemap_cabin.invalidate_missing_cache();
+            } else {
+                let _ = self.cubemap_cabin.reload_active(engine, vfs);
+                if !self.cubemap_cabin.has_active_cabin()
+                    && let Some(ref prefix) = cab_prefix
+                {
+                    let _ = self
+                        .cubemap_cabin
+                        .ensure_loaded_for_prefix(engine, vfs, prefix);
+                }
+            }
+            let cam_count = self.cabin_3d.active_cameras().len();
+            if cam_count == 0 {
+                self.active_cabin_cam_idx = 0;
+                self.prev_cabin_cam_idx = 0;
+            } else {
+                self.active_cabin_cam_idx = self.active_cabin_cam_idx.min(cam_count - 1);
+                self.prev_cabin_cam_idx = self.prev_cabin_cam_idx.min(cam_count - 1);
+            }
+        }
+        self.vehicle_3d.reload_all(engine);
         self.invalidate_env_probe_cache();
         self.invalidate_shadow_caches();
         res
+    }
+
+    /// Cycles to the next named `Cam_*` interior camera preset in the active 3D cabin (`Ctrl+F6`).
+    pub(in crate::live_game) fn cycle_cabin_camera(&mut self) -> Option<String> {
+        let cams = self.cabin_3d.active_cameras();
+        if cams.is_empty() {
+            return None;
+        }
+        self.active_cabin_cam_idx = (self.active_cabin_cam_idx + 1) % cams.len();
+        self.cam_feel.reset_look();
+        Some(cams[self.active_cabin_cam_idx].name.clone())
+    }
+
+    /// Toggles between the lean-out camera preset (`Cam_LeanOutL` / `Cam_LeanOutR`) and the
+    /// previous interior preset (`Ctrl+Shift+F6`).
+    pub(in crate::live_game) fn toggle_cabin_lean_out(&mut self) -> Option<String> {
+        let cams = self.cabin_3d.active_cameras();
+        let lean_idx = cams.iter().position(|c| {
+            let l = c.name.to_ascii_lowercase();
+            l.starts_with("leanout") || l.starts_with("lean_out") || l.starts_with("leanleft")
+        })?;
+        if self.active_cabin_cam_idx == lean_idx {
+            self.active_cabin_cam_idx = self.prev_cabin_cam_idx.min(cams.len() - 1);
+        } else {
+            self.prev_cabin_cam_idx = self.active_cabin_cam_idx;
+            self.active_cabin_cam_idx = lean_idx;
+        }
+        self.cam_feel.reset_look();
+        Some(cams[self.active_cabin_cam_idx].name.clone())
+    }
+
+    /// Resets active 3D cabin camera preset to `Cam_Driver` (index 0) and recenters look (`Ctrl+Home`).
+    pub(in crate::live_game) fn reset_cabin_camera(&mut self) -> Option<String> {
+        self.active_cabin_cam_idx = 0;
+        self.prev_cabin_cam_idx = 0;
+        self.cam_feel.reset_camera_view();
+        self.cabin_3d
+            .active_cameras()
+            .first()
+            .map(|c| c.name.clone())
+            .or_else(|| {
+                self.cabin_3d
+                    .has_active_cabin()
+                    .then(|| "Driver".to_owned())
+            })
     }
 
     /// Renders one complete frame of the live world into `engine` while unconditionally restoring
@@ -1448,6 +1725,17 @@ impl LiveWorldRenderer {
             } => (free_cam, env_override, alpha, false),
             RenderPassMode::Warmup => (None, None, 1.0, true),
         };
+        self.assets
+            .set_allow_loose_albedo(engine, !self.classic_mode, Some(host.env.vfs.as_ref()));
+        if self.classic_mode {
+            self.cabin_3d.unload_all(engine);
+            self.cubemap_cabin.unload_all(engine);
+            engine.clear_side_mirror_targets();
+            self.active_cabin_cam_idx = 0;
+            self.prev_cabin_cam_idx = 0;
+            self.active_cabin_cam_prefix = None;
+            self.cam_feel.set_custom_cab_limits(None);
+        }
         self.sync_with_host(engine, host);
         let (prewarm_max, prewarm_budget) = if skip_terrain_solid_trees {
             (16usize, std::time::Duration::from_millis(4))
@@ -1474,10 +1762,145 @@ impl LiveWorldRenderer {
         // Read-only interior cab head transform (`cab_look_yaw` + mouse look + apex + inertia,
         // all stepped strictly in `step_sim` at real render `dt`; Deviation DEV-043).
         let in_cab_view = !in_free_cam && host.world.core.player_view.camera_mode_1400 == 0;
+        let cab_xpyr = if self.unified_zoom {
+            self.zoom_xpyramid
+        } else {
+            self.cab_xpyramid
+        };
+        // Discover/load optional modular 3D `.glb` cabin BEFORE `cab_local_head` so `[CAMERA]`
+        // 360° look limits, `eye_offset`, `Cam_*` presets, and 3rd-person `ExteriorInterior` LOD1
+        // are ready immediately on frame 0 (Deviation DEV-047). Precedence: `.glb` -> CubeMap
+        // (`DEV-051`) -> retail cylinder (`DEV-050`).
+        if !self.classic_mode
+            && let Some(cab_prefix) = Self::resolve_player_cab_prefix(host)
+        {
+            let player_mod_cabin = host
+                .world
+                .core
+                .player_view
+                .validated_player_car(&host.world.core.vehicles)
+                .and_then(|pcar| host.world.core.vehicles.get(pcar))
+                .and_then(|v| host.mod_vehicles.get_by_car_type(v.car_type))
+                .map(|e| {
+                    (
+                        e.id.clone(),
+                        e.manifest.cabin_model.clone(),
+                        e.manifest.cabin_ini.clone(),
+                    )
+                });
+            let player_mod_id = player_mod_cabin.as_ref().map(|(id, _, _)| id.as_str());
+            let player_cabin_model = player_mod_cabin.as_ref().and_then(|(_, m, _)| m.as_deref());
+            let player_cabin_ini = player_mod_cabin.as_ref().and_then(|(_, _, i)| i.as_deref());
+            let cam_key = format!("{}:{cab_prefix}", player_mod_id.unwrap_or(""));
+            if self.cabin_3d.ensure_loaded_for_vehicle_with_overrides(
+                engine,
+                host.env.vfs.as_ref(),
+                player_mod_id,
+                player_cabin_model,
+                player_cabin_ini,
+                &cab_prefix,
+            ) && let Some(manifest) = self.cabin_3d.active_manifest()
+            {
+                self.cubemap_cabin.unload_all(engine);
+                let swapped = self.active_cabin_cam_prefix.as_deref() != Some(cam_key.as_str());
+                if swapped {
+                    self.active_cabin_cam_prefix = Some(cam_key);
+                    self.active_cabin_cam_idx = 0;
+                    self.prev_cabin_cam_idx = 0;
+                }
+                let cam_count = self.cabin_3d.active_cameras().len();
+                if cam_count > 0 {
+                    self.active_cabin_cam_idx = self.active_cabin_cam_idx.min(cam_count - 1);
+                    self.prev_cabin_cam_idx = self.prev_cabin_cam_idx.min(cam_count - 1);
+                } else {
+                    self.active_cabin_cam_idx = 0;
+                    self.prev_cabin_cam_idx = 0;
+                }
+                if in_cab_view {
+                    self.cam_feel.set_custom_cab_limits(Some(CabLookLimits {
+                        max_yaw_rad: manifest.max_yaw_deg.to_radians(),
+                        max_pitch_up_rad: manifest.max_pitch_up_deg.to_radians(),
+                        max_pitch_down_rad: manifest.max_pitch_down_deg.to_radians(),
+                        wrap_yaw: manifest.max_yaw_deg >= 179.5,
+                        eye_offset: Vec3::new(
+                            manifest.eye_offset[0],
+                            manifest.eye_offset[1],
+                            manifest.eye_offset[2],
+                        ),
+                    }));
+                    let cam_origin = host.world.core.player_view.camera_origin_604();
+                    if let Some((off, yaw, pitch)) = self
+                        .cabin_3d
+                        .camera_preset_pose(self.active_cabin_cam_idx, cam_origin)
+                    {
+                        self.cam_feel.set_cab_camera_preset(
+                            Vec3::new(off[0], off[1], off[2]),
+                            yaw,
+                            pitch,
+                            swapped,
+                        );
+                    } else {
+                        self.cam_feel.clear_cab_camera_preset();
+                    }
+                } else {
+                    self.cam_feel.set_custom_cab_limits(None);
+                }
+            } else {
+                self.active_cabin_cam_prefix = None;
+                self.cubemap_cabin.ensure_loaded_for_prefix(
+                    engine,
+                    host.env.vfs.as_ref(),
+                    &cab_prefix,
+                );
+                if in_cab_view && self.cubemap_cabin.allows_360() {
+                    let (_, _, retail_min_pitch, retail_max_pitch) =
+                        cab_safe_look_bounds(cab_xpyr, aspect);
+                    let max_pitch_up_rad = if self.cubemap_cabin.has_face(CubeMapFace::Top) {
+                        60.0_f32.to_radians()
+                    } else {
+                        retail_max_pitch.max(0.0)
+                    };
+                    let max_pitch_down_rad = if self.cubemap_cabin.has_face(CubeMapFace::Bottom) {
+                        60.0_f32.to_radians()
+                    } else {
+                        (-retail_min_pitch).max(0.0)
+                    };
+                    self.cam_feel.set_custom_cab_limits(Some(CabLookLimits {
+                        max_yaw_rad: core::f32::consts::PI,
+                        max_pitch_up_rad,
+                        max_pitch_down_rad,
+                        wrap_yaw: true,
+                        eye_offset: Vec3::ZERO,
+                    }));
+                } else {
+                    self.cam_feel.set_custom_cab_limits(None);
+                }
+            }
+        } else {
+            self.cubemap_cabin.unload_all(engine);
+            self.active_cabin_cam_prefix = None;
+            self.cam_feel.set_custom_cab_limits(None);
+        }
+        // Deviation DEV-050: sync live cab projection geometry + per-cabin retail cylinder
+        // widescreen look clamp before camera build (covers frame 0, offscreen, and paused views).
+        self.cam_feel.sync_cab_view_geometry(cab_xpyr, aspect);
+        let clamp_retail_ws = in_cab_view
+            && !self.classic_mode
+            && !self.cabin_3d.has_active_cabin()
+            && !self.cubemap_cabin.allows_360();
+        let retail_walls = if clamp_retail_ws {
+            self.resolve_active_retail_cab_walls(host)
+        } else {
+            None
+        };
+        self.cam_feel
+            .set_retail_cab_widescreen_clamp(clamp_retail_ws, retail_walls);
+
         let cab_local_head = if in_cab_view {
-            let target_yaw = discrete_cab_look_yaw(host.world.core.player_view.look_dir_1396);
+            let retail_target_yaw =
+                discrete_cab_look_yaw(host.world.core.player_view.look_dir_1396);
             self.cam_feel
-                .cab_local_head_matrix(self.cab_look_yaw - target_yaw)
+                .cab_local_head_matrix_for(self.cab_look_yaw, retail_target_yaw)
         } else {
             None
         };
@@ -1655,6 +2078,11 @@ impl LiveWorldRenderer {
         let player_car = veh_snap.player_car;
         let player_interp_world = veh_snap.player_interp_world;
         let vehicle_items = veh_snap.items;
+        self.ensure_mod_vehicles_loaded(engine, host, &vehicle_items);
+        let player_mod_has_ext_int = player_car
+            .and_then(|pc| host.world.core.vehicles.get(pc))
+            .and_then(|v| self.active_mod_vehicle_entry(host, v.car_type))
+            .is_some_and(|e| self.vehicle_3d.has_exterior_interior(&e.id));
         let interp_player_gauges = cab_snap.interp_gauges;
         let cab_render_info = cab_snap.cab_info;
 
@@ -1818,6 +2246,7 @@ impl LiveWorldRenderer {
                 fog_override_disabled: self.fog_disabled,
                 is_sky_pass: false,
                 disable_shadows: false,
+                emissive_gain_override: None,
             };
             let compile_opts = DrawCompileOptions {
                 frame_time,
@@ -2167,6 +2596,40 @@ impl LiveWorldRenderer {
             self.last_side_mirrors.clear();
             self.last_scene_submit_stats = SceneSubmitStats::default();
 
+            // Pass 1.5 (Deviation DEV-047): Frustum-culled offscreen `ForwardHemi` 3D RTT side
+            // mirrors rendered strictly BEFORE both `prepass_active` and TBDR main branches so the
+            // main MSAA/HDR pass stays completely unbroken and `MirrorGlassL`/`MirrorGlassR` +
+            // fixed-meter 3D retail mirror quads sample live perspective-correct reflections.
+            let side_mirror_rendered = if !self.classic_mode
+                && let Some(&mirror_root) = active_roots.first()
+                && let Some(ref cab) = cab_render_info
+                && let Some(ref pm) = player_mirror_geom
+            {
+                let rtt_mirror_ctx = MirrorPassCtx {
+                    mirror_root,
+                    extra_lights: &extra_lights,
+                    clustered: clustered_frame.as_ref(),
+                    frame_precip_in: None,
+                    all_seen_rooms: &all_seen_rooms,
+                    vehicle_items: &vehicle_items,
+                    player_mirror: Some(pm),
+                };
+                let (rtt_batches, rendered_flags) = self.render_side_mirror_rtt_passes(
+                    engine,
+                    host,
+                    &frame_ctx,
+                    &rtt_mirror_ctx,
+                    cab,
+                )?;
+                total_batches += rtt_batches;
+                rendered_flags
+            } else {
+                [false, false]
+            };
+            let looking_forward_for_rain = wrap_angle_pi(self.effective_cab_look_yaw()).abs()
+                <= 0.75
+                && self.cam_feel.cab_mouse_pitch.abs() <= 0.45;
+
             if prepass_active {
                 // Deviation DEV-038 / DEV-039: Optional Desktop Depth + Compact Normal/Roughness
                 // Prepass (Pass 3) -> Depth Resolve (Pass 3.5) -> Optional Pass 4 GTAO -> Pass 5
@@ -2247,6 +2710,28 @@ impl LiveWorldRenderer {
                             &compiled_vehicles,
                             SubmitPassMask::PrepassOpaque,
                         )?;
+                        let _ = self.render_mod_vehicles_opaque(
+                            engine,
+                            host,
+                            &frame_ctx,
+                            &main_view_4x4,
+                            &main_dev_vp,
+                            &vehicle_items,
+                            &main_mvp,
+                            &extra_lights,
+                            !in_cab_view,
+                        )?;
+                        if !in_cab_view && !player_mod_has_ext_int {
+                            let _ = self.render_player_exterior_lod_interior_opaque(
+                                engine,
+                                host,
+                                &frame_ctx,
+                                &main_view_4x4,
+                                &main_dev_vp,
+                                &vehicle_items,
+                                player_car,
+                            )?;
+                        }
                         Ok(())
                     })();
                     engine.end_prepass();
@@ -2339,6 +2824,28 @@ impl LiveWorldRenderer {
                         &compiled_vehicles,
                         SubmitPassMask::MainOpaque,
                     )?;
+                    total_batches += self.render_mod_vehicles_opaque(
+                        engine,
+                        host,
+                        &frame_ctx,
+                        &main_view_4x4,
+                        &main_dev_vp,
+                        &vehicle_items,
+                        &main_mvp,
+                        &extra_lights,
+                        !in_cab_view,
+                    )?;
+                    if !in_cab_view && !player_mod_has_ext_int {
+                        total_batches += self.render_player_exterior_lod_interior_opaque(
+                            engine,
+                            host,
+                            &frame_ctx,
+                            &main_view_4x4,
+                            &main_dev_vp,
+                            &vehicle_items,
+                            player_car,
+                        )?;
+                    }
                     // Pass 5b: Z-tested emissive lamp/marker glares (`common_SizeLight`, `mat_lg_*`,
                     // streetlamp glows, police beacons) rendered strictly after opaque geometry and
                     // before Pass 6 SSR so wet-road puddles reflect truck marker lights and lamps.
@@ -2463,6 +2970,28 @@ impl LiveWorldRenderer {
                         &frame_ctx,
                         &compiled_vehicles,
                     )?;
+                    if !in_cab_view && !player_mod_has_ext_int {
+                        total_batches += self.render_player_exterior_lod_interior_translucent(
+                            engine,
+                            host,
+                            &frame_ctx,
+                            &main_view_4x4,
+                            &main_dev_vp,
+                            &vehicle_items,
+                            player_car,
+                        )?;
+                    }
+                    total_batches += self.render_mod_vehicles_translucent(
+                        engine,
+                        host,
+                        &frame_ctx,
+                        &main_view_4x4,
+                        &main_dev_vp,
+                        &vehicle_items,
+                        &main_mvp,
+                        &extra_lights,
+                        !in_cab_view,
+                    )?;
 
                     let (fx_batches, frame_precip_in) = self.render_post_vehicle_world_fx(
                         engine,
@@ -2507,6 +3036,7 @@ impl LiveWorldRenderer {
                             &frame_ctx,
                             mirror_ctx,
                             cab,
+                            side_mirror_rendered,
                             &mut ui_renderer,
                         )?;
                     }
@@ -2527,7 +3057,12 @@ impl LiveWorldRenderer {
                     && let Some(ws) = windscreen.as_deref_mut()
                     && let Some(cab_node) = host.env.scene.graph.node(cab.cab_root)
                 {
-                    let _ = ws.upload_textures(engine, &mut self.assets, cab_node.cluster);
+                    let _ = ws.upload_textures_guarded(
+                        engine,
+                        &mut self.assets,
+                        cab_node.cluster,
+                        looking_forward_for_rain,
+                    );
                 }
 
                 // Pass 8: MSAA-preserving 3D cab interior (Pass 5.5) or chase mini-panel (Pass 5.6);
@@ -2563,6 +3098,7 @@ impl LiveWorldRenderer {
                                 clustered_frame
                                     .as_ref()
                                     .map(|cl| (cl, main_scene_lamps.as_slice())),
+                                side_mirror_rendered,
                             )?;
                         }
                         if will_draw_chase_panel {
@@ -2751,6 +3287,48 @@ impl LiveWorldRenderer {
                         &main_mvp,
                         &extra_lights,
                     )?;
+                    total_batches += self.render_mod_vehicles_opaque(
+                        engine,
+                        host,
+                        &frame_ctx,
+                        &main_view_4x4,
+                        &main_dev_vp,
+                        &vehicle_items,
+                        &main_mvp,
+                        &extra_lights,
+                        !in_cab_view,
+                    )?;
+                    if !in_cab_view && !player_mod_has_ext_int {
+                        total_batches += self.render_player_exterior_lod_interior_opaque(
+                            engine,
+                            host,
+                            &frame_ctx,
+                            &main_view_4x4,
+                            &main_dev_vp,
+                            &vehicle_items,
+                            player_car,
+                        )?;
+                        total_batches += self.render_player_exterior_lod_interior_translucent(
+                            engine,
+                            host,
+                            &frame_ctx,
+                            &main_view_4x4,
+                            &main_dev_vp,
+                            &vehicle_items,
+                            player_car,
+                        )?;
+                    }
+                    total_batches += self.render_mod_vehicles_translucent(
+                        engine,
+                        host,
+                        &frame_ctx,
+                        &main_view_4x4,
+                        &main_dev_vp,
+                        &vehicle_items,
+                        &main_mvp,
+                        &extra_lights,
+                        !in_cab_view,
+                    )?;
                     let (fx_batches, frame_precip_in) = self.render_post_vehicle_world_fx(
                         engine,
                         host,
@@ -2794,6 +3372,7 @@ impl LiveWorldRenderer {
                         &frame_ctx,
                         mirror_ctx,
                         cab,
+                        side_mirror_rendered,
                         &mut ui_renderer,
                     )?;
                 }
@@ -2802,7 +3381,12 @@ impl LiveWorldRenderer {
                     if let Some(ws) = windscreen.as_deref_mut()
                         && let Some(cab_node) = host.env.scene.graph.node(cab.cab_root)
                     {
-                        let _ = ws.upload_textures(engine, &mut self.assets, cab_node.cluster);
+                        let _ = ws.upload_textures_guarded(
+                            engine,
+                            &mut self.assets,
+                            cab_node.cluster,
+                            looking_forward_for_rain,
+                        );
                     }
                     total_batches += self.render_cab_interior_pass(
                         engine,
@@ -2813,6 +3397,7 @@ impl LiveWorldRenderer {
                         clustered_frame
                             .as_ref()
                             .map(|cl| (cl, main_scene_lamps.as_slice())),
+                        side_mirror_rendered,
                     )?;
                 }
 
@@ -2833,7 +3418,8 @@ impl LiveWorldRenderer {
             // Post-scene 30 Hz windscreen raindrop refraction refresh (runs AFTER all 3D draws so
             // the 4x MSAA `SceneHDR` pass never splits mid-frame in steady-state rain). Keep `uv_rect`
             // strictly inside the windshield (below any active top mirror, above the dashboard).
-            if let Some(ref cab) = cab_render_info
+            if looking_forward_for_rain
+                && let Some(ref cab) = cab_render_info
                 && let Some(ws) = windscreen.as_deref_mut()
                 && let Some(cab_node) = host.env.scene.graph.node(cab.cab_root)
             {
@@ -2858,6 +3444,128 @@ impl LiveWorldRenderer {
         self.sync_pass_timings(engine);
 
         render_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_player_exterior_lod_frame(
+        &self,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_view_4x4: &[f32; 16],
+        main_dev_vp: &openkor_scene::DeviceViewportProjection,
+        vehicle_items: &[VehicleRenderItem],
+        player_car: Option<TruckCarId>,
+    ) -> Option<(openkor_render::Cabin3dFrameState, [f32; 16])> {
+        if self.classic_mode || !self.cabin_3d.has_exterior_lod_interior() {
+            return None;
+        }
+        let pcar = player_car?;
+        let item = vehicle_items
+            .iter()
+            .find(|it| it.is_player && !it.hidden_in_retail_cam)?;
+        let v = host.world.core.vehicles.get(pcar)?;
+        let m = &item.visual_world_mat.m;
+        let truck_world_col = [
+            m[0], m[1], m[2], 0.0, // col 0
+            m[3], m[4], m[5], 0.0, // col 1
+            m[6], m[7], m[8], 0.0, // col 2
+            m[9], m[10], m[11], 1.0, // col 3
+        ];
+        let paint_rgb = host
+            .mod_vehicles
+            .get_by_car_type(v.car_type)
+            .map(|e| e.paint_tint(v.sub_model_20396))
+            .unwrap_or(match v.sub_model_20396 {
+                1 => [0.85, 0.24, 0.22],
+                2 => [0.22, 0.56, 0.30],
+                3 => [0.88, 0.78, 0.30],
+                _ => [1.0, 1.0, 1.0],
+            });
+        let steer_pedal = v
+            .cab
+            .and_then(|cid| host.world.core.cabs.get(cid))
+            .map_or(0.0, |c| c.engine.pedal_10720);
+        let lod_frame = openkor_render::Cabin3dFrameState {
+            view_matrix: *main_view_4x4,
+            proj_matrix: main_dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport {
+                x: main_dev_vp.rect[0],
+                y: main_dev_vp.rect[1],
+                width: main_dev_vp.rect[2],
+                height: main_dev_vp.rect[3],
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            logical_viewport: openkor_render::LogicalViewport {
+                x: 0.0,
+                y: 0.0,
+                width: ctx.w as f32,
+                height: ctx.h as f32,
+            },
+            vehicle_cam_origin: host.world.core.player_view.camera_origin_604(),
+            wheel_angle_rad: -steer_pedal * self.cam_feel.steering_wheel_half_lock_rad(),
+            paint_rgb,
+            ignition: v.engine_state_21012 != 0,
+            headlights: v.sync.flags_20920 > 0,
+            high_beam: v.sync.flags_20920 >= 2,
+            radar_installed: v.ramps_21152.get(6).is_some_and(|r| r.range != 0),
+            abs_installed: v.ramps_21152.get(5).is_some_and(|r| r.range != 0),
+            nitro_installed: v.ramps_21152.get(7).is_some_and(|r| r.range != 0),
+            armor_installed: v.ramps_21152.get(4).is_some_and(|r| r.range != 0),
+            engine_upgraded: v.ramps_21152.first().is_some_and(|r| r.range != 0),
+            ..Default::default()
+        };
+        Some((lod_frame, truck_world_col))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_player_exterior_lod_interior_opaque(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_view_4x4: &[f32; 16],
+        main_dev_vp: &openkor_scene::DeviceViewportProjection,
+        vehicle_items: &[VehicleRenderItem],
+        player_car: Option<TruckCarId>,
+    ) -> Result<usize, RenderError> {
+        let Some((lod_frame, truck_world_col)) = self.build_player_exterior_lod_frame(
+            host,
+            ctx,
+            main_view_4x4,
+            main_dev_vp,
+            vehicle_items,
+            player_car,
+        ) else {
+            return Ok(0);
+        };
+        self.cabin_3d
+            .render_exterior_lod_interior_opaque(engine, &lod_frame, truck_world_col)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_player_exterior_lod_interior_translucent(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_view_4x4: &[f32; 16],
+        main_dev_vp: &openkor_scene::DeviceViewportProjection,
+        vehicle_items: &[VehicleRenderItem],
+        player_car: Option<TruckCarId>,
+    ) -> Result<usize, RenderError> {
+        let Some((lod_frame, truck_world_col)) = self.build_player_exterior_lod_frame(
+            host,
+            ctx,
+            main_view_4x4,
+            main_dev_vp,
+            vehicle_items,
+            player_car,
+        ) else {
+            return Ok(0);
+        };
+        self.cabin_3d
+            .render_exterior_lod_interior_translucent(engine, &lod_frame, truck_world_col)
     }
 
     fn begin_main_clustered_view(

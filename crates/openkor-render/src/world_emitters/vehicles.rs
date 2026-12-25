@@ -2384,6 +2384,53 @@ impl VehicleVisuals {
         })
     }
 
+    /// Compiles ONLY glare billboards and under-body shadow quads (zero B3D hull packets) for a
+    /// modular `.glb` vehicle rendered via [`crate::Vehicle3dBank`] so headlight/brake/reverse
+    /// halos, wet-road SSR reflections, and `ShadowQuality::Off` shadows match retail traffic.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn compile_glares_and_shadow_only(
+        &self,
+        assets: &SceneAssetBank,
+        graph: &SceneGraph,
+        base_overrides: &SceneOverrides,
+        camera: &VisibilityCamera,
+        glares: &[GlareEmitterDesc],
+        shadow_mesh_verts: Option<&[Vertex3D]>,
+        opts: &DrawCompileOptions,
+    ) -> Option<CompiledWorldVehicle> {
+        let shadow_verts = shadow_mesh_verts
+            .filter(|v| v.len() >= 3)
+            .map(|v| v.to_vec());
+        if glares.is_empty() && shadow_verts.is_none() {
+            return None;
+        }
+        let vis = openkor_scene::VisibilityFrame {
+            views: vec![openkor_scene::PortalViewState::from_camera(camera)],
+            ..openkor_scene::VisibilityFrame::default()
+        };
+        let layered = LayeredOverrides::single(base_overrides);
+        let frame = compile_scene_draws_with_overrides(
+            graph,
+            layered,
+            &vis,
+            None,
+            &[],
+            glares,
+            &[],
+            None,
+            opts,
+            |c| assets.palette_for_cluster(c),
+            |c, idx| assets.tex_meta(c, idx),
+            |c, idx| assets.mask_dims(c, idx),
+        );
+        Some(CompiledWorldVehicle {
+            vis,
+            frame,
+            shadow_verts,
+        })
+    }
+
     /// Read-only Phase 2 twin of [`Self::render_world_vehicle`]: layers a tiny per-vehicle
     /// [`SceneOverrides`] (`< 12` entries) over `base_overrides` via [`LayeredOverrides`] so
     /// shared `TRUCKS.B3D` templates render strictly from `&SceneGraph` with zero graph mutations.

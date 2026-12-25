@@ -6,10 +6,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use openkor_formats::cp1251::encode_cp1251;
 use openkor_formats::font::{BitmapFont, FonFont, SftFont, load_font};
 use openkor_formats::plm::{Palette256, parse_plm};
+use openkor_formats::png::decode_png_rgba8;
 use openkor_formats::scene_res::{SceneResFile, parse_scene_res, resolve_scene_res_path};
 use openkor_formats::txr::TxrPixelFormat;
 use openkor_ui::{
@@ -20,11 +22,13 @@ use openkor_vfs::Vfs;
 
 use crate::dev_menu_font8x16::DEV_MENU_FONT_8X16;
 use crate::engine::RenderEngine;
-use crate::formats_upload::{upload_fon_atlas, upload_msk, upload_sft_atlas, upload_txr};
+use crate::formats_upload::{
+    upload_fon_atlas, upload_msk, upload_msk_with_space, upload_sft_atlas, upload_txr,
+};
 use crate::math::letterbox_rect;
 use crate::types::{
-    Draw2DBatchDesc, FilterMode, Quad2DSource, RenderError, Rgba8MipLevel, ScissorRect, TextureId,
-    Vertex2D,
+    Draw2DBatchDesc, FilterMode, Quad2DSource, RenderError, Rgba8MipLevel, ScissorRect,
+    TextureColorSpace, TextureId, Vertex2D,
 };
 
 const ALL_RETAIL_FONTS: [UiFontId; 9] = [
@@ -444,7 +448,9 @@ pub struct UiRenderer {
     fonts: BTreeMap<UiFontId, FontAtlas>,
     common_palette: Option<Palette256>,
     packs: BTreeMap<UiPackId, LoadedResPack>,
+    vfs: Option<Arc<dyn Vfs>>,
     uploaded_images: BTreeMap<UiPackId, BTreeMap<String, Option<UploadedImage>>>,
+    uploaded_srgb_masks: BTreeMap<UiPackId, BTreeMap<String, Option<UploadedImage>>>,
     /// Single reusable GPU texture slot for `UiDrawCmd::IndexedImage` (`(key, w, h, tex)`).
     dynamic_indexed_tex: Option<(u64, u32, u32, TextureId)>,
     vert_scratch: Vec<Vertex2D>,
@@ -467,7 +473,9 @@ impl UiRenderer {
             fonts,
             common_palette: None,
             packs: BTreeMap::new(),
+            vfs: None,
             uploaded_images: BTreeMap::new(),
+            uploaded_srgb_masks: BTreeMap::new(),
             dynamic_indexed_tex: None,
             vert_scratch: Vec::with_capacity(1024),
         })
@@ -491,6 +499,17 @@ impl UiRenderer {
             }
         }
         self.uploaded_images.clear();
+        for img in self
+            .uploaded_srgb_masks
+            .values()
+            .flat_map(|pack| pack.values())
+            .flatten()
+        {
+            if img.texture.is_valid() {
+                engine.destroy_texture(img.texture);
+            }
+        }
+        self.uploaded_srgb_masks.clear();
         if let Some((_, _, _, tex)) = self.dynamic_indexed_tex.take()
             && tex.is_valid()
         {
@@ -524,6 +543,24 @@ impl UiRenderer {
             .map(|u| (u.width, u.height))
     }
 
+    /// Attaches a [`Vfs`] handle so [`UiPackId::VfsPng`] thumbnails (e.g.
+    /// `vehicles/<id>/preview.png`) can be decoded and uploaded lazily on first draw.
+    pub fn set_vfs(&mut self, vfs: Arc<dyn Vfs>) {
+        self.vfs = Some(vfs);
+    }
+
+    /// Destroys all cached [`UiPackId::VfsPng`] GPU textures so hot reload (`Ctrl+F5`) picks up
+    /// edited mod thumbnails without GPU leaks.
+    pub fn evict_vfs_pngs(&mut self, engine: &mut RenderEngine) {
+        if let Some(entries) = self.uploaded_images.remove(&UiPackId::VfsPng) {
+            for img in entries.into_values().flatten() {
+                if img.texture.is_valid() {
+                    engine.destroy_texture(img.texture);
+                }
+            }
+        }
+    }
+
     /// Number of retail `.res` packs currently indexed in the asset bank.
     #[must_use]
     pub fn loaded_pack_count(&self) -> usize {
@@ -555,6 +592,17 @@ impl UiRenderer {
             }
         }
         self.uploaded_images.clear();
+        for img in self
+            .uploaded_srgb_masks
+            .values()
+            .flat_map(|pack| pack.values())
+            .flatten()
+        {
+            if img.texture.is_valid() {
+                engine.destroy_texture(img.texture);
+            }
+        }
+        self.uploaded_srgb_masks.clear();
         if let Some((_, _, _, tex)) = self.dynamic_indexed_tex.take()
             && tex.is_valid()
         {
@@ -692,6 +740,56 @@ impl UiRenderer {
         }
     }
 
+    /// Lazily decodes and uploads a retail `.msk` sprite from `pack` as `Rgba8UnormSrgb`
+    /// (for linear-HDR 3D passes such as Modern 3D side-mirror bezels) and caches the handle.
+    pub fn get_or_upload_mask_srgb(
+        &mut self,
+        engine: &mut RenderEngine,
+        pack: UiPackId,
+        name: &str,
+    ) -> Option<(TextureId, u32, u32)> {
+        let key = normalize_res_asset_name(name);
+        if let Some(&cached) = self
+            .uploaded_srgb_masks
+            .get(&pack)
+            .and_then(|p| p.get(key.as_str()))
+        {
+            return cached.map(|u| (u.texture, u.width, u.height));
+        }
+        let uploaded = self.packs.get(&pack).and_then(|loaded| {
+            let entry = *loaded.index.get(&key)?;
+            let pal = loaded
+                .local_palette
+                .as_ref()
+                .or(self.common_palette.as_ref());
+            match entry {
+                PackEntryRef::Mask(idx) => {
+                    let msk = loaded.parsed.decode_mask_payload(&loaded.raw, idx).ok()??;
+                    let tex = upload_msk_with_space(
+                        engine,
+                        TextureId::INVALID,
+                        &msk,
+                        pal,
+                        true,
+                        TextureColorSpace::Srgb,
+                    )
+                    .ok()?;
+                    Some(UploadedImage {
+                        texture: tex,
+                        width: msk.width,
+                        height: msk.height,
+                    })
+                }
+                PackEntryRef::Texture(_) => None,
+            }
+        });
+        self.uploaded_srgb_masks
+            .entry(pack)
+            .or_default()
+            .insert(key, uploaded);
+        uploaded.map(|u| (u.texture, u.width, u.height))
+    }
+
     fn get_or_upload_image(
         &mut self,
         engine: &mut RenderEngine,
@@ -704,30 +802,55 @@ impl UiRenderer {
         {
             return cached;
         }
-        let uploaded = self.packs.get(&image.pack).and_then(|pack| {
-            let entry = *pack.index.get(&image.name)?;
-            let pal = pack.local_palette.as_ref().or(self.common_palette.as_ref());
-            match entry {
-                PackEntryRef::Texture(idx) => {
-                    let txr = pack.parsed.decode_texture_payload(&pack.raw, idx).ok()??;
-                    let tex = upload_txr(engine, TextureId::INVALID, &txr, None, false).ok()?;
-                    Some(UploadedImage {
-                        texture: tex,
-                        width: txr.width,
-                        height: txr.height,
-                    })
+        let uploaded = if image.pack == UiPackId::VfsPng {
+            self.vfs.as_ref().and_then(|vfs| {
+                let raw = vfs.read(&image.name).ok()?;
+                let decoded = decode_png_rgba8(&raw).ok()?;
+                let tex = engine
+                    .upload_rgba8_mips_with_space(
+                        TextureId::INVALID,
+                        &[Rgba8MipLevel {
+                            width: decoded.width,
+                            height: decoded.height,
+                            data: &decoded.rgba,
+                        }],
+                        false,
+                        false,
+                        TextureColorSpace::Linear,
+                    )
+                    .ok()?;
+                Some(UploadedImage {
+                    texture: tex,
+                    width: decoded.width,
+                    height: decoded.height,
+                })
+            })
+        } else {
+            self.packs.get(&image.pack).and_then(|pack| {
+                let entry = *pack.index.get(&image.name)?;
+                let pal = pack.local_palette.as_ref().or(self.common_palette.as_ref());
+                match entry {
+                    PackEntryRef::Texture(idx) => {
+                        let txr = pack.parsed.decode_texture_payload(&pack.raw, idx).ok()??;
+                        let tex = upload_txr(engine, TextureId::INVALID, &txr, None, false).ok()?;
+                        Some(UploadedImage {
+                            texture: tex,
+                            width: txr.width,
+                            height: txr.height,
+                        })
+                    }
+                    PackEntryRef::Mask(idx) => {
+                        let msk = pack.parsed.decode_mask_payload(&pack.raw, idx).ok()??;
+                        let tex = upload_msk(engine, TextureId::INVALID, &msk, pal, true).ok()?;
+                        Some(UploadedImage {
+                            texture: tex,
+                            width: msk.width,
+                            height: msk.height,
+                        })
+                    }
                 }
-                PackEntryRef::Mask(idx) => {
-                    let msk = pack.parsed.decode_mask_payload(&pack.raw, idx).ok()??;
-                    let tex = upload_msk(engine, TextureId::INVALID, &msk, pal, true).ok()?;
-                    Some(UploadedImage {
-                        texture: tex,
-                        width: msk.width,
-                        height: msk.height,
-                    })
-                }
-            }
-        });
+            })
+        };
         self.uploaded_images
             .entry(image.pack)
             .or_default()
@@ -910,21 +1033,33 @@ impl UiRenderer {
                     } else {
                         (0.0, 0.0, 1.0, 1.0, tw, th)
                     };
-                    let dst_w = if rect.w > 0.0 { rect.w } else { src_w * *scale };
-                    let dst_h = if rect.h > 0.0 { rect.h } else { src_h * *scale };
+                    let (dst_x, dst_y, dst_w, dst_h) =
+                        if image.pack == UiPackId::VfsPng && rect.w > 0.0 && rect.h > 0.0 {
+                            // Aspect-fit and center VFS PNG thumbnails inside `rect` without stretching.
+                            let fit = (rect.w / src_w).min(rect.h / src_h);
+                            let fw = src_w * fit;
+                            let fh = src_h * fit;
+                            let bx = if *centered {
+                                rect.x - rect.w * 0.5
+                            } else {
+                                rect.x
+                            };
+                            let by = if *centered {
+                                rect.y - rect.h * 0.5
+                            } else {
+                                rect.y
+                            };
+                            (bx + (rect.w - fw) * 0.5, by + (rect.h - fh) * 0.5, fw, fh)
+                        } else {
+                            let dw = if rect.w > 0.0 { rect.w } else { src_w * *scale };
+                            let dh = if rect.h > 0.0 { rect.h } else { src_h * *scale };
+                            let dx = if *centered { rect.x - dw * 0.5 } else { rect.x };
+                            let dy = if *centered { rect.y - dh * 0.5 } else { rect.y };
+                            (dx, dy, dw, dh)
+                        };
                     if dst_w <= 0.0 || dst_h <= 0.0 {
                         continue;
                     }
-                    let dst_x = if *centered {
-                        rect.x - dst_w * 0.5
-                    } else {
-                        rect.x
-                    };
-                    let dst_y = if *centered {
-                        rect.y - dst_h * 0.5
-                    } else {
-                        rect.y
-                    };
                     // Deviation DEV-028: use sharp-bilinear (`sharp_2d` + `Linear`) on crisp 2D
                     // HUD art (`nearest == true`) so integer scales stay bit-exact while fractional
                     // HiDPI scales anti-alias texel boundaries cleanly without uneven strokes.

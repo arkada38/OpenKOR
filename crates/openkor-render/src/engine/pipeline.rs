@@ -2435,7 +2435,46 @@ impl FramePipeline {
                         false,
                     ),
                 );
+                // Unlit depth-writing 3D `.glb` cabin meshes (`MirrorGlassL/R`, `Indicator_*`).
+                push_scene(
+                    &mut scene_keys,
+                    mk_key(
+                        GpuTopology::TriangleList,
+                        cull,
+                        true,
+                        le,
+                        false,
+                        false,
+                        None,
+                        false,
+                        0,
+                        false,
+                        false,
+                        false,
+                    ),
+                );
+                if msaa_samples == 1 {
+                    push_scene(
+                        &mut probe_1x_keys,
+                        mk_key(
+                            GpuTopology::TriangleList,
+                            cull,
+                            true,
+                            le,
+                            false,
+                            false,
+                            None,
+                            false,
+                            0,
+                            false,
+                            false,
+                            false,
+                        ),
+                    );
+                }
             }
+            // `.glb` 3D cabin `ForwardHemi + HAS_PBR_MAPS` PSOs (opaque, `MASK`, `BLEND + LessEqual`,
+            // smooth-alpha `Always`): warmed for non-Classic presets whenever PBR maps are enabled.
             if opts.warm_pbr_maps {
                 for cull in [0u8, 1u8] {
                     push_world_opaque(
@@ -2456,29 +2495,190 @@ impl FramePipeline {
                             true,
                         ),
                     );
+                    for may_discard in [false, true] {
+                        push_scene(
+                            &mut scene_keys,
+                            mk_key(
+                                GpuTopology::TriangleList,
+                                cull,
+                                true,
+                                le,
+                                false,
+                                false,
+                                None,
+                                may_discard,
+                                3,
+                                false,
+                                false,
+                                true,
+                            ),
+                        );
+                    }
+                    // Deviation DEV-051: pre-warm opaque `ForwardHemi` + `HAS_PBR_MAPS`
+                    // `z_write = false, Always` PSO for opaque retail CubeMap cabin faces.
+                    if cull == 0 {
+                        push_scene(
+                            &mut scene_keys,
+                            mk_key(
+                                GpuTopology::TriangleList,
+                                cull,
+                                false,
+                                always,
+                                false,
+                                false,
+                                None,
+                                false,
+                                3,
+                                false,
+                                false,
+                                true,
+                            ),
+                        );
+                    }
+                    // Deviation DEV-046 / DEV-047: pre-warm `ForwardHemi` + `HAS_PBR_MAPS`
+                    // blended cabin PSOs (`Always` + `LessEqual`) so PBR interior meshes never hitch.
+                    for z_func in [always, le] {
+                        push_scene(
+                            &mut scene_keys,
+                            mk_key(
+                                GpuTopology::TriangleList,
+                                cull,
+                                false,
+                                z_func,
+                                false,
+                                false,
+                                alpha_blend,
+                                true,
+                                3,
+                                false,
+                                false,
+                                true,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. `1x` pipelines for `EnvProbe` cubemap faces (`ForwardHemi` + sky + unlit),
+        //    offscreen 3D side-mirror RTT passes (`cull = 2` `ForwardHemi` + sky + unlit), and
+        //    `PostSsr1x` rear-view mirrors (`cull = 2` sky/opaque/decal/blended + `cull = 0` 3D mirror quads).
+        if !opts.classic_mode {
+            // 1x `cull = 2` (CCW mirrored projection) `ForwardHemi` side-mirror RTT PSOs.
+            for sm in [0u8, 1u8] {
+                push_scene(
+                    &mut probe_1x_keys,
+                    mk_key(
+                        GpuTopology::TriangleList,
+                        2,
+                        false,
+                        always,
+                        false,
+                        false,
+                        None,
+                        false,
+                        sm,
+                        false,
+                        false,
+                        false,
+                    ),
+                );
+            }
+            push_scene(
+                &mut probe_1x_keys,
+                mk_key(
+                    GpuTopology::TriangleList,
+                    2,
+                    false,
+                    always,
+                    false,
+                    false,
+                    alpha_blend,
+                    true,
+                    1,
+                    false,
+                    false,
+                    false,
+                ),
+            );
+            for sm in [0u8, 3u8] {
+                for may_discard in [false, true] {
                     push_scene(
-                        &mut scene_keys,
+                        &mut probe_1x_keys,
                         mk_key(
                             GpuTopology::TriangleList,
-                            cull,
+                            2,
                             true,
                             le,
                             false,
                             false,
                             None,
+                            may_discard,
+                            sm,
                             false,
-                            3,
                             false,
                             false,
-                            true,
                         ),
                     );
                 }
+                push_scene(
+                    &mut probe_1x_keys,
+                    mk_key(
+                        GpuTopology::TriangleList,
+                        2,
+                        false,
+                        le,
+                        false,
+                        false,
+                        alpha_blend,
+                        true,
+                        sm,
+                        false,
+                        false,
+                        false,
+                    ),
+                );
+            }
+            push_scene(
+                &mut probe_1x_keys,
+                mk_key(
+                    GpuTopology::TriangleList,
+                    2,
+                    false,
+                    le,
+                    true,
+                    false,
+                    alpha_blend,
+                    true,
+                    3,
+                    false,
+                    false,
+                    false,
+                ),
+            );
+            // Retail Pass 5.25b 3D planar mirror quad PSOs (`z_enable = false`, `cull = 0`, unlit):
+            // opaque glass quad + alpha-blended sRGB `.msk` bezel quad (both MSAA scene & PostSsr1x).
+            for (blend, may_discard) in [(None, false), (alpha_blend, true)] {
+                let k = mk_key(
+                    GpuTopology::TriangleList,
+                    0,
+                    false,
+                    always,
+                    false,
+                    false,
+                    blend,
+                    may_discard,
+                    0,
+                    false,
+                    false,
+                    false,
+                );
+                push_scene(&mut scene_keys, k);
+                if desktop_ssr_active {
+                    push_scene(&mut probe_1x_keys, k);
+                }
             }
         }
-
-        // 5. `1x` pipelines for `EnvProbe` cubemap faces (`ForwardHemi` + sky + unlit) and
-        //    `PostSsr1x` rear-view mirrors (`cull = 2` sky/opaque/decal/blended).
         if reflections_enabled {
             for cull in [0u8, 1u8] {
                 for sm in [0u8, 1u8] {

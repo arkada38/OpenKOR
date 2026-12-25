@@ -693,6 +693,11 @@ pub struct FrameRenderParams {
     /// (used by camera/cab-local 3D passes like the interior cabin and chase-cam mini-panel so
     /// world-space CSM maps near `(0, 0, 0)` never project onto local-space geometry).
     pub disable_shadows: bool,
+    /// Deviation DEV-050: optional per-pass multiplier/gate for sidecar `PBR_MAP_EMISSIVE` maps.
+    /// `None` preserves default material emissive gain; `Some(g)` with `g <= 1e-4` clears
+    /// `PBR_MAP_EMISSIVE` cleanly (preventing `scene_3d.wgsl` from treating `0.0` as `1.0`),
+    /// while positive values clamp `semantic_material.emissive_gain` into `1e-3..=8.0`.
+    pub emissive_gain_override: Option<f32>,
 }
 
 impl FrameRenderParams {
@@ -705,8 +710,230 @@ impl FrameRenderParams {
             fog_override_disabled: false,
             is_sky_pass: false,
             disable_shadows: false,
+            emissive_gain_override: None,
         }
     }
+}
+
+/// Grid resolution of a projected curved retail cylinder rain-glass mesh (`DEV-050`).
+pub const CYLINDER_GLASS_COLS: usize = 32;
+pub const CYLINDER_GLASS_ROWS: usize = 8;
+
+/// Cached vertex sample for a curved retail cylinder rain-glass mesh (`DEV-050`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurvedCylinderGlassSample {
+    /// Curved vertex position in glass-local space (`cab_to_glass * cyl_cab`).
+    pub pos_local: Vec3,
+    /// Curved vertex position in cab-root space (`cab * (cab_radius * 1.02 / range)`),
+    /// used per frame to evaluate dynamic `env_kind == 3` refraction `uv1`.
+    pub pos_cab: Vec3,
+    /// Glass-local surface normal.
+    pub normal: Vec3,
+    /// Preserved Stage-0 droplet/wiper UV (`glass.txr`).
+    pub uv0: [f32; 2],
+}
+
+/// Precomputed `32×8` curved cylindrical rain-glass mesh for a retail `CABINES.B3D` cabin (`DEV-050`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurvedCylinderGlass {
+    /// Non-degenerate `GlassSpace -> Cab` matrix (row 1 restored if retail `front` was zero).
+    pub restored_glass_to_cab: Mat3x4,
+    /// `33 × 9 = 297` curved vertices ordered row-major.
+    pub samples: Vec<CurvedCylinderGlassSample>,
+    /// `32 × 8 × 6 = 1536` triangle indices matching retail 1-sided fan winding.
+    pub indices: Vec<u32>,
+}
+
+/// Restores a degenerate retail `*GlassSpace` matrix whose `front` row (`m[3..6]`) is zero
+/// (as in retail `ZilGlassSpace`, `DafGlassSpace`, and `GazelGlassSpace`) using
+/// `front = up.cross(right).normalized()` (`DEV-050`). Returns `None` if the restored matrix
+/// remains singular or non-finite.
+#[must_use]
+pub fn restore_retail_glass_space(glass_to_cab: Mat3x4) -> Option<Mat3x4> {
+    let mut m = glass_to_cab;
+    if m.m.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    if m.determinant().abs() <= 1e-6 {
+        let right = Vec3::new(m.m[0], m.m[1], m.m[2]);
+        let up = Vec3::new(m.m[6], m.m[7], m.m[8]);
+        let front = up.cross(right);
+        let len = front.length();
+        if !len.is_finite() || len <= 1e-6 {
+            return None;
+        }
+        let fnrm = front * (1.0_f32 / (len as f32));
+        m.m[3] = fnrm.x;
+        m.m[4] = fnrm.y;
+        m.m[5] = fnrm.z;
+    }
+    if !m.determinant().is_finite() || m.determinant().abs() <= 1e-6 {
+        return None;
+    }
+    Some(m)
+}
+
+/// Projects a 4-vertex retail `CABINES.B3D` `Glass` quad along eye-origin rays onto a `32×8`
+/// cylindrical grid at `cab_radius * 1.02` (`DEV-050`, read-only parity with `InitCylinderGlass`).
+///
+/// Each input vertex is `(local_pos, uv0)`. Returns `None` if `cab_radius` is non-positive,
+/// the 4 vertices do not form a valid UV rectangle, `glass_to_cab` cannot be inverted, or any
+/// projected sample falls on the cylinder axis (`hypot(cab.x, cab.y) <= 0.01`).
+#[must_use]
+pub fn build_curved_cylinder_glass(
+    quad_verts: [(Vec3, [f32; 2]); 4],
+    glass_to_cab: Mat3x4,
+    cab_radius: f32,
+) -> Option<CurvedCylinderGlass> {
+    if !cab_radius.is_finite() || cab_radius <= 0.05 {
+        return None;
+    }
+    let restored = restore_retail_glass_space(glass_to_cab)?;
+    let cab_to_glass = restored.inverse();
+    if cab_to_glass.m.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    let mut u_min = quad_verts[0].1[0];
+    let mut u_max = u_min;
+    let mut v_min = quad_verts[0].1[1];
+    let mut v_max = v_min;
+    for &(pos, uv) in &quad_verts {
+        if !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || !pos.z.is_finite()
+            || !uv[0].is_finite()
+            || !uv[1].is_finite()
+        {
+            return None;
+        }
+        u_min = u_min.min(uv[0]);
+        u_max = u_max.max(uv[0]);
+        v_min = v_min.min(uv[1]);
+        v_max = v_max.max(uv[1]);
+    }
+    if (u_max - u_min).abs() < 1e-4 || (v_max - v_min).abs() < 1e-4 {
+        return None;
+    }
+
+    // Classify the 4 corners into `[0]=(u0,v0), [1]=(u1,v0), [2]=(u0,v1), [3]=(u1,v1)`.
+    let mut corners = [Vec3::ZERO; 4];
+    let mut found = [false; 4];
+    for &(pos, uv) in &quad_verts {
+        let col = if (uv[0] - u_min).abs() < 1e-4 {
+            0usize
+        } else if (uv[0] - u_max).abs() < 1e-4 {
+            1usize
+        } else {
+            return None;
+        };
+        let row = if (uv[1] - v_min).abs() < 1e-4 {
+            0usize
+        } else if (uv[1] - v_max).abs() < 1e-4 {
+            1usize
+        } else {
+            return None;
+        };
+        let slot = row * 2 + col;
+        if found[slot] {
+            return None;
+        }
+        found[slot] = true;
+        corners[slot] = pos;
+    }
+
+    let normal_raw = (corners[2] - corners[0]).cross(corners[1] - corners[0]);
+    let normal_len = normal_raw.length();
+    let normal = if normal_len.is_finite() && normal_len > 1e-6 {
+        normal_raw * (1.0_f32 / (normal_len as f32))
+    } else {
+        Vec3::new(0.0, -1.0, 0.0)
+    };
+
+    let target_r = cab_radius * 1.02;
+    let mut samples = Vec::with_capacity((CYLINDER_GLASS_COLS + 1) * (CYLINDER_GLASS_ROWS + 1));
+    for row in 0..=CYLINDER_GLASS_ROWS {
+        let b = (row as f32) / (CYLINDER_GLASS_ROWS as f32);
+        let one_minus_b = 1.0 - b;
+        for col in 0..=CYLINDER_GLASS_COLS {
+            let a = (col as f32) / (CYLINDER_GLASS_COLS as f32);
+            let one_minus_a = 1.0 - a;
+            let top = corners[0] * one_minus_a + corners[1] * a;
+            let bot = corners[2] * one_minus_a + corners[3] * a;
+            let plane = top * one_minus_b + bot * b;
+            let cab = plane.transform_point(&restored);
+            let range = cab.x.hypot(cab.y);
+            if !range.is_finite() || range <= 0.01 {
+                return None;
+            }
+            let pos_cab = cab * (target_r / range);
+            let pos_local = pos_cab.transform_point(&cab_to_glass);
+            if !pos_local.x.is_finite()
+                || !pos_local.y.is_finite()
+                || !pos_local.z.is_finite()
+                || !pos_cab.x.is_finite()
+                || !pos_cab.y.is_finite()
+                || !pos_cab.z.is_finite()
+            {
+                return None;
+            }
+            samples.push(CurvedCylinderGlassSample {
+                pos_local,
+                pos_cab,
+                normal,
+                uv0: [u_min + (u_max - u_min) * a, v_min + (v_max - v_min) * b],
+            });
+        }
+    }
+
+    let stride = (CYLINDER_GLASS_COLS + 1) as u32;
+    let mut indices = Vec::with_capacity(CYLINDER_GLASS_COLS * CYLINDER_GLASS_ROWS * 6);
+    for row in 0..(CYLINDER_GLASS_ROWS as u32) {
+        for col in 0..(CYLINDER_GLASS_COLS as u32) {
+            let c00 = row * stride + col;
+            let c10 = c00 + 1;
+            let c01 = c00 + stride;
+            let c11 = c01 + 1;
+            // Matches retail `Glass` 1-sided fan winding `(0, 1, 2), (0, 2, 3)`.
+            indices.extend_from_slice(&[c00, c01, c11, c00, c11, c10]);
+        }
+    }
+
+    Some(CurvedCylinderGlass {
+        restored_glass_to_cab: restored,
+        samples,
+        indices,
+    })
+}
+
+/// Evaluates per-frame `SceneVertex3D` vertices for a cached [`CurvedCylinderGlass`] (`DEV-050`),
+/// computing Stage-1 `uv1` dynamically with retail `env_kind == 3` refraction (`glass_env.txr`)
+/// from `cab_view_proj = cab_view_mat * proj_mat`.
+#[must_use]
+pub fn eval_curved_cylinder_glass_vertices(
+    glass: &CurvedCylinderGlass,
+    cab_view_proj: &Mat3x4,
+    diffuse_argb: u32,
+) -> Vec<SceneVertex3D> {
+    const TC_INV_7_F32: f32 = f32::from_bits(0x3e12_4925);
+    const TC_QUARTER_F32: f32 = f32::from_bits(0x3e80_0000);
+    const TC_FLAT_V_BIAS: f64 = f64::from_bits(0x3fe3_3333_3333_3333);
+
+    let mut out = Vec::with_capacity(glass.samples.len());
+    for s in &glass.samples {
+        let p = s.pos_cab.transform_point(cab_view_proj);
+        let u1 = (f64::from(p.x) * f64::from(TC_INV_7_F32) + 0.5) as f32;
+        let v1 = (TC_FLAT_V_BIAS - f64::from(p.z) * f64::from(TC_QUARTER_F32)) as f32;
+        out.push(SceneVertex3D {
+            pos: [s.pos_local.x, s.pos_local.y, s.pos_local.z],
+            normal: [s.normal.x, s.normal.y, s.normal.z],
+            color: diffuse_argb,
+            specular: 0,
+            uv0: s.uv0,
+            uv1: [u1, v1],
+        });
+    }
+    out
 }
 
 /// Draw submission counters returned by [`SceneSubmitter::submit_compiled_frame`] and
@@ -2072,6 +2299,19 @@ impl SceneSubmitter {
             vfs,
         );
 
+        // Deviation DEV-050: optional per-pass emissive gain override/gate for sidecar PBR maps.
+        if let Some(gain) = params.emissive_gain_override
+            && (st.pbr_maps.mask & crate::PBR_MAP_EMISSIVE) != 0
+        {
+            if !gain.is_finite() || gain <= 1e-4 {
+                // `scene_3d.wgsl` maps `emissive_gain <= 0.0 -> 1.0`, so clear the emissive bit
+                // cleanly whenever backlighting is off.
+                st.pbr_maps.mask &= !crate::PBR_MAP_EMISSIVE;
+            } else {
+                st.semantic_material.emissive_gain = gain.clamp(1e-3, 8.0);
+            }
+        }
+
         st
     }
 
@@ -2509,6 +2749,7 @@ impl SceneSubmitter {
             fog_override_disabled,
             is_sky_pass: false,
             disable_shadows: false,
+            emissive_gain_override: None,
         };
         self.submit_compiled_frame(engine, assets, graph, &vis, &compiled, &params, vfs)
     }
@@ -5436,6 +5677,330 @@ mod tests {
         assert!(
             pc[0] > pc[2] + 30,
             "nearer red $$People in frame_a must sort after farther blue $$People in frame_b: {pc:?}"
+        );
+    }
+
+    #[test]
+    fn cylinder_glass_projects_degenerate_and_non_orthonormal_spaces_with_live_refraction_uv1() {
+        // Retail `ZilGlassSpace` (`m[3..6] == [0, 0, 0]`) + retail `Glass` quad corners.
+        let zil_glass_space = Mat3x4 {
+            m: [
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -0.269_171_8,
+                1.004_562_9,
+                0.0,
+                1.716_252_1,
+                0.356_340_74,
+            ],
+        };
+        let quad = [
+            (Vec3::new(-1.135, 0.0, 0.995), [0.0, 0.0]),
+            (Vec3::new(-1.135, 0.0, -0.925), [0.0, 1.0]),
+            (Vec3::new(5.685, 0.0, -1.105), [1.0, 1.0]),
+            (Vec3::new(5.685, 0.0, 1.500), [1.0, 0.0]),
+        ];
+        let cab_r = 1.750_f32;
+        let glass = build_curved_cylinder_glass(quad, zil_glass_space, cab_r)
+            .expect("degenerate ZilGlassSpace must recover and project cleanly");
+        assert!(glass.restored_glass_to_cab.determinant() > 0.5);
+        assert_eq!(
+            glass.samples.len(),
+            (CYLINDER_GLASS_COLS + 1) * (CYLINDER_GLASS_ROWS + 1)
+        );
+        assert_eq!(
+            glass.indices.len(),
+            CYLINDER_GLASS_COLS * CYLINDER_GLASS_ROWS * 6
+        );
+        let expected_r = cab_r * 1.02;
+        for s in &glass.samples {
+            let r = s.pos_cab.x.hypot(s.pos_cab.y);
+            assert!(
+                (r - expected_r).abs() < 1e-4,
+                "sample cab radius {r} != expected {expected_r}"
+            );
+            let roundtrip = s.pos_local.transform_point(&glass.restored_glass_to_cab);
+            assert!((roundtrip - s.pos_cab).length() < 1e-4);
+        }
+        // UV0 monotonic across grid
+        assert_eq!(glass.samples[0].uv0, [0.0, 0.0]);
+        assert_eq!(glass.samples.last().unwrap().uv0, [1.0, 1.0]);
+
+        // Live `env_kind == 3` refraction `uv1` from `cab_view_mat * proj_mat` is non-constant.
+        let cab_vp =
+            Mat3x4::IDENTITY.mul_mat(&build_perspective_proj(1.6, 1.6 * 0.75, false, None));
+        let verts = eval_curved_cylinder_glass_vertices(&glass, &cab_vp, 0xFFFF_FFFF);
+        assert_eq!(verts.len(), glass.samples.len());
+        let v1_min = verts.iter().map(|v| v.uv1[1]).fold(f32::INFINITY, f32::min);
+        let v1_max = verts
+            .iter()
+            .map(|v| v.uv1[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            v1_max - v1_min > 0.15,
+            "env_kind==3 refraction v1 must vary across windshield height, got [{v1_min}, {v1_max}]"
+        );
+
+        // Non-orthonormal `PatrolGlassSpace`-style matrix (`det ≈ 1.4152`) projects cleanly too.
+        let non_ortho = Mat3x4 {
+            m: [
+                1.15, 0.05, 0.0, 0.0, 1.12, 0.15, 0.0, -0.18, 1.10, 0.0, 1.55, 0.28,
+            ],
+        };
+        let patrol = build_curved_cylinder_glass(quad, non_ortho, 1.68)
+            .expect("non-orthonormal GlassSpace must project cleanly");
+        assert_eq!(patrol.samples.len(), 297);
+
+        // Invalid inputs return `None` cleanly without panicking.
+        assert!(build_curved_cylinder_glass(quad, zil_glass_space, 0.0).is_none());
+        assert!(build_curved_cylinder_glass(quad, zil_glass_space, f32::NAN).is_none());
+        let bad_uv = [
+            (Vec3::new(-1.0, 0.0, 1.0), [0.0, 0.0]),
+            (Vec3::new(-1.0, 0.0, -1.0), [0.0, 0.0]),
+            (Vec3::new(1.0, 0.0, -1.0), [1.0, 1.0]),
+            (Vec3::new(1.0, 0.0, 1.0), [1.0, 0.0]),
+        ];
+        assert!(build_curved_cylinder_glass(bad_uv, zil_glass_space, 1.75).is_none());
+        let zero_mat = Mat3x4 { m: [0.0; 12] };
+        assert!(build_curved_cylinder_glass(quad, zero_mat, 1.75).is_none());
+    }
+
+    #[test]
+    fn emissive_gain_override_gates_sidecar_emissive_and_bypasses_in_classic() {
+        use openkor_scene::{
+            CompiledFogAmbient, CompiledStageState, SceneCompareFunc, SceneStageOp,
+        };
+        use openkor_vfs::{MemoryVfs, Vfs};
+
+        let _gpu_guard = crate::LIB_GPU_TEST_LOCK.lock().unwrap();
+        let mut engine = RenderEngine::new_offscreen(crate::RenderConfig {
+            width: 64,
+            height: 64,
+            ..crate::RenderConfig::default()
+        })
+        .expect("offscreen engine");
+        let mut submitter = SceneSubmitter::new();
+        let mut assets = SceneAssetBank::new();
+
+        let vfs = MemoryVfs::new();
+        vfs.create_dir_all("COMMON/txr").unwrap();
+        let mut dark_rgba = Vec::with_capacity(4 * 4 * 4);
+        let mut em_rgba = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            dark_rgba.extend_from_slice(&[0u8, 0, 0, 255]);
+            em_rgba.extend_from_slice(&[0u8, 255, 0, 255]);
+        }
+        let dark_png =
+            openkor_formats::png::encode_rgba_png(4, 4, &dark_rgba).expect("encode dark");
+        let em_png =
+            openkor_formats::png::encode_rgba_png(4, 4, &em_rgba).expect("encode emissive");
+        vfs.write("COMMON/txr/CabGauge.png", &dark_png).unwrap();
+        vfs.write("COMMON/txr/CabGauge_emissive.png", &em_png)
+            .unwrap();
+        assets.set_allow_loose_albedo(&mut engine, true, Some(&vfs));
+
+        let res = openkor_formats::scene_res::SceneResFile {
+            mode: openkor_formats::scene_res::SceneResMode::Text,
+            effects: Vec::new(),
+            sound_files: Vec::new(),
+            sounds: Vec::new(),
+            mask_files: Vec::new(),
+            palette_files: Vec::new(),
+            back_files: Vec::new(),
+            colors: Vec::new(),
+            texture_files: vec![openkor_formats::scene_res::TextureFileEntry {
+                name: "txr\\CabGauge.txr".into(),
+                noload: false,
+                memfix: false,
+                bumpcoord: false,
+                extra_param: 0,
+                payload: None,
+            }],
+            materials: vec![openkor_formats::scene_res::MaterialEntry {
+                name: "CabGauge".into(),
+                raw_spec: String::new(),
+                spec: openkor_formats::scene_res::MaterialSpec::default(),
+            }],
+        };
+        let clu = ClusterId(0);
+        assets.register_cluster_res(clu, res, Vec::new(), "COMMON", None, false);
+
+        let g = SceneGraph::new();
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::IDENTITY,
+            proj_mat: build_perspective_proj(1.6, 1.6, false, None),
+            viewport_width: 64,
+            viewport_height: 64,
+            near_z: 0.1,
+            far_z: 100.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let vis = openkor_scene::VisibilityFrame {
+            views: vec![openkor_scene::PortalViewState::from_camera(&cam)],
+            ..Default::default()
+        };
+        let stage0 = CompiledStageState {
+            source: StageTextureSource::ClusterTexture {
+                tex_idx: 0,
+                color_key: None,
+            },
+            color_op: SceneStageOp::Modulate,
+            color_arg1: 2,
+            color_arg2: 0,
+            alpha_op: SceneStageOp::SelectArg1,
+            alpha_arg1: 2,
+            alpha_arg2: 0,
+            ..CompiledStageState::default()
+        };
+        let stage1 = CompiledStageState::default();
+        let mat = CompiledMaterialState {
+            resolved_material_idx: 0,
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [1.0, 1.0, 1.0, 1.0],
+            specular: [0.0; 4],
+            power: 0.0,
+            texture_factor: 0xFFFF_FFFF,
+            alpha_blend_enable: false,
+            fog_enable: false,
+            z_enable: false,
+            z_write_enable: false,
+            z_func: SceneCompareFunc::Always,
+            lighting_enable: true,
+            color_vertex: false,
+            stages: [stage0, stage1],
+        };
+        let quad = SceneDrawBatch {
+            cluster: clu,
+            node: None,
+            view_idx: 0,
+            world_mat: Mat3x4::IDENTITY,
+            primitive: ScenePrimitive::TriangleList,
+            cull_mode: SceneCullMode::None,
+            material: mat,
+            fog_ambient: CompiledFogAmbient {
+                fog_enable: false,
+                fog_mode: 0,
+                fog_start: 1000.0,
+                fog_end: 2000.0,
+                fog_color_argb: 0,
+                ambient_color_argb: 0xFF0A_0A0A,
+            },
+            lights: Vec::new(),
+            unlit_tint_rgba: None,
+            geometry: SceneBatchGeometry::Dynamic {
+                vertices: vec![
+                    SceneVertex3D {
+                        pos: [-2.0, 2.0, -2.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [0.0, 1.0],
+                        uv1: [0.0, 1.0],
+                    },
+                    SceneVertex3D {
+                        pos: [2.0, 2.0, -2.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [1.0, 1.0],
+                        uv1: [1.0, 1.0],
+                    },
+                    SceneVertex3D {
+                        pos: [2.0, 2.0, 2.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [1.0, 0.0],
+                        uv1: [1.0, 0.0],
+                    },
+                    SceneVertex3D {
+                        pos: [-2.0, 2.0, 2.0],
+                        normal: [0.0, -1.0, 0.0],
+                        color: 0xFFFF_FFFF,
+                        specular: 0,
+                        uv0: [0.0, 0.0],
+                        uv1: [0.0, 0.0],
+                    },
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            },
+        };
+        let compiled = CompiledSceneFrame {
+            batches: vec![quad],
+            sprites_2d: Vec::new(),
+        };
+
+        let mut render_center_green = |emissive_ov: Option<f32>, modern: bool| -> u8 {
+            engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+            let mut params = FrameRenderParams::full_target(64, 64);
+            params.fog_override_disabled = true;
+            params.disable_shadows = true;
+            params.emissive_gain_override = emissive_ov;
+            if modern {
+                engine.begin_forward_hemi_view(&crate::ForwardHemiViewDesc {
+                    sky_ambient: [0.05, 0.05, 0.05, 1.0],
+                    ground_ambient: [0.05, 0.05, 0.05, 1.0],
+                    hemi_up: [0.0, 0.0, 1.0],
+                    directional_lights: &[],
+                    local_lights: &[],
+                });
+            }
+            submitter
+                .submit_compiled_frame(
+                    &mut engine,
+                    &mut assets,
+                    &g,
+                    &vis,
+                    &compiled,
+                    &params,
+                    Some(&vfs),
+                )
+                .unwrap();
+            if modern {
+                engine.end_forward_hemi_view();
+            }
+            engine.present().unwrap();
+            let mut rgba = vec![0u8; 64 * 64 * 4];
+            engine
+                .readback(
+                    crate::ReadbackSource::Scene,
+                    None,
+                    &mut rgba,
+                    64,
+                    64,
+                    64 * 4,
+                    crate::ReadbackFormat::Rgba8,
+                )
+                .unwrap();
+            rgba[(32 * 64 + 32) * 4 + 1]
+        };
+
+        let g_zero = render_center_green(Some(0.0), true);
+        let g_night = render_center_green(Some(1.4), true);
+        let g_default = render_center_green(None, true);
+        let g_classic = render_center_green(Some(1.4), false);
+
+        assert!(
+            g_zero <= 5,
+            "emissive_gain_override = Some(0.0) must clear PBR_MAP_EMISSIVE cleanly, got green={g_zero}"
+        );
+        assert!(
+            g_night >= 150,
+            "emissive_gain_override = Some(1.4) must illuminate sidecar emissive, got green={g_night}"
+        );
+        assert!(
+            g_default >= 100,
+            "emissive_gain_override = None must preserve default sidecar emissive, got green={g_default}"
+        );
+        assert!(
+            g_classic <= 5,
+            "Classic mode must bypass sidecar emissive completely, got green={g_classic}"
         );
     }
 }

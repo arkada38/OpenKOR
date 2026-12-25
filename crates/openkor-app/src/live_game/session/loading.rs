@@ -245,6 +245,8 @@ impl LiveGameSession {
         let now = self.host.env.world_loaded;
         if self.world_loaded && !now {
             self.ui.dev_menu.on_world_unloaded();
+            self.dev_cabin_auto_reload = false;
+            self.dev_cabin_auto_reload_accum_secs = 0.0;
             self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         }
         self.world_loaded = now;
@@ -492,6 +494,7 @@ impl LiveGameSession {
                         frames: Vec::new(),
                     });
                 }
+                self.sync_effective_collision_mode();
                 if let PendingWorldLoadKind::Multiplayer(cfg) = &job.kind {
                     self.ui.mp_mode = if cfg.is_host { 1 } else { 2 };
                     self.mp.endgame_elapsed_ms = 0.0;
@@ -520,6 +523,8 @@ impl LiveGameSession {
         self.cached_context_panel = None;
         self.ui.economy = None;
         self.ui.dev_menu.on_world_unloaded();
+        self.dev_cabin_auto_reload = false;
+        self.dev_cabin_auto_reload_accum_secs = 0.0;
         self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         self.free_cam.active = false;
         let _ = self.photo_mode.exit();
@@ -626,10 +631,13 @@ impl LiveGameSession {
                 let mut total = *total;
                 let mut done = *done;
                 let mut remaining = if !*enqueued {
-                    let classic_mode = !self.renderer.clustered_lighting;
+                    let classic_mode = self.renderer.classic_mode;
                     let opts = openkor_render::WarmupOptions {
                         classic_mode,
-                        warm_pbr_maps: !classic_mode && self.renderer.assets.has_pbr_sidecars(),
+                        warm_pbr_maps: !classic_mode
+                            && (self.renderer.assets.has_pbr_sidecars()
+                                || self.renderer.cabin_3d.has_active_cabin()
+                                || self.renderer.cubemap_cabin.has_active_cabin()),
                     };
                     total = engine.enqueue_warmup_pipelines(opts);
                     done = 0;
@@ -699,15 +707,23 @@ impl LiveGameSession {
                 }
             }
             GpuLoadStep::WarmupGpuScene => {
-                let classic_mode = !self.renderer.clustered_lighting;
-                let had_pbr = !classic_mode && self.renderer.assets.has_pbr_sidecars();
+                let classic_mode = self.renderer.classic_mode;
+                let had_pbr = !classic_mode
+                    && (self.renderer.assets.has_pbr_sidecars()
+                        || self.renderer.cabin_3d.has_active_cabin()
+                        || self.renderer.cubemap_cabin.has_active_cabin());
                 let batches = self.renderer.render_warmup(
                     engine,
                     &mut self.host,
                     Some(&mut self.windscreen),
                     self.ui_renderer.as_mut(),
                 )?;
-                if !classic_mode && !had_pbr && self.renderer.assets.has_pbr_sidecars() {
+                if !classic_mode
+                    && !had_pbr
+                    && (self.renderer.assets.has_pbr_sidecars()
+                        || self.renderer.cabin_3d.has_active_cabin()
+                        || self.renderer.cubemap_cabin.has_active_cabin())
+                {
                     let _ = engine.warmup_core_pipelines_with(openkor_render::WarmupOptions {
                         classic_mode: false,
                         warm_pbr_maps: true,
@@ -769,9 +785,12 @@ impl LiveGameSession {
     ) {
         self.playing_replay = None;
         self.recording_replay = None;
+        self.sync_effective_collision_mode();
         if self.world_loaded && !self.host.env.world_loaded {
             self.world_loaded = false;
             self.ui.dev_menu.on_world_unloaded();
+            self.dev_cabin_auto_reload = false;
+            self.dev_cabin_auto_reload_accum_secs = 0.0;
             self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
         }
         match kind {

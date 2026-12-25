@@ -478,6 +478,9 @@ pub struct AiWorld {
     pub last_numbered_message_time: f64,
     /// Monotonic catalog generation incremented by `reset`, `initialize`, and `start_game`.
     pub catalog_generation: u64,
+    /// Number of retail [`VehicleDescr`] entries loaded from `evehicles.sch` before any
+    /// modular vehicles are appended via [`Self::register_mod_vehicle_descr`].
+    pub retail_vehicle_descr_count: usize,
 }
 
 impl Default for AiWorld {
@@ -544,6 +547,7 @@ impl AiWorld {
             load_count: 0,
             last_numbered_message_time: 0.0,
             catalog_generation: 0,
+            retail_vehicle_descr_count: 0,
         };
         world.clear_world();
         world
@@ -733,10 +737,58 @@ impl AiWorld {
         self.merchandise = load_merchandise_vfs(vfs, host);
         self.resources = load_restable_vfs(vfs, host);
         self.vehicles = load_vehicles_vfs(vfs, &self.vehicle_display_names, host);
+        self.retail_vehicle_descr_count = self.vehicles.len();
         self.trashboxes = load_trashboxes_vfs(vfs, host);
         vehicles_resolve_models(&mut self.vehicles, host);
         vehicles_average_ratio(&self.vehicles, host, &mut self.globals);
         Ok(())
+    }
+
+    /// Looks up a [`VehicleDescr`] by exact `id` without emitting a diagnostic on miss.
+    #[must_use]
+    pub fn vehicle_descr_by_id(&self, id: &str) -> Option<(usize, &VehicleDescr)> {
+        self.vehicles
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Registers an idempotent modular [`VehicleDescr`] entry (appended at `>= retail_vehicle_descr_count`).
+    /// For [`VehicleClass::Tractor`] with empty `trailer_indices`, clones compatible semi-trailer
+    /// indices from `inherit_tech_name` (or the first retail tractor with trailers).
+    pub fn register_mod_vehicle_descr(
+        &mut self,
+        mut descr: VehicleDescr,
+        inherit_tech_name: &str,
+    ) -> usize {
+        if let Some((existing, _)) = self.vehicle_descr_by_id(&descr.id) {
+            return existing;
+        }
+        let idx = self.vehicles.len();
+        descr.index = idx as i32;
+        if descr.class == types::VehicleClass::Tractor && descr.trailer_indices.is_empty() {
+            let retail_end = self.retail_vehicle_descr_count.min(self.vehicles.len());
+            let donor = self.vehicles[..retail_end]
+                .iter()
+                .find(|v| {
+                    v.tech_name.eq_ignore_ascii_case(inherit_tech_name)
+                        && !v.trailer_indices.is_empty()
+                })
+                .or_else(|| {
+                    self.vehicles[..retail_end].iter().find(|v| {
+                        v.class == types::VehicleClass::Tractor && !v.trailer_indices.is_empty()
+                    })
+                });
+            if let Some(d) = donor {
+                descr.trailer_indices = d.trailer_indices.clone();
+                descr.trailer_id_names = d.trailer_id_names.clone();
+            }
+        }
+        self.vehicles.push(descr);
+        if self.vehicle_free_mask.len() < self.vehicles.len() {
+            self.vehicle_free_mask.resize(self.vehicles.len(), true);
+        }
+        idx
     }
 
     /// Loads `game.cnf` and all sorted `mod_*.sch` files from `self.world_dir` and executes

@@ -225,6 +225,10 @@ pub enum SceneQueryKind {
     CamAvoidPart1,
     /// Raw `Car_AskNear` room portal check (`vcall(room, 13, 0, q)` with `f0 = radius`, `pv104 = room`, `pb120 = skip`).
     CamAvoidRoom,
+    /// Static-world-only segment probe ignoring dynamic movers (`QueryFlags(0)`),
+    /// used by `Modern` Split Impulse depenetration wall guards.
+    // Deviation DEV-049: static-only segment raycast for wall-guarded Split Impulse depenetration.
+    StaticSegment,
 }
 
 /// Pointer-free surface material descriptor (`SceInts3` / `VsSurfProp` at `WorldQuery::pb100`).

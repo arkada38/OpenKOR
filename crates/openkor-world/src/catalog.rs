@@ -847,6 +847,32 @@ impl CarTypeCatalog {
             .iter()
             .position(|r| r.name_698166 == name)
     }
+
+    /// Returns the vehicle category for `car_type`:
+    /// `0` = car/police, `1` = lorry/truck, `2` = tractor, `3` = semi-trailer,
+    /// `4` = trailer, `5` = helicopter.
+    ///
+    /// Retail slots (`[type_groups[k], type_groups[k+1])`) evaluate the immutable
+    /// `type_groups[1..=7]` boundaries (preserving 100% parity with retail and
+    /// synthetic tests where `rec.category` is left zeroed). Appended modular
+    /// vehicles (`type_groups[7] > 0 && car_type >= type_groups[7]`) read
+    /// `rec.category` directly so `type_groups[1..=7]` never need mutation.
+    #[must_use]
+    pub fn category_of(&self, car_type: i32) -> Option<i32> {
+        if car_type < 0 || car_type >= self.active_count() as i32 {
+            return None;
+        }
+        let g = &self.type_groups;
+        for cat in 0..6 {
+            if car_type >= g[cat + 1] && car_type < g[cat + 2] {
+                return Some(cat as i32);
+            }
+        }
+        if g[7] > 0 && car_type >= g[7] {
+            return self.records.get(car_type as usize).map(|r| r.category);
+        }
+        None
+    }
 }
 
 /// Unified vehicle tech-type and movable-model catalog owned by `TruckCore`.
@@ -1634,5 +1660,27 @@ mod tests {
             models.records.get(idx).map(|m| m.name.as_str()),
             Some("OBJ_42")
         );
+    }
+
+    #[test]
+    fn category_of_preserves_retail_groups_and_reads_mod_record_category() {
+        let mut types = CarTypeCatalog {
+            type_groups: [9, 0, 1, 2, 3, 4, 5, 6],
+            records: vec![CarTypeRecord::default(); 9],
+            cache_valid: true,
+        };
+        // Retail slots ignore zeroed `rec.category` (preserving synthetic test parity).
+        for expected in 0..6 {
+            assert_eq!(types.category_of(expected), Some(expected));
+        }
+        // Appended modular slots (`>= type_groups[7]`) read `rec.category` directly.
+        types.records[6].category = 0; // car
+        types.records[7].category = 1; // lorry
+        types.records[8].category = 2; // tractor
+        assert_eq!(types.category_of(6), Some(0));
+        assert_eq!(types.category_of(7), Some(1));
+        assert_eq!(types.category_of(8), Some(2));
+        assert_eq!(types.category_of(-1), None);
+        assert_eq!(types.category_of(9), None);
     }
 }

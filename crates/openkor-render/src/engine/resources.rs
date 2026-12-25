@@ -566,6 +566,12 @@ impl RenderEngine {
             .is_some_and(|t| t.width == width && t.height == height && t.mip_count == 1)
     }
 
+    /// Returns `true` when `id` is a live user texture uploaded with `has_color_key = true`.
+    #[must_use]
+    pub fn texture_has_color_key(&self, id: TextureId) -> bool {
+        self.get_texture(id).is_some_and(|t| t.has_color_key)
+    }
+
     /// Captures the live resolved `scene_hdr` backbuffer through retail `Dial_Update` wavy
     /// refraction into `target` (`txr\glass_env.txr`, `128×128`) entirely GPU-to-GPU,
     /// matching `target`'s `TextureFormat` (`Rgba8UnormSrgb` or `Rgba8Unorm`) without double-gamma.
@@ -960,7 +966,7 @@ impl RenderEngine {
         result
     }
 
-    fn alloc_texture_slot(&mut self) -> (TextureId, usize) {
+    pub(super) fn alloc_texture_slot(&mut self) -> (TextureId, usize) {
         for (i, slot) in self.textures.iter().enumerate() {
             if slot.entry.is_none() {
                 let id = TextureId::from_parts((i + 1) as u32, slot.generation);

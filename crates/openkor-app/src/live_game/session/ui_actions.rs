@@ -142,8 +142,13 @@ impl LiveGameSession {
                 | UiAction::SetOpenKorGraphics { .. }
                 | UiAction::SetOpenKorDisplayHudPolish { .. }
                 | UiAction::SetOpenKorCameraSettings { .. }
+                | UiAction::SetOpenKorCollisionSolver(_)
                 | UiAction::SetRenderDebugView(_)
                 | UiAction::DevReloadMaterials
+                | UiAction::SetDevCabinAutoReload(_)
+                | UiAction::CycleCabinCamera
+                | UiAction::ToggleCabinLeanOut
+                | UiAction::ResetCabinSeatOffset
                 | UiAction::DevRunScenarioFile { .. }
                 | UiAction::DevStopScenario => self.exec_dev_action(act),
 
@@ -206,6 +211,7 @@ impl LiveGameSession {
                 self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_mode();
                 self.reset_touch_input_session();
                 self.ui.options.mp.arcade = options.arcade;
                 self.config.driver_name = driver_name.clone();
@@ -232,6 +238,7 @@ impl LiveGameSession {
                 self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_mode();
                 self.reset_touch_input_session();
                 let drv = self.ui.active_driver.clone();
                 let sp = self.ui.options.sp;
@@ -248,6 +255,7 @@ impl LiveGameSession {
                 self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_mode();
                 self.reset_touch_input_session();
                 self.config.quicksave_profile = profile_path.clone();
                 self.enqueue_world_load(PendingWorldLoadKind::LoadSave {
@@ -487,6 +495,7 @@ impl LiveGameSession {
                         self.recording_replay = None;
                         self.playing_replay =
                             Some(ActiveReplayPlayback::new(replay_name.clone(), replay));
+                        self.sync_effective_collision_mode();
                         self.enqueue_world_load(PendingWorldLoadKind::NewGame {
                             driver_name: drv,
                             options: sp,
@@ -585,6 +594,7 @@ impl LiveGameSession {
                 self.flush_cab_fov_if_dirty();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_mode();
                 self.ffb_state
                     .reset(&mut self.gamepads, self.sim_now_ms.max(0.0) as u64);
                 if self.world_loaded {
@@ -606,6 +616,8 @@ impl LiveGameSession {
                     notice: None,
                 };
                 self.ui.dev_menu.on_world_unloaded();
+                self.dev_cabin_auto_reload = false;
+                self.dev_cabin_auto_reload_accum_secs = 0.0;
                 self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
                 self.needs_scene_grab = false;
                 self.was_frozen_backdrop = false;
@@ -648,6 +660,7 @@ impl LiveGameSession {
                 self.flush_cab_fov_if_dirty();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_mode();
                 self.ffb_state
                     .reset(&mut self.gamepads, self.sim_now_ms.max(0.0) as u64);
                 self.should_quit = true;
@@ -995,7 +1008,10 @@ impl LiveGameSession {
                         .map(|o| CbVehicleOrderSnapshot {
                             model_idx: o.model_idx,
                             color_idx: o.color_idx,
+                            total_models: o.total_models,
+                            total_colors: o.total_colors,
                             mask_name: o.mask_name,
+                            preview_vfs_path: o.preview_vfs_path,
                             model_display_name: o.model_display_name,
                             power_hp: o.power_hp,
                             payload_kg: o.payload_kg,
@@ -1004,10 +1020,13 @@ impl LiveGameSession {
                         });
                     if let Some(ref ord) = self.cached_cb_order
                         && let Some(EconomyDialog::CbConversation {
-                            truck_model_idx, ..
+                            truck_model_idx,
+                            truck_color_idx,
+                            ..
                         }) = self.ui.economy.as_mut()
                     {
                         *truck_model_idx = ord.model_idx;
+                        *truck_color_idx = ord.color_idx;
                     }
                 }
             }
@@ -1515,6 +1534,8 @@ impl LiveGameSession {
                 self.ui.dev_menu.sync_from_openkor(&self.ui.options);
                 self.renderer.no_lod = no_lod;
                 self.renderer.draw_distance_scale = clamped_dd;
+                self.renderer.classic_mode = preset == openkor_ui::GraphicsPreset::Classic;
+                self.renderer.graphics_preset = preset;
                 self.renderer.clustered_lighting = clustered_lighting;
                 self.renderer.atmospheric_fog_enabled = atmospheric_fog;
                 self.renderer.tire_smoke_enabled = tire_smoke;
@@ -1591,8 +1612,48 @@ impl LiveGameSession {
                     self.needs_scene_grab = true;
                 }
             }
+            UiAction::SetOpenKorCollisionSolver(mode) => {
+                self.ui.options.openkor.collision_solver = mode;
+                self.sync_effective_collision_mode();
+            }
             UiAction::DevReloadMaterials => {
                 self.pending_reload_materials = true;
+            }
+            UiAction::SetDevCabinAutoReload(enabled) => {
+                self.dev_cabin_auto_reload = enabled;
+                self.dev_cabin_auto_reload_accum_secs = 0.0;
+                self.ui.dev_menu.cabin_auto_reload = enabled;
+            }
+            UiAction::CycleCabinCamera => {
+                let note = if let Some(name) = self.renderer.cycle_cabin_camera() {
+                    format!("Камера кабины: {name}")
+                } else {
+                    "В текущей кабине нет пресетов Cam_*".to_owned()
+                };
+                self.ui.dev_menu.set_status(note.clone());
+                self.active_screen_notice = Some((note.clone(), 2000.0));
+                self.last_status_note = Some(note);
+            }
+            UiAction::ToggleCabinLeanOut => {
+                let note = if let Some(name) = self.renderer.toggle_cabin_lean_out() {
+                    format!("Камера кабины: {name}")
+                } else {
+                    "В текущей кабине нет пресета Cam_LeanOut*".to_owned()
+                };
+                self.ui.dev_menu.set_status(note.clone());
+                self.active_screen_notice = Some((note.clone(), 2000.0));
+                self.last_status_note = Some(note);
+            }
+            UiAction::ResetCabinSeatOffset => {
+                let note = if let Some(name) = self.renderer.reset_cabin_camera() {
+                    format!("Камера кабины сброшена: {name}")
+                } else {
+                    self.renderer.cam_feel.reset_camera_view();
+                    "Камера кабины сброшена".to_owned()
+                };
+                self.ui.dev_menu.set_status(note.clone());
+                self.active_screen_notice = Some((note.clone(), 1800.0));
+                self.last_status_note = Some(note);
             }
             UiAction::SetRenderDebugView(view) => {
                 self.ui.dev_menu.render_debug_view = view;

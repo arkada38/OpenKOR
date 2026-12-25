@@ -2018,6 +2018,7 @@ fn truck_ini_roundtrip_and_utc_thumb_date_math() {
         stat: openkor_world::pl1_save::Pl1GameState::default(),
         resources: openkor_world::resource_table::WorldResourceTable::default(),
         thumbnail: None,
+        okor_veh: None,
     };
     assert_eq!(
         resolve_quickload_slot_in_vfs(&qvfs, "missing.pl1", "Б.СОХР"),
@@ -2206,6 +2207,8 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
         pending_reload_materials: false,
+        dev_cabin_auto_reload: false,
+        dev_cabin_auto_reload_accum_secs: 0.0,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -2623,7 +2626,10 @@ fn retail_4d_2b4_economy_f4_f5_gas_service_endgame_and_devmenu_render_cleanly() 
     live.cached_cb_order = Some(CbVehicleOrderSnapshot {
         model_idx: 0,
         color_idx: 0,
+        total_models: 27,
+        total_colors: 4,
         mask_name: "m16\\Daf1.msk".to_owned(),
+        preview_vfs_path: None,
         model_display_name: "DAF 95XF".to_owned(),
         power_hp: 430,
         payload_kg: 18_000,
@@ -3750,6 +3756,8 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
         pending_reload_materials: false,
+        dev_cabin_auto_reload: false,
+        dev_cabin_auto_reload_accum_secs: 0.0,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -5300,6 +5308,8 @@ fn test_live_session(
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
         pending_reload_materials: false,
+        dev_cabin_auto_reload: false,
+        dev_cabin_auto_reload_accum_secs: 0.0,
         msaa_synced_from_engine: false,
         last_render_alpha: 1.0,
         in_step_sim: false,
@@ -6051,6 +6061,7 @@ fn android_unidentified_browser_back_translates_to_ui_escape() {
             vk: 27,
             pressed: true,
             shift: false,
+            ctrl: false,
         })
     );
 }
@@ -10390,4 +10401,1554 @@ fn dump_iconic_cutscene_and_photo_mode_screenshots() {
     let png = openkor_formats::png::encode_rgb_png(w, h, &rgba).expect("encode photo png");
     std::fs::write(out_dir.join("photo_mode_ui.png"), png).expect("write photo png");
     live.exit_photo_mode();
+}
+
+#[test]
+fn side_mirror_3d_projection_scaling_and_frustum_culling_across_yaw() {
+    use super::config::{CabLookLimits, CameraFeelState, wrap_angle_pi};
+    use super::renderer::{
+        aabb_intersects_clip_frustum, build_retail_3d_side_mirror_quad, side_mirror_rtt_size,
+    };
+    use openkor_render::build_perspective_proj;
+    use openkor_scene::{PortalViewState, VisibilityCamera, build_d3d_camera_matrices};
+
+    // 1. Fixed physical-meter dimensions for trucks vs passenger cars + asymmetric hi/lo bezels.
+    let anchor_l = Vec3::new(-0.95, 1.05, 0.05);
+    let truck_l = build_retail_3d_side_mirror_quad(anchor_l, true, false, 1080);
+    assert!((truck_l.glass_w - 0.18).abs() < 1e-5);
+    assert!((truck_l.glass_h - 0.44).abs() < 1e-5);
+    assert_eq!(truck_l.bezel_asset, "m16\\mirrlh.msk");
+
+    let car_r = build_retail_3d_side_mirror_quad(Vec3::new(0.85, 0.90, 0.0), false, true, 720);
+    assert!((car_r.glass_w - 0.16).abs() < 1e-5);
+    assert!((car_r.glass_h - 0.11).abs() < 1e-5);
+    assert_eq!(car_r.bezel_asset, "m16\\mirrrl.msk");
+
+    // 2. Exact perspective projection across yaw = 0 deg, +50 deg (toward left mirror), and 180 deg.
+    let proj_mat = build_perspective_proj(1.6, 1.2, false, Some(16.0 / 9.0));
+    let project_width_px = |yaw_rad: f32| -> (bool, f32) {
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::rotation_z(yaw_rad).inverse(),
+            proj_mat,
+            viewport_width: 1280,
+            viewport_height: 720,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let rv = PortalViewState::from_camera(&cam);
+        let dvp = rv.to_device_viewport(&rv, [0, 0, 1280, 720]);
+        let (v4, _) = build_d3d_camera_matrices(&rv.cam_view_mat, &rv.proj_mat, rv.near_z, None);
+        let visible =
+            aabb_intersects_clip_frustum(&v4, &dvp.proj_4x4, truck_l.aabb.0, truck_l.aabb.1);
+        let proj_pt = |p: [f32; 3]| -> f32 {
+            let vx = v4[0] * p[0] + v4[4] * p[1] + v4[8] * p[2] + v4[12];
+            let vy = v4[1] * p[0] + v4[5] * p[1] + v4[9] * p[2] + v4[13];
+            let vz = v4[2] * p[0] + v4[6] * p[1] + v4[10] * p[2] + v4[14];
+            let cx = dvp.proj_4x4[0] * vx
+                + dvp.proj_4x4[4] * vy
+                + dvp.proj_4x4[8] * vz
+                + dvp.proj_4x4[12];
+            let cw = dvp.proj_4x4[3] * vx
+                + dvp.proj_4x4[7] * vy
+                + dvp.proj_4x4[11] * vz
+                + dvp.proj_4x4[15];
+            (cx / cw.max(1e-4) * 0.5 + 0.5) * 1280.0
+        };
+        let w_px = (proj_pt(truck_l.glass_corners[1]) - proj_pt(truck_l.glass_corners[0])).abs();
+        (visible, w_px)
+    };
+    let (vis0, w0) = project_width_px(0.0);
+    let (vis50, w50) = project_width_px(50.0_f32.to_radians());
+    let (vis180, _) = project_width_px(core::f32::consts::PI);
+    assert!(vis0, "left truck mirror must be inside forward frustum");
+    assert!(vis50, "left truck mirror must be inside +50 deg frustum");
+    assert!(
+        !vis180,
+        "left truck mirror must be frustum-culled when looking 180 deg rearward"
+    );
+    // In true 3D rectilinear projection, turning from 0 deg (mirror near screen edge at y=1.05 m)
+    // to +50 deg (facing mirror head-on at y=1.42 m) foreshortens smoothly with the adjacent 3D
+    // A-pillar instead of inflating via screen-space `look_t` heuristics.
+    assert!(
+        w0 > 50.0 && w50 > 50.0 && w50 < w0,
+        "3D perspective projection must foreshorten naturally without screen-space look_t inflation (w0={w0}, w50={w50})"
+    );
+
+    // Passenger car right mirror: visible at 0 deg and -45 deg, culled at 180 deg.
+    let car_visible = |yaw_rad: f32| -> bool {
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::rotation_z(yaw_rad).inverse(),
+            proj_mat,
+            viewport_width: 1280,
+            viewport_height: 720,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let rv = PortalViewState::from_camera(&cam);
+        let dvp = rv.to_device_viewport(&rv, [0, 0, 1280, 720]);
+        let (v4, _) = build_d3d_camera_matrices(&rv.cam_view_mat, &rv.proj_mat, rv.near_z, None);
+        aabb_intersects_clip_frustum(&v4, &dvp.proj_4x4, car_r.aabb.0, car_r.aabb.1)
+    };
+    assert!(car_visible(0.0));
+    assert!(car_visible(-45.0_f32.to_radians()));
+    assert!(!car_visible(core::f32::consts::PI));
+
+    // 3. Adaptive RTT resolutions across presets, Android vs Desktop, portrait vs landscape.
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::Low, false, true),
+        (128, 256)
+    );
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::Low, false, false),
+        (192, 128)
+    );
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::High, true, true),
+        (128, 256)
+    );
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::High, false, true),
+        (256, 512)
+    );
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::High, false, false),
+        (256, 192)
+    );
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::Ultra, false, true),
+        (384, 768)
+    );
+    assert_eq!(
+        side_mirror_rtt_size(openkor_ui::GraphicsPreset::Ultra, false, false),
+        (384, 256)
+    );
+
+    // 4. 360-degree CameraFeelState wrap_yaw + eye_offset.
+    let mut feel = CameraFeelState::default();
+    feel.set_custom_cab_limits(Some(CabLookLimits {
+        max_yaw_rad: core::f32::consts::PI,
+        max_pitch_up_rad: 55.0_f32.to_radians(),
+        max_pitch_down_rad: 65.0_f32.to_radians(),
+        wrap_yaw: true,
+        eye_offset: Vec3::new(0.0, 0.05, 0.02),
+    }));
+    feel.apply_mouse_drag(-900.0, 0.0, true);
+    assert!(
+        feel.cab_mouse_yaw >= -core::f32::consts::PI && feel.cab_mouse_yaw <= core::f32::consts::PI,
+        "360 deg wrap_yaw must stay normalized in [-pi, pi]"
+    );
+    assert!((wrap_angle_pi(core::f32::consts::TAU + 0.1) - 0.1).abs() < 1e-5);
+    assert!(feel.cab_local_head_matrix(0.0).is_some());
+}
+
+fn build_synthetic_test_cabin_glb() -> Vec<u8> {
+    // Minimal valid GLB v2 in glTF Y-up space with:
+    // - `CabBody`: opaque dark-slate dashboard box in front of driver (+Y in Z-up -> -Z in glTF)
+    // - `MirrorGlassL` / `MirrorGlassR`: left & right RTT mirror quads
+    // - `Glass`: translucent windshield rain quad
+    // - `Wheel`, `Speed`, `Wiper0`, `Indicator_headlights`
+    let mut bin: Vec<u8> = Vec::new();
+    let push_f32 = |buf: &mut Vec<u8>, vals: &[f32]| {
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let push_u16 = |buf: &mut Vec<u8>, vals: &[u16]| {
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let pad4 = |buf: &mut Vec<u8>| {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    };
+
+    // Single reusable unit quad facing +Z (in glTF Y-up: x in [-0.5,0.5], y in [-0.5,0.5], z = 0).
+    let pos_off = bin.len();
+    push_f32(
+        &mut bin,
+        &[
+            -0.5, 0.5, 0.0, 0.5, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0,
+        ],
+    );
+    let pos_len = bin.len() - pos_off;
+
+    let norm_off = bin.len();
+    push_f32(
+        &mut bin,
+        &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+    );
+    let norm_len = bin.len() - norm_off;
+
+    let uv_off = bin.len();
+    push_f32(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    let uv_len = bin.len() - uv_off;
+
+    let idx_off = bin.len();
+    push_u16(&mut bin, &[0, 2, 1, 1, 2, 3]);
+    let idx_len = bin.len() - idx_off;
+    pad4(&mut bin);
+
+    // glTF Y-up -> OpenKOR Z-up via R_x(+90): (x, y, z)_gltf -> (x, -z, y)_zup.
+    // So z_gltf = -1.2 places mesh at +1.2 m forward in cab space!
+    let json_str = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0, 1, 2, 3, 4, 5, 6]}}],
+  "nodes": [
+    {{"name": "CabBody", "mesh": 0, "translation": [0.0, -0.35, -1.10], "scale": [1.6, 0.55, 1.0]}},
+    {{"name": "MirrorGlassL", "mesh": 1, "translation": [-0.95, 0.05, -1.05], "scale": [0.18, 0.44, 1.0]}},
+    {{"name": "MirrorGlassR", "mesh": 1, "translation": [0.95, 0.05, -1.05], "scale": [0.18, 0.44, 1.0]}},
+    {{"name": "Glass", "mesh": 1, "translation": [0.0, 0.15, -1.15], "scale": [1.4, 0.6, 1.0]}},
+    {{"name": "Wheel", "mesh": 0, "translation": [0.0, -0.25, -0.65], "scale": [0.35, 0.35, 1.0]}},
+    {{"name": "Wiper0", "mesh": 0, "translation": [0.0, -0.10, -1.14], "scale": [0.04, 0.40, 1.0]}},
+    {{"name": "Indicator_headlights", "mesh": 2, "translation": [-0.20, -0.20, -1.08], "scale": [0.05, 0.05, 1.0]}}
+  ],
+  "materials": [
+    {{"name": "DashMat", "doubleSided": true, "pbrMetallicRoughness": {{"baseColorFactor": [0.22, 0.24, 0.28, 1.0], "roughnessFactor": 0.78, "metallicFactor": 0.05}}, "emissiveFactor": [0.25, 0.20, 0.08]}},
+    {{"name": "GlassMat", "doubleSided": true, "pbrMetallicRoughness": {{"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}}},
+    {{"name": "IndMat", "doubleSided": true, "pbrMetallicRoughness": {{"baseColorFactor": [0.1, 0.95, 0.2, 1.0]}}, "emissiveFactor": [0.1, 1.0, 0.2]}}
+  ],
+  "meshes": [
+    {{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}}, "indices": 3, "material": 0}}]}},
+    {{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}}, "indices": 3, "material": 1}}]}},
+    {{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}}, "indices": 3, "material": 2}}]}}
+  ],
+  "buffers": [{{"byteLength": {}}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}},
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}},
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}},
+    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.5, -0.5, 0.0], "max": [0.5, 0.5, 0.0]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"}},
+    {{"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"}},
+    {{"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+  ]
+}}"#,
+        bin.len(),
+        pos_off,
+        pos_len,
+        norm_off,
+        norm_len,
+        uv_off,
+        uv_len,
+        idx_off,
+        idx_len
+    );
+    let mut json_bytes = json_str.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+#[test]
+fn modern_3d_glb_zil_cabin_mirrors_custom_hemi_hood_tearoff_rain_gate_reload_and_classic_teardown()
+{
+    let dir = std::env::var_os("OPENKOR_GAME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(game_dir);
+    if !dir.join("COMMON").join("CABINES.B3D").is_file()
+        || !dir.join("ENV").join("ap.b3d").is_file()
+    {
+        return;
+    }
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 640,
+        height: 360,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+
+    // Layer synthetic 3D ZIL cabin mod over retail game directory (`Vfs` overlay).
+    let overlay = openkor_vfs::MemoryVfs::new();
+    let glb = build_synthetic_test_cabin_glb();
+    let ini = b"[CABIN]\nschema_version = 1\nmodel = cabin.glb\n[CAMERA]\nmax_yaw_deg = 180\nmax_pitch_up_deg = 55\nmax_pitch_down_deg = 65\n[LIGHTING]\ninterior_light = true\nbacklight_gain = 1.5\n[HOOD]\nmode = retail_b3d\n[WIPERS]\nmode = glb\n";
+    overlay.create_dir_all("cabins/Zil").unwrap();
+    overlay.write("cabins/Zil/cabin.glb", &glb).unwrap();
+    overlay.write("cabins/Zil/cabin.ini", ini).unwrap();
+    let layered =
+        openkor_vfs::OverlayVfs::new(vec![Arc::new(overlay)], Arc::new(HostFs::with_root(&dir)));
+    let vfs_mod: Arc<dyn Vfs> = Arc::new(layered);
+    let vfs_stock: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+
+    let make_cfg = || LiveGameConfig {
+        silent_audio: true,
+        music_enabled: false,
+        enable_movies: false,
+        ..LiveGameConfig::default()
+    };
+    let mut live = LiveGameSession::open(vfs_mod, make_cfg()).expect("open mod session");
+    let mut stock = LiveGameSession::open(vfs_stock, make_cfg()).expect("open stock session");
+
+    live.step_one_fixed_frame();
+    stock.step_one_fixed_frame();
+
+    // 1. Modern High preset: loads 3D ZIL cabin, allocates side-mirror RTTs, skips 2D side-mirror overlays.
+    live.renderer.classic_mode = false;
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::High;
+    live.renderer.clustered_lighting = true;
+    let batches = live
+        .render(&mut engine, 1.0)
+        .expect("modern 3D cabin render");
+    assert!(batches > 0);
+    assert!(
+        live.renderer.cabin_3d.has_active_cabin(),
+        "3D ZIL .glb cabin must load in Modern mode"
+    );
+    assert!(
+        engine.has_side_mirror_targets(),
+        "Pass 1.5 must allocate 3D side-mirror RTT targets in Modern mode"
+    );
+    assert!(
+        live.renderer.last_side_mirrors.is_empty(),
+        "Modern 3D mirrors must not push 2D HUD side-mirror overlays"
+    );
+    let zil_hybrid = live
+        .renderer
+        .cab_hybrid_roots_cache
+        .values()
+        .next()
+        .expect("hybrid retail_b3d roots cache must be populated for ZilCab");
+    assert!(
+        !zil_hybrid.0.is_empty(),
+        "retail ZilCab must resolve hybrid hood root (Instance -> ZilCapot)"
+    );
+    assert!(
+        !zil_hybrid.1.is_empty(),
+        "retail ZilCab must resolve hybrid wiper roots (Instance -> Wiper)"
+    );
+
+    // 2. Custom preset with clustered_lighting = false must still render .glb cabin via ForwardHemi.
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::Custom;
+    live.renderer.clustered_lighting = false;
+    let custom_batches = live
+        .render(&mut engine, 1.0)
+        .expect("custom ForwardHemi 3D cabin render");
+    assert!(custom_batches > 0);
+
+    // 3. Looking 180 deg rearward freezes initial raindrop glass_env.txr capture; looking forward seeds it.
+    live.windscreen.reset();
+    live.renderer.cam_feel.cab_mouse_yaw = core::f32::consts::PI;
+    for _ in 0..8 {
+        let _ = live
+            .windscreen
+            .step(1.0 / 30.0, 0.95, false, 10.0, 0.0, true);
+    }
+    assert!(live.windscreen.show_glass());
+    let _ = live.render(&mut engine, 1.0).expect("rearward rain render");
+    assert!(
+        !live.windscreen.has_env_capture(),
+        "looking 180 deg rearward must freeze glass_env.txr seeding"
+    );
+    live.renderer.cam_feel.cab_mouse_yaw = 0.0;
+    let _ = live.render(&mut engine, 1.0).expect("forward rain render");
+    assert!(
+        live.windscreen.has_env_capture(),
+        "returning to forward view must seed glass_env.txr cleanly"
+    );
+
+    // 4. Hybrid retail_b3d hood tear-off (DamageFCKey slot 2) renders cleanly without mutating SceneGraph.
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(body_id) = live.host.world.core.vehicles.get(pcar).map(|v| v.body)
+        && let Some(body) = live.host.world.core.fleet.get_mut(body_id)
+        && let Some(hood_slot) = body.damage_slots.get_mut(1)
+    {
+        hood_slot.progress.step = hood_slot.progress.max_step;
+    }
+    let _ = live
+        .render(&mut engine, 1.0)
+        .expect("hybrid retail_b3d torn-off hood render");
+
+    // 5. Global Ctrl+F5 dispatches DevReloadMaterials and reloads cabin_3d cleanly; bare F5 does not.
+    let vfs_arc = Arc::clone(&live.host.env.vfs);
+    let snap = live.build_hud_snapshot();
+    let (_, bare_f5_acts) = live.ui.handle_input(
+        &UiInputEvent::Key {
+            key: UiKey::F5,
+            vk: 0x74,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        },
+        640,
+        360,
+        &snap,
+        vfs_arc.as_ref(),
+    );
+    assert!(
+        !bare_f5_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::DevReloadMaterials)),
+        "bare F5 must remain CB Radio and never reload materials/cabin"
+    );
+    let (_, ctrl_f5_acts) = live.ui.handle_input(
+        &UiInputEvent::Key {
+            key: UiKey::F5,
+            vk: 0x74,
+            pressed: true,
+            shift: false,
+            ctrl: true,
+        },
+        640,
+        360,
+        &snap,
+        vfs_arc.as_ref(),
+    );
+    assert!(
+        ctrl_f5_acts
+            .iter()
+            .any(|a| matches!(a, UiAction::DevReloadMaterials)),
+        "Ctrl+F5 must dispatch DevReloadMaterials globally"
+    );
+    live.execute_ui_actions(ctrl_f5_acts);
+    assert!(live.pending_reload_materials);
+    let tex_before = live.renderer.cabin_3d.active_texture_count();
+    let _ = live.render(&mut engine, 1.0).expect("post-reload render");
+    assert!(!live.pending_reload_materials);
+    assert!(live.renderer.cabin_3d.has_active_cabin());
+    assert_eq!(live.renderer.cabin_3d.active_texture_count(), tex_before);
+
+    // 6. Modern -> Classic teardown immediately destroys cabin_3d + side-mirror RTT targets.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorGraphics {
+        preset: openkor_ui::GraphicsPreset::Classic,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        auto_render_scale: false,
+        no_lod: false,
+        draw_distance_scale: 1.0,
+        clustered_lighting: false,
+        shadows: openkor_ui::ShadowQuality::Off,
+        reflections: openkor_ui::ReflectionQuality::Off,
+        bloom: false,
+        ao: false,
+        fxaa: false,
+        atmospheric_fog: false,
+        tire_smoke: false,
+    }]);
+    let _ = live
+        .render(&mut engine, 1.0)
+        .expect("classic fallback render");
+    assert!(
+        !live.renderer.cabin_3d.has_active_cabin(),
+        "Classic preset must immediately unload cabin_3d"
+    );
+    assert_eq!(live.renderer.cabin_3d.active_texture_count(), 0);
+    assert!(
+        !engine.has_side_mirror_targets(),
+        "Classic preset must immediately destroy side-mirror RTT targets"
+    );
+
+    // 7. Oracle/simulation invariance: player vehicle world pos remains bit-identical to stock!
+    assert_eq!(
+        live.player_truck_world_pos().x.to_bits(),
+        stock.player_truck_world_pos().x.to_bits(),
+        "3D cabin + 3D RTT side mirrors must never perturb simulation state"
+    );
+    assert_eq!(
+        live.player_truck_world_pos().y.to_bits(),
+        stock.player_truck_world_pos().y.to_bits()
+    );
+    assert_eq!(
+        live.player_truck_world_pos().z.to_bits(),
+        stock.player_truck_world_pos().z.to_bits()
+    );
+}
+
+#[test]
+#[ignore = "Manual visual dump of Stage 2 3D ZIL cabin mod on local Metal/Vulkan GPU"]
+fn dump_stage2_3d_zil_cabin_screenshots() {
+    let Some(game_dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Some(mod_dir) = std::env::var_os("OPENKOR_MOD_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let out_dir = std::env::var_os("OPENKOR_CABIN_DUMP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("openkor_zil_3d_cabin_dumps"));
+    std::fs::create_dir_all(&out_dir).expect("create dump dir");
+
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::OverlayVfs::new(
+        vec![Arc::new(HostFs::with_root(&mod_dir))],
+        Arc::new(HostFs::with_root(&game_dir)),
+    ));
+    let mut live = LiveGameSession::open(
+        vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live session with Stage 2 ZIL mod");
+    let (w, h) = (1280u32, 720u32);
+    let mut engine = RenderEngine::new_offscreen(RenderConfig {
+        width: w,
+        height: h,
+        ..RenderConfig::default()
+    })
+    .expect("offscreen Metal engine");
+    engine.set_shadow_quality(openkor_render::ShadowQuality::High);
+    engine.set_reflection_quality(openkor_render::ReflectionQuality::High);
+    engine.set_bloom_enabled(true);
+    engine.set_atmospheric_fog_enabled(true);
+    live.renderer.classic_mode = false;
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::High;
+    live.renderer.clustered_lighting = true;
+    live.renderer.shadow_quality = openkor_render::ShadowQuality::High;
+    live.renderer.reflection_quality = openkor_render::ReflectionQuality::High;
+    live.renderer.atmospheric_fog_enabled = true;
+    live.renderer.show_mirror = false; // hide 2D top mirror to inspect full 3D cab clearly
+    live.step_one_fixed_frame();
+
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut save_shot = |live: &mut LiveGameSession, engine: &mut RenderEngine, name: &str| {
+        for _ in 0..2 {
+            let _ = live.render(engine, 1.0).expect("render shot");
+        }
+        engine
+            .readback(
+                openkor_render::ReadbackSource::Scene,
+                None,
+                &mut rgba,
+                w,
+                h,
+                (w as usize) * 4,
+                openkor_render::ReadbackFormat::Rgba8,
+            )
+            .expect("readback");
+        let png = openkor_formats::png::encode_rgb_png(w, h, &rgba).expect("encode png");
+        std::fs::write(out_dir.join(name), png).expect("write png");
+    };
+
+    // 1. Forward day view (12:00)
+    live.host.world.core.weather.dev_set_hour(12.0);
+    live.step_one_fixed_frame();
+    live.renderer.cam_feel.cab_mouse_yaw = 0.0;
+    live.renderer.cam_feel.cab_mouse_pitch = 0.0;
+    save_shot(&mut live, &mut engine, "01_forward_day.png");
+    assert!(
+        live.renderer.cabin_3d.has_active_cabin(),
+        "Stage 2 ZIL .glb cabin must be active"
+    );
+
+    // 2. Turned left toward 3D left mirror (+42 deg)
+    live.renderer.cam_feel.cab_mouse_yaw = 42.0_f32.to_radians();
+    live.renderer.cam_feel.cab_mouse_pitch = -4.0_f32.to_radians();
+    save_shot(&mut live, &mut engine, "02_left_mirror_turn.png");
+
+    // 3. Heavy rain + 3 wipers mid-sweep
+    live.renderer.cam_feel.cab_mouse_yaw = 0.0;
+    live.renderer.cam_feel.cab_mouse_pitch = 0.0;
+    live.windscreen.reset();
+    live.windscreen.wipers_off = 0;
+    for _ in 0..38 {
+        let _ = live
+            .windscreen
+            .step(1.0 / 30.0, 0.96, false, 10.0, 14.0, true);
+    }
+    save_shot(&mut live, &mut engine, "03_rain_3_wipers.png");
+
+    // 4. Night backlighting + headlights ON (23:00)
+    live.windscreen.reset();
+    live.host.world.core.weather.dev_set_hour(23.0);
+    live.step_one_fixed_frame();
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(v) = live.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 1;
+    }
+    save_shot(&mut live, &mut engine, "04_night_backlight.png");
+
+    // 5. Looking down at 3D driver seat, floor, pedals, and shifter (day)
+    live.host.world.core.weather.dev_set_hour(12.0);
+    live.step_one_fixed_frame();
+    live.renderer.cam_feel.cab_mouse_yaw = -18.0_f32.to_radians();
+    live.renderer.cam_feel.cab_mouse_pitch = -55.0_f32.to_radians();
+    save_shot(&mut live, &mut engine, "05_down_seat_pedals.png");
+
+    // 6. Looking 180 deg rearward at closed 3D rear cab wall + transparent rear window
+    live.renderer.cam_feel.cab_mouse_yaw = core::f32::consts::PI;
+    live.renderer.cam_feel.cab_mouse_pitch = 0.0;
+    save_shot(&mut live, &mut engine, "06_rear_180_window.png");
+
+    // 7. Turned right toward 3D right mirror (-62 deg)
+    live.renderer.cam_feel.cab_mouse_yaw = -62.0_f32.to_radians();
+    live.renderer.cam_feel.cab_mouse_pitch = -2.0_f32.to_radians();
+    save_shot(&mut live, &mut engine, "07_right_mirror_turn.png");
+}
+
+#[test]
+fn modular_vehicle_classic_override_and_paired_cabin_resolution() {
+    use openkor_vfs::{MemoryVfs, Vfs};
+    use openkor_world::catalog::{CarTypeCatalog, CarTypeRecord};
+    use openkor_world::mod_vehicles::discover_and_register_mod_vehicles;
+
+    let build_glb = || {
+        let mut bin = Vec::<u8>::new();
+        for v in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"Hull","mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{idx_off},"byteLength":6}}],"buffers":[{{"byteLength":{}}}]}}"#,
+            bin.len()
+        );
+        let mut jb = json.into_bytes();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    };
+
+    let glb = build_glb();
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    vfs.create_dir_all("vehicles/Zil").unwrap();
+    vfs.create_dir_all("vehicles/scania_r500").unwrap();
+    vfs.write(
+        "vehicles/Zil/vehicle.ini",
+        b"[VEHICLE]\nschema_version = 1\ninherit = Zil\ncategory = lorry\n",
+    )
+    .unwrap();
+    vfs.write("vehicles/Zil/exterior.glb", &glb).unwrap();
+    vfs.write(
+        "vehicles/scania_r500/vehicle.ini",
+        b"[VEHICLE]\nschema_version = 1\ninherit = Zil\ncategory = tractor\n",
+    )
+    .unwrap();
+    vfs.write("vehicles/scania_r500/exterior.glb", &glb)
+        .unwrap();
+    vfs.write("vehicles/scania_r500/cabin.glb", &glb).unwrap();
+
+    let mut host = NativeWorldHost::new(Arc::clone(&vfs));
+    let zil = CarTypeRecord {
+        type_name: "Zil".to_owned(),
+        cab_cl_name: "Zil".to_owned(),
+        category: 1,
+        ..CarTypeRecord::default()
+    };
+    let mut records = vec![CarTypeRecord::default(); 80];
+    records[0] = zil;
+    host.world.core.catalog.types = CarTypeCatalog {
+        type_groups: [1, 0, 0, 1, 1, 1, 1, 1],
+        records,
+        cache_valid: true,
+    };
+    host.mod_vehicles =
+        discover_and_register_mod_vehicles(vfs.as_ref(), &mut host.world.core.catalog);
+
+    let mut renderer = LiveWorldRenderer::new(true);
+    // Modern mode: both retail override (car_type=0) and added mod (car_type=1) resolve active.
+    renderer.classic_mode = false;
+    assert_eq!(
+        renderer
+            .active_mod_vehicle_entry(&host, 0)
+            .map(|e| e.id.as_str()),
+        Some("Zil")
+    );
+    assert_eq!(
+        renderer
+            .active_mod_vehicle_entry(&host, 1)
+            .map(|e| e.id.as_str()),
+        Some("scania_r500")
+    );
+
+    // Classic mode: retail override restores vanilla B3D (`None`), while added mod stays active!
+    renderer.classic_mode = true;
+    assert!(renderer.active_mod_vehicle_entry(&host, 0).is_none());
+    assert_eq!(
+        renderer
+            .active_mod_vehicle_entry(&host, 1)
+            .map(|e| e.id.as_str()),
+        Some("scania_r500")
+    );
+}
+
+#[test]
+fn widescreen_cab_look_clamps_discrete_and_combined_yaw_without_double_stacking() {
+    use super::config::{
+        CabLookLimits, CameraFeelState, cab_safe_look_bounds_for_walls, discrete_cab_look_yaw,
+        discrete_cab_look_yaw_clamped,
+    };
+
+    let zil_walls = (115.0_f32.to_radians(), 115.0_f32.to_radians()); // 118° - 3° margin
+    let gazel_walls = (112.7_f32.to_radians(), 112.7_f32.to_radians()); // 115.7° - 3° margin
+    let xpyr = 1.6_f32;
+
+    // 1. Measured ZIL wall on 16:9 gives natural ~68.1° glance (not prematurely capped at 60.2°).
+    let aspect_16_9 = 16.0_f32 / 9.0;
+    let half_hfov_16_9 = (xpyr * 0.5 * (aspect_16_9 / (4.0 / 3.0))).atan();
+    let (min_16_9, max_16_9, _, _) =
+        cab_safe_look_bounds_for_walls(xpyr, aspect_16_9, zil_walls.0, zil_walls.1);
+    assert!(
+        max_16_9 > 65.0_f32.to_radians() && max_16_9 < 70.0_f32.to_radians(),
+        "expected ~68.1° safe yaw on 16:9 ZilCab, got {}°",
+        max_16_9.to_degrees()
+    );
+    assert!(
+        max_16_9 + half_hfov_16_9 <= zil_walls.0 + 1e-4,
+        "16:9 outer frustum edge must stay inside measured ZIL wall"
+    );
+    assert!((min_16_9 + max_16_9).abs() < 1e-5);
+
+    // 2. Narrowest GazelCab on 21:9 also keeps outer frustum strictly inside wall.
+    let aspect_21_9 = 21.0_f32 / 9.0;
+    let half_hfov_21_9 = (xpyr * 0.5 * (aspect_21_9 / (4.0 / 3.0))).atan();
+    let d_left_21_9 = discrete_cab_look_yaw_clamped(2, xpyr, aspect_21_9, Some(gazel_walls), true);
+    assert!(
+        d_left_21_9 + half_hfov_21_9 <= gazel_walls.0 + 1e-4,
+        "21:9 discrete +90° must clamp inside Gazel wall"
+    );
+
+    // 3. 4:3 and Classic preserve exact retail ±90°.
+    assert_eq!(
+        discrete_cab_look_yaw_clamped(2, xpyr, 4.0 / 3.0, Some(zil_walls), true),
+        discrete_cab_look_yaw(2)
+    );
+    assert_eq!(
+        discrete_cab_look_yaw_clamped(-2, xpyr, aspect_16_9, Some(zil_walls), false),
+        discrete_cab_look_yaw(-2)
+    );
+
+    // 4. Combined discrete (+2) + full mouse-look + apex MUST NOT double-stack past safe wall,
+    //    AND `cab_local_head_matrix_for` MUST subtract unclamped `retail_target_yaw` (+90°).
+    let mut feel = CameraFeelState::default();
+    feel.sync_cab_view_geometry(xpyr, aspect_16_9);
+    feel.set_retail_cab_widescreen_clamp(true, Some(zil_walls));
+    feel.cab_mouse_yaw = max_16_9;
+    feel.cab_apex_yaw = 0.12;
+
+    let retail_90 = discrete_cab_look_yaw(2);
+    let slewed_clamped = discrete_cab_look_yaw_clamped(2, xpyr, aspect_16_9, Some(zil_walls), true);
+    let eff = feel.effective_cab_yaw(slewed_clamped);
+    assert!(
+        (eff - max_16_9).abs() < 1e-5,
+        "combined discrete + mouse + apex must clamp to max_16_9 ({max_16_9}), got {eff}"
+    );
+    let head = feel
+        .cab_local_head_matrix_for(slewed_clamped, retail_90)
+        .expect("head delta matrix must cancel unclamped retail +90°");
+    // Composing head delta over `Cab_EyeFrame`'s baked `R_z(+90°)` must yield exact `eff`!
+    let net = head.mul_mat(&Mat3x4::rotation_z(retail_90));
+    let net_fwd = Vec3::new(0.0, 1.0, 0.0).transform_dir(&net);
+    let net_yaw = (-net_fwd.x).atan2(net_fwd.y);
+    assert!(
+        (net_yaw - max_16_9).abs() < 1e-4,
+        "net camera yaw after Cab_EyeFrame composition must equal {max_16_9}, got {net_yaw}"
+    );
+
+    // 5. 360° `.glb` cabin wraps freely across ±180° even on 16:9.
+    feel.set_custom_cab_limits(Some(CabLookLimits {
+        max_yaw_rad: core::f32::consts::PI,
+        max_pitch_up_rad: 0.8,
+        max_pitch_down_rad: 0.8,
+        wrap_yaw: true,
+        eye_offset: Vec3::ZERO,
+    }));
+    feel.cab_mouse_yaw = 2.6;
+    feel.cab_apex_yaw = 0.0;
+    let glb_eff = feel.effective_cab_yaw(0.0);
+    assert!(
+        (glb_eff - 2.6).abs() < 1e-4,
+        "360° GLB cabin must remain unclamped at ±180°, got {glb_eff}"
+    );
+}
+
+#[test]
+fn retail_cylinder_cabin_remaster_all_28_cabins_emissive_custom_and_oracle_parity() {
+    use super::renderer::passes::inspect_retail_cylinder_cabin;
+    use openkor_vfs::MemoryVfs;
+
+    let gdir = std::env::var_os("OPENKOR_GAME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(game_dir);
+    if !gdir.join("COMMON/CABINES.B3D").is_file() {
+        return;
+    }
+
+    // Mount a synthetic overlay containing a bright green `COMMON/txr/CabZil_02_emissive.png`
+    // (dash/panel area) to test day vs night vs Custom (`clustered_lighting = false`) vs Classic.
+    let overlay = Arc::new(MemoryVfs::new());
+    overlay.create_dir_all("COMMON/txr").unwrap();
+    let mut em_rgba = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..(16 * 16) {
+        em_rgba.extend_from_slice(&[0u8, 255, 0, 255]);
+    }
+    let em_png = openkor_formats::png::encode_rgba_png(16, 16, &em_rgba).expect("encode emissive");
+    overlay
+        .write("COMMON/txr/CabZil_02_emissive.png", &em_png)
+        .unwrap();
+    overlay
+        .write("COMMON/txr/CabZil_04_emissive.png", &em_png)
+        .unwrap();
+    overlay
+        .write("COMMON/txr/CabZil_14_emissive.png", &em_png)
+        .unwrap();
+
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::OverlayVfs::new(
+        vec![overlay],
+        Arc::new(HostFs::with_root(&gdir)),
+    ));
+    let mut live = LiveGameSession::open(
+        Arc::clone(&vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open live session on retail assets");
+    let mut headless = LiveGameSession::open(
+        Arc::new(HostFs::with_root(&gdir)),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("open headless parity session");
+
+    // 1. Verify ALL 28 retail `*Cab` roots in `COMMON/CABINES.B3D` measure valid cylinder radius,
+    //    valid left/right angular walls, and build a valid `32×8` curved rain-glass mesh!
+    let graph = &live.host.env.scene.graph;
+    let mut cab_roots: Vec<(String, openkor_scene::NodeId)> = Vec::new();
+    for node in graph.nodes() {
+        if node.name.ends_with("Cab") && matches!(node.raw_kind, 4 | 5) {
+            cab_roots.push((node.name.clone(), node.id));
+        }
+    }
+    cab_roots.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        cab_roots.len(),
+        28,
+        "expected all 28 retail *Cab roots in COMMON/CABINES.B3D, found {:?}",
+        cab_roots
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+    );
+    for (name, nid) in &cab_roots {
+        let info = inspect_retail_cylinder_cabin(graph, *nid);
+        assert!(
+            info.cab_radius > 0.5 && info.cab_radius < 4.0,
+            "{name}: invalid cab_radius {}",
+            info.cab_radius
+        );
+        assert!(
+            info.safe_walls_rad.is_some(),
+            "{name}: failed to measure retail cylinder walls"
+        );
+        let cg = info
+            .curved_glass
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name}: failed to build 32×8 curved rain glass"));
+        assert!(info.glass_space_node.is_some() && info.glass_mesh_node.is_some());
+        assert_eq!(cg.samples.len(), 297, "{name}: expected 297 glass vertices");
+        assert_eq!(
+            cg.indices.len(),
+            1536,
+            "{name}: expected 1536 glass indices"
+        );
+    }
+
+    // 2. Render live 16:9 frames across (a) rainy day, (b) 23:00 night + headlights in High AND
+    //    Custom (`clustered_lighting = false`), and (c) Classic — verifying green emissive delta
+    //    on the dashboard and bit-exact Oracle v2 parity against headless!
+    let (w, h) = (320u32, 180u32);
+    let mut engine = RenderEngine::new_offscreen(RenderConfig {
+        width: w,
+        height: h,
+        ..RenderConfig::default()
+    })
+    .expect("offscreen engine");
+    live.renderer.show_mirror = false;
+
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut render_and_avg_lower_green =
+        |live: &mut LiveGameSession, engine: &mut RenderEngine| -> f32 {
+            for _ in 0..2 {
+                let _ = live.render(engine, 1.0).expect("render");
+            }
+            engine
+                .readback(
+                    openkor_render::ReadbackSource::Scene,
+                    None,
+                    &mut rgba,
+                    w,
+                    h,
+                    (w as usize) * 4,
+                    openkor_render::ReadbackFormat::Rgba8,
+                )
+                .expect("readback");
+            // Sample lower dashboard band (rows 65%..95%) where `CabZil_02` sits.
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            for y in (h * 65 / 100)..(h * 95 / 100) {
+                for x in (w / 5)..(w * 4 / 5) {
+                    let i = ((y * w + x) * 4) as usize;
+                    let g = rgba[i + 1] as i32;
+                    let rb = ((rgba[i] as i32) + (rgba[i + 2] as i32)) / 2;
+                    sum += (g - rb).max(0) as u64;
+                    cnt += 1;
+                }
+            }
+            (sum as f32) / (cnt.max(1) as f32)
+        };
+
+    // Step 5 frames with Oracle parity check before mutating weather for night visual check.
+    live.renderer.classic_mode = false;
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::High;
+    live.renderer.clustered_lighting = true;
+    live.windscreen.wipers_off = 0;
+    for step_idx in 0..5u64 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let _ = live
+            .windscreen
+            .step(1.0 / 30.0, 0.95, false, 10.0, 12.0, true);
+        let _ = live.render(&mut engine, 1.0).expect("render rainy cab");
+        assert_eq!(
+            live.host.oracle_frame_snapshot(step_idx, false),
+            headless.host.oracle_frame_snapshot(step_idx, false),
+            "retail cylinder remaster rendering must preserve bit-exact Oracle v2 state"
+        );
+    }
+
+    // (a) Daytime 12:00 with headlights OFF -> sidecar emissive stays cleanly suppressed.
+    live.windscreen.reset();
+    live.host.world.core.weather.dev_set_hour(12.0);
+    live.step_one_fixed_frame();
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(v) = live.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 0;
+    }
+    let day_green_excess = render_and_avg_lower_green(&mut live, &mut engine);
+
+    // (b) Night 23:00 with headlights ON under High (`clustered_lighting = true`)
+    live.host.world.core.weather.dev_set_hour(23.0);
+    live.step_one_fixed_frame();
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(v) = live.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 1;
+    }
+    let night_high_green = render_and_avg_lower_green(&mut live, &mut engine);
+
+    // (c) Night 23:00 with headlights ON under Custom (`clustered_lighting = false`)
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::Custom;
+    live.renderer.clustered_lighting = false;
+    let night_custom_green = render_and_avg_lower_green(&mut live, &mut engine);
+
+    // (d) Night 23:00 under Classic -> sidecar emissive bypassed!
+    live.renderer.classic_mode = true;
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::Classic;
+    let night_classic_green = render_and_avg_lower_green(&mut live, &mut engine);
+
+    assert!(
+        night_high_green > day_green_excess + 20.0,
+        "night High must illuminate CabZil_02_emissive.png (day={day_green_excess:.1}, night_high={night_high_green:.1})"
+    );
+    assert!(
+        night_custom_green > day_green_excess + 20.0,
+        "night Custom (clustered=false) must also illuminate sidecar emissive (day={day_green_excess:.1}, night_custom={night_custom_green:.1})"
+    );
+    assert!(
+        night_classic_green < day_green_excess + 10.0,
+        "Classic must bypass sidecar emissive cleanly (classic={night_classic_green:.1}, night_high={night_high_green:.1})"
+    );
+}
+
+#[test]
+fn live_session_collision_solver_toggle_cli_shadow_and_tr_replay_guard() {
+    use openkor_ui::CollisionPhysicsMode;
+    use openkor_world::CollisionSolverMode;
+    use openkor_world::tr_replay::{TrReplay, TrReplayHeader};
+
+    let mem_vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    let vfs_arc: Arc<dyn Vfs> = Arc::clone(&mem_vfs) as Arc<dyn Vfs>;
+    let mut live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs_arc)),
+        UiController::new(false, "COLLTEST.pl1"),
+        LiveGameConfig::default(),
+        false,
+    );
+
+    // Default interactive preference is Modern -> sync applies Modern to MoverFleet.
+    live.sync_effective_collision_mode();
+    assert_eq!(
+        live.ui.options.openkor.collision_solver,
+        CollisionPhysicsMode::Modern
+    );
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Modern
+    );
+
+    // Live UI toggle switches to Classic and back to Modern immediately.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorCollisionSolver(
+        CollisionPhysicsMode::Classic,
+    )]);
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Classic
+    );
+    live.execute_ui_actions(vec![UiAction::SetOpenKorCollisionSolver(
+        CollisionPhysicsMode::Modern,
+    )]);
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Modern
+    );
+
+    // Active `.tr` replay playback forces Classic even across mid-replay UI toggles,
+    // and restores user preference (Modern) once playback ends.
+    live.playing_replay = Some(ActiveReplayPlayback::new(
+        "guard_test".to_owned(),
+        TrReplay {
+            header: TrReplayHeader::default(),
+            frames: Vec::new(),
+        },
+    ));
+    live.sync_effective_collision_mode();
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Classic
+    );
+    live.execute_ui_actions(vec![UiAction::SetOpenKorCollisionSolver(
+        CollisionPhysicsMode::Modern,
+    )]);
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Classic,
+        "mid-replay UI toggle must not break Classic determinism during .tr playback"
+    );
+    live.playing_replay = None;
+    live.sync_effective_collision_mode();
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Modern
+    );
+
+    // Active `.tr` recording also forces Classic and restores Modern on finalize_replay_recording().
+    live.recording_replay = Some(TrReplay {
+        header: TrReplayHeader::default(),
+        frames: Vec::new(),
+    });
+    live.sync_effective_collision_mode();
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Classic
+    );
+    live.finalize_replay_recording();
+    assert_eq!(
+        live.host.world.core.fleet.collision_solver(),
+        CollisionSolverMode::Modern
+    );
+}
+
+#[test]
+fn cubemap_retail_cabin_painter_order_360_hot_reload_and_oracle_invariance() {
+    use openkor_formats::png::encode_rgba_png;
+    use openkor_render::{CubeMapFace, ReadbackFormat, ReadbackSource};
+    use openkor_scene::{
+        DrawCompileOptions, LayeredOverrides, SceneOverrides, TextureSlotMeta, VisibilityCamera,
+        collect_visible_interpolated_with_overrides, compile_scene_draws_with_overrides,
+    };
+    use openkor_vfs::OverlayVfs;
+
+    let Some(dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if !dir.join("ENV").join("ap.b3d").is_file() {
+        return;
+    }
+
+    let tmp_mod_dir = std::env::temp_dir().join(format!(
+        "openkor_cubemap_retail_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_mod_dir);
+    let cabs_dir = tmp_mod_dir.join("COMMON").join("cabs").join("Zil");
+    std::fs::create_dir_all(&cabs_dir).expect("create temp cubemap dir");
+
+    let solid_png = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            buf.extend_from_slice(&rgba);
+        }
+        encode_rgba_png(w, h, &buf).expect("encode png")
+    };
+    let cutout_dash_png = |w: u32, h: u32, dash_rgba: [u8; 4]| -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                if y < h / 2 {
+                    buf[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    buf[i..i + 4].copy_from_slice(&dash_rgba);
+                }
+            }
+        }
+        encode_rgba_png(w, h, &buf).expect("encode cutout png")
+    };
+
+    // Start with 4 faces (no back.png yet) + allow_360 = true + bright blue front_emissive.png.
+    std::fs::write(
+        cabs_dir.join("front.png"),
+        cutout_dash_png(64, 64, [24, 180, 32, 255]),
+    )
+    .expect("write front");
+    std::fs::write(
+        cabs_dir.join("front_emissive.png"),
+        cutout_dash_png(64, 64, [10, 20, 245, 255]),
+    )
+    .expect("write front_emissive");
+    std::fs::write(
+        cabs_dir.join("left.png"),
+        solid_png(32, 32, [40, 120, 40, 255]),
+    )
+    .expect("write left");
+    std::fs::write(
+        cabs_dir.join("right.png"),
+        solid_png(32, 32, [40, 120, 40, 255]),
+    )
+    .expect("write right");
+    std::fs::write(
+        cabs_dir.join("top.png"),
+        solid_png(16, 16, [25, 35, 25, 255]),
+    )
+    .expect("write top");
+    std::fs::write(
+        cabs_dir.join("cabin_cube.ini"),
+        b"[CUBEMAP]\nschema_version = 1\nallow_360 = true\nbacklight_gain = 1.8\nroughness = 0.82\n",
+    )
+    .expect("write cabin_cube.ini");
+
+    let base_vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&dir));
+    let mod_vfs: Arc<dyn Vfs> = Arc::new(HostFs::with_root(&tmp_mod_dir));
+    let overlay_vfs: Arc<dyn Vfs> = Arc::new(OverlayVfs::new(vec![mod_vfs], Arc::clone(&base_vfs)));
+
+    let mut live = LiveGameSession::open(
+        Arc::clone(&overlay_vfs),
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("live session");
+    let mut headless = LiveGameSession::open(
+        base_vfs,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+    )
+    .expect("headless session");
+
+    // 1. Verify all 28 retail `*Cab` roots in `COMMON/CABINES.B3D`:
+    //    - non-empty disjoint `cylinder_mesh_nodes` and `front_mesh_nodes`
+    //    - in back-to-front compiled batches, `cylinder_mesh_nodes` form 1 contiguous run,
+    //      every batch after the run is in `front_mesh_nodes`, and zero before are in `front_mesh_nodes`.
+    {
+        let graph = &live.host.env.scene.graph;
+        let cab_roots: Vec<(String, openkor_scene::NodeId)> = graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.name.ends_with("Cab")
+                    && !n.name.eq_ignore_ascii_case("Cab")
+                    && !n.name.to_ascii_lowercase().starts_with("panel")
+            })
+            .map(|(i, n)| (n.name.clone(), openkor_scene::NodeId(i as u32)))
+            .collect();
+        assert_eq!(cab_roots.len(), 28, "expected all 28 retail *Cab roots");
+
+        let proj = openkor_render::build_perspective_proj(1.6, 1.2, false, Some(16.0 / 9.0));
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::IDENTITY,
+            proj_mat: proj,
+            viewport_width: 320,
+            viewport_height: 180,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let empty_ov = SceneOverrides::default();
+        let layered = LayeredOverrides::single(&empty_ov);
+        let opts = DrawCompileOptions::default();
+
+        for (name, root) in &cab_roots {
+            let info = super::renderer::passes::inspect_retail_cylinder_cabin(graph, *root);
+            assert!(
+                !info.cylinder_mesh_nodes.is_empty(),
+                "{name}: cylinder_mesh_nodes must be non-empty"
+            );
+            assert!(
+                !info.front_mesh_nodes.is_empty(),
+                "{name}: front_mesh_nodes must be non-empty"
+            );
+            assert!(
+                info.cylinder_mesh_nodes.is_disjoint(&info.front_mesh_nodes),
+                "{name}: cylinder_mesh_nodes and front_mesh_nodes must be strictly disjoint"
+            );
+
+            let vis = collect_visible_interpolated_with_overrides(graph, layered, *root, &cam, 1.0);
+            let mut compiled = compile_scene_draws_with_overrides(
+                graph,
+                layered,
+                &vis,
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+                &opts,
+                |c| live.renderer.assets.palette_for_cluster(c),
+                |_, _| TextureSlotMeta::default(),
+                |_, _| None,
+            );
+            compiled.batches.reverse();
+            let cyl_indices: Vec<usize> = compiled
+                .batches
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    b.node
+                        .is_some_and(|n| info.cylinder_mesh_nodes.contains(&n))
+                        .then_some(i)
+                })
+                .collect();
+            assert!(
+                !cyl_indices.is_empty(),
+                "{name}: forward view must emit at least one cylinder batch"
+            );
+            let first = cyl_indices[0];
+            let last = *cyl_indices.last().unwrap();
+            assert_eq!(
+                cyl_indices.len(),
+                last - first + 1,
+                "{name}: cylinder batches must form 1 contiguous run in back-to-front order (indices={cyl_indices:?})"
+            );
+            for (idx, b) in compiled.batches.iter().enumerate() {
+                let in_front = b.node.is_some_and(|n| info.front_mesh_nodes.contains(&n));
+                if idx < first {
+                    assert!(
+                        !in_front,
+                        "{name}: back batch at idx {idx} must not be classified as front_mesh_nodes"
+                    );
+                } else if idx > last {
+                    assert!(
+                        in_front,
+                        "{name}: front batch at idx {idx} must be classified as front_mesh_nodes"
+                    );
+                }
+            }
+        }
+    }
+
+    let (w, h) = (320u32, 180u32);
+    let mut engine = RenderEngine::new_offscreen(RenderConfig {
+        width: w,
+        height: h,
+        ..RenderConfig::default()
+    })
+    .expect("offscreen engine");
+    live.renderer.show_mirror = false;
+    live.renderer.classic_mode = false;
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::High;
+    live.renderer.clustered_lighting = true;
+
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let render_and_read =
+        |live: &mut LiveGameSession, engine: &mut RenderEngine, out: &mut [u8]| {
+            for _ in 0..2 {
+                let _ = live.render(engine, 1.0).expect("render cubemap live");
+            }
+            engine
+                .readback(
+                    ReadbackSource::Scene,
+                    None,
+                    out,
+                    w,
+                    h,
+                    (w as usize) * 4,
+                    ReadbackFormat::Rgba8,
+                )
+                .expect("readback");
+        };
+
+    // 2. Step 5 dry frames verifying bit-exact Oracle v2 invariance, active CubeMap cabin,
+    //    allow_360=false (since back.png is absent), and retail_cylinder_cache population in dry weather!
+    live.windscreen.reset();
+    for step_idx in 0..5u64 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+        let _ = live.render(&mut engine, 1.0).expect("render dry cubemap");
+        assert!(
+            live.renderer.cubemap_cabin.has_active_cabin(),
+            "CubeMap cabin must load automatically for ZilCab"
+        );
+        assert_eq!(live.renderer.cubemap_cabin.active_face_count(), 4);
+        assert!(
+            !live.renderer.cubemap_cabin.allows_360(),
+            "allow_360 must remain false when back.png is absent"
+        );
+        assert!(
+            live.renderer.cam_feel.clamp_retail_widescreen_yaw,
+            "16:9 widescreen clamp must stay active while allows_360() is false"
+        );
+        assert_eq!(
+            live.host.oracle_frame_snapshot(step_idx, false),
+            headless.host.oracle_frame_snapshot(step_idx, false),
+            "CubeMap cabin rendering must preserve bit-exact Oracle v2 state"
+        );
+    }
+
+    // Also render rainy frame (curved glass + wipers behind CubeMap).
+    live.windscreen.wipers_off = 0;
+    let _ = live
+        .windscreen
+        .step(1.0 / 30.0, 0.95, false, 10.0, 12.0, true);
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    // Dry weather daytime check: bright green CubeMap dash shows on lower band, while dark retail
+    // `*Rule` steering wheel renders IN FRONT of it (so center-lower steering wheel rim has dark pixels
+    // and flanking dash has bright green pixels!).
+    live.windscreen.reset();
+    live.host.world.core.weather.dev_set_hour(12.0);
+    live.step_one_fixed_frame();
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(v) = live.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 0;
+    }
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    let mut green_dash_px = 0usize;
+    let mut dark_wheel_px = 0usize;
+    for y in (h * 68 / 100)..(h * 92 / 100) {
+        for x in (w * 20 / 100)..(w * 80 / 100) {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (rgba[i] as i32, rgba[i + 1] as i32, rgba[i + 2] as i32);
+            if g > r + 40 && g > b + 40 {
+                green_dash_px += 1;
+            } else if r < 90 && g < 90 && b < 90 {
+                dark_wheel_px += 1;
+            }
+        }
+    }
+    assert!(
+        green_dash_px > 50,
+        "CubeMap front.png dash must be visible (green_dash_px={green_dash_px})"
+    );
+    assert!(
+        dark_wheel_px > 50,
+        "retail *Rule steering wheel must render IN FRONT of CubeMap front.png (dark_wheel_px={dark_wheel_px})"
+    );
+
+    let avg_lower_blue_excess = |buf: &[u8]| -> f32 {
+        let mut sum = 0u64;
+        let mut cnt = 0u64;
+        for y in (h * 65 / 100)..(h * 95 / 100) {
+            for x in (w / 5)..(w * 4 / 5) {
+                let i = ((y * w + x) * 4) as usize;
+                let b = buf[i + 2] as i32;
+                let rg = ((buf[i] as i32) + (buf[i + 1] as i32)) / 2;
+                sum += (b - rg).max(0) as u64;
+                cnt += 1;
+            }
+        }
+        (sum as f32) / (cnt.max(1) as f32)
+    };
+    let day_blue_excess = avg_lower_blue_excess(&rgba);
+
+    // 3. Night 23:00 + headlights ON under High (`clustered = true`) AND Custom (`clustered = false`)
+    live.host.world.core.weather.dev_set_hour(23.0);
+    live.step_one_fixed_frame();
+    if let Some(pcar) = live
+        .host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&live.host.world.core.vehicles)
+        && let Some(v) = live.host.world.core.vehicles.get_mut(pcar)
+    {
+        v.sync.flags_20920 = 1;
+    }
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    let night_high_blue = avg_lower_blue_excess(&rgba);
+
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::Custom;
+    live.renderer.clustered_lighting = false;
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    let night_custom_blue = avg_lower_blue_excess(&rgba);
+
+    assert!(
+        night_high_blue > day_blue_excess + 20.0,
+        "night High must illuminate CubeMap front_emissive.png (day={day_blue_excess:.1}, high={night_high_blue:.1})"
+    );
+    assert!(
+        night_custom_blue > day_blue_excess + 20.0,
+        "night Custom (clustered=false) must also illuminate CubeMap front_emissive.png (day={day_blue_excess:.1}, custom={night_custom_blue:.1})"
+    );
+
+    // 4. Hot reload via `[x] АвтоКаб` (0.5 s poll) adding `back.png` -> enables 360° look + renders 180° rearward (`first_cyl == None`)!
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::High;
+    live.renderer.clustered_lighting = true;
+    std::fs::write(
+        cabs_dir.join("back.png"),
+        solid_png(16, 16, [235, 20, 235, 255]),
+    )
+    .expect("write back.png");
+    live.dev_cabin_auto_reload = true;
+    live.dev_cabin_auto_reload_accum_secs = 0.0;
+    for _ in 0..8 {
+        live.step_sim(0.1);
+    }
+    assert!(
+        live.pending_reload_materials,
+        "АвтоКаб 0.5 s poll must detect newly added back.png and schedule hot reload"
+    );
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    assert!(live.renderer.cubemap_cabin.allows_360());
+    assert!(live.renderer.cubemap_cabin.has_face(CubeMapFace::Back));
+    assert_eq!(live.renderer.cubemap_cabin.active_face_count(), 5);
+    assert!(
+        live.last_status_note
+            .as_deref()
+            .is_some_and(|s| s.contains("CubeMap-кабина перезагружена")),
+        "reload toast must report CubeMap-кабина перезагружена, got {:?}",
+        live.last_status_note
+    );
+
+    // Verify step_cab_look_yaw disables widescreen clamp when allows_360() is true, and 180° look renders magenta back.png!
+    live.step_cab_look_yaw(1.0 / 60.0);
+    assert!(
+        !live.renderer.cam_feel.clamp_retail_widescreen_yaw,
+        "step_cab_look_yaw must disable widescreen clamp when allows_360() is true"
+    );
+    live.host.world.core.weather.dev_set_hour(12.0);
+    live.step_one_fixed_frame();
+    live.renderer.cam_feel.cab_mouse_yaw = core::f32::consts::PI;
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    let mid_i = (((h / 2) * w + (w / 2)) * 4) as usize;
+    assert!(
+        rgba[mid_i] > 120 && rgba[mid_i + 2] > 120 && rgba[mid_i + 1] < 90,
+        "180° rearward look (first_cyl == None) must render magenta back.png cleanly, got rgb=({}, {}, {})",
+        rgba[mid_i],
+        rgba[mid_i + 1],
+        rgba[mid_i + 2]
+    );
+    live.renderer.cam_feel.cab_mouse_yaw = 0.0;
+
+    // 5. `.glb` cabin override takes precedence over CubeMap and unloads CubeMap GPU textures!
+    let glb_dir = tmp_mod_dir.join("cabins").join("Zil");
+    std::fs::create_dir_all(&glb_dir).expect("create glb dir");
+    std::fs::write(glb_dir.join("cabin.glb"), build_synthetic_test_cabin_glb())
+        .expect("write cabin.glb");
+    live.execute_ui_actions(vec![UiAction::DevReloadMaterials]);
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    assert!(
+        live.renderer.cabin_3d.has_active_cabin(),
+        "3D .glb cabin must take precedence over CubeMap"
+    );
+    assert!(
+        !live.renderer.cubemap_cabin.has_active_cabin()
+            && live.renderer.cubemap_cabin.active_texture_count() == 0,
+        "CubeMap cabin must unload all GPU textures immediately when .glb activates"
+    );
+
+    // Remove `.glb` -> Ctrl+F5 reloads CubeMap cleanly!
+    std::fs::remove_file(glb_dir.join("cabin.glb")).expect("remove cabin.glb");
+    live.execute_ui_actions(vec![UiAction::DevReloadMaterials]);
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    assert!(!live.renderer.cabin_3d.has_active_cabin());
+    assert!(live.renderer.cubemap_cabin.has_active_cabin());
+
+    // 6. Switching to Classic unloads CubeMap cabin cleanly and releases all GPU textures!
+    live.renderer.classic_mode = true;
+    live.renderer.graphics_preset = openkor_ui::GraphicsPreset::Classic;
+    render_and_read(&mut live, &mut engine, &mut rgba);
+    assert!(
+        !live.renderer.cubemap_cabin.has_active_cabin()
+            && live.renderer.cubemap_cabin.active_texture_count() == 0,
+        "Classic mode must unload CubeMap cabin and free all GPU textures"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_mod_dir);
 }

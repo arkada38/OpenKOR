@@ -662,6 +662,15 @@ impl WorldResourceTable {
             .flatten()
     }
 
+    /// Mutably iterates over all entries in deterministic `(row, slot)` order.
+    pub fn iter_entries_mut(&mut self) -> impl Iterator<Item = &mut ResourceEntry> {
+        self.rows
+            .iter_mut()
+            .flatten()
+            .flat_map(|row| row.iter_mut())
+            .flatten()
+    }
+
     /// Encodes this resource table into the exact retail `.pl1` `anm` binary format
     /// (`Resources_Save` + `Resource_Write` at `src/engine/framework.cpp:3243, 547`).
     #[must_use]

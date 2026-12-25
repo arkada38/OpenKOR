@@ -108,6 +108,14 @@ impl WindscreenRainState {
         (self.flags & 8) != 0
     }
 
+    /// Returns `true` once `glass_env.txr` has been seeded with at least one valid forward-view
+    /// refraction capture (preventing unseeded black refraction when rain begins while looking
+    /// rearward inside a 360° cabin, Deviation DEV-046).
+    #[must_use]
+    pub const fn has_env_capture(&self) -> bool {
+        self.last_env_capture.is_some()
+    }
+
     /// Returns local Y-axis wiper rotation in radians (`wiper_angle - π/2`, `Dial_Update`).
     #[must_use]
     pub fn wiper_rot_y(&self) -> f32 {
@@ -440,6 +448,19 @@ impl WindscreenRainState {
         assets: &mut SceneAssetBank,
         cab_cluster: ClusterId,
     ) -> Result<(), RenderError> {
+        self.upload_textures_guarded(engine, assets, cab_cluster, true)
+    }
+
+    /// Like [`Self::upload_textures`], but allows gating the initial mid-frame `glass_env.txr`
+    /// capture to forward-facing camera angles (Deviation DEV-046) so looking rearward inside a
+    /// 360° cabin when rain begins never seeds refraction with the dark rear cab wall.
+    pub fn upload_textures_guarded(
+        &mut self,
+        engine: &mut RenderEngine,
+        assets: &mut SceneAssetBank,
+        cab_cluster: ClusterId,
+        allow_env_capture: bool,
+    ) -> Result<(), RenderError> {
         if self.dirty
             && let Some(glass_idx) = assets.find_texture_index(cab_cluster, "glass.txr")
         {
@@ -474,7 +495,7 @@ impl WindscreenRainState {
                 Some((prev_tex, _)) => prev_tex != env_tex,
                 None => true,
             };
-            if needs_initial_seed && engine.capture_glass_refraction(env_tex) {
+            if allow_env_capture && needs_initial_seed && engine.capture_glass_refraction(env_tex) {
                 self.last_env_capture = Some((env_tex, self.frame_counter));
             }
         }

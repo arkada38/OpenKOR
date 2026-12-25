@@ -2181,11 +2181,12 @@ pub fn markets_fill_assortments(
         .iter()
         .enumerate()
         .filter(|(_, vd)| {
-            vd.allowed_kinds.contains(&2)
-                || ascii_eq_nocase(&vd.id, "BMW_M5_1")
-                || ascii_eq_nocase(&vd.id, "BMW_M5_2")
-                || ascii_eq_nocase(&vd.id, "BMW_M5_3")
-                || ascii_eq_nocase(&vd.id, "BMW_M5_4")
+            vd.allow_ai_traffic
+                && (vd.allowed_kinds.contains(&2)
+                    || ascii_eq_nocase(&vd.id, "BMW_M5_1")
+                    || ascii_eq_nocase(&vd.id, "BMW_M5_2")
+                    || ascii_eq_nocase(&vd.id, "BMW_M5_3")
+                    || ascii_eq_nocase(&vd.id, "BMW_M5_4"))
         })
         .map(|(i, _)| i)
         .collect();
@@ -2311,7 +2312,7 @@ pub fn build_vehicle_queues(
 
     for _ in 0..4 {
         for (i, vd) in vehicles.iter().enumerate() {
-            if !has_kind(vd, 7) && !has_kind(vd, 8) && !has_kind(vd, 2) {
+            if !vd.allow_ai_traffic || (!has_kind(vd, 7) && !has_kind(vd, 8) && !has_kind(vd, 2)) {
                 continue;
             }
             queues.traffic_pool.push(i);
@@ -2327,7 +2328,10 @@ pub fn build_vehicle_queues(
         let mut i = start;
         while i < vehicles.len() {
             let vd = &vehicles[i];
-            if (scenario == 0 || vd.class == VehicleClass::Tractor) && has_kind(vd, 2) {
+            if vd.allow_ai_traffic
+                && (scenario == 0 || vd.class == VehicleClass::Tractor)
+                && has_kind(vd, 2)
+            {
                 queues.ai_truckers.push(i);
             }
             i += 2;
@@ -2337,7 +2341,10 @@ pub fn build_vehicle_queues(
     let mut owned = Vec::new();
     let mut other = Vec::new();
     for (i, vd) in vehicles.iter().enumerate() {
-        if (has_kind(vd, 7) || has_kind(vd, 2)) && vd.class == VehicleClass::Car {
+        if vd.allow_ai_traffic
+            && (has_kind(vd, 7) || has_kind(vd, 2))
+            && vd.class == VehicleClass::Car
+        {
             owned.push(i);
         }
     }
@@ -2345,7 +2352,10 @@ pub fn build_vehicle_queues(
         let mut i = start;
         while i < vehicles.len() {
             let vd = &vehicles[i];
-            if (has_kind(vd, 7) || has_kind(vd, 2)) && vd.class != VehicleClass::Car {
+            if vd.allow_ai_traffic
+                && (has_kind(vd, 7) || has_kind(vd, 2))
+                && vd.class != VehicleClass::Car
+            {
                 other.push(i);
             }
             i += 2;

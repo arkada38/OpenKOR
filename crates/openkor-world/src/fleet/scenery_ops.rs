@@ -140,6 +140,7 @@ impl MoverFleet {
             b.item.local_spin = [0.0; 3];
             b.item.world_spin = [0.0; 3];
             b.sync_placement_radii();
+            b.invalidate_modern_hull();
         }
         self.save_state(id);
         self.make_out(id, host);
@@ -213,6 +214,7 @@ impl MoverFleet {
             b.item.local_spin = [0.0; 3];
             b.item.world_spin = [0.0; 3];
             b.sync_placement_radii();
+            b.invalidate_modern_hull();
         }
         self.save_state(id);
         self.make_out(id, host);

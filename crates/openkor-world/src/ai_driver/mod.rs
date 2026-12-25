@@ -28,7 +28,7 @@ pub use driver_fsm::{
     ai_car_frame, ai_car_target_speed, ai_car_target_speed_with_step, ai_driver_step, car_launch,
     effect_too_far, fx_attach_vehicle, fx_near_truck, fx_park_vehicle, fx_vehicle_near,
 };
-pub use law_cop::{car_hits_and_frame, cop_step};
+pub use law_cop::{car_hits_and_frame, cop_step, cop_step_pre_body};
 pub use steering::{
     ai_look_ahead, ai_target_speed, ai_throttle_brake, cab_level_for_height, cab_set_steer_shown,
     cab_steer_from_swing, car_gear_block_mask, effect_direction, fx_lifted_matrix, fx_swing_step,

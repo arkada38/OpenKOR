@@ -502,9 +502,7 @@ pub trait PlaceOnGroundHost {
 #[derive(Debug, Clone, Copy)]
 pub struct CarPlaceOnGroundInput {
     pub wheel_count: i32,
-    pub car_type_2252: i32,
-    pub special_type_lo_6ce33c: i32,
-    pub special_type_hi_6ce340: i32,
+    pub is_semitrailer: bool,
     pub axle_flat_0_2236: i32,
     pub axle_flat_2_2244: i32,
     pub fwd_speed_3528: f32,
@@ -848,10 +846,7 @@ pub fn car_place_on_ground<H: PlaceOnGroundHost>(
     );
 
     let w = &st.airborne_6564;
-    if inp.wheel_count == 3
-        && inp.car_type_2252 >= inp.special_type_lo_6ce33c
-        && inp.car_type_2252 < inp.special_type_hi_6ce340
-    {
+    if inp.wheel_count == 3 && inp.is_semitrailer {
         st.flags_6580[3] = u8::from(w[0] != 0 && w[1] != 0);
         st.flags_6580[1] = w[2] as u8;
         st.flags_6580[2] = u8::from(w[0] != 0 && w[2] != 0);
@@ -1104,9 +1099,7 @@ mod tests {
     fn car_place_on_ground_projection_r2_and_three_wheel_special() {
         let mut inp = CarPlaceOnGroundInput {
             wheel_count: 4,
-            car_type_2252: 5,
-            special_type_lo_6ce33c: 10,
-            special_type_hi_6ce340: 20,
+            is_semitrailer: false,
             axle_flat_0_2236: 1,
             axle_flat_2_2244: 1,
             fwd_speed_3528: 1.0,
@@ -1172,9 +1165,9 @@ mod tests {
         car_place_on_ground(&inp, &mut st, &mut host_r2);
         assert_eq!(st.wheel_hubs_100[0], Vec3::new(7.0, 8.0, 9.0));
 
-        // 3-wheel special car_type branch
+        // 3-wheel special semitrailer branch
         inp.wheel_count = 3;
-        inp.car_type_2252 = 12;
+        inp.is_semitrailer = true;
         let mut host_3w = MockPlaceHost {
             probes: 0,
             copies: 0,
@@ -1297,9 +1290,7 @@ mod tests {
         let pg_inp = CarPlaceOnGroundInput {
             frame: Mat3x4::translation(Vec3::new(0.0, 0.0, 0.1)),
             wheel_count: 4,
-            car_type_2252: 0,
-            special_type_lo_6ce33c: 10,
-            special_type_hi_6ce340: 20,
+            is_semitrailer: false,
             axle_flat_0_2236: 1,
             axle_flat_2_2244: 1,
             fwd_speed_3528: 0.0,

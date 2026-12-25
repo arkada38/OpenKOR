@@ -2050,7 +2050,7 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
     );
     let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
-    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 18, .. }));
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 19, .. }));
     let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
     assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
 
@@ -2580,4 +2580,60 @@ fn graphics_panel_row1_auto_render_scale_label_and_stepping() {
             ..
         }]
     ));
+}
+
+#[test]
+fn graphics_panel_row25_collision_solver_toggles_clears_shadow_and_resets_default() {
+    let vfs = MemoryVfs::new();
+    let mut opts = UiOptions::default();
+    assert_eq!(
+        opts.openkor.collision_solver,
+        crate::CollisionPhysicsMode::Modern
+    );
+    assert_eq!(
+        super::graphics_panel::row_label_and_value(25, &opts),
+        ("Физика столкн.", "Современная".to_owned())
+    );
+
+    // Simulate active CLI override shadowing disk Modern.
+    opts.openkor_cli_shadow
+        .override_collision_solver(&mut opts.openkor, crate::CollisionPhysicsMode::Classic);
+    assert!(opts.openkor_cli_shadow.collision_solver.is_some());
+    assert_eq!(
+        super::graphics_panel::row_label_and_value(25, &opts).1,
+        "Классическая"
+    );
+
+    // Manual toggle in UI clears CLI shadow, toggles back to Modern, and emits dedicated action.
+    let mut acts = Vec::new();
+    super::graphics_panel::step_graphics_row(25, 1, &mut opts, &vfs, &mut acts);
+    assert_eq!(
+        opts.openkor.collision_solver,
+        crate::CollisionPhysicsMode::Modern
+    );
+    assert!(opts.openkor_cli_shadow.collision_solver.is_none());
+    assert_eq!(
+        acts,
+        vec![UiAction::SetOpenKorCollisionSolver(
+            crate::CollisionPhysicsMode::Modern
+        )]
+    );
+    assert!(openkor_vfs::Vfs::read(&vfs, "TRUCK.INI").is_err());
+
+    // Toggle to Classic, then hit "ПО УМОЛЧАНИЮ" -> resets to Modern and emits action.
+    acts.clear();
+    super::graphics_panel::step_graphics_row(25, 1, &mut opts, &vfs, &mut acts);
+    assert_eq!(
+        opts.openkor.collision_solver,
+        crate::CollisionPhysicsMode::Classic
+    );
+    acts.clear();
+    super::graphics_panel::reset_graphics_defaults(&mut opts, &vfs, &mut acts);
+    assert_eq!(
+        opts.openkor.collision_solver,
+        crate::CollisionPhysicsMode::Modern
+    );
+    assert!(acts.contains(&UiAction::SetOpenKorCollisionSolver(
+        crate::CollisionPhysicsMode::Modern
+    )));
 }

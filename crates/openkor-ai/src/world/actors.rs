@@ -283,7 +283,8 @@ impl AiWorld {
         let Some(v) = self.vehicles.get(vi) else {
             return false;
         };
-        if v.class != VehicleClass::Tractor || !v.allowed_kinds.contains(&2) {
+        if !v.allow_ai_traffic || v.class != VehicleClass::Tractor || !v.allowed_kinds.contains(&2)
+        {
             return false;
         }
         let slot = usize::try_from(v.index).ok();

@@ -3,6 +3,10 @@ use crate::catalog::{CarCatalog, CarModelCatalog, CarTypeCatalog};
 use crate::fleet::{MoverKind, SpawnMoverParams};
 use crate::host::{HostNodeHandle, SceneQueryKind, WorldEventItem};
 use crate::ids::{ModelId, MoverId, TruckCarId};
+use crate::mod_vehicles::{
+    ModVehicleCatalog, build_okor_veh_map_for_save, discover_and_register_mod_vehicles,
+    synthesize_car_model_runtime,
+};
 use crate::native_scene::NativeSceneAdapter;
 use crate::pl1_save::{PL1_STREAM_DEV_000, Pl1Profile, Pl1SaveStreams, Pl1Thumbnail};
 use crate::player_view::{PlayerControlInput, PlayerFrameOutput};
@@ -55,6 +59,7 @@ const RETAIL_COPTER_PATROL_RADIUS_BITS: i32 = 600.0_f32.to_bits() as i32;
 pub struct NativeWorldHost {
     pub world: TruckWorld,
     pub env: NativeHostEnv,
+    pub mod_vehicles: ModVehicleCatalog,
     assets_booted: bool,
 }
 
@@ -124,6 +129,7 @@ impl NativeWorldHost {
         Self {
             world: TruckWorld::new(),
             env: NativeHostEnv::new(vfs),
+            mod_vehicles: ModVehicleCatalog::default(),
             assets_booted: false,
         }
     }
@@ -193,10 +199,13 @@ impl NativeWorldHost {
             .as_ref()
             .map_or("", |c| c.car.tch_file.as_str());
         self.world.core.catalog = load_catalog_for_boot(vfs.as_ref(), tch_file)?;
+        self.mod_vehicles =
+            discover_and_register_mod_vehicles(vfs.as_ref(), &mut self.world.core.catalog);
         let tc = self.world.core.catalog.types.active_count();
         let mc = self.world.core.catalog.models.active_count();
         self.env.sync_catalog_capacity(tc, mc);
         self.world.core.vehicles.ensure_car_model_capacity(tc);
+        // Build CatalogAiCache strictly AFTER modular vehicle discovery & registration.
         self.env.catalog_cache = Some(Arc::new(CatalogAiCache::from_catalog(
             &self.world.core.catalog,
         )));
@@ -213,19 +222,87 @@ impl NativeWorldHost {
         // 2. Mount common scene clusters (`COMMON`, `TRUCKS`, `CABINES`).
         self.env.scene.mount_common_clusters(vfs.as_ref())?;
 
-        // 3. Retail `CarModels_Load` & `Cars_LoadCollision`.
+        // 3. Retail `CarModels_Load` & `Cars_LoadCollision` + modular `CarModelRuntime` synthesis.
         self.load_car_models_from_scene();
+        self.synthesize_mod_car_models();
         self.load_scenery_collision_from_scene();
 
-        // 4. `AiWorld::initialize("ENV/")`.
+        // 4. `AiWorld::initialize("ENV/")` + modular vehicle AI descriptors.
         let init_res = self.world.with_ai(&mut self.env, |ai, ai_host| {
             ai.initialize(vfs.as_ref(), "ENV/", ai_host)
         });
         init_res.map_err(|e| NativeHostError::RoadLoad(format!("{e}")))?;
         self.env.ai_loaded_subdir = "ENV/".to_owned();
+        self.register_mod_vehicles_into_ai();
 
         self.assets_booted = true;
         Ok(())
+    }
+
+    /// Registers all newly added modular vehicles into `self.world.ai` (idempotent).
+    /// Must be invoked immediately after every `AiWorld::initialize(...)` call (boot & MP↔SP switch).
+    pub(crate) fn register_mod_vehicles_into_ai(&mut self) {
+        use openkor_ai::world::types::{VehicleClass, VehicleDescr};
+        use openkor_formats::vehicle_mod::VehicleModCategory;
+
+        for entry in self.mod_vehicles.added_entries() {
+            let inherit_tech = self
+                .world
+                .core
+                .catalog
+                .types
+                .get(entry.inherit_car_type_idx)
+                .map(|r| r.type_name.clone())
+                .unwrap_or_default();
+            let (inherit_price, inherit_hp) = self
+                .world
+                .ai
+                .vehicles
+                .iter()
+                .take(self.world.ai.retail_vehicle_descr_count)
+                .find(|v| v.tech_type_idx == entry.inherit_car_type_idx as i32)
+                .map_or((35_000.0_f64, 240.0_f64), |v| {
+                    (v.weight_param.max(1_000.0), v.value_param.max(60.0))
+                });
+            let class = match entry.manifest.category {
+                VehicleModCategory::Car => VehicleClass::Car,
+                VehicleModCategory::Lorry => VehicleClass::Lorry,
+                VehicleModCategory::Tractor => VehicleClass::Tractor,
+            };
+            let price = entry.manifest.price.map_or(inherit_price, f64::from);
+            let power_hp = entry.manifest.power_hp.map_or(inherit_hp, f64::from);
+            let allowed_kinds = if entry.manifest.ai_traffic {
+                vec![2, 7]
+            } else {
+                Vec::new()
+            };
+            let preset_count = entry.paint_presets.len().clamp(1, 6);
+            for sub in 0..preset_count {
+                let id = format!("MOD_{}_{}", entry.id.to_ascii_uppercase(), sub + 1);
+                let descr = VehicleDescr {
+                    index: -1,
+                    extra_i4: 0,
+                    id,
+                    tech_name: entry.id.clone(),
+                    class,
+                    allowed_kinds: allowed_kinds.clone(),
+                    weight_param: price,
+                    value_param: power_hp,
+                    tech_type_idx: entry.car_type_idx as i32,
+                    owner_kind: sub as i32,
+                    display_name: entry.manifest.display_name.clone(),
+                    trailer_id_names: Vec::new(),
+                    trailer_indices: Vec::new(),
+                    active_count: 0,
+                    cost_ratio: 1.0,
+                    is_mod_buyable: entry.manifest.buyable,
+                    allow_ai_traffic: entry.manifest.ai_traffic,
+                };
+                self.world
+                    .ai
+                    .register_mod_vehicle_descr(descr, &inherit_tech);
+            }
+        }
     }
 
     /// Loads player keyboard bindings (`$dev_000`) from `<profile_path>` if present,
@@ -406,6 +483,37 @@ impl NativeWorldHost {
                 wheel_mounts,
                 spare_mounts,
             );
+        }
+    }
+
+    /// Synthesizes [`CarModelRuntime`] entries and `car_body_nodes` template bindings for newly
+    /// added modular vehicles immediately after `load_car_models_from_scene()`.
+    /// Retail overrides keep their vanilla `TRUCKS.B3D` `CarModelRuntime` untouched so
+    /// `GraphicsPreset::Classic` restores vanilla geometry without drift.
+    pub(super) fn synthesize_mod_car_models(&mut self) {
+        let count = self.world.core.catalog.types.active_count();
+        self.env.sync_catalog_capacity(count, 0);
+        self.world.core.vehicles.ensure_car_model_capacity(count);
+        for entry in self.mod_vehicles.added_entries() {
+            let ct = entry.car_type_idx;
+            let Some(rec) = self.world.core.catalog.types.get(ct) else {
+                continue;
+            };
+            let model = synthesize_car_model_runtime(entry, rec);
+            if ct < self.world.core.vehicles.car_models.len() {
+                self.world.core.vehicles.car_models[ct] = model;
+            }
+            if ct < self.env.car_body_nodes.len() {
+                self.env.car_body_nodes[ct] = self
+                    .env
+                    .car_body_nodes
+                    .get(entry.inherit_car_type_idx)
+                    .copied()
+                    .flatten();
+            }
+            if ct < self.env.car_cluster_sizes.len() {
+                self.env.car_cluster_sizes[ct] = [4_096; 6];
+            }
         }
     }
 
@@ -865,6 +973,7 @@ impl NativeWorldHost {
         }
         self.finish_copter_screen_start();
         self.setup_world_decals_rng();
+        self.world.core.fleet.invalidate_all_modern_hulls();
         self.env.world_loaded = true;
         Ok(())
     }
@@ -929,12 +1038,21 @@ impl NativeWorldHost {
         }
         stat.shell_mode = i32::from(!self.env.input.full_sim_enabled);
 
+        let okor_veh = build_okor_veh_map_for_save(
+            &self.env.resources,
+            &xai_bytes,
+            &self.world.core.catalog,
+            &self.mod_vehicles,
+            &self.world.ai,
+        );
+
         let streams = Pl1SaveStreams {
             xai_bytes,
             env: env_stream,
             stat,
             resources: self.env.resources.clone(),
             thumbnail: Some(thumbnail.unwrap_or_else(Pl1Thumbnail::blank)),
+            okor_veh,
         };
 
         let vfs = Arc::clone(&self.env.vfs);
@@ -1018,9 +1136,17 @@ impl NativeWorldHost {
         if self.env.mp_sync.is_some() {
             self.advance_guest_pose_tracks(now_ms);
         }
-        self.step_active_vehicles();
-        self.drain_pending_tree_knocks();
-        self.step_free_movers();
+        // Deviation DEV-049: in Modern mode, run phased Phase A -> Phase B (joint convex-hull SAT
+        // + PGS + Split Impulse) -> Phase C stepping; Classic mode runs the untouched retail loop.
+        if self.world.core.fleet.collision_solver()
+            == openkor_physics::collision_solver::CollisionSolverMode::Modern
+        {
+            self.step_modern_physics_frame();
+        } else {
+            self.step_active_vehicles();
+            self.drain_pending_tree_knocks();
+            self.step_free_movers();
+        }
 
         // 4. Priority 99: `PlayerView::player_frame` + post-return `Light_Set -> Game_PlayerMessage`
         //    (`truck_entity_shells.cpp:762-783`, `helicopter.cpp:4795,4951`) + trigger-`4095` streaming.

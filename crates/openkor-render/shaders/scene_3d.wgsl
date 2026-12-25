@@ -1237,7 +1237,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let has_pbr_emissive = HAS_PBR_MAPS && ((pbr_mask & 8u) != 0u);
     if (has_pbr_emissive && mat.flags0.x == 0u && !is_sky) {
-        let em_gain = clamp(max(mat.pbr_params.w, 1.0), 1.0, 8.0);
+        // Deviation DEV-046: `<= 0.0` defaults to `1.0` (preserving Phase 7.3 `emissive_gain == 0.0`
+        // materials verbatim) while positive `(0.0..=8.0]` enables smooth dynamic emissive dimming.
+        let em_gain = select(clamp(mat.pbr_params.w, 0.0, 8.0), 1.0, mat.pbr_params.w <= 0.0);
         cur = vec4<f32>(cur.rgb + pbr_emissive_sample * em_gain, cur.a);
     }
     if (

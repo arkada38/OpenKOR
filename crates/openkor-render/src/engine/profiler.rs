@@ -13,6 +13,7 @@ pub const MAX_PROFILED_PASSES: usize = 64;
 pub(crate) const SHADOW_CSM_PASS_LABEL: &str = "ShadowCSM";
 pub(crate) const SHADOW_SPOT_PASS_LABEL: &str = "ShadowSpot";
 pub(crate) const ENV_PROBE_PASS_LABEL: &str = "EnvProbe";
+pub(crate) const SIDE_MIRROR_PASS_LABEL: &str = "SideMirror";
 pub(crate) const PREPASS_PASS_LABEL: &str = "Prepass";
 pub(crate) const DEPTH_RESOLVE_PASS_LABEL: &str = "DepthResolve";
 pub(crate) const GTAO_PASS_LABEL: &str = "GTAO";
@@ -27,6 +28,7 @@ fn is_aggregated_pass_label(label: &str) -> bool {
     label == SHADOW_CSM_PASS_LABEL
         || label == SHADOW_SPOT_PASS_LABEL
         || label == ENV_PROBE_PASS_LABEL
+        || label == SIDE_MIRROR_PASS_LABEL
         || label == GTAO_PASS_LABEL
         || label == SSR_PASS_LABEL
         || label == POST_SSR_1X_PASS_LABEL

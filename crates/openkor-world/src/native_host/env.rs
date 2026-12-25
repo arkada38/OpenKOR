@@ -1316,11 +1316,11 @@ impl NativeHostEnv {
                 .cloned()
                 .unwrap_or_default();
             let world_mat = Mat3x4 { m: desc.mat };
-            let groups = core.catalog.types.type_groups;
-            let is_police = row == 100 && car_type >= groups[1] && car_type < groups[2];
+            let cat = core.catalog.types.category_of(car_type);
+            let is_police = row == 100 && cat == Some(0);
             let veh_kind = if row == 101 {
                 VehicleKind::Trailer
-            } else if car_type >= groups[3] && car_type < groups[4] {
+            } else if cat == Some(2) {
                 VehicleKind::Tractor
             } else {
                 VehicleKind::Standard

@@ -138,7 +138,10 @@ pub struct CbTargetSnapshot {
 pub struct CbVehicleOrderSnapshot {
     pub model_idx: usize,
     pub color_idx: usize,
+    pub total_models: usize,
+    pub total_colors: usize,
     pub mask_name: String,
+    pub preview_vfs_path: Option<String>,
     pub model_display_name: String,
     /// Retail `ShellDealerInfo::d32` (engine power hp, `Dealer_Draw:7101`).
     pub power_hp: i32,
@@ -1080,7 +1083,11 @@ impl EconomyDialog {
                 *nav_idx = None;
             }
             (3, 121) => {
-                *truck_model_idx = (*truck_model_idx + 26) % 27;
+                let total_models = snap
+                    .cb_vehicle_order
+                    .as_ref()
+                    .map_or(27, |o| o.total_models.max(27));
+                *truck_model_idx = (*truck_model_idx + total_models - 1) % total_models;
                 actions.push(UiAction::RequestCbVehicleOrderPreview {
                     target_pid: target.player_id,
                     model_idx: *truck_model_idx,
@@ -1089,7 +1096,11 @@ impl EconomyDialog {
                 });
             }
             (3, 120) => {
-                *truck_model_idx = (*truck_model_idx + 1) % 27;
+                let total_models = snap
+                    .cb_vehicle_order
+                    .as_ref()
+                    .map_or(27, |o| o.total_models.max(27));
+                *truck_model_idx = (*truck_model_idx + 1) % total_models;
                 actions.push(UiAction::RequestCbVehicleOrderPreview {
                     target_pid: target.player_id,
                     model_idx: *truck_model_idx,
@@ -1098,7 +1109,11 @@ impl EconomyDialog {
                 });
             }
             (3, 122) => {
-                *truck_color_idx = (*truck_color_idx + 1) % 4;
+                let total_colors = snap
+                    .cb_vehicle_order
+                    .as_ref()
+                    .map_or(4, |o| o.total_colors.max(1));
+                *truck_color_idx = (*truck_color_idx + 1) % total_colors;
                 actions.push(UiAction::RequestCbVehicleOrderPreview {
                     target_pid: target.player_id,
                     model_idx: *truck_model_idx,
@@ -2205,19 +2220,42 @@ impl EconomyDialog {
                         true,
                         true,
                     );
-                    let mask_name = format!(
-                        "m16\\{}{}.msk",
-                        CB_TRUCK_MASK_PREFIXES[*truck_model_idx % 27],
-                        (*truck_color_idx % 4) + 1
-                    );
-                    dl.image_native(
-                        UiImageRef::esc16(mask_name),
-                        bx + 60.0 * s,
-                        by + 18.0 * s,
-                        s,
-                        true,
-                        true,
-                    );
+                    if let Some(preview_path) = snap
+                        .cb_vehicle_order
+                        .as_ref()
+                        .and_then(|o| o.preview_vfs_path.as_deref())
+                    {
+                        // Fit arbitrary mod preview.png inside the retail preview card box.
+                        dl.image_rect(
+                            UiImageRef::vfs_png(preview_path),
+                            UiRect::new(bx + 60.0 * s, by + 18.0 * s, 210.0 * s, 140.0 * s),
+                            None,
+                            UiColor::WHITE,
+                            false,
+                            false,
+                        );
+                    } else {
+                        let mask_name = snap
+                            .cb_vehicle_order
+                            .as_ref()
+                            .filter(|o| !o.mask_name.is_empty())
+                            .map(|o| o.mask_name.clone())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "m16\\{}{}.msk",
+                                    CB_TRUCK_MASK_PREFIXES[*truck_model_idx % 27],
+                                    (*truck_color_idx % 4) + 1
+                                )
+                            });
+                        dl.image_native(
+                            UiImageRef::esc16(mask_name),
+                            bx + 60.0 * s,
+                            by + 18.0 * s,
+                            s,
+                            true,
+                            true,
+                        );
+                    }
                     if let Some(info) = &snap.cb_vehicle_order {
                         dl.text_retail(
                             UiFontId::Matrix1Fon,
@@ -3180,7 +3218,10 @@ mod tests {
             cb_vehicle_order: Some(CbVehicleOrderSnapshot {
                 model_idx: 2,
                 color_idx: 1,
+                total_models: 27,
+                total_colors: 4,
                 mask_name: "m16\\volvo2.msk".into(),
+                preview_vfs_path: None,
                 model_display_name: "Volvo".into(),
                 power_hp: 420,
                 payload_kg: 14_000,
@@ -3558,5 +3599,103 @@ mod tests {
             dlg_conv,
             EconomyDialog::CbConversation { state: 1, .. }
         ));
+    }
+
+    #[test]
+    fn cb_radio_supports_mod_models_dynamic_colors_and_vfs_png_preview() {
+        let target = CbTargetSnapshot {
+            class_idx: 1,
+            variant: 1,
+            player_id: 77,
+            name: "Dealer".to_owned(),
+            portrait_idx: 1,
+            is_female: false,
+            offer_disabled: [false; 4],
+            offer_refusal_flag: [false; 4],
+            offer_prices: [0; 4],
+            can_order_truck: true,
+        };
+        let snap = HudSnapshot {
+            world_loaded: true,
+            cb_vehicle_order: Some(CbVehicleOrderSnapshot {
+                model_idx: 27,
+                color_idx: 0,
+                total_models: 28,
+                total_colors: 2,
+                mask_name: "m16\\daf1.msk".into(),
+                preview_vfs_path: Some("vehicles/scania_r500/preview.png".into()),
+                model_display_name: "Scania R500".into(),
+                power_hp: 500,
+                payload_kg: 18_500,
+                location: "Almazniy".into(),
+                order_fee: 4_000,
+            }),
+            ..HudSnapshot::default()
+        };
+        let mut dlg = EconomyDialog::CbConversation {
+            target,
+            state: 3,
+            state_timer_ms: 0.0,
+            active_offer_idx: 2,
+            active_offer_mask: 4,
+            active_offer_price: 0,
+            used_ask_buttons: [false; 4],
+            truck_model_idx: 27,
+            truck_color_idx: 0,
+            nav_idx: None,
+        };
+
+        // Next model wraps 27 -> 0 over total_models = 28; prev wraps 0 -> 27.
+        let (acts_next, _) = dlg.activate_cb_conversation_control(120, &snap);
+        assert!(matches!(
+            acts_next.as_slice(),
+            [UiAction::RequestCbVehicleOrderPreview {
+                model_idx: 0,
+                step_dir: 1,
+                ..
+            }]
+        ));
+        let (acts_prev, _) = dlg.activate_cb_conversation_control(121, &snap);
+        assert!(matches!(
+            acts_prev.as_slice(),
+            [UiAction::RequestCbVehicleOrderPreview {
+                model_idx: 27,
+                step_dir: -1,
+                ..
+            }]
+        ));
+
+        // Color cycles over dynamic total_colors = 2 (0 -> 1 -> 0).
+        let (acts_c1, _) = dlg.activate_cb_conversation_control(122, &snap);
+        assert!(matches!(
+            acts_c1.as_slice(),
+            [UiAction::RequestCbVehicleOrderPreview { color_idx: 1, .. }]
+        ));
+        let (acts_c2, _) = dlg.activate_cb_conversation_control(122, &snap);
+        assert!(matches!(
+            acts_c2.as_slice(),
+            [UiAction::RequestCbVehicleOrderPreview { color_idx: 0, .. }]
+        ));
+
+        // Rendering emits UiImageRef::vfs_png with preserved `/` separators.
+        let mut dl = UiDrawList::new(
+            LogicalCanvas::FullViewport {
+                width: 1280.0,
+                height: 720.0,
+            },
+            false,
+        );
+        dlg.draw(
+            &mut dl,
+            &snap,
+            &MessTable::default(),
+            &MenuPointerState::default(),
+        );
+        assert!(dl.commands.iter().any(|cmd| matches!(
+            cmd,
+            UiDrawCmd::Image { image, .. }
+                if image.pack == crate::UiPackId::VfsPng
+                    && image.name == "vehicles/scania_r500/preview.png"
+        )));
     }
 }

@@ -35,7 +35,7 @@ use std::sync::Arc;
 use super::MAX_SUBSTEPS_PER_FRAME;
 use super::config::{
     FreeCamState, LiveGameConfig, PresentationPacing, RadarDetectorState, TouchCameraGesture,
-    TouchCameraState, discrete_cab_look_yaw, format_race_notice, load_truck_ini_fullscreen,
+    TouchCameraState, discrete_cab_look_yaw_clamped, format_race_notice, load_truck_ini_fullscreen,
     load_truck_ini_options, next_screenshot_path, parse_truck_ini_render_and_music,
     resolution_from_video_flag, resolve_quickload_slot_in_vfs, save_truck_ini_options,
     slew_cab_look_yaw,
@@ -202,8 +202,12 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_atmospheric_fog_update: Option<bool>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
-    /// Pending `F11` Tab 5 `materials.ini` & PBR sidecar hot reload, applied on next `render()`.
+    /// Pending `F11` Tab 5 `materials.ini` & PBR sidecar / 3D cabin hot reload, applied on next `render()`.
     pub(in crate::live_game) pending_reload_materials: bool,
+    /// Transient `F11` Tab 5 `[x] АвтоКаб` 0.5 s polling toggle (never persisted, reset on world unload).
+    pub(in crate::live_game) dev_cabin_auto_reload: bool,
+    /// Wall-clock accumulator (seconds) for transient `0.5 s` cabin auto-reload polling.
+    pub(in crate::live_game) dev_cabin_auto_reload_accum_secs: f64,
     /// True once `DevMenuState` has received adapter MSAA capabilities from `RenderEngine`.
     pub(in crate::live_game) msaa_synced_from_engine: bool,
     /// Last visual interpolation `alpha` held seamlessly across manual pause/freeze frames.
@@ -350,9 +354,16 @@ impl LiveGameSession {
                 .openkor_cli_shadow
                 .override_fxaa(&mut ui.options.openkor, fxaa);
         }
+        if let Some(cs) = config.collision_solver_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_collision_solver(&mut ui.options.openkor, cs);
+        }
         ui.dev_menu.sync_from_openkor(&ui.options);
         renderer.no_lod = ui.options.openkor.no_lod;
         renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
+        renderer.classic_mode = ui.options.openkor.preset == openkor_ui::GraphicsPreset::Classic;
+        renderer.graphics_preset = ui.options.openkor.preset;
         renderer.clustered_lighting = ui.options.openkor.clustered_lighting;
         let init_shadow_quality = map_ui_shadow_quality(ui.options.openkor.shadows);
         renderer.shadow_quality = init_shadow_quality;
@@ -545,6 +556,8 @@ impl LiveGameSession {
             pending_atmospheric_fog_update: Some(init_atmospheric_fog),
             pending_render_debug_view: None,
             pending_reload_materials: false,
+            dev_cabin_auto_reload: false,
+            dev_cabin_auto_reload_accum_secs: 0.0,
             msaa_synced_from_engine: false,
             last_render_alpha: 1.0,
             in_step_sim: false,
@@ -557,6 +570,7 @@ impl LiveGameSession {
         };
         let init_opts = session.ui.options.clone();
         session.apply_graphics_and_controller_options(&init_opts, false);
+        session.sync_effective_collision_mode();
         if session.world_loaded {
             session.host.env.scene.graph.snap_dynamic_poses();
             session.rebuild_map_cache();
@@ -1084,8 +1098,34 @@ impl LiveGameSession {
         let override_cam = self.has_override_cam();
         let in_cab = !override_cam && self.host.world.core.player_view.camera_mode_1400 == 0;
         let clamped_dt = dt_secs.clamp(0.0, 0.05);
+        let cab_xpyr = if self.renderer.unified_zoom {
+            self.renderer.zoom_xpyramid
+        } else {
+            self.renderer.cab_xpyramid
+        };
+        let aspect = (self.viewport_size.0.max(1) as f32) / (self.viewport_size.1.max(1) as f32);
+        self.renderer
+            .cam_feel
+            .sync_cab_view_geometry(cab_xpyr, aspect);
         if in_cab {
-            let target_yaw = discrete_cab_look_yaw(self.host.world.core.player_view.look_dir_1396);
+            let clamp_ws = !self.renderer.classic_mode
+                && !self.renderer.cabin_3d.has_active_cabin()
+                && !self.renderer.cubemap_cabin.allows_360();
+            let walls = if clamp_ws {
+                self.renderer.resolve_active_retail_cab_walls(&self.host)
+            } else {
+                None
+            };
+            self.renderer
+                .cam_feel
+                .set_retail_cab_widescreen_clamp(clamp_ws, walls);
+            let target_yaw = discrete_cab_look_yaw_clamped(
+                self.host.world.core.player_view.look_dir_1396,
+                self.renderer.cam_feel.cab_xpyr,
+                self.renderer.cam_feel.viewport_aspect,
+                walls,
+                clamp_ws,
+            );
             if !self.paused && !self.host.env.paused {
                 self.renderer.cab_look_yaw =
                     slew_cab_look_yaw(self.renderer.cab_look_yaw, target_yaw, clamped_dt);
@@ -1127,16 +1167,6 @@ impl LiveGameSession {
                     Some((steer, tw, vel, fwd))
                 })
                 .unwrap_or((0.0, None, Vec3::ZERO, 0.0));
-            let cab_xpyr = if self.renderer.unified_zoom {
-                self.renderer.zoom_xpyramid
-            } else {
-                self.renderer.cab_xpyramid
-            };
-            let aspect =
-                (self.viewport_size.0.max(1) as f32) / (self.viewport_size.1.max(1) as f32);
-            self.renderer
-                .cam_feel
-                .sync_cab_view_geometry(cab_xpyr, aspect);
             self.renderer.cam_feel.step(
                 clamped_dt,
                 steer_pedal,
@@ -1185,11 +1215,32 @@ impl LiveGameSession {
         }
     }
 
+    /// Synchronizes `MoverFleet`'s active collision solver with `openkor.ini` `[PHYSICS]`,
+    /// forcing [`openkor_world::CollisionSolverMode::Classic`] whenever a `.tr` replay is
+    /// playing or recording so retail input-log replays remain 100% deterministic.
+    // Deviation DEV-049: centralized effective collision mode guard across UI/CLI/replays.
+    pub fn sync_effective_collision_mode(&mut self) {
+        let effective = if self.playing_replay.is_some() || self.recording_replay.is_some() {
+            openkor_world::CollisionSolverMode::Classic
+        } else {
+            match self.ui.options.openkor.collision_solver {
+                openkor_ui::CollisionPhysicsMode::Classic => {
+                    openkor_world::CollisionSolverMode::Classic
+                }
+                openkor_ui::CollisionPhysicsMode::Modern => {
+                    openkor_world::CollisionSolverMode::Modern
+                }
+            }
+        };
+        self.host.world.core.fleet.set_collision_solver(effective);
+    }
+
     /// Flushes any active live `.tr` recording (`<name>.tr` + `<name>.mvp`) via `Vfs`.
     pub fn finalize_replay_recording(&mut self) {
         let Some(rec) = self.recording_replay.take() else {
             return;
         };
+        self.sync_effective_collision_mode();
         if rec.frames.is_empty() {
             return;
         }
@@ -1899,7 +1950,7 @@ impl LiveGameSession {
 
     fn handle_discrete_key(&mut self, code: KeyCode, vk: u32, ctrl_mod: bool) {
         // `F6` lossless PNG screenshot (`screenshots/ddphotoNNNN.png` + `photoSound`, Deviation DEV-029).
-        if code == KeyCode::F6 && self.world_loaded && !self.ui.is_front_end() {
+        if code == KeyCode::F6 && !ctrl_mod && self.world_loaded && !self.ui.is_front_end() {
             self.pending_screenshot = true;
             return;
         }
@@ -2003,6 +2054,21 @@ impl LiveGameSession {
         // unconditionally before front-end or pause early returns.
         let dt_ms = clamped_dt * 1000.0;
         self.mp.lobby_now_ms += dt_ms;
+        // Transient `F11` Tab 5 `[x] АвтоКаб` 0.5 s wall-clock polling (works even while sim-paused).
+        if self.dev_cabin_auto_reload && self.world_loaded && !self.renderer.classic_mode {
+            self.dev_cabin_auto_reload_accum_secs += clamped_dt;
+            if self.dev_cabin_auto_reload_accum_secs >= 0.5 {
+                self.dev_cabin_auto_reload_accum_secs = 0.0;
+                let vfs = self.host.env.vfs.as_ref();
+                if self.renderer.cabin_3d.has_changed_on_disk(vfs)
+                    || self.renderer.cubemap_cabin.has_changed_on_disk(vfs)
+                {
+                    self.pending_reload_materials = true;
+                }
+            }
+        } else {
+            self.dev_cabin_auto_reload_accum_secs = 0.0;
+        }
         let tick_actions = self.ui.tick(dt_ms);
         if !tick_actions.is_empty() {
             self.execute_ui_actions(tick_actions);
@@ -2222,6 +2288,7 @@ impl LiveGameSession {
             } else {
                 // Reached EOF cleanly: stop playback, unlock analog gate, and pause on final frame.
                 self.playing_replay = None;
+                self.sync_effective_collision_mode();
                 self.host.env.input.clear_keys();
                 self.host.env.input.clear_analog_axes();
                 self.host.set_gamepad_analog_enabled(false);
@@ -2705,6 +2772,7 @@ impl LiveGameSession {
         }
         if self.ui_renderer.is_none() {
             let mut ur = UiRenderer::new(engine)?;
+            ur.set_vfs(Arc::clone(&self.host.env.vfs));
             ur.load_retail_assets(engine, self.host.env.vfs.as_ref());
             self.ui_renderer = Some(ur);
         }
@@ -2723,8 +2791,27 @@ impl LiveGameSession {
 
         if std::mem::take(&mut self.pending_reload_materials) {
             let vfs = Arc::clone(&self.host.env.vfs);
-            let (rules, evicted_pbr) = self.renderer.reload_materials_and_pbr(engine, vfs.as_ref());
-            let note = format!("Материалы обновлены: правил {rules}, PBR-наборов {evicted_pbr}");
+            let (rules, evicted_pbr) =
+                self.renderer
+                    .reload_materials_and_pbr(engine, vfs.as_ref(), &self.host);
+            if let Some(ur) = self.ui_renderer.as_mut() {
+                ur.evict_vfs_pngs(engine);
+            }
+            let cab_tag = if self.renderer.cabin_3d.has_active_cabin() {
+                ", 3D-кабина перезагружена"
+            } else if self.renderer.cubemap_cabin.has_active_cabin() {
+                ", CubeMap-кабина перезагружена"
+            } else {
+                ""
+            };
+            let veh_tag = if !self.host.mod_vehicles.is_empty() {
+                ", 3D-транспорт перезагружен"
+            } else {
+                ""
+            };
+            let note = format!(
+                "Материалы обновлены: правил {rules}, PBR-наборов {evicted_pbr}{cab_tag}{veh_tag}"
+            );
             self.active_screen_notice = Some((note.clone(), 3000.0));
             self.last_status_note = Some(note);
             if self.was_frozen_backdrop {
@@ -3723,6 +3810,7 @@ pub(super) fn translate_app_event_to_ui(event: &AppEvent) -> Option<UiInputEvent
                 vk: vk_u8,
                 pressed: *pressed,
                 shift: modifiers.shift,
+                ctrl: modifiers.ctrl,
             })
         }
         AppEvent::TextInput(s) => Some(UiInputEvent::TextInput(s.clone())),

@@ -12,6 +12,7 @@ use crate::{arr3, lt_or_unordered, v3};
 use openkor_ai::host::AiHost;
 use openkor_ai::world::AiWorld;
 use openkor_math::{Mat3x4, Vec3};
+use openkor_physics::collision_solver::CollisionSolverMode;
 use openkor_physics::hitch::{ExactJointRequest, ExactJointResponse};
 use openkor_physics::vehicle_engine::{
     AttachPostFields, AttachPreFields, HitchLifecycleHost, TakerHost, TractorUnhitchFields,
@@ -35,7 +36,7 @@ impl VehicleFleet {
     // -----------------------------------------------------------------------
 
     /// Computes body-space hitch anchor for a tractor or trailer (`tc[156]` / `tt[168] + tc[204]*Y`).
-    pub(super) fn hitch_anchors_local(
+    pub(crate) fn hitch_anchors_local(
         &self,
         tractor: TruckCarId,
         trailer: TruckCarId,
@@ -874,8 +875,15 @@ impl VehicleFleet {
                 let k_tl = fleet.get(tl_body).map_or(1.0, |m| m.item.step_k_1456);
                 let step = k_tl.min(k_tr);
                 let self_first = if ps && pt { k_tr < k_tl } else { ps && !pt };
+                let is_modern = fleet.collision_solver() == CollisionSolverMode::Modern;
                 if !self_first {
                     fleet.step_frame(tr_body, step, host);
+                    if is_modern && let Some(tb) = fleet.get_mut(tr_body) {
+                        tb.item.mat1792 = tb.item.mat1696;
+                        tb.item.mat1840 = tb.item.mat1744;
+                        tb.item.step_dt_1452 =
+                            (f64::from(1.0_f32 - step) * f64::from(tb.item.step_dt_1452)) as f32;
+                    }
                     let tl_has_hit = fleet
                         .get(tl_body)
                         .is_some_and(|m| m.item.q912.hit_mover.is_some());
@@ -914,7 +922,9 @@ impl VehicleFleet {
                         },
                     );
                     tm_restore(fleet, tl_body);
-                    self.car_hitch_impulse(tractor, fleet, catalog, host);
+                    if !is_modern {
+                        self.car_hitch_impulse(tractor, fleet, catalog, host);
+                    }
                     self.sync_dirty_cab_kinematics(fleet, cabs, copters.as_deref_mut(), host);
                     fleet.flight_speeds(tr_body);
                     if let Some((pt, imp)) = fleet.step_end(tl_body, a2) {
@@ -933,6 +943,12 @@ impl VehicleFleet {
                     x = fleet.movite_step(tl_body);
                 } else {
                     fleet.step_frame(tl_body, step, host);
+                    if is_modern && let Some(lb) = fleet.get_mut(tl_body) {
+                        lb.item.mat1792 = lb.item.mat1696;
+                        lb.item.mat1840 = lb.item.mat1744;
+                        lb.item.step_dt_1452 =
+                            (f64::from(1.0_f32 - step) * f64::from(lb.item.step_dt_1452)) as f32;
+                    }
                     let tr_has_mover = fleet
                         .get(tr_body)
                         .is_some_and(|m| m.item.q912.hit_mover.is_some());
@@ -971,7 +987,9 @@ impl VehicleFleet {
                         },
                     );
                     tm_restore(fleet, tr_body);
-                    self.car_hitch_impulse(tractor, fleet, catalog, host);
+                    if !is_modern {
+                        self.car_hitch_impulse(tractor, fleet, catalog, host);
+                    }
                     self.sync_dirty_cab_kinematics(fleet, cabs, copters.as_deref_mut(), host);
                     fleet.flight_speeds(tl_body);
                     if let Some((pt, imp)) = fleet.step_end(tr_body, a1) {

@@ -15,6 +15,7 @@ pub mod fleet;
 pub mod history;
 pub mod host;
 pub mod ids;
+pub mod mod_vehicles;
 pub mod moving_bodies;
 pub mod moving_items;
 pub mod mp_sync;
@@ -35,6 +36,8 @@ pub mod ui_hooks;
 pub mod vehicle;
 pub mod weather;
 pub mod world_math;
+
+pub use openkor_physics::collision_solver::CollisionSolverMode;
 
 use openkor_math::Vec3;
 

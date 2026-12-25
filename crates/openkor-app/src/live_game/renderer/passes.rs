@@ -1,34 +1,43 @@
+use openkor_formats::vehicle_mod::GlbLampKind;
 use openkor_math::{Mat3x4, Plane, Vec3};
 use openkor_render::{
-    ClearFlags, CompiledWorldVehicle, CsmCameraBasis, CsmPlanInput, ENV_PROBE_MAX_ROOM_DIST_M,
-    ENV_PROBE_MIN_CLUTTER_DIST_M, EffectsQualityTable, ForwardHemiViewDesc, FrameRenderParams,
-    LightDesc, LightType, PrecipitationLiveInput, ReflectionQuality, RenderEngine, RenderError,
-    ScissorRect, ShadowQuality, SpotDynamicMover, SpotShadowCandidate, SpotShadowKey,
-    SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, UiRenderer, VehicleLampGeometry,
-    VehicleLightRole, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
-    WeatherLiveParams, WindParticlesLiveInput, WorldEmitterCamera, WorldVehicleRenderDesc,
-    append_tree_shadow_quad, build_light_aligned_view_state, build_perspective_proj,
+    BlendFactor, Cabin3dFrameState, CabinGear, CabinPartMode, ClearFlags, CompareFunc,
+    CompiledWorldVehicle, CsmCameraBasis, CsmPlanInput, CubeMapCabinFrameState, CullMode,
+    CurvedCylinderGlass, Draw3DState, ENV_PROBE_MAX_ROOM_DIST_M, ENV_PROBE_MIN_CLUTTER_DIST_M,
+    EffectsQualityTable, FilterMode, ForwardHemiViewDesc, FrameRenderParams, LightDesc, LightType,
+    LogicalViewport, PixelViewport, PrecipitationLiveInput, PrimitiveType, ReflectionQuality,
+    RenderEngine, RenderError, ScissorRect, ShadowQuality, SideMirrorSlot, SpotDynamicMover,
+    SpotShadowCandidate, SpotShadowKey, SpotShadowUniforms, StageState, SubmitPassMask,
+    TERRAIN_GRID_BOUNDS, TexAddress, UiRenderer, Vehicle3dDrawState, Vehicle3dLoadSpec,
+    VehicleLampGeometry, VehicleLightRole, VehicleVisuals, Vertex3D,
+    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WindParticlesLiveInput,
+    WorldEmitterCamera, WorldVehicleRenderDesc, append_tree_shadow_quad,
+    build_curved_cylinder_glass, build_light_aligned_view_state, build_perspective_proj,
     build_static_spot_shadow_candidate, build_storm_lightning_directional_light,
     build_vehicle_headlight_shadow_candidate, compute_chase_panel_local_offset,
     compute_hemisphere_ambient, compute_odometer_digits, env_probe_face_basis,
-    frustum_intersects_aabb, frustum_intersects_sphere, map_scene_light,
-    project_vehicle_shadow_quad, resolve_cab_dashboard_parts, resolve_chase_panel_parts,
-    retail_cab_daylight_scale, retail_tree_shadow_spec, shadow_casters_to_visibility_frame,
+    eval_curved_cylinder_glass_vertices, frustum_intersects_aabb, frustum_intersects_sphere,
+    map_scene_light, project_vehicle_shadow_quad, resolve_cab_dashboard_parts,
+    resolve_chase_panel_parts, retail_cab_daylight_scale, retail_tree_shadow_spec,
+    shadow_casters_to_visibility_frame,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, DrawPacketKind,
-    FrustumClipFlags, GlowConeMode, LayeredOverrides, NodeId, PortalViewState, SceneLightDesc,
-    SceneLightType, SceneOverrides, ScopedLightInstance, VisibilityCamera, VisibilityFrame,
-    build_d3d_camera_matrices, collect_shadow_casters_with_room_bounds,
-    collect_visible_interpolated_with_overrides, compile_fog_ambient,
-    compile_procedural_tree_batch, compile_scene_draws_with_overrides, compile_scene_light,
-    view_sphere_clip,
+    FrustumClipFlags, GlowConeMode, LayeredOverrides, NodeId, PortalViewState, SceneBatchGeometry,
+    SceneCompareFunc, SceneGraph, SceneLightDesc, SceneLightType, SceneNodeKind, SceneOverrides,
+    ScopedLightInstance, VisibilityCamera, VisibilityFrame, build_d3d_camera_matrices,
+    collect_shadow_casters_with_room_bounds, collect_visible_interpolated_with_overrides,
+    compile_fog_ambient, compile_procedural_tree_batch, compile_scene_draws_with_overrides,
+    compile_scene_light, view_sphere_clip,
 };
-use openkor_ui::{LogicalCanvas, SideMirrorOverlay, UiColor, UiDrawList, UiImageRef, UiRect};
+use openkor_ui::{
+    LogicalCanvas, SideMirrorOverlay, UiColor, UiDrawList, UiImageRef, UiPackId, UiRect,
+};
 use openkor_vfs::Vfs;
 use openkor_world::decals::SurfaceRecord;
 use openkor_world::host::SceneQueryKind;
 use openkor_world::ids::TruckCarId;
+use openkor_world::mod_vehicles::ModVehicleEntry;
 use openkor_world::native_host::NativeWorldHost;
 use openkor_world::native_scene::NativeSceneAdapter;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +51,401 @@ use super::{
     project_world_to_screen_min_w, retail_side_mirror_rects, retail_top_mirror_rects,
     side_mirror_outward_offset,
 };
+
+/// Cached read-only retail `CABINES.B3D` cylinder measurements and curved rain-glass mesh (`DEV-050`/`DEV-051`).
+#[derive(Debug, Clone)]
+pub(in crate::live_game) struct CachedRetailCylinderInfo {
+    /// Horizontal cylinder radius measured strictly over direct `VertexGroup` descendants of `cab_root`.
+    pub cab_radius: f32,
+    /// Measured `(left_wall_rad, right_wall_rad)` cylinder angular coverage minus a `3°` safety margin.
+    pub safe_walls_rad: Option<(f32, f32)>,
+    /// `{prefix}GlassSpace` transform node overridden before visibility/compile so degenerate
+    /// zero-`front` matrices (Zil/Daf/Gazel) become invertible.
+    pub glass_space_node: Option<NodeId>,
+    /// Unnamed `kind=8` polygon child under `GlassKey`/`refer_GlassKey` whose batch geometry is swapped.
+    pub glass_mesh_node: Option<NodeId>,
+    /// Precomputed `32×8` curved cylinder rain-glass mesh at `cab_radius * 1.02`.
+    pub curved_glass: Option<CurvedCylinderGlass>,
+    /// `SceneNodeKind::Mesh` descendants of direct cylinder-shell `VertexGroup`s (`hypot(x, y) >= cab_radius * 0.75`).
+    pub cylinder_mesh_nodes: BTreeSet<NodeId>,
+    /// `SceneNodeKind::Mesh` nodes visited strictly before the first cylinder `VertexGroup` in
+    /// forward DFS order (`*Rule`, needles, `RadarDetector`, dashboard lamps), used as painter's
+    /// order fallback when all cylinder meshes are frustum-culled (`first_cyl == None`).
+    pub front_mesh_nodes: BTreeSet<NodeId>,
+}
+
+/// Shared headlight + dusk/night cabin backlight intensity (`0.0..=1.0`, `DEV-047`/`DEV-050`).
+#[inline]
+#[must_use]
+pub(in crate::live_game) fn compute_cab_backlight_intensity(
+    weather_hour: f64,
+    headlight_mode: i32,
+) -> f32 {
+    if headlight_mode > 0 {
+        1.0
+    } else {
+        let kf = retail_cab_daylight_scale(weather_hour) as f32;
+        ((0.85 - kf) / 0.55).clamp(0.0, 1.0)
+    }
+}
+
+/// Inspects a retail `*Cab` root node strictly read-only to measure its cylinder radius,
+/// left/right horizontal wall angular span, cylinder/front mesh node sets, and curved `32×8`
+/// rain-glass mesh (`DEV-050`/`DEV-051`).
+#[must_use]
+pub(in crate::live_game) fn inspect_retail_cylinder_cabin(
+    graph: &SceneGraph,
+    cab_root: NodeId,
+) -> CachedRetailCylinderInfo {
+    let mut stack = vec![cab_root];
+    let mut visited = BTreeSet::new();
+    let mut cyl_positions: Vec<[f32; 3]> = Vec::new();
+    let mut direct_vgs: Vec<(NodeId, f32)> = Vec::new();
+    let mut glass_link: Option<(NodeId, NodeId)> = None;
+
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = graph.node(nid) else {
+            continue;
+        };
+        match &node.kind {
+            SceneNodeKind::VertexGroup1 { vertices, .. }
+            | SceneNodeKind::VertexGroup2 { vertices, .. } => {
+                let mut vg_max_r = 0.0_f32;
+                for v in vertices {
+                    if v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite() {
+                        cyl_positions.push(v.pos);
+                        vg_max_r = vg_max_r.max(v.pos[0].hypot(v.pos[1]));
+                    }
+                }
+                direct_vgs.push((nid, vg_max_r));
+            }
+            SceneNodeKind::Instance {
+                transform_ref,
+                transform_node,
+                target_node,
+                ..
+            } => {
+                // Do NOT descend into `Instance` targets (`*Capot` hoods at 3–4 m or `Glass`!),
+                // matching `CabChan::InitCabSpaces` (`CabChan.cpp:282-296`). Record the
+                // `*GlassSpace` link if this instance binds the windscreen glass.
+                if glass_link.is_none()
+                    && let (Some(sp), Some(tgt)) = (*transform_node, *target_node)
+                {
+                    let is_glass_space = transform_ref.to_ascii_lowercase().ends_with("glassspace")
+                        || graph
+                            .node(sp)
+                            .is_some_and(|sn| sn.name.to_ascii_lowercase().ends_with("glassspace"));
+                    if is_glass_space {
+                        glass_link = Some((sp, tgt));
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        // Push children in reverse so iterative pop follows exact SceneGraph forward DFS order.
+        for slot in node.slots.iter().rev() {
+            for &child in slot.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+
+    let mut cab_radius = 0.0_f32;
+    for p in &cyl_positions {
+        cab_radius = cab_radius.max(p[0].hypot(p[1]));
+    }
+
+    let mut cylinder_vgs = BTreeSet::new();
+    let mut cylinder_mesh_nodes = BTreeSet::new();
+    if cab_radius > 0.25 {
+        let min_r = cab_radius * 0.75;
+        for (vg_id, vg_max_r) in &direct_vgs {
+            if *vg_max_r >= min_r {
+                cylinder_vgs.insert(*vg_id);
+                let mut mstack = vec![*vg_id];
+                let mut mvisited = BTreeSet::new();
+                while let Some(mnid) = mstack.pop() {
+                    if !mvisited.insert(mnid) {
+                        continue;
+                    }
+                    let Some(mnode) = graph.node(mnid) else {
+                        continue;
+                    };
+                    if matches!(mnode.kind, SceneNodeKind::Instance { .. }) {
+                        continue;
+                    }
+                    if matches!(mnode.kind, SceneNodeKind::Mesh { .. }) {
+                        cylinder_mesh_nodes.insert(mnid);
+                    }
+                    for slot in mnode.slots.iter().rev() {
+                        for &child in slot.iter().rev() {
+                            mstack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect every `Mesh` node visited strictly before the first cylinder `VertexGroup` in
+    // forward DFS order (following `Instance::target_node` for front instruments/wheel/radar).
+    let mut front_mesh_nodes = BTreeSet::new();
+    if !cylinder_vgs.is_empty() {
+        let mut fstack = vec![cab_root];
+        let mut fvisited = BTreeSet::new();
+        while let Some(fnid) = fstack.pop() {
+            if cylinder_vgs.contains(&fnid) {
+                break;
+            }
+            if !fvisited.insert(fnid) {
+                continue;
+            }
+            let Some(fnode) = graph.node(fnid) else {
+                continue;
+            };
+            if matches!(fnode.kind, SceneNodeKind::Mesh { .. })
+                && !cylinder_mesh_nodes.contains(&fnid)
+            {
+                front_mesh_nodes.insert(fnid);
+            }
+            for slot in fnode.slots.iter().rev() {
+                for &child in slot.iter().rev() {
+                    fstack.push(child);
+                }
+            }
+            if let SceneNodeKind::Instance {
+                target_node: Some(tgt),
+                ..
+            } = fnode.kind
+            {
+                fstack.push(tgt);
+            }
+        }
+    }
+
+    let safe_walls_rad = if cab_radius > 0.25 {
+        let min_r = cab_radius * 0.75;
+        let mut max_left = 0.0_f32;
+        let mut max_right = 0.0_f32;
+        for p in &cyl_positions {
+            if p[0].hypot(p[1]) >= min_r {
+                let left_ang = (-p[0]).atan2(p[1]);
+                let right_ang = p[0].atan2(p[1]);
+                if left_ang > max_left {
+                    max_left = left_ang;
+                }
+                if right_ang > max_right {
+                    max_right = right_ang;
+                }
+            }
+        }
+        let margin = 3.0_f32.to_radians();
+        if max_left > 1.0 && max_right > 1.0 {
+            Some((
+                (max_left - margin).clamp(80.0_f32.to_radians(), 150.0_f32.to_radians()),
+                (max_right - margin).clamp(80.0_f32.to_radians(), 150.0_f32.to_radians()),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut glass_space_node = None;
+    let mut glass_mesh_node = None;
+    let mut curved_glass = None;
+
+    if cab_radius > 0.05
+        && let Some((sp_id, tgt_id)) = glass_link
+        && let Some(glass_to_cab) = graph.node_local_matrix(sp_id)
+    {
+        // Locate the 4-vertex `VertexGroup` and its unnamed `Mesh` child under `Glass*`.
+        let mut gstack = vec![tgt_id];
+        let mut gvisited = BTreeSet::new();
+        let mut quad_verts: Option<[(Vec3, [f32; 2]); 4]> = None;
+        let mut found_mesh: Option<NodeId> = None;
+        while let Some(gnid) = gstack.pop() {
+            if !gvisited.insert(gnid) {
+                continue;
+            }
+            let Some(gnode) = graph.node(gnid) else {
+                continue;
+            };
+            match &gnode.kind {
+                SceneNodeKind::VertexGroup1 { vertices, .. }
+                | SceneNodeKind::VertexGroup2 { vertices, .. }
+                    if vertices.len() == 4 && quad_verts.is_none() =>
+                {
+                    quad_verts = Some([
+                        (
+                            Vec3::new(vertices[0].pos[0], vertices[0].pos[1], vertices[0].pos[2]),
+                            vertices[0].uv,
+                        ),
+                        (
+                            Vec3::new(vertices[1].pos[0], vertices[1].pos[1], vertices[1].pos[2]),
+                            vertices[1].uv,
+                        ),
+                        (
+                            Vec3::new(vertices[2].pos[0], vertices[2].pos[1], vertices[2].pos[2]),
+                            vertices[2].uv,
+                        ),
+                        (
+                            Vec3::new(vertices[3].pos[0], vertices[3].pos[1], vertices[3].pos[2]),
+                            vertices[3].uv,
+                        ),
+                    ]);
+                }
+                SceneNodeKind::Mesh { .. } if found_mesh.is_none() => {
+                    found_mesh = Some(gnid);
+                }
+                _ => {}
+            }
+            for slot in &gnode.slots {
+                for &child in slot {
+                    gstack.push(child);
+                }
+            }
+        }
+        if let (Some(qv), Some(mesh_id)) = (quad_verts, found_mesh)
+            && let Some(cg) = build_curved_cylinder_glass(qv, glass_to_cab, cab_radius)
+        {
+            glass_space_node = Some(sp_id);
+            glass_mesh_node = Some(mesh_id);
+            curved_glass = Some(cg);
+        }
+    }
+
+    CachedRetailCylinderInfo {
+        cab_radius,
+        safe_walls_rad,
+        glass_space_node,
+        glass_mesh_node,
+        curved_glass,
+        cylinder_mesh_nodes,
+        front_mesh_nodes,
+    }
+}
+
+/// `ForwardHemi` lighting inputs shared by `.glb` and retail `CABINES.B3D` cabins.
+struct CabForwardHemiLighting {
+    sky_ambient: [f32; 4],
+    ground_ambient: [f32; 4],
+    hemi_up: [f32; 3],
+    directional_lights: Vec<LightDesc>,
+    local_lights: Vec<LightDesc>,
+}
+
+/// Builds `ForwardHemi` sky/ground ambient, cab-local directional lights, and cab-local point/spot
+/// lights shared by both `.glb` and retail `CABINES.B3D` cabins (`DEV-047`/`DEV-050`), working
+/// seamlessly under Clustered presets AND `Custom` presets with `clustered_lighting = false`.
+fn build_cab_forward_hemi_lighting(
+    ctx: &RenderFrameCtx<'_>,
+    cab: &CabRenderInfo,
+    clustered: Option<(&ClusteredFrameLights, &[LightDesc])>,
+    kf: f32,
+) -> CabForwardHemiLighting {
+    let hemi_up_raw = Vec3::new(0.0, 0.0, 1.0).transform_dir(&cab.truck_inv_rot);
+    let hemi_up_v = if hemi_up_raw.length_sq() > 1e-6 {
+        hemi_up_raw.normalized()
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let (sky_cab, gnd_cab, cab_dirs, cab_locals) = if let Some((cl, main_scene_lamps)) = clustered {
+        let mut dirs: Vec<LightDesc> = Vec::with_capacity(cl.directional_lights.len());
+        for &(mut dl) in &cl.directional_lights {
+            let d_local = Vec3::new(dl.direction[0], dl.direction[1], dl.direction[2])
+                .transform_dir(&cab.truck_inv_rot);
+            if d_local.length_sq() > 1e-6 {
+                let dn = d_local.normalized();
+                dl.direction = [dn.x, dn.y, dn.z];
+            }
+            dirs.push(dl);
+        }
+        let mut locals = select_top_cab_local_lights(
+            cl.cab_dynamic_lights.iter().chain(main_scene_lamps.iter()),
+            cab.player_world_pos,
+        );
+        for l in &mut locals {
+            let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
+            let pc = pw.transform_point(&cab.truck_inv_rot) - cab.cam_origin;
+            l.position = [pc.x, pc.y, pc.z];
+            if l.kind == LightType::Spot {
+                let dw = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
+                let dc = dw.transform_dir(&cab.truck_inv_rot);
+                if dc.length_sq() > 1e-6 {
+                    let dn = dc.normalized();
+                    l.direction = [dn.x, dn.y, dn.z];
+                }
+            }
+            l.shadow_slot = -1;
+            l.shadow_strength = 0.0;
+        }
+        let sky = [
+            (cl.sky_ambient[0] * 0.72 + kf * 0.28)
+                .max(kf * 0.45)
+                .clamp(0.0, 1.0),
+            (cl.sky_ambient[1] * 0.72 + kf * 0.28)
+                .max(kf * 0.45)
+                .clamp(0.0, 1.0),
+            (cl.sky_ambient[2] * 0.72 + kf * 0.28)
+                .max(kf * 0.45)
+                .clamp(0.0, 1.0),
+            1.0,
+        ];
+        let gnd = [
+            (cl.ground_ambient[0] * 0.65 + kf * 0.22)
+                .max(kf * 0.30)
+                .clamp(0.0, 1.0),
+            (cl.ground_ambient[1] * 0.65 + kf * 0.22)
+                .max(kf * 0.30)
+                .clamp(0.0, 1.0),
+            (cl.ground_ambient[2] * 0.65 + kf * 0.22)
+                .max(kf * 0.30)
+                .clamp(0.0, 1.0),
+            1.0,
+        ];
+        (sky, gnd, dirs, locals)
+    } else {
+        let (sa, ga) = compute_hemisphere_ambient(
+            ctx.live_weather.sky_amb_rgb,
+            ctx.live_weather.env_amb_rgb,
+            ctx.live_weather.is_night,
+            ctx.live_weather.lightning_flash,
+        );
+        let mut dl = map_scene_light(&ctx.weather_out.directional_light);
+        let d_local = Vec3::new(dl.direction[0], dl.direction[1], dl.direction[2])
+            .transform_dir(&cab.truck_inv_rot);
+        if d_local.length_sq() > 1e-6 {
+            let dn = d_local.normalized();
+            dl.direction = [dn.x, dn.y, dn.z];
+        }
+        let sky = [
+            (sa[0] * 0.72 + kf * 0.28).max(kf * 0.45).clamp(0.0, 1.0),
+            (sa[1] * 0.72 + kf * 0.28).max(kf * 0.45).clamp(0.0, 1.0),
+            (sa[2] * 0.72 + kf * 0.28).max(kf * 0.45).clamp(0.0, 1.0),
+            1.0,
+        ];
+        let gnd = [
+            (ga[0] * 0.65 + kf * 0.22).max(kf * 0.30).clamp(0.0, 1.0),
+            (ga[1] * 0.65 + kf * 0.22).max(kf * 0.30).clamp(0.0, 1.0),
+            (ga[2] * 0.65 + kf * 0.22).max(kf * 0.30).clamp(0.0, 1.0),
+            1.0,
+        ];
+        (sky, gnd, vec![dl], Vec::new())
+    };
+    CabForwardHemiLighting {
+        sky_ambient: sky_cab,
+        ground_ambient: gnd_cab,
+        hemi_up: [hemi_up_v.x, hemi_up_v.y, hemi_up_v.z],
+        directional_lights: cab_dirs,
+        local_lights: cab_locals,
+    }
+}
 
 pub(super) struct VehicleSnapshotResult {
     pub(super) player_car: Option<TruckCarId>,
@@ -66,6 +470,9 @@ pub(super) struct CabRenderInfo {
     tacho_ang: f32,
     speed_ang: f32,
     fuel_ang: f32,
+    speed_norm: f32,
+    tacho_norm: f32,
+    fuel_norm: f32,
     damage_fc_node: Option<NodeId>,
     rd_key_node: Option<NodeId>,
     rd_lamp_node: Option<NodeId>,
@@ -81,6 +488,21 @@ pub(super) struct CabRenderInfo {
     player_world_pos: Vec3,
     weather_hour: f64,
     has_trailer: bool,
+    ignition_on: bool,
+    headlight_mode: i32,
+    extra_lights_on: bool,
+    brakes_on: bool,
+    reversing: bool,
+    abs_installed: bool,
+    nitro_installed: bool,
+    nitro_active: bool,
+    armor_installed: bool,
+    engine_upgraded: bool,
+    damage_high: bool,
+    throttle_norm: f32,
+    brake_norm: f32,
+    clutch_norm: f32,
+    wear_norm: f32,
     player_car: TruckCarId,
 }
 
@@ -126,6 +548,7 @@ pub(super) struct MirrorSubviewSpec {
     pub(super) unclipped_glass: Option<UiRect>,
     pub(super) unclipped_fov_w: f32,
     pub(super) hide_player: bool,
+    pub(super) use_forward_hemi: bool,
 }
 
 /// Immutable per-frame context shared across `LiveWorldRenderer::render_inner` passes.
@@ -295,7 +718,7 @@ impl LiveWorldRenderer {
             // Retail headlight geometry & damage (`vehicle.cpp:823-832, 1908-1959`).
             let left_hl_intact = ds.damage_steps[1] == 0 && ds.damage_steps[2] == 0;
             let right_hl_intact = ds.damage_steps[1] == 0 && ds.damage_steps[3] == 0;
-            let lamps = (!is_copter && !is_trailer)
+            let mut lamps = (!is_copter && !is_trailer)
                 .then(|| {
                     rec_opt.map(|rec| VehicleLampGeometry {
                         headlight_left: Vec3::new(
@@ -507,18 +930,36 @@ impl LiveWorldRenderer {
                     }
                 }
                 // Rear brake / tail / reverse sockets & glares (`Car_LampShadows`, `vehicle.cpp:1853-1956`):
-                // always populate `stop_lamp_locals`/`rev_lamp_locals` from `rec.cam_lamp_vecs_1856[7..11]`
-                // so Clustered Forward+ brake/tail/reverse emitters work in daytime tunnels and dusk,
-                // while gating additive glare sprites (`rear_siren_lamps`) on dark/foggy `glare_weather`.
+                // prefer probed `.glb` `Lamp_BrakeL/R` and `Lamp_ReverseL/R` directly for active
+                // modular vehicles (bypassing inherited B3D `car_parts_cache`), falling back to
+                // `rec.cam_lamp_vecs_1856[7..11]` so Clustered Forward+ emitters and glares align
+                // accurately with modular exterior lamps.
+                let active_mod = self.active_mod_vehicle_entry(host, ds.car_type);
+                if let Some(me) = active_mod
+                    && let Some(hl) = me.probe.lamps.get(&GlbLampKind::HeadL)
+                    && let Some(hr) = me.probe.lamps.get(&GlbLampKind::HeadR)
+                    && let Some(ref mut lg) = lamps
+                {
+                    lg.headlight_left = Vec3::new(hl.pos[0], hl.pos[1], hl.pos[2]);
+                    lg.headlight_right = Vec3::new(hr.pos[0], hr.pos[1], hr.pos[2]);
+                }
                 let glare_weather = live_weather.is_night || live_weather.stillness > 0.2;
                 if let Some(rec) = rec_opt {
                     let to_vec = |a: [f32; 3]| Vec3::new(a[0], a[1], a[2]);
                     let stop_base = rec.tail_params_2404[1].clamp(0.08, 0.45);
                     let rev_base = rec.tail_params_2404[2].clamp(0.08, 0.40);
-                    let stop_l = to_vec(rec.cam_lamp_vecs_1856[7]);
-                    let stop_r = to_vec(rec.cam_lamp_vecs_1856[8]);
-                    let rev_l = to_vec(rec.cam_lamp_vecs_1856[9]);
-                    let rev_r = to_vec(rec.cam_lamp_vecs_1856[10]);
+                    let stop_l = active_mod
+                        .and_then(|me| me.probe.lamps.get(&GlbLampKind::BrakeL))
+                        .map_or_else(|| to_vec(rec.cam_lamp_vecs_1856[7]), |l| to_vec(l.pos));
+                    let stop_r = active_mod
+                        .and_then(|me| me.probe.lamps.get(&GlbLampKind::BrakeR))
+                        .map_or_else(|| to_vec(rec.cam_lamp_vecs_1856[8]), |l| to_vec(l.pos));
+                    let rev_l = active_mod
+                        .and_then(|me| me.probe.lamps.get(&GlbLampKind::ReverseL))
+                        .map_or_else(|| to_vec(rec.cam_lamp_vecs_1856[9]), |l| to_vec(l.pos));
+                    let rev_r = active_mod
+                        .and_then(|me| me.probe.lamps.get(&GlbLampKind::ReverseR))
+                        .map_or_else(|| to_vec(rec.cam_lamp_vecs_1856[10]), |l| to_vec(l.pos));
                     if left_rear_ok && stop_l.length_sq() > 1e-4 {
                         stop_lamp_locals[0] = Some(stop_l);
                         if glare_weather && (ds.sync_light_20856 != 0 || ds.sync_lights_night != 0)
@@ -706,6 +1147,16 @@ impl LiveWorldRenderer {
                 }
             }
 
+            let mod_vehicle_id = self
+                .active_mod_vehicle_entry(host, ds.car_type)
+                .map(|e| e.id.clone());
+            let damage_steps = [
+                body.damage_slots.first().map_or(0, |s| s.progress.step),
+                body.damage_slots.get(1).map_or(0, |s| s.progress.step),
+                body.damage_slots.get(2).map_or(0, |s| s.progress.step),
+                body.damage_slots.get(3).map_or(0, |s| s.progress.step),
+            ];
+
             vehicle_items.push(VehicleRenderItem {
                 owner_key: car_id.to_u64(),
                 vehicle_room: body.item.room,
@@ -739,6 +1190,8 @@ impl LiveWorldRenderer {
                 switch_overrides,
                 hidden_overrides,
                 matrix_overrides,
+                mod_vehicle_id,
+                damage_steps,
             });
         }
 
@@ -748,6 +1201,387 @@ impl LiveWorldRenderer {
             items: vehicle_items,
             player_interp_world,
         }
+    }
+
+    /// Resolves the player's active cabin prefix (`"Zil"`, `"Kamaz"`, etc.) for 3D `.glb` lookup.
+    pub(super) fn resolve_player_cab_prefix(host: &NativeWorldHost) -> Option<String> {
+        let pcar = host
+            .world
+            .core
+            .player_view
+            .validated_player_car(&host.world.core.vehicles)?;
+        let v = host.world.core.vehicles.get(pcar)?;
+        let rec = usize::try_from(v.car_type)
+            .ok()
+            .and_then(|tidx| host.world.core.catalog.types.get(tidx));
+        let prefix = rec
+            .map(|r| {
+                if !r.cab_cl_name.is_empty() {
+                    r.cab_cl_name.as_str()
+                } else {
+                    r.type_name.as_str()
+                }
+            })
+            .unwrap_or("Zil");
+        if host
+            .env
+            .scene
+            .graph
+            .find_by_name(&format!("{prefix}Cab"))
+            .is_some()
+        {
+            return Some(prefix.to_owned());
+        }
+        // For modular vehicles inheriting a retail truck, fall back to the inherited truck's
+        // cabin prefix (e.g. `Daf`, `Zil`, `BmwM5`) when no `<id>Cab` exists in `CABINES.B3D`.
+        if let Some(mod_entry) = host.mod_vehicles.get_by_car_type(v.car_type)
+            && let Some(inh_rec) = host
+                .world
+                .core
+                .catalog
+                .types
+                .get(mod_entry.inherit_car_type_idx)
+        {
+            let inh_pfx = if !inh_rec.cab_cl_name.is_empty() {
+                inh_rec.cab_cl_name.as_str()
+            } else {
+                inh_rec.type_name.as_str()
+            };
+            if host
+                .env
+                .scene
+                .graph
+                .find_by_name(&format!("{inh_pfx}Cab"))
+                .is_some()
+            {
+                return Some(inh_pfx.to_owned());
+            }
+        }
+        Some("Zil".to_owned())
+    }
+
+    /// Returns the active modular vehicle entry for `car_type`, enforcing `Classic` policy:
+    /// retail overrides (`< retail_count`) revert to vanilla `TRUCKS.B3D` in `Classic` mode,
+    /// while newly added vehicles (`>= retail_count`) always render via [`Vehicle3dBank`].
+    pub(in crate::live_game) fn active_mod_vehicle_entry<'a>(
+        &self,
+        host: &'a NativeWorldHost,
+        car_type: i32,
+    ) -> Option<&'a ModVehicleEntry> {
+        let entry = host.mod_vehicles.get_by_car_type(car_type)?;
+        if self.classic_mode && entry.is_retail_override {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Lazily ensures every visible modular vehicle in `vehicle_items` is uploaded into `vehicle_3d`.
+    pub(super) fn ensure_mod_vehicles_loaded(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        vehicle_items: &[VehicleRenderItem],
+    ) {
+        if host.mod_vehicles.is_empty() {
+            return;
+        }
+        let vfs = host.env.vfs.as_ref();
+        for item in vehicle_items {
+            if item.mod_vehicle_id.is_none() {
+                continue;
+            }
+            let Some(entry) = self.active_mod_vehicle_entry(host, item.car_type) else {
+                continue;
+            };
+            if self.vehicle_3d.is_known(&entry.id) {
+                continue;
+            }
+            let spec = Vehicle3dLoadSpec {
+                id: entry.id.clone(),
+                model_path: entry.model_path.clone(),
+                scale: entry.manifest.scale,
+                offset: entry.manifest.offset,
+                paint_material: entry.manifest.paint_material.clone(),
+            };
+            let _ = self.vehicle_3d.ensure_loaded(engine, vfs, &spec);
+        }
+    }
+
+    /// Returns `(id, entry)` when `item` is a modular vehicle currently resident in `vehicle_3d`.
+    pub(super) fn ready_mod_vehicle<'a>(
+        &self,
+        host: &'a NativeWorldHost,
+        item: &'a VehicleRenderItem,
+    ) -> Option<(&'a str, &'a ModVehicleEntry)> {
+        let id = item.mod_vehicle_id.as_deref()?;
+        let entry = self.active_mod_vehicle_entry(host, item.car_type)?;
+        if !self.vehicle_3d.is_loaded(id) {
+            return None;
+        }
+        Some((id, entry))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_vehicle_3d_draw_state(
+        &self,
+        host: &NativeWorldHost,
+        item: &VehicleRenderItem,
+        entry: &ModVehicleEntry,
+        view_matrix: [f32; 16],
+        proj_matrix: [f32; 16],
+        pixel_viewport: PixelViewport,
+        logical_viewport: LogicalViewport,
+        fog: Option<(f32, f32, [f32; 4])>,
+        mirror_parity: bool,
+        include_exterior_interior: bool,
+        extra_lights: &[SceneLightDesc],
+        env_amb_rgb: [f32; 3],
+    ) -> Vehicle3dDrawState {
+        let to_col4 = |m: &Mat3x4| -> [f32; 16] {
+            [
+                m.m[0], m.m[1], m.m[2], 0.0, // col 0
+                m.m[3], m.m[4], m.m[5], 0.0, // col 1
+                m.m[6], m.m[7], m.m[8], 0.0, // col 2
+                m.m[9], m.m[10], m.m[11], 1.0, // col 3
+            ]
+        };
+        let mut wheel_local_mats = [StageState::identity_matrix(); 6];
+        for i in 0..6 {
+            wheel_local_mats[i] = to_col4(&item.wheel_mats[i]);
+        }
+        let retail_wheel_rest_hubs = entry.is_retail_override.then(|| {
+            let mut hubs = [[0.0_f32; 3]; 6];
+            if let Some(cm) = host.world.core.vehicles.car_models.get(entry.car_type_idx) {
+                for (i, dst) in hubs.iter_mut().enumerate() {
+                    let wm = &cm.wheel_frames_272[i].m;
+                    *dst = [wm[9], wm[10], wm[11]];
+                }
+            }
+            hubs
+        });
+        let (fog_enable, fog_start, fog_end, fog_color) = match fog {
+            Some((s, e, c)) => (true, s, e, c),
+            None => (false, 100.0, 800.0, [0.5, 0.5, 0.5, 1.0]),
+        };
+        let mut lights = [LightDesc::default(); 8];
+        let light_count = extra_lights.len().min(8);
+        for (dst, src) in lights.iter_mut().zip(extra_lights.iter().take(light_count)) {
+            *dst = map_scene_light(src);
+        }
+        Vehicle3dDrawState {
+            truck_world_col: to_col4(&item.visual_world_mat),
+            wheel_local_mats,
+            retail_wheel_rest_hubs,
+            wheel_count: item.wheel_count.clamp(0, 6),
+            rock_x: item.rock_x,
+            rock_y: item.rock_y,
+            paint_rgb: entry.paint_tint(item.sub_model),
+            headlights_on: item.headlights_on,
+            taillights_on: item.taillights_on,
+            brakelights_on: item.brakes_on,
+            reverselights_on: item.reversing,
+            damage_front: item.damage_steps[0],
+            damage_rear: item.damage_steps[1],
+            damage_left: item.damage_steps[2],
+            damage_right: item.damage_steps[3],
+            view_matrix,
+            proj_matrix,
+            pixel_viewport,
+            logical_viewport,
+            fog_enable,
+            fog_start,
+            fog_end,
+            fog_color,
+            mirror_parity,
+            classic_shading: self.classic_mode,
+            include_exterior_interior,
+            global_ambient: [env_amb_rgb[0], env_amb_rgb[1], env_amb_rgb[2], 1.0],
+            lights,
+            light_count,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_mod_vehicles_opaque(
+        &self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_view_4x4: &[f32; 16],
+        main_dev_vp: &openkor_scene::DeviceViewportProjection,
+        vehicle_items: &[VehicleRenderItem],
+        main_mvp: &Mat3x4,
+        extra_lights: &[SceneLightDesc],
+        include_player_exterior_interior: bool,
+    ) -> Result<usize, RenderError> {
+        self.render_mod_vehicles_subset(
+            engine,
+            host,
+            ctx,
+            main_view_4x4,
+            main_dev_vp,
+            vehicle_items,
+            main_mvp,
+            extra_lights,
+            include_player_exterior_interior,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_mod_vehicles_translucent(
+        &self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_view_4x4: &[f32; 16],
+        main_dev_vp: &openkor_scene::DeviceViewportProjection,
+        vehicle_items: &[VehicleRenderItem],
+        main_mvp: &Mat3x4,
+        extra_lights: &[SceneLightDesc],
+        include_player_exterior_interior: bool,
+    ) -> Result<usize, RenderError> {
+        self.render_mod_vehicles_subset(
+            engine,
+            host,
+            ctx,
+            main_view_4x4,
+            main_dev_vp,
+            vehicle_items,
+            main_mvp,
+            extra_lights,
+            include_player_exterior_interior,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_mod_vehicles_subset(
+        &self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        main_view_4x4: &[f32; 16],
+        main_dev_vp: &openkor_scene::DeviceViewportProjection,
+        vehicle_items: &[VehicleRenderItem],
+        main_mvp: &Mat3x4,
+        extra_lights: &[SceneLightDesc],
+        include_player_exterior_interior: bool,
+        translucent: bool,
+    ) -> Result<usize, RenderError> {
+        if self.vehicle_3d.loaded_count() == 0 {
+            return Ok(0);
+        }
+        let fog =
+            (!self.fog_disabled && ctx.main_cam.fog_end > ctx.main_cam.fog_start).then_some((
+                ctx.main_cam.fog_start as f32,
+                ctx.main_cam.fog_end as f32,
+                ctx.weather_out.sky_clear_color,
+            ));
+        let pvp = PixelViewport {
+            x: main_dev_vp.rect[0],
+            y: main_dev_vp.rect[1],
+            width: main_dev_vp.rect[2],
+            height: main_dev_vp.rect[3],
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let lvp = LogicalViewport::new(0.0, 0.0, ctx.w as f32, ctx.h as f32);
+        let mut draws = 0usize;
+        for item in vehicle_items {
+            if !ctx.in_free_cam && item.hidden_in_retail_cam {
+                continue;
+            }
+            let Some((mod_id, entry)) = self.ready_mod_vehicle(host, item) else {
+                continue;
+            };
+            let vpos = Vec3::new(
+                item.visual_world_mat.m[9],
+                item.visual_world_mat.m[10],
+                item.visual_world_mat.m[11],
+            );
+            if (vpos - ctx.cam_pos).length() > 1400.0
+                || view_sphere_clip(
+                    main_mvp,
+                    ctx.main_cam.near_z,
+                    ctx.main_cam.far_z,
+                    true,
+                    BoundingSphere::new(vpos, 18.0),
+                ) == FrustumClipFlags::OUTSIDE
+            {
+                continue;
+            }
+            let inc_ext_int = !item.is_player || include_player_exterior_interior;
+            let st = self.build_vehicle_3d_draw_state(
+                host,
+                item,
+                entry,
+                *main_view_4x4,
+                main_dev_vp.proj_4x4,
+                pvp,
+                lvp,
+                fog,
+                false,
+                inc_ext_int,
+                extra_lights,
+                ctx.live_weather.env_amb_rgb,
+            );
+            draws += if translucent {
+                self.vehicle_3d.render_translucent(engine, mod_id, &st)?
+            } else {
+                self.vehicle_3d.render_opaque(engine, mod_id, &st)?
+            };
+        }
+        Ok(draws)
+    }
+
+    /// Resolves the player's active retail `*Cab` root node and its measured `(left, right)`
+    /// cylinder angular walls (minus `3°` margin) lazily via `retail_cylinder_cache` (`DEV-050`).
+    pub(in crate::live_game) fn resolve_active_retail_cab_walls(
+        &mut self,
+        host: &NativeWorldHost,
+    ) -> Option<(f32, f32)> {
+        let pcar = host
+            .world
+            .core
+            .player_view
+            .validated_player_car(&host.world.core.vehicles)?;
+        let v = host.world.core.vehicles.get(pcar)?;
+        let rec_opt = usize::try_from(v.car_type)
+            .ok()
+            .and_then(|tidx| host.world.core.catalog.types.get(tidx));
+        let prefix = rec_opt
+            .map(|r| {
+                if !r.cab_cl_name.is_empty() {
+                    r.cab_cl_name.as_str()
+                } else {
+                    r.type_name.as_str()
+                }
+            })
+            .unwrap_or("Zil");
+        let graph = &host.env.scene.graph;
+        let cab_root = graph
+            .find_by_name(&format!("{prefix}Cab"))
+            .or_else(|| {
+                let mod_entry = host.mod_vehicles.get_by_car_type(v.car_type)?;
+                let inh_rec = host
+                    .world
+                    .core
+                    .catalog
+                    .types
+                    .get(mod_entry.inherit_car_type_idx)?;
+                let inh_pfx = if !inh_rec.cab_cl_name.is_empty() {
+                    inh_rec.cab_cl_name.as_str()
+                } else {
+                    inh_rec.type_name.as_str()
+                };
+                graph.find_by_name(&format!("{inh_pfx}Cab"))
+            })
+            .or_else(|| graph.find_by_name("ZilCab"))?;
+        self.retail_cylinder_cache
+            .entry(cab_root)
+            .or_insert_with(|| inspect_retail_cylinder_cabin(graph, cab_root))
+            .safe_walls_rad
     }
 
     /// Precompute interpolated player cab/chase-panel scalar instruments, wipers, and
@@ -812,6 +1646,21 @@ impl LiveWorldRenderer {
             let (cab_root, eff_prefix) =
                 if let Some(root) = host.env.scene.graph.find_by_name(&format!("{prefix}Cab")) {
                     (Some(root), prefix)
+                } else if let Some(mod_entry) = host.mod_vehicles.get_by_car_type(v.car_type)
+                    && let Some(inh_rec) = host
+                        .world
+                        .core
+                        .catalog
+                        .types
+                        .get(mod_entry.inherit_car_type_idx)
+                    && let Some(inh_pfx) = Some(if !inh_rec.cab_cl_name.is_empty() {
+                        inh_rec.cab_cl_name.as_str()
+                    } else {
+                        inh_rec.type_name.as_str()
+                    })
+                    && let Some(root) = host.env.scene.graph.find_by_name(&format!("{inh_pfx}Cab"))
+                {
+                    (Some(root), inh_pfx)
                 } else {
                     (host.env.scene.graph.find_by_name("ZilCab"), "Zil")
                 };
@@ -846,28 +1695,62 @@ impl LiveWorldRenderer {
                     0.0,
                     curr_wiper_rot_y,
                 ));
-            let (tacho_ang, speed_ang, fuel_ang) = if let Some(rec) = rec_opt {
-                let gp = rec.gauge_params_2056;
-                let sp = if gp[0].abs() > 1e-6 {
-                    (interp_speed_mps.abs() / gp[0]).min(1.0) * gp[1]
+            let (tacho_ang, speed_ang, fuel_ang, speed_norm, tacho_norm, fuel_norm) =
+                if let Some(rec) = rec_opt {
+                    let gp = rec.gauge_params_2056;
+                    let sn = if gp[0].abs() > 1e-6 {
+                        (interp_speed_mps.abs() / gp[0]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let tn = if gp[2].abs() > 1e-6 {
+                        (interp_rpm / gp[2]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let fnm = interp_fuel.clamp(0.0, 1.0);
+                    (tn * gp[3], sn * gp[1], interp_fuel * gp[4], sn, tn, fnm)
                 } else {
-                    0.0
+                    (0.0, 0.0, 0.0, 0.0, 0.0, interp_fuel.clamp(0.0, 1.0))
                 };
-                let rv = if gp[2].abs() > 1e-6 {
-                    (interp_rpm / gp[2]).min(1.0) * gp[3]
-                } else {
-                    0.0
-                };
-                let fl = interp_fuel * gp[4];
-                (rv, sp, fl)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
             let damage_fc_node = host.env.scene.graph.find_by_name("DamageFCKey");
             let rd_key_node = host.env.scene.graph.find_by_name("RD_Key");
             let rd_lamp_node = host.env.scene.graph.find_by_name("RD_LampKey");
-            let radar_active = v.ramps_21152[6].range != 0;
+            let radar_active = v.ramps_21152.get(6).is_some_and(|r| r.range != 0);
             let radar_signal = self.last_radar_signal;
+            let ignition_on = v.engine_state_21012 != 0;
+            let headlight_mode = v.sync.flags_20920.clamp(0, 2);
+            let extra_lights_on =
+                v.ramps_21152.get(3).is_some_and(|r| r.range != 0) && headlight_mode > 0;
+            let brakes_on = v.sync_light_20856 != 0;
+            let reversing = v.sync_light_20860 != 0;
+            let abs_installed = v.ramps_21152.get(5).is_some_and(|r| r.range != 0);
+            let nitro_installed = v.ramps_21152.get(7).is_some_and(|r| r.range != 0);
+            let nitro_active = nitro_installed && host.env.input.action_pressed(4) != 0;
+            let armor_installed = v.ramps_21152.get(4).is_some_and(|r| r.range != 0);
+            let engine_upgraded = v.ramps_21152.first().is_some_and(|r| r.range != 0);
+            let (throttle_norm, brake_norm) = v
+                .cab
+                .and_then(|cid| host.world.core.cabs.get(cid))
+                .map_or((0.0, 0.0), |c| {
+                    (
+                        c.engine.manual_throttle_9996.clamp(0.0, 1.0),
+                        c.engine.pedal_brake_10000.clamp(0.0, 1.0),
+                    )
+                });
+            let clutch_norm = if host.env.input.action_pressed(10) != 0 {
+                1.0
+            } else {
+                0.0
+            };
+            let wear_norm = v.wear_20992.clamp(0.0, 1.0);
+            let damage_high = v.wear_20992 >= 0.65
+                || host
+                    .world
+                    .core
+                    .vehicles
+                    .car_sum_abs9(pcar, &host.world.core.fleet)
+                    >= 4;
             // Retail `Switches_Apply` (`vehicle.rs:255`) clamps `DamageFCKey` (`slot 1`, 3-slot
             // switch `0..=2`) from `max_step` (`3`) to `2` so a torn-off hood (`*Capot` ->
             // `refer_DamageFCKey`) hides identically in both 3rd-person and 3D cab views.
@@ -916,6 +1799,9 @@ impl LiveWorldRenderer {
                     tacho_ang,
                     speed_ang,
                     fuel_ang,
+                    speed_norm,
+                    tacho_norm,
+                    fuel_norm,
                     damage_fc_node,
                     rd_key_node,
                     rd_lamp_node,
@@ -931,6 +1817,21 @@ impl LiveWorldRenderer {
                     player_world_pos,
                     weather_hour: host.world.core.weather.active_hour(),
                     has_trailer: veh_snap.player_hitch_partner.is_some(),
+                    ignition_on,
+                    headlight_mode,
+                    extra_lights_on,
+                    brakes_on,
+                    reversing,
+                    abs_installed,
+                    nitro_installed,
+                    nitro_active,
+                    armor_installed,
+                    engine_upgraded,
+                    damage_high,
+                    throttle_norm,
+                    brake_norm,
+                    clutch_norm,
+                    wear_norm,
                     player_car: pcar,
                 }
             })
@@ -1214,19 +2115,35 @@ impl LiveWorldRenderer {
             } else {
                 SpotShadowKey::VehicleHeadlights(item.owner_key)
             };
+            let mod_hl_override = self
+                .active_mod_vehicle_entry(host, item.car_type)
+                .map(|e| (e.manifest.headlight_color, e.manifest.headlight_range));
             for vl in &v_lights {
                 let is_headlight = matches!(
                     vl.role,
                     VehicleLightRole::HeadlightLeft | VehicleLightRole::HeadlightRight
                 );
+                let mut light = vl.light;
+                if is_headlight && let Some((hc, hr)) = mod_hl_override {
+                    let peak = light.diffuse[0].max(light.diffuse[1]).max(light.diffuse[2]);
+                    light.diffuse[0] = peak * hc[0];
+                    light.diffuse[1] = peak * hc[1];
+                    light.diffuse[2] = peak * hc[2];
+                    let high_scale = if item.lamps.is_some_and(|l| l.headlight_mode >= 2) {
+                        1.35
+                    } else {
+                        1.0
+                    };
+                    light.range = (hr * high_scale).clamp(10.0, 300.0);
+                }
                 if is_headlight && veh_hl_count < 2 {
-                    veh_headlights[veh_hl_count] = vl.light;
+                    veh_headlights[veh_hl_count] = light;
                     veh_hl_count += 1;
                 }
-                dynamic_lights.push(vl.light);
+                dynamic_lights.push(light);
                 dynamic_shadow_keys.push(is_headlight.then_some(veh_shadow_key));
                 if !item.is_player || !is_headlight {
-                    cab_dynamic_lights.push(vl.light);
+                    cab_dynamic_lights.push(light);
                 }
             }
             if veh_hl_count > 0
@@ -1404,6 +2321,23 @@ impl LiveWorldRenderer {
                     Some(ctx.cam_pos),
                     ctx.frame_time,
                 ));
+            }
+            if self.ready_mod_vehicle(host, item).is_some() {
+                let shadow_slice =
+                    (ctx.fx_q.car_shadows && !item.is_copter && !item.shadow_mesh_verts.is_empty())
+                        .then_some(item.shadow_mesh_verts.as_slice());
+                if let Some(compiled) = self.vehicles.compile_glares_and_shadow_only(
+                    &self.assets,
+                    &host.env.scene.graph,
+                    ctx.base_overrides,
+                    ctx.main_cam,
+                    &glares,
+                    shadow_slice,
+                    ctx.compile_opts,
+                ) {
+                    out.push(CompiledLiveVehicle { item_idx, compiled });
+                }
+                continue;
             }
             let parts = self.car_parts_cache.get(&item.car_type);
             let wheel_nodes = parts.map_or(&[][..], |p| p.wheel_nodes.as_slice());
@@ -1713,6 +2647,9 @@ impl LiveWorldRenderer {
                         } else {
                             dist_fade * 0.78
                         };
+                        let cone_rgb = self
+                            .active_mod_vehicle_entry(host, item.car_type)
+                            .map_or([1.0, 0.97, 0.88], |e| e.manifest.headlight_color);
                         for (ki, &o) in origins[..count].iter().enumerate() {
                             VehicleVisuals::append_veh_glow_cone_quads(
                                 &mut self.veh_glow_table,
@@ -1724,7 +2661,7 @@ impl LiveWorldRenderer {
                                 cam_right,
                                 cam_up,
                                 Some(ctx.cam_pos),
-                                [1.0, 0.97, 0.88],
+                                cone_rgb,
                                 cone_intensity,
                                 clipped_len,
                                 &mut self.scratch_dust_quads,
@@ -2289,10 +3226,8 @@ impl LiveWorldRenderer {
                 let rec = usize::try_from(pv_car.car_type)
                     .ok()
                     .and_then(|tidx| host.world.core.catalog.types.get(tidx))?;
-                let groups = host.world.core.catalog.types.type_groups;
                 let passenger = pv_car.cab.is_some()
-                    && pv_car.car_type >= groups[1]
-                    && pv_car.car_type < groups[2];
+                    && host.world.core.catalog.types.category_of(pv_car.car_type) == Some(0);
                 let p0 = rec
                     .point(0)
                     .map_or(Vec3::ZERO, |p| Vec3::new(p[0], p[1], p[2]));
@@ -2319,8 +3254,118 @@ impl LiveWorldRenderer {
         }
     }
 
-    /// Pass 5.25b: Cab side mirrors (`m16\mirrL[L|H].msk` left / `m16\mirrR[L|H].msk` right)
-    /// rendered before Pass 5.5 (3D cabin) so the A-pillar and door frame naturally occlude them.
+    /// Pass 1.5 (Deviation DEV-047): Frustum-culled offscreen `ForwardHemi` 3D RTT side-mirror
+    /// passes executed strictly BEFORE main scene/prepass passes so the main MSAA pass never splits
+    /// and both `.glb` `MirrorGlassL`/`MirrorGlassR` and fixed-meter 3D retail mirror quads sample
+    /// live perspective-correct reflections.
+    pub(super) fn render_side_mirror_rtt_passes(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        mirror_ctx: &MirrorPassCtx<'_>,
+        cab: &CabRenderInfo,
+    ) -> Result<(usize, [bool; 2]), RenderError> {
+        let Some(pm) = mirror_ctx.player_mirror else {
+            return Ok((0, [false, false]));
+        };
+        let cab_proj_cam = VisibilityCamera {
+            view_mat: cab.cab_view_mat,
+            proj_mat: ctx.proj_mat,
+            viewport_width: ctx.native_w as i32,
+            viewport_height: ctx.native_h as i32,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let cab_root_view = PortalViewState::from_camera(&cab_proj_cam);
+        let cab_dev_vp = cab_root_view.to_device_viewport(
+            &cab_root_view,
+            [0, 0, ctx.native_w as i32, ctx.native_h as i32],
+        );
+        let (cab_view_4x4, _) = build_d3d_camera_matrices(
+            &cab_root_view.cam_view_mat,
+            &cab_root_view.proj_mat,
+            cab_root_view.near_z,
+            None,
+        );
+        let (glb_l_bounds, glb_r_bounds) = self.cabin_3d.active_mirror_bounds_for([
+            cab.cam_origin.x,
+            cab.cam_origin.y,
+            cab.cam_origin.z,
+        ]);
+        let is_android = cfg!(target_os = "android");
+        let mut total_batches = 0usize;
+        let mut rendered = [false, false];
+
+        let sides = [
+            (0usize, SideMirrorSlot::Left, true, pm.p0, glb_l_bounds),
+            (1usize, SideMirrorSlot::Right, false, pm.p2, glb_r_bounds),
+        ];
+        for (slot_idx, slot, is_left, off, glb_bounds) in sides {
+            let side_sign = if is_left { -1.0_f32 } else { 1.0_f32 };
+            let mounted_off = Vec3::new(off.x + side_sign * pm.outward_x, off.y, off.z);
+            let cab_anchor = mounted_off - pm.cam_origin;
+            let (aabb_min, aabb_max, phys_w, phys_h) = if let Some((bmin, bmax)) = glb_bounds {
+                let pw = (bmax[0] - bmin[0]).hypot(bmax[1] - bmin[1]).max(0.05);
+                let ph = (bmax[2] - bmin[2]).max(0.05);
+                (bmin, bmax, pw, ph)
+            } else {
+                let q = build_retail_3d_side_mirror_quad(
+                    cab_anchor,
+                    is_left,
+                    pm.passenger,
+                    ctx.native_h,
+                );
+                (q.aabb.0, q.aabb.1, q.glass_w, q.glass_h)
+            };
+            if !aabb_intersects_clip_frustum(
+                &cab_view_4x4,
+                &cab_dev_vp.proj_4x4,
+                aabb_min,
+                aabb_max,
+            ) {
+                continue;
+            }
+            let (rtt_w, rtt_h) =
+                side_mirror_rtt_size(self.graphics_preset, is_android, phys_h >= phys_w);
+            engine.begin_side_mirror_pass(slot, rtt_w, rtt_h, ctx.weather_out.sky_clear_color);
+            let mirror_forward_world =
+                Mat3x4::translation(pm.delta + mounted_off).mul_mat(&pm.player_visual_world);
+            let sub_res = self.render_mirror_subview(
+                engine,
+                host,
+                ctx,
+                mirror_ctx,
+                MirrorSubviewSpec {
+                    mirror_forward_world,
+                    mirror_rect: ScissorRect {
+                        x: 0,
+                        y: 0,
+                        width: rtt_w,
+                        height: rtt_h,
+                    },
+                    unclipped_glass: None,
+                    unclipped_fov_w: (phys_h / phys_w.max(0.05)).clamp(0.25, 4.0),
+                    hide_player: false,
+                    use_forward_hemi: true,
+                },
+            );
+            engine.end_side_mirror_pass();
+            total_batches += sub_res?;
+            rendered[slot_idx] = true;
+        }
+        Ok((total_batches, rendered))
+    }
+
+    /// Pass 5.25b: Cab side mirrors rendered before Pass 5.5 (3D cabin) so the A-pillar and door
+    /// frame naturally occlude them.
+    /// - `Classic` preset: preserves exact retail 2D screen-space scissor subviews + `m16\mirrL/R.msk`.
+    /// - Modern presets (DEV-047): draws fixed physical-meter 3D quads sampling Pass 1.5 RTTs +
+    ///   asymmetric sRGB `.msk` bezels for retail `CABINES.B3D` cabins (skipping any side owned by
+    ///   an active `.glb` cabin's `MirrorGlassL`/`MirrorGlassR` mesh).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_cab_side_mirrors_pass(
         &mut self,
         engine: &mut RenderEngine,
@@ -2328,6 +3373,7 @@ impl LiveWorldRenderer {
         ctx: &RenderFrameCtx<'_>,
         mirror_ctx: &MirrorPassCtx<'_>,
         cab: &CabRenderInfo,
+        side_mirror_rendered: [bool; 2],
         ui_renderer: &mut Option<&mut UiRenderer>,
     ) -> Result<usize, RenderError> {
         let Some(pm) = mirror_ctx.player_mirror else {
@@ -2358,6 +3404,108 @@ impl LiveWorldRenderer {
             cab_root_view.near_z,
             None,
         );
+
+        if !self.classic_mode {
+            let (has_glb_l, has_glb_r) = self.cabin_3d.active_mirror_glass_flags();
+            let px_vp = PixelViewport {
+                x: 0,
+                y: 0,
+                width: ctx.w as i32,
+                height: ctx.h as i32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let lg_vp = LogicalViewport {
+                x: 0.0,
+                y: 0.0,
+                width: ctx.w as f32,
+                height: ctx.h as f32,
+            };
+            let sides = [
+                (0usize, SideMirrorSlot::Left, true, pm.p0, has_glb_l),
+                (1usize, SideMirrorSlot::Right, false, pm.p2, has_glb_r),
+            ];
+            for (slot_idx, slot, is_left, off, covered_by_glb) in sides {
+                if covered_by_glb || !side_mirror_rendered[slot_idx] {
+                    continue;
+                }
+                let Some(rtt_tex) = engine.side_mirror_texture_id(slot) else {
+                    continue;
+                };
+                let side_sign = if is_left { -1.0_f32 } else { 1.0_f32 };
+                let mounted_off = Vec3::new(off.x + side_sign * pm.outward_x, off.y, off.z);
+                let cab_anchor = mounted_off - pm.cam_origin;
+                let quad = build_retail_3d_side_mirror_quad(
+                    cab_anchor,
+                    is_left,
+                    pm.passenger,
+                    ctx.native_h,
+                );
+
+                // 1. 3D fixed-meter RTT glass quad (`z_enable = false, z_write_enable = false` so
+                //    Pass 5.5 retail `CABINES.B3D` A-pillars/doors still occlude it cleanly).
+                let glass_verts = quad_corners_to_vertices(quad.glass_corners);
+                let mut glass_st = Draw3DState {
+                    is_rhw: false,
+                    has_diffuse: false,
+                    has_normal: false,
+                    lighting_enable: false,
+                    z_enable: false,
+                    z_write_enable: false,
+                    z_func: CompareFunc::Always,
+                    cull_mode: CullMode::None,
+                    primitive: PrimitiveType::TriangleList,
+                    world_matrix: StageState::identity_matrix(),
+                    view_matrix: cab_view_4x4,
+                    proj_matrix: cab_dev_vp.proj_4x4,
+                    pixel_viewport: px_vp,
+                    logical_viewport: lg_vp,
+                    unlit_tint_rgba: [1.0, 1.0, 1.0, 1.0],
+                    ..Default::default()
+                };
+                glass_st.stages[0] = StageState {
+                    texture: rtt_tex,
+                    color_op: 2,   // SELECTARG1
+                    color_arg1: 2, // TEXTURE
+                    color_arg2: 0,
+                    alpha_op: 1, // DISABLE
+                    alpha_arg1: 2,
+                    alpha_arg2: 0,
+                    tex_coord_index: 0,
+                    address_u: TexAddress::Clamp,
+                    address_v: TexAddress::Clamp,
+                    mag_filter: FilterMode::Linear,
+                    min_filter: FilterMode::Linear,
+                    mip_enabled: false,
+                    ..StageState::default_stage(0)
+                };
+                engine.draw_3d(&glass_st, &glass_verts, None)?;
+                total_batches += 1;
+
+                // 2. Asymmetric sRGB `.msk` bezel quad strictly around the glass in the same plane.
+                if let Some(ur) = ui_renderer.as_deref_mut()
+                    && let Some((bezel_tex, _, _)) =
+                        ur.get_or_upload_mask_srgb(engine, UiPackId::Esc16, quad.bezel_asset)
+                {
+                    let bezel_verts = quad_corners_to_vertices(quad.bezel_corners);
+                    let mut bezel_st = Draw3DState {
+                        alpha_blend_enable: true,
+                        src_blend: BlendFactor::SrcAlpha,
+                        dst_blend: BlendFactor::InvSrcAlpha,
+                        alpha_test_enable: true,
+                        alpha_func: CompareFunc::GreaterEqual,
+                        alpha_ref: 16,
+                        ..glass_st
+                    };
+                    bezel_st.stages[0].texture = bezel_tex;
+                    bezel_st.stages[0].alpha_op = 2; // SELECTARG1 (TEXTURE)
+                    engine.draw_3d(&bezel_st, &bezel_verts, None)?;
+                    total_batches += 1;
+                }
+            }
+            return Ok(total_batches);
+        }
+
         let (vw_f, vh_f) = (ctx.native_w as f32, ctx.native_h as f32);
         let sx = (ctx.w as f32) / vw_f.max(1.0);
         let sy = (ctx.h as f32) / vh_f.max(1.0);
@@ -2412,6 +3560,7 @@ impl LiveWorldRenderer {
                         unclipped_glass: Some(unclipped_glass),
                         unclipped_fov_w: glass_aspect,
                         hide_player: false,
+                        use_forward_hemi: false,
                     },
                 )?;
                 if let Some(ur) = ui_renderer.as_deref_mut() {
@@ -2438,9 +3587,10 @@ impl LiveWorldRenderer {
         Ok(total_batches)
     }
 
-    /// Pass 5.5: 3D interior truck cabin (`COMMON/CABINES.B3D`, `Cab_Update` parity) when driving
-    /// in Cab view (`camera_mode_1400 == 0`). Traverses `&SceneGraph` strictly read-only using
-    /// layered [`SceneOverrides`] with zero graph mutations.
+    /// Pass 5.5: 3D interior truck cabin (`COMMON/CABINES.B3D`, `Cab_Update` parity, or opt-in
+    /// modular 3D `.glb` cabin via `Cabin3dBank`, DEV-047) when driving in Cab view.
+    /// Traverses `&SceneGraph` strictly read-only using layered [`SceneOverrides`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_cab_interior_pass(
         &mut self,
         engine: &mut RenderEngine,
@@ -2449,8 +3599,29 @@ impl LiveWorldRenderer {
         cab: &CabRenderInfo,
         windscreen: Option<&WindscreenRainState>,
         clustered: Option<(&ClusteredFrameLights, &[LightDesc])>,
+        side_mirror_rendered: [bool; 2],
     ) -> Result<usize, RenderError> {
         let graph = &host.env.scene.graph;
+        let wheel_ang = if self.cam_feel.steering_wheel_deg <= 180 {
+            cab.steer_pedal * core::f32::consts::FRAC_PI_2
+        } else {
+            self.cam_feel.steer_visual * self.cam_feel.steering_wheel_half_lock_rad()
+        };
+
+        // Opt-in modular 3D `.glb` cabin path (Modern presets only, Deviation DEV-047).
+        if !self.classic_mode && self.cabin_3d.has_active_cabin() {
+            return self.render_glb_cab_interior_pass(
+                engine,
+                host,
+                ctx,
+                cab,
+                windscreen,
+                clustered,
+                side_mirror_rendered,
+                wheel_ang,
+            );
+        }
+
         let mut cab_ov = SceneOverrides::default();
         let glass_key_node = graph.find_by_name("GlassKey");
         let wiper_spaces = [
@@ -2487,11 +3658,6 @@ impl LiveWorldRenderer {
         {
             // Deviation DEV-043: configurable multi-turn steering wheel (540/720/900 deg);
             // 180 deg preserves exact retail ±90 deg pedal mapping.
-            let wheel_ang = if self.cam_feel.steering_wheel_deg <= 180 {
-                cab.steer_pedal * core::f32::consts::FRAC_PI_2
-            } else {
-                self.cam_feel.steer_visual * self.cam_feel.steering_wheel_half_lock_rad()
-            };
             let rz = Mat3x4::rotation_z(wheel_ang);
             cab_ov.set_matrix(graph, rid, rz.mul_mat(&rest_rule));
         }
@@ -2551,6 +3717,22 @@ impl LiveWorldRenderer {
             }
         }
 
+        let show_rain_glass = windscreen.is_some_and(WindscreenRainState::show_glass);
+        let use_cubemap = !self.classic_mode && self.cubemap_cabin.has_active_cabin();
+        if !self.classic_mode && (show_rain_glass || use_cubemap) {
+            let info = self
+                .retail_cylinder_cache
+                .entry(cab.cab_root)
+                .or_insert_with(|| inspect_retail_cylinder_cabin(graph, cab.cab_root));
+            if show_rain_glass
+                && let (Some(sp_id), Some(cg)) = (info.glass_space_node, info.curved_glass.as_ref())
+            {
+                // Deviation DEV-050: override degenerate zero-`front` `*GlassSpace` BEFORE visibility
+                // and compilation so culling and `batch.world_mat` stay non-degenerate.
+                cab_ov.set_matrix(graph, sp_id, cg.restored_glass_to_cab);
+            }
+        }
+
         let layered = LayeredOverrides::layered(ctx.base_overrides, &cab_ov);
         engine.clear(ClearFlags::DEPTH, [0.0, 0.0, 0.0, 0.0], 1.0, None);
         // Retail `Cab_Update` (`src/truck/vehicle.cpp:1162-1168`): daylight cab ambient.
@@ -2569,7 +3751,7 @@ impl LiveWorldRenderer {
             ambient: [k, k, k],
             ..VisibilityCamera::default()
         };
-        let cab_extra_lights = if clustered.is_some() {
+        let cab_extra_lights = if !self.classic_mode {
             Vec::new()
         } else {
             let mut cab_sun = ctx.weather_out.directional_light;
@@ -2611,108 +3793,559 @@ impl LiveWorldRenderer {
             |c, idx| self.assets.tex_meta(c, idx),
             |c, idx| self.assets.mask_dims(c, idx),
         );
+        // Deviation DEV-050: swap the protruding flat retail `Glass` quad read-only to the cached
+        // `32×8` curved cylinder mesh with live per-frame `env_kind == 3` refraction `uv1`.
+        if show_rain_glass
+            && !self.classic_mode
+            && let Some(info) = self.retail_cylinder_cache.get(&cab.cab_root)
+            && let (Some(mesh_id), Some(cg)) = (info.glass_mesh_node, info.curved_glass.as_ref())
+        {
+            let cab_view_proj = cab.cab_view_mat.mul_mat(&ctx.proj_mat);
+            for batch in &mut compiled.batches {
+                if batch.node == Some(mesh_id) {
+                    let vertices =
+                        eval_curved_cylinder_glass_vertices(cg, &cab_view_proj, 0xFFFF_FFFF);
+                    batch.geometry = SceneBatchGeometry::Dynamic {
+                        vertices,
+                        indices: cg.indices.clone(),
+                    };
+                }
+            }
+        }
         // Retail `*Cab` nodes list non-Z-buffered (`z_enable = false`) interior layers
         // front-to-back (`*Rule` steering wheel first, dashboard/wipers/hood last);
         // reversing draws them in exact back-to-front painter's order so the steering
         // wheel sits cleanly in front of the dashboard and gauges.
         compiled.batches.reverse();
+        let backlight = if !self.classic_mode {
+            compute_cab_backlight_intensity(cab.weather_hour, cab.headlight_mode)
+        } else {
+            0.0
+        };
+        let cab_params = FrameRenderParams {
+            fog_override_disabled: true,
+            disable_shadows: true,
+            emissive_gain_override: (!self.classic_mode).then_some(backlight * 1.4),
+            ..ctx.params
+        };
+        let stats = if !self.classic_mode {
+            // Deviations DEV-034 / DEV-050: enter `ForwardHemi` unconditionally across all
+            // non-`Classic` presets (including `Custom` with `clustered_lighting = false`) so
+            // retail sidecar PBR (`_normal`, `_roughness`, `_emissive`) and warm night fill work.
+            let kf = k as f32;
+            let CabForwardHemiLighting {
+                sky_ambient: sky_cab,
+                ground_ambient: gnd_cab,
+                hemi_up,
+                directional_lights: cab_dirs,
+                local_lights: mut cab_locals,
+            } = build_cab_forward_hemi_lighting(ctx, cab, clustered, kf);
+            if backlight > 1e-3 && cab_locals.len() < 16 {
+                cab_locals.push(LightDesc {
+                    kind: LightType::Point,
+                    position: [0.0, 0.25, 0.55],
+                    direction: [0.0, 1.0, 0.0],
+                    diffuse: [0.20 * backlight, 0.176 * backlight, 0.144 * backlight, 1.0],
+                    ambient: [0.0; 4],
+                    attenuation: [1.0, 0.25, 0.15],
+                    range: 2.8,
+                    falloff: 1.0,
+                    theta: 0.0,
+                    phi: 0.0,
+                    grazing_lift: 0.0,
+                    shadow_slot: -1,
+                    shadow_strength: 0.0,
+                });
+            }
+            engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+                sky_ambient: sky_cab,
+                ground_ambient: gnd_cab,
+                hemi_up,
+                directional_lights: &cab_dirs,
+                local_lights: &cab_locals,
+            });
+            if use_cubemap && let Some(info) = self.retail_cylinder_cache.get(&cab.cab_root) {
+                // Deviation DEV-051: suppress only the retail cylinder shell (`cylinder_mesh_nodes`)
+                // and sandwich CubeMap faces strictly between back nodes (hood/wipers/curved glass)
+                // and front nodes (`RadarDetector`, gauge needles, `*Rule` steering wheel).
+                let first_cyl = compiled.batches.iter().position(|b| {
+                    b.node
+                        .is_some_and(|n| info.cylinder_mesh_nodes.contains(&n))
+                });
+                let mut back_batches = Vec::with_capacity(compiled.batches.len());
+                let mut front_batches = Vec::with_capacity(compiled.batches.len());
+                match first_cyl {
+                    Some(fc) => {
+                        for (idx, batch) in compiled.batches.into_iter().enumerate() {
+                            if batch
+                                .node
+                                .is_some_and(|n| info.cylinder_mesh_nodes.contains(&n))
+                            {
+                                continue;
+                            }
+                            if idx < fc {
+                                back_batches.push(batch);
+                            } else {
+                                front_batches.push(batch);
+                            }
+                        }
+                    }
+                    None => {
+                        for batch in compiled.batches {
+                            if batch
+                                .node
+                                .is_some_and(|n| info.front_mesh_nodes.contains(&n))
+                            {
+                                front_batches.push(batch);
+                            } else {
+                                back_batches.push(batch);
+                            }
+                        }
+                    }
+                }
+                let sprites_2d = compiled.sprites_2d;
+                let back_frame = CompiledSceneFrame {
+                    batches: back_batches,
+                    sprites_2d: Vec::new(),
+                };
+                let front_frame = CompiledSceneFrame {
+                    batches: front_batches,
+                    sprites_2d,
+                };
+                let cab_root_view = PortalViewState::from_camera(&cab_cam);
+                let cab_dev_vp = cab_root_view
+                    .to_device_viewport(&cab_root_view, [0, 0, ctx.w as i32, ctx.h as i32]);
+                let (cab_view_4x4, _) = build_d3d_camera_matrices(
+                    &cab_root_view.cam_view_mat,
+                    &cab_root_view.proj_mat,
+                    cab_root_view.near_z,
+                    None,
+                );
+                let cube_state = CubeMapCabinFrameState {
+                    view_matrix: cab_view_4x4,
+                    proj_matrix: cab_dev_vp.proj_4x4,
+                    viewport: PixelViewport {
+                        x: cab_dev_vp.rect[0],
+                        y: cab_dev_vp.rect[1],
+                        width: cab_dev_vp.rect[2],
+                        height: cab_dev_vp.rect[3],
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    },
+                    logical_viewport: LogicalViewport::new(0.0, 0.0, ctx.w as f32, ctx.h as f32),
+                    half_extent: info.cab_radius.max(0.5),
+                    backlight_intensity: backlight,
+                };
+                let mut run_cubemap_seq = || -> Result<usize, RenderError> {
+                    let mut total = 0usize;
+                    if !back_frame.batches.is_empty() {
+                        total += self
+                            .submitter
+                            .submit_compiled_frame(
+                                engine,
+                                &mut self.assets,
+                                graph,
+                                &vis,
+                                &back_frame,
+                                &cab_params,
+                                Some(ctx.vfs),
+                            )?
+                            .batches_submitted;
+                    }
+                    total += self.cubemap_cabin.render(engine, &cube_state)?;
+                    if !front_frame.batches.is_empty() || !front_frame.sprites_2d.is_empty() {
+                        total += self
+                            .submitter
+                            .submit_compiled_frame(
+                                engine,
+                                &mut self.assets,
+                                graph,
+                                &vis,
+                                &front_frame,
+                                &cab_params,
+                                Some(ctx.vfs),
+                            )?
+                            .batches_submitted;
+                    }
+                    Ok(total)
+                };
+                let res = run_cubemap_seq();
+                engine.end_forward_hemi_view();
+                res?
+            } else {
+                let res = self.submitter.submit_compiled_frame(
+                    engine,
+                    &mut self.assets,
+                    graph,
+                    &vis,
+                    &compiled,
+                    &cab_params,
+                    Some(ctx.vfs),
+                );
+                engine.end_forward_hemi_view();
+                res?.batches_submitted
+            }
+        } else {
+            self.submitter
+                .submit_compiled_frame(
+                    engine,
+                    &mut self.assets,
+                    graph,
+                    &vis,
+                    &compiled,
+                    &cab_params,
+                    Some(ctx.vfs),
+                )?
+                .batches_submitted
+        };
+        Ok(stats)
+    }
+
+    /// Pass 5.5 (Modern `.glb` branch, Deviation DEV-047): renders an opt-in depth-tested 3D `.glb`
+    /// cabin inside `CabMsaa` with unconditional `ForwardHemi` PBR lighting (including `Custom`
+    /// presets with `clustered_lighting = false`), optional `interior_point_light`, hybrid
+    /// `retail_b3d` hood/wipers (`z_enable/z_write/LessEqual`), live `MirrorGlassL/R` RTT binding,
+    /// and dynamic `Glass` raindrop refraction.
+    #[allow(clippy::too_many_arguments)]
+    fn render_glb_cab_interior_pass(
+        &mut self,
+        engine: &mut RenderEngine,
+        host: &NativeWorldHost,
+        ctx: &RenderFrameCtx<'_>,
+        cab: &CabRenderInfo,
+        windscreen: Option<&WindscreenRainState>,
+        clustered: Option<(&ClusteredFrameLights, &[LightDesc])>,
+        side_mirror_rendered: [bool; 2],
+        wheel_ang: f32,
+    ) -> Result<usize, RenderError> {
+        let graph = &host.env.scene.graph;
+        engine.clear(ClearFlags::DEPTH, [0.0, 0.0, 0.0, 0.0], 1.0, None);
+
+        let k = retail_cab_daylight_scale(cab.weather_hour);
+        let kf = k as f32;
+        let backlight_intensity =
+            compute_cab_backlight_intensity(cab.weather_hour, cab.headlight_mode);
+
+        let cab_cam = VisibilityCamera {
+            view_mat: cab.cab_view_mat,
+            proj_mat: ctx.proj_mat,
+            viewport_width: ctx.w as i32,
+            viewport_height: ctx.h as i32,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            fog_start: 1000.0,
+            fog_end: 2000.0,
+            fog_palette_idx: ctx.weather_out.fog_scope.fog_palette_idx,
+            ambient: [k, k, k],
+            ..VisibilityCamera::default()
+        };
+        let cab_root_view = PortalViewState::from_camera(&cab_cam);
+        let cab_dev_vp =
+            cab_root_view.to_device_viewport(&cab_root_view, [0, 0, ctx.w as i32, ctx.h as i32]);
+        let (cab_view_4x4, _) = build_d3d_camera_matrices(
+            &cab_root_view.cam_view_mat,
+            &cab_root_view.proj_mat,
+            cab_root_view.near_z,
+            None,
+        );
+
+        let CabForwardHemiLighting {
+            sky_ambient: sky_cab,
+            ground_ambient: gnd_cab,
+            hemi_up,
+            directional_lights: cab_dirs,
+            local_lights: mut cab_locals,
+        } = build_cab_forward_hemi_lighting(ctx, cab, clustered, kf);
+
+        let cab_origin_arr = [cab.cam_origin.x, cab.cam_origin.y, cab.cam_origin.z];
+        if let Some(int_light) = self
+            .cabin_3d
+            .interior_point_light_for(backlight_intensity, cab_origin_arr)
+        {
+            if cab_locals.len() >= 16 {
+                cab_locals.truncate(15);
+            }
+            cab_locals.push(int_light);
+        }
+
+        let ss = host.world.vehicle_sound_snapshot(cab.player_car);
+        let gear = match ss.as_ref().map_or(0, |s| s.gear_20996) {
+            g if g < 0 => CabinGear::Reverse,
+            0 => CabinGear::Neutral,
+            g => CabinGear::Forward(g.clamp(1, 9) as u8),
+        };
+        let cab_cluster = graph.node(cab.cab_root).map(|n| n.cluster);
+        let glass_tex = cab_cluster
+            .and_then(|c| {
+                self.assets
+                    .find_texture_index(c, "glass.txr")
+                    .map(|i| (c, i))
+            })
+            .and_then(|(c, i)| self.assets.cached_texture_id(c, i, None));
+        let glass_env_tex = windscreen.filter(|ws| ws.has_env_capture()).and_then(|_| {
+            cab_cluster
+                .and_then(|c| {
+                    self.assets
+                        .find_texture_index(c, "glass_env.txr")
+                        .map(|i| (c, i))
+                })
+                .and_then(|(c, i)| self.assets.cached_texture_id(c, i, None))
+        });
+        let paint_rgb = host
+            .world
+            .core
+            .vehicles
+            .get(cab.player_car)
+            .and_then(|v| host.mod_vehicles.get_by_car_type(v.car_type))
+            .map(|e| e.paint_tint(cab.cab_sub_model))
+            .unwrap_or(match cab.cab_sub_model {
+                1 => [0.85, 0.24, 0.22],
+                2 => [0.22, 0.56, 0.30],
+                3 => [0.88, 0.78, 0.30],
+                _ => [1.0, 1.0, 1.0],
+            });
+
+        let wipers_active = cab.interp_wiper_rot_y.abs() > 0.02;
+        let shifter_norm = match gear {
+            CabinGear::Reverse => 0.0,
+            CabinGear::Neutral => 0.5,
+            CabinGear::Forward(g) => (0.55 + f32::from(g) * 0.05).clamp(0.55, 1.0),
+        };
+        let temp_norm = if cab.ignition_on {
+            (0.48 + 0.18 * cab.tacho_norm + 0.25 * cab.wear_norm).clamp(0.0, 1.0)
+        } else {
+            0.08
+        };
+        let oil_norm = if cab.ignition_on {
+            (0.35 + 0.45 * cab.tacho_norm - 0.20 * cab.wear_norm).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let air_norm = if cab.ignition_on {
+            (0.82 - if cab.brakes_on { 0.12 } else { 0.0 } - 0.15 * cab.wear_norm).clamp(0.2, 1.0)
+        } else {
+            0.55
+        };
+
+        let frame_state = Cabin3dFrameState {
+            view_matrix: cab_view_4x4,
+            proj_matrix: cab_dev_vp.proj_4x4,
+            pixel_viewport: PixelViewport {
+                x: 0,
+                y: 0,
+                width: ctx.w as i32,
+                height: ctx.h as i32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            logical_viewport: LogicalViewport {
+                x: 0.0,
+                y: 0.0,
+                width: ctx.w as f32,
+                height: ctx.h as f32,
+            },
+            vehicle_cam_origin: cab_origin_arr,
+            wheel_angle_rad: wheel_ang,
+            speed_norm: cab.speed_norm,
+            tacho_norm: cab.tacho_norm,
+            fuel_norm: cab.fuel_norm,
+            temp_norm,
+            oil_norm,
+            air_norm,
+            throttle_norm: cab.throttle_norm,
+            brake_norm: cab.brake_norm,
+            clutch_norm: cab.clutch_norm,
+            shifter_norm,
+            turn_stalk: 0.0,
+            wiper_stalk: if wipers_active { 1.0 } else { 0.0 },
+            wiper_rot_y: cab.interp_wiper_rot_y,
+            damage_fc_slot: cab.damage_fc_slot,
+            paint_rgb,
+            backlight_intensity,
+            show_glass: windscreen.is_some_and(WindscreenRainState::show_glass),
+            glass_tex,
+            glass_env_tex,
+            mirror_l_tex: side_mirror_rendered[0]
+                .then(|| engine.side_mirror_texture_id(SideMirrorSlot::Left))
+                .flatten(),
+            mirror_r_tex: side_mirror_rendered[1]
+                .then(|| engine.side_mirror_texture_id(SideMirrorSlot::Right))
+                .flatten(),
+            ignition: cab.ignition_on,
+            headlights: cab.headlight_mode > 0,
+            high_beam: cab.headlight_mode >= 2,
+            extra_lights: cab.extra_lights_on,
+            fuel_low: ss.as_ref().is_some_and(|s| s.fuel_20988 < 0.1),
+            handbrake: ss.as_ref().is_some_and(|s| s.cab_handbrake_15440 != 0),
+            trailer: cab.has_trailer,
+            auto_gearbox: ss.as_ref().is_some_and(|s| s.auto_gearbox_21024 != 0),
+            radar_installed: cab.radar_active,
+            radar_alert: cab.radar_active && cab.radar_signal > 0.0,
+            abs_installed: cab.abs_installed,
+            nitro_installed: cab.nitro_installed,
+            nitro_active: cab.nitro_active,
+            armor_installed: cab.armor_installed,
+            engine_upgraded: cab.engine_upgraded,
+            brakes_on: cab.brakes_on,
+            reversing: cab.reversing,
+            damage_high: cab.damage_high,
+            turn_left: false,
+            turn_right: false,
+            hazard: false,
+            parking_lights: cab.headlight_mode > 0,
+            wipers_active,
+            gear,
+        };
+
+        let hood_retail = self.cabin_3d.active_hood_mode() == Some(CabinPartMode::RetailB3d);
+        let wipers_retail = self.cabin_3d.active_wipers_mode() == Some(CabinPartMode::RetailB3d);
+        let mut cab_ov = SceneOverrides::default();
+        if hood_retail && let Some(did) = cab.damage_fc_node {
+            cab_ov.set_switch(graph, did, cab.damage_fc_slot);
+        }
+        if wipers_retail {
+            for name in ["Wiper", "Wiper1", "Wiper2", "WWiper", "WWiper1", "WWiper2"] {
+                if let Some(id) = graph.find_by_name(name) {
+                    cab_ov.set_hidden(id, false);
+                }
+            }
+            let wiper_ry = Mat3x4::rotation_y(cab.interp_wiper_rot_y);
+            for name in ["WiperSpace", "Wiper1Space", "Wiper2Space"] {
+                if let Some(sid) = graph.find_by_name(name)
+                    && let Some(rest_mat) = graph.node_local_matrix(sid)
+                {
+                    cab_ov.set_matrix(graph, sid, wiper_ry.mul_mat(&rest_mat));
+                }
+            }
+        }
+        let layered = LayeredOverrides::layered(ctx.base_overrides, &cab_ov);
+        let mut cab_compile_opts = DrawCompileOptions {
+            frame_time: ctx.frame_time,
+            camera_world_pos: Vec3::ZERO,
+            camera_yaw: 0.0,
+            ..DrawCompileOptions::default()
+        };
+        cab_compile_opts.material_caps.quality_level =
+            usize::try_from(cab.cab_sub_model).unwrap_or(0);
         let cab_params = FrameRenderParams {
             fog_override_disabled: true,
             disable_shadows: true,
             ..ctx.params
         };
-        let stats = if let Some((cl, main_scene_lamps)) = clustered {
-            // Deviation DEV-034: transform sun/moon/lightning + up to 4 highest-contribution
-            // non-player-headlight world lights into `CABINES.B3D` local space.
-            let hemi_up_raw = Vec3::new(0.0, 0.0, 1.0).transform_dir(&cab.truck_inv_rot);
-            let hemi_up_v = if hemi_up_raw.length_sq() > 1e-6 {
-                hemi_up_raw.normalized()
-            } else {
-                Vec3::new(0.0, 0.0, 1.0)
-            };
-            let mut cab_dirs: Vec<LightDesc> = Vec::with_capacity(cl.directional_lights.len());
-            for &(mut dl) in &cl.directional_lights {
-                let d_local = Vec3::new(dl.direction[0], dl.direction[1], dl.direction[2])
-                    .transform_dir(&cab.truck_inv_rot);
-                if d_local.length_sq() > 1e-6 {
-                    let dn = d_local.normalized();
-                    dl.direction = [dn.x, dn.y, dn.z];
-                }
-                cab_dirs.push(dl);
-            }
-            let mut cab_locals = select_top_cab_local_lights(
-                cl.cab_dynamic_lights.iter().chain(main_scene_lamps.iter()),
-                cab.player_world_pos,
-            );
-            for l in &mut cab_locals {
-                let pw = Vec3::new(l.position[0], l.position[1], l.position[2]);
-                let pc = pw.transform_point(&cab.truck_inv_rot) - cab.cam_origin;
-                l.position = [pc.x, pc.y, pc.z];
-                if l.kind == LightType::Spot {
-                    let dw = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
-                    let dc = dw.transform_dir(&cab.truck_inv_rot);
-                    if dc.length_sq() > 1e-6 {
-                        let dn = dc.normalized();
-                        l.direction = [dn.x, dn.y, dn.z];
-                    }
-                }
-                l.shadow_slot = -1;
-                l.shadow_strength = 0.0;
-            }
-            let kf = k as f32;
-            let sky_cab = [
-                (cl.sky_ambient[0] * 0.72 + kf * 0.28)
-                    .max(kf * 0.45)
-                    .clamp(0.0, 1.0),
-                (cl.sky_ambient[1] * 0.72 + kf * 0.28)
-                    .max(kf * 0.45)
-                    .clamp(0.0, 1.0),
-                (cl.sky_ambient[2] * 0.72 + kf * 0.28)
-                    .max(kf * 0.45)
-                    .clamp(0.0, 1.0),
-                1.0,
-            ];
-            let gnd_cab = [
-                (cl.ground_ambient[0] * 0.65 + kf * 0.22)
-                    .max(kf * 0.30)
-                    .clamp(0.0, 1.0),
-                (cl.ground_ambient[1] * 0.65 + kf * 0.22)
-                    .max(kf * 0.30)
-                    .clamp(0.0, 1.0),
-                (cl.ground_ambient[2] * 0.65 + kf * 0.22)
-                    .max(kf * 0.30)
-                    .clamp(0.0, 1.0),
-                1.0,
-            ];
-            engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
-                sky_ambient: sky_cab,
-                ground_ambient: gnd_cab,
-                hemi_up: [hemi_up_v.x, hemi_up_v.y, hemi_up_v.z],
-                directional_lights: &cab_dirs,
-                local_lights: &cab_locals,
-            });
-            let res = self.submitter.submit_compiled_frame(
-                engine,
-                &mut self.assets,
-                graph,
-                &vis,
-                &compiled,
-                &cab_params,
-                Some(ctx.vfs),
-            );
-            engine.end_forward_hemi_view();
-            res?
+        let (hood_len, wiper_len) = if hood_retail || wipers_retail {
+            let entry = self
+                .cab_hybrid_roots_cache
+                .entry(cab.cab_root)
+                .or_insert_with(|| find_cab_hybrid_roots(graph, cab.cab_root));
+            (entry.0.len(), entry.1.len())
         } else {
-            self.submitter.submit_compiled_frame(
-                engine,
-                &mut self.assets,
-                graph,
-                &vis,
-                &compiled,
-                &cab_params,
-                Some(ctx.vfs),
-            )?
+            (0, 0)
         };
+
+        engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+            sky_ambient: sky_cab,
+            ground_ambient: gnd_cab,
+            hemi_up,
+            directional_lights: &cab_dirs,
+            local_lights: &cab_locals,
+        });
+
+        let draw_res = (|| -> Result<usize, RenderError> {
+            let mut total = 0usize;
+            if hood_retail {
+                for i in 0..hood_len {
+                    let root = self.cab_hybrid_roots_cache[&cab.cab_root].0[i];
+                    total += self.submit_hybrid_retail_cab_part(
+                        engine,
+                        graph,
+                        layered,
+                        root,
+                        &cab_cam,
+                        ctx.eff_alpha,
+                        &cab_compile_opts,
+                        &cab_params,
+                        ctx.vfs,
+                    )?;
+                }
+                // Clear cab depth after exterior retail hood so its rear lip (`Y < 1.75`)
+                // never depth-clips through the 3D cabin dashboard (preserves retail painter order).
+                engine.clear(ClearFlags::DEPTH, [0.0; 4], 1.0, None);
+            }
+            total += self
+                .cabin_3d
+                .render_opaque_and_cutout(engine, &frame_state)?;
+            if wipers_retail {
+                for i in 0..wiper_len {
+                    let root = self.cab_hybrid_roots_cache[&cab.cab_root].1[i];
+                    total += self.submit_hybrid_retail_cab_part(
+                        engine,
+                        graph,
+                        layered,
+                        root,
+                        &cab_cam,
+                        ctx.eff_alpha,
+                        &cab_compile_opts,
+                        &cab_params,
+                        ctx.vfs,
+                    )?;
+                }
+            }
+            total += self.cabin_3d.render_translucent(engine, &frame_state)?;
+            Ok(total)
+        })();
+        engine.end_forward_hemi_view();
+        draw_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_hybrid_retail_cab_part(
+        &mut self,
+        engine: &mut RenderEngine,
+        graph: &openkor_scene::SceneGraph,
+        layered: LayeredOverrides<'_>,
+        root: NodeId,
+        cab_cam: &VisibilityCamera,
+        eff_alpha: f32,
+        compile_opts: &DrawCompileOptions,
+        params: &FrameRenderParams,
+        vfs: &dyn Vfs,
+    ) -> Result<usize, RenderError> {
+        let vis =
+            collect_visible_interpolated_with_overrides(graph, layered, root, cab_cam, eff_alpha);
+        if vis.packets.is_empty() {
+            return Ok(0);
+        }
+        let mut compiled = compile_scene_draws_with_overrides(
+            graph,
+            layered,
+            &vis,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            compile_opts,
+            |c| self.assets.palette_for_cluster(c),
+            |c, idx| self.assets.tex_meta(c, idx),
+            |c, idx| self.assets.mask_dims(c, idx),
+        );
+        // Override `CABINES.RES` `noz` so hybrid retail hood & wipers participate cleanly in the
+        // Reversed-Z depth buffer alongside the 3D `.glb` cabin shell (Deviation DEV-047).
+        for batch in &mut compiled.batches {
+            batch.material.z_enable = true;
+            batch.material.z_write_enable = true;
+            batch.material.z_func = SceneCompareFunc::LessEqual;
+        }
+        let stats = self.submitter.submit_compiled_frame(
+            engine,
+            &mut self.assets,
+            graph,
+            &vis,
+            &compiled,
+            params,
+            Some(vfs),
+        )?;
         Ok(stats.batches_submitted)
     }
 
@@ -2899,6 +4532,7 @@ impl LiveWorldRenderer {
                         unclipped_glass: None,
                         unclipped_fov_w: top_aspect,
                         hide_player,
+                        use_forward_hemi: false,
                     },
                 )?;
             }
@@ -3149,6 +4783,7 @@ impl LiveWorldRenderer {
             fog_override_disabled: self.fog_disabled,
             is_sky_pass: false,
             disable_shadows: true,
+            emissive_gain_override: None,
         };
         let extra_lights = [ctx.weather_out.directional_light];
         let map_cids: BTreeSet<ClusterId> = host
@@ -3334,6 +4969,15 @@ impl LiveWorldRenderer {
                 }
 
                 // 4. Nearby AI vehicles & hitched trailer (excluding player's own tractor).
+                let probe_root_view = PortalViewState::from_camera(&task.camera);
+                let probe_dev_vp =
+                    probe_root_view.to_device_viewport(&probe_root_view, probe_params.win_rect);
+                let (probe_view_4x4, _) = build_d3d_camera_matrices(
+                    &probe_root_view.cam_view_mat,
+                    &probe_root_view.proj_mat,
+                    probe_root_view.near_z,
+                    None,
+                );
                 for item in vehicle_items {
                     if item.is_player {
                         continue;
@@ -3346,6 +4990,37 @@ impl LiveWorldRenderer {
                     if (car_pos - plan.origin).length_sq() > 180.0 * 180.0
                         || !frustum_intersects_sphere(&task.frustum_planes, car_pos, 18.0)
                     {
+                        continue;
+                    }
+                    if let Some((mod_id, entry)) = self.ready_mod_vehicle(host, item) {
+                        let st = self.build_vehicle_3d_draw_state(
+                            host,
+                            item,
+                            entry,
+                            probe_view_4x4,
+                            probe_dev_vp.proj_4x4,
+                            PixelViewport {
+                                x: probe_dev_vp.rect[0],
+                                y: probe_dev_vp.rect[1],
+                                width: probe_dev_vp.rect[2],
+                                height: probe_dev_vp.rect[3],
+                                min_depth: 0.0,
+                                max_depth: 1.0,
+                            },
+                            LogicalViewport::new(
+                                0.0,
+                                0.0,
+                                plan.resolution as f32,
+                                plan.resolution as f32,
+                            ),
+                            None,
+                            false,
+                            true,
+                            &extra_lights,
+                            ctx.live_weather.env_amb_rgb,
+                        );
+                        let _ = self.vehicle_3d.render_opaque(engine, mod_id, &st)?;
+                        let _ = self.vehicle_3d.render_translucent(engine, mod_id, &st)?;
                         continue;
                     }
                     let parts = self.car_parts_cache.get(&item.car_type);
@@ -3526,6 +5201,24 @@ impl LiveWorldRenderer {
                 item.visual_world_mat.m[11],
             );
             if !frustum_intersects_sphere(frustum_planes, vpos, 18.0) {
+                continue;
+            }
+            if let Some((mod_id, entry)) = self.ready_mod_vehicle(host, item) {
+                let st = self.build_vehicle_3d_draw_state(
+                    host,
+                    item,
+                    entry,
+                    StageState::identity_matrix(),
+                    StageState::identity_matrix(),
+                    PixelViewport::full(1, 1),
+                    LogicalViewport::new(0.0, 0.0, 1.0, 1.0),
+                    None,
+                    false,
+                    false,
+                    &[],
+                    [0.0; 3],
+                );
+                let _ = self.vehicle_3d.render_shadows(engine, mod_id, &st)?;
                 continue;
             }
             let parts = self.car_parts_cache.get(&item.car_type);
@@ -3842,6 +5535,258 @@ fn scale_scissor_rect(r: ScissorRect, sx: f32, sy: f32, max_w: u32, max_h: u32) 
         width: x1.saturating_sub(x0),
         height: y1.saturating_sub(y0),
     }
+}
+
+/// Fixed physical-meter 3D side-mirror glass + asymmetric bezel quad in cab-local space (`+X`
+/// right, `+Y` forward, `+Z` up; Deviation DEV-047).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::live_game) struct SideMirrorQuad3d {
+    /// `[tl, tr, bl, br]` corners of the RTT glass surface in cab-local meters.
+    pub glass_corners: [[f32; 3]; 4],
+    /// `[tl, tr, bl, br]` corners of the surrounding sRGB `m16\mirr*.msk` bezel in cab-local meters.
+    pub bezel_corners: [[f32; 3]; 4],
+    /// Conservative cab-local AABB `(min, max)` enclosing the bezel quad for frustum culling.
+    pub aabb: ([f32; 3], [f32; 3]),
+    pub glass_w: f32,
+    pub glass_h: f32,
+    pub bezel_asset: &'static str,
+}
+
+/// Builds a perspective-correct fixed-meter 3D side-mirror quad and asymmetric `.msk` bezel
+/// anchored at cab-local `cab_anchor` (`mounted_off - cam_origin`). Never applies screen-space
+/// `look_t` scaling so rotating the camera produces natural 3D foreshortening (Deviation DEV-047).
+#[must_use]
+pub(in crate::live_game) fn build_retail_3d_side_mirror_quad(
+    cab_anchor: Vec3,
+    is_left: bool,
+    passenger: bool,
+    native_h: u32,
+) -> SideMirrorQuad3d {
+    let (glass_w, glass_h, tilt_deg) = if passenger {
+        (0.16_f32, 0.11_f32, 16.0_f32)
+    } else {
+        (0.18_f32, 0.44_f32, 18.0_f32)
+    };
+    let tilt = tilt_deg.to_radians();
+    let right = Vec3::new(
+        tilt.cos(),
+        if is_left { tilt.sin() } else { -tilt.sin() },
+        0.0,
+    );
+    let up = Vec3::new(0.0, 0.0, 1.0);
+
+    let hi_res = native_h >= 900;
+    let (fw, fh, ins_x, ins_y, gw, gh, bezel_asset) = match (is_left, hi_res) {
+        (true, true) => (
+            169.0_f32,
+            419.0,
+            14.0,
+            19.0,
+            126.0,
+            379.0,
+            "m16\\mirrlh.msk",
+        ),
+        (true, false) => (108.0_f32, 268.0, 9.0, 12.0, 81.0, 243.0, "m16\\mirrll.msk"),
+        (false, true) => (81.0_f32, 202.0, 14.0, 9.0, 60.0, 182.0, "m16\\mirrrh.msk"),
+        (false, false) => (50.0_f32, 126.0, 8.0, 6.0, 38.0, 114.0, "m16\\mirrrl.msk"),
+    };
+    let hw = glass_w * 0.5;
+    let hh = glass_h * 0.5;
+    let left_pad = glass_w * (ins_x / gw);
+    let right_pad = glass_w * ((fw - ins_x - gw) / gw);
+    let top_pad = glass_h * (ins_y / gh);
+    let bottom_pad = glass_h * ((fh - ins_y - gh) / gh);
+
+    let pt = |rx: f32, uz: f32| -> [f32; 3] {
+        let p = cab_anchor + right * rx + up * uz;
+        [p.x, p.y, p.z]
+    };
+    let glass_corners = [
+        pt(-hw, hh),  // tl
+        pt(hw, hh),   // tr
+        pt(-hw, -hh), // bl
+        pt(hw, -hh),  // br
+    ];
+    let bezel_corners = [
+        pt(-hw - left_pad, hh + top_pad),     // tl
+        pt(hw + right_pad, hh + top_pad),     // tr
+        pt(-hw - left_pad, -hh - bottom_pad), // bl
+        pt(hw + right_pad, -hh - bottom_pad), // br
+    ];
+    let mut bmin = bezel_corners[0];
+    let mut bmax = bezel_corners[0];
+    for c in &bezel_corners[1..] {
+        bmin[0] = bmin[0].min(c[0]);
+        bmin[1] = bmin[1].min(c[1]);
+        bmin[2] = bmin[2].min(c[2]);
+        bmax[0] = bmax[0].max(c[0]);
+        bmax[1] = bmax[1].max(c[1]);
+        bmax[2] = bmax[2].max(c[2]);
+    }
+    SideMirrorQuad3d {
+        glass_corners,
+        bezel_corners,
+        aabb: (bmin, bmax),
+        glass_w,
+        glass_h,
+        bezel_asset,
+    }
+}
+
+/// Triangulates `[tl, tr, bl, br]` corners into 6 `Vertex3D` vertices with standard non-flipped
+/// UVs (`u = 0..1` left-to-right, `v = 0..1` top-to-bottom).
+#[must_use]
+fn quad_corners_to_vertices(corners: [[f32; 3]; 4]) -> [Vertex3D; 6] {
+    let mk = |pos: [f32; 3], uv: [f32; 2]| Vertex3D {
+        pos,
+        normal: [0.0, -1.0, 0.0],
+        color: [255, 255, 255, 255],
+        uv0: uv,
+        uv1: uv,
+    };
+    let tl = mk(corners[0], [0.0, 0.0]);
+    let tr = mk(corners[1], [1.0, 0.0]);
+    let bl = mk(corners[2], [0.0, 1.0]);
+    let br = mk(corners[3], [1.0, 1.0]);
+    [tl, tr, bl, tr, br, bl]
+}
+
+/// Adaptive offscreen side-mirror RTT resolution `(width, height)` per preset, platform, and
+/// physical mirror aspect orientation (`portrait` for tall truck mirrors vs `landscape` for cars).
+#[must_use]
+pub(in crate::live_game) const fn side_mirror_rtt_size(
+    preset: openkor_ui::GraphicsPreset,
+    is_android: bool,
+    portrait: bool,
+) -> (u32, u32) {
+    if is_android || matches!(preset, openkor_ui::GraphicsPreset::Low) {
+        if portrait { (128, 256) } else { (192, 128) }
+    } else if matches!(preset, openkor_ui::GraphicsPreset::Ultra) {
+        if portrait { (384, 768) } else { (384, 256) }
+    } else if portrait {
+        (256, 512)
+    } else {
+        (256, 192)
+    }
+}
+
+/// Conservative clip-space frustum intersection test for a cab-local AABB `(bmin, bmax)`.
+/// Returns `false` when all 8 corners lie strictly outside any single D3D/wgpu clip half-space.
+#[must_use]
+pub(in crate::live_game) fn aabb_intersects_clip_frustum(
+    view_4x4: &[f32; 16],
+    proj_4x4: &[f32; 16],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+) -> bool {
+    let mul4 = |m: &[f32; 16], v: [f32; 4]| -> [f32; 4] {
+        [
+            m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
+            m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
+            m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
+            m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3],
+        ]
+    };
+    let mut out_behind = true;
+    let mut out_left = true;
+    let mut out_right = true;
+    let mut out_bottom = true;
+    let mut out_top = true;
+    let mut out_near = true;
+    let mut out_far = true;
+    for xi in 0..2 {
+        let x = if xi == 0 { bmin[0] } else { bmax[0] };
+        for yi in 0..2 {
+            let y = if yi == 0 { bmin[1] } else { bmax[1] };
+            for zi in 0..2 {
+                let z = if zi == 0 { bmin[2] } else { bmax[2] };
+                let view_p = mul4(view_4x4, [x, y, z, 1.0]);
+                let c = mul4(proj_4x4, view_p);
+                let w = c[3];
+                if w > 0.01 {
+                    out_behind = false;
+                }
+                if c[0] >= -w {
+                    out_left = false;
+                }
+                if c[0] <= w {
+                    out_right = false;
+                }
+                if c[1] >= -w {
+                    out_bottom = false;
+                }
+                if c[1] <= w {
+                    out_top = false;
+                }
+                if c[2] >= 0.0 {
+                    out_near = false;
+                }
+                if c[2] <= w {
+                    out_far = false;
+                }
+            }
+        }
+    }
+    !(out_behind || out_left || out_right || out_bottom || out_top || out_near || out_far)
+}
+
+/// Discovers top-most hybrid `retail_b3d` hood (`*Capot*`/`DamageFCKey`) and wiper (`*Wiper*`)
+/// subtrees beneath `cab_root` without descending into matched subtrees (avoiding double draws).
+fn find_cab_hybrid_roots(
+    graph: &openkor_scene::SceneGraph,
+    cab_root: NodeId,
+) -> (Vec<NodeId>, Vec<NodeId>) {
+    let mut hood_roots = Vec::new();
+    let mut wiper_roots = Vec::new();
+    let mut stack = Vec::new();
+    let mut visited = BTreeSet::new();
+    if let Some(root_node) = graph.node(cab_root) {
+        visited.insert(cab_root);
+        for slot in root_node.slots.iter().rev() {
+            for &ch in slot.iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = graph.node(nid) else {
+            continue;
+        };
+        if !node.alive {
+            continue;
+        }
+        let is_hood_name = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("capot") || lower == "damagefckey" || lower == "refer_damagefckey"
+        };
+        let is_wiper_name = |name: &str| name.to_ascii_lowercase().contains("wiper");
+
+        let (inst_target, inst_xform) = match &node.kind {
+            openkor_scene::SceneNodeKind::Instance {
+                target_ref,
+                transform_ref,
+                ..
+            } => (target_ref.as_str(), transform_ref.as_str()),
+            _ => ("", ""),
+        };
+        if is_hood_name(&node.name) || is_hood_name(inst_target) {
+            hood_roots.push(nid);
+            continue;
+        }
+        if is_wiper_name(&node.name) || is_wiper_name(inst_target) || is_wiper_name(inst_xform) {
+            wiper_roots.push(nid);
+            continue;
+        }
+        for slot in node.slots.iter().rev() {
+            for &ch in slot.iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+    (hood_roots, wiper_roots)
 }
 
 #[cfg(test)]

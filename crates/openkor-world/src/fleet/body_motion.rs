@@ -19,6 +19,7 @@ use openkor_physics::chassis_step::{
     FixedPointImpulseInput, MovingPointImpulseInput, body_fixed_point_impulse,
     body_moving_point_impulse,
 };
+use openkor_physics::collision_solver::CollisionSolverMode;
 
 use super::registry::MoverFleet;
 use super::sweeps::ContactSet;
@@ -190,6 +191,7 @@ impl MoverFleet {
             // Retail `Points_Add(second=1)` unconditionally activates the point (`activeFlags[n] = 1`).
             b.active_flags.push(1);
         }
+        b.invalidate_modern_hull();
     }
 
     /// Mirrors `Points_ActivateAll` (sets all `active_flags` to `1`).
@@ -210,6 +212,7 @@ impl MoverFleet {
         b.planes = out.planes[..n].to_vec();
         b.box_bounds = out.box_bounds;
         b.min_plane_dist = out.min_plane_dist;
+        b.invalidate_modern_hull();
     }
 
     /// Mirrors `Body_ResetPoints` (`moving_bodies.cpp:2268-2300`):
@@ -220,6 +223,9 @@ impl MoverFleet {
         let Some(hist_idx) = self.get(id).map(|b| b.item.hist_idx_1432) else {
             return;
         };
+        if let Some(b) = self.get_mut(id) {
+            b.invalidate_modern_hull();
+        }
         if hist_idx > 0 {
             self.activate_all_points(id);
             if (flags & 6) != 0
@@ -864,55 +870,73 @@ impl MoverFleet {
                 }
             }
             BodySettleBranch::RestPose => {
-                let Some((saved_room, mat548, flags1196, room, q912_nrm_z, ground, q912_mover)) =
-                    self.get(id).map(|b| {
-                        (
-                            b.item.saved_room,
-                            b.item.mat548,
-                            b.item.flags_1196,
-                            b.item.room,
-                            f64::from(b.item.q912.normal.z),
-                            b.item.flags_892,
-                            b.item.q912.hit_mover,
-                        )
-                    })
+                let is_modern = self.collision_solver() == CollisionSolverMode::Modern;
+                let Some((
+                    saved_room,
+                    mat548,
+                    mat500,
+                    flags1196,
+                    room,
+                    q912_nrm_z,
+                    ground,
+                    q912_mover,
+                )) = self.get(id).map(|b| {
+                    (
+                        b.item.saved_room,
+                        b.item.mat548,
+                        b.item.mat500,
+                        b.item.flags_1196,
+                        b.item.room,
+                        f64::from(b.item.q912.normal.z),
+                        b.item.flags_892,
+                        b.item.q912.hit_mover,
+                    )
+                })
                 else {
                     return;
                 };
-                self.set_position_v35(id, saved_room, &mat548, host);
-                if (flags1196 & 2) != 0 {
-                    match res.rest_probe {
-                        BodyRestProbeKind::None => {}
-                        BodyRestProbeKind::ProbeGround => {
-                            self.probe_ground(id, false, host);
-                        }
-                        BodyRestProbeKind::RayCast => {
-                            if let Some(probe) = host.query_scene(
-                                SceneQueryKind::RestRay,
-                                Some(id),
-                                room,
-                                v3(res.ray_from),
-                                v3(res.ray_to),
-                                0.0,
-                            ) {
-                                // Retail checks `probe.pb116 == NULL` and `q912.normal.z > 0.6` (`moving_bodies.cpp:2690`).
-                                // `probe.hit_node` holds portal neighbor room (`pb104`), not a moving body.
-                                if probe.hit_mover.is_none() && q912_nrm_z > REST_RAY_MIN_NORMAL_Z {
-                                    self.onto_plane(
-                                        id,
-                                        arr3(probe.point),
-                                        arr3(probe.normal),
-                                        false,
-                                        host,
-                                    );
+                // Deviation DEV-049: in Modern mode, restrict `RestPose` rollback to upward
+                // static support surfaces (`q912.normal.z > 0.6`), never rolling back wall slides.
+                if is_modern && (q912_nrm_z <= REST_RAY_MIN_NORMAL_Z || q912_mover.is_some()) {
+                    self.set_position_v35(id, room, &mat500, host);
+                } else {
+                    self.set_position_v35(id, saved_room, &mat548, host);
+                    if (flags1196 & 2) != 0 {
+                        match res.rest_probe {
+                            BodyRestProbeKind::None => {}
+                            BodyRestProbeKind::ProbeGround => {
+                                self.probe_ground(id, false, host);
+                            }
+                            BodyRestProbeKind::RayCast => {
+                                if let Some(probe) = host.query_scene(
+                                    SceneQueryKind::RestRay,
+                                    Some(id),
+                                    room,
+                                    v3(res.ray_from),
+                                    v3(res.ray_to),
+                                    0.0,
+                                ) {
+                                    // Retail checks `probe.pb116 == NULL` and `q912.normal.z > 0.6` (`moving_bodies.cpp:2690`).
+                                    // `probe.hit_node` holds portal neighbor room (`pb104`), not a moving body.
+                                    if probe.hit_mover.is_none()
+                                        && q912_nrm_z > REST_RAY_MIN_NORMAL_Z
+                                    {
+                                        self.onto_plane(
+                                            id,
+                                            arr3(probe.point),
+                                            arr3(probe.normal),
+                                            false,
+                                            host,
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (ground == 0 || q912_mover.is_none())
-                        && let Some(b) = self.get_mut(id)
-                    {
-                        b.item.settled_1192 = 1;
+                        if (ground == 0 || q912_mover.is_none())
+                            && let Some(b) = self.get_mut(id)
+                        {
+                            b.item.settled_1192 = 1;
+                        }
                     }
                 }
             }
@@ -1061,9 +1085,51 @@ impl MoverFleet {
     /// Mirrors `Item_FlightSpeeds` (`moving_items.cpp:1003-1011`):
     /// passes `(flight_dt_1448, step_dt_1452)` and stores `out.spin_len` in `spin_len_1444`.
     pub fn flight_speeds(&mut self, id: MoverId) {
+        let is_modern = self.collision_solver() == CollisionSolverMode::Modern;
         let Some(b) = self.get_mut(id) else {
             return;
         };
+        if is_modern {
+            // Deviation DEV-049: advance continuation substeps with remaining `step_dt_1452`
+            // and project remaining `frame_move_3148` out of already-hit static wall planes.
+            let t = f64::from(b.item.step_dt_1452.max(0.0));
+            let mut fm = [
+                t * f64::from(b.item.vel[0]),
+                t * f64::from(b.item.vel[1]),
+                t * f64::from(b.item.vel[2]),
+            ];
+            let max_i = b.item.hist_idx_1432.min(4);
+            for q in b.item.step_queries.iter().take(max_i + 1) {
+                if q.hit_mover.is_some() {
+                    continue;
+                }
+                let nx = f64::from(q.normal.x);
+                let ny = f64::from(q.normal.y);
+                let nz = f64::from(q.normal.z);
+                let n2 = nx * nx + ny * ny + nz * nz;
+                if n2 > 0.25 && nz <= 0.7 {
+                    let inv_n = 1.0 / openkor_math::safe_sqrt(n2);
+                    let ux = nx * inv_n;
+                    let uy = ny * inv_n;
+                    let uz = nz * inv_n;
+                    let dn = fm[0] * ux + fm[1] * uy + fm[2] * uz;
+                    if dn < 0.0 {
+                        fm[0] -= dn * ux;
+                        fm[1] -= dn * uy;
+                        fm[2] -= dn * uz;
+                    }
+                }
+            }
+            let fs = [
+                (t * f64::from(b.item.local_spin[0])) as f32,
+                (t * f64::from(b.item.local_spin[1])) as f32,
+                (t * f64::from(b.item.local_spin[2])) as f32,
+            ];
+            b.item.frame_move_3148 = [fm[0] as f32, fm[1] as f32, fm[2] as f32];
+            b.item.frame_spin_3160 = fs;
+            b.item.spin_len_1444 = v3(fs).length() as f32;
+            return;
+        }
         let out = item_flight_speeds(
             b.item.on_rail_1676,
             b.item.flight_dt_1448,
@@ -1083,20 +1149,32 @@ impl MoverFleet {
     /// Mirrors `Item_EndLeg` (`moving_items.cpp:1575-1609`).
     /// Returns `done` (`true` when `hist_idx > max_hist + extra_hist` and leg fell back to `mat548`).
     pub fn end_leg<H: SceneHost>(&mut self, id: MoverId, host: &mut H) -> bool {
-        let Some((hist_idx, limit, saved_room, pos584, mat1696, mat548, vel, world_spin, inertia)) =
-            self.get(id).map(|b| {
-                (
-                    b.item.hist_idx_1432,
-                    b.item.max_hist_1680 + b.item.extra_hist_1684,
-                    b.item.saved_room,
-                    v3(b.pos584()),
-                    b.item.mat1696,
-                    b.item.mat548,
-                    b.item.vel,
-                    b.item.world_spin,
-                    b.item.inertia_v404,
-                )
-            })
+        let is_modern = self.collision_solver() == CollisionSolverMode::Modern;
+        let Some((
+            hist_idx,
+            limit,
+            saved_room,
+            pos584,
+            mat1696,
+            mat1792,
+            mat548,
+            vel,
+            world_spin,
+            inertia,
+        )) = self.get(id).map(|b| {
+            (
+                b.item.hist_idx_1432,
+                b.item.max_hist_1680 + b.item.extra_hist_1684,
+                b.item.saved_room,
+                v3(b.pos584()),
+                b.item.mat1696,
+                b.item.mat1792,
+                b.item.mat548,
+                b.item.vel,
+                b.item.world_spin,
+                b.item.inertia_v404,
+            )
+        })
         else {
             return false;
         };
@@ -1109,6 +1187,21 @@ impl MoverFleet {
                 found.unwrap_or(saved_room),
                 oow,
                 mat1696,
+                Some(v3(vel).length() as f32),
+            )
+        } else if is_modern
+            && mat1792.m.iter().all(|c| c.is_finite())
+            && !check_point_xy_out_of_box([mat1792.m[9], mat1792.m[10], mat1792.m[11]], 10_000.0)
+        {
+            // Deviation DEV-049: commit valid continuation pose `mat1792` instead of
+            // rolling back to pre-frame `mat548` when the 4-substep budget is exhausted.
+            let new_pos = Vec3::new(mat1792.m[9], mat1792.m[10], mat1792.m[11]);
+            let (found, oow) = host.lookup_room_with_flag(saved_room, pos584, new_pos);
+            (
+                false,
+                found.unwrap_or(saved_room),
+                oow,
+                mat1792,
                 Some(v3(vel).length() as f32),
             )
         } else {

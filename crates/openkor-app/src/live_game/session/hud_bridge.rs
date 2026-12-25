@@ -266,7 +266,6 @@ impl LiveGameSession {
             return snap;
         }
 
-        let type_groups = self.host.world.core.catalog.types.type_groups;
         if let Some(pcar) = self
             .host
             .world
@@ -308,8 +307,8 @@ impl LiveGameSession {
             snap.fuel_norm = dash.fuel_20988.clamp(0.0, 1.0);
             snap.wear_norm = dash.wear_20992.clamp(0.0, 1.0);
 
-            let is_passenger_car =
-                hl.has_cab && hl.cab_type >= type_groups[1] && hl.cab_type < type_groups[2];
+            let is_passenger_car = hl.has_cab
+                && self.host.world.core.catalog.types.category_of(hl.cab_type) == Some(0);
             snap.lights = HudLightsData {
                 cab_type: hl.cab_type,
                 is_passenger_car,

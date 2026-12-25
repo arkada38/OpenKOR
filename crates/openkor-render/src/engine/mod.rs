@@ -22,8 +22,9 @@ use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
 use crate::types::{
     AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, ReflectionQuality,
-    RenderConfig, RenderDebugView, RenderError, ScissorRect, ShadowQuality, StageState,
-    StaticBufferId, TextureId, WarmupOptions, resolve_auto_render_scale, sanitize_render_scale,
+    RenderConfig, RenderDebugView, RenderError, ScissorRect, ShadowQuality, SideMirrorSlot,
+    StageState, StaticBufferId, TextureId, WarmupOptions, resolve_auto_render_scale,
+    sanitize_render_scale,
 };
 
 mod init;
@@ -223,6 +224,15 @@ enum PendingOp {
     GenerateEnvProbeMips {
         face: u8,
     },
+    BeginSideMirror {
+        slot: SideMirrorSlot,
+        clear: bool,
+        clear_color: [f32; 4],
+    },
+    EndSideMirror,
+    ResolveSideMirror {
+        slot: SideMirrorSlot,
+    },
     BeginPrepass {
         clear: bool,
     },
@@ -414,6 +424,24 @@ struct ActiveEnvProbeFace {
     clear_color: [f32; 4],
     staged: bool,
     needs_clear: bool,
+}
+
+struct ActiveSideMirror {
+    slot: SideMirrorSlot,
+    clear_color: [f32; 4],
+    staged: bool,
+    needs_clear: bool,
+}
+
+struct SideMirrorTarget {
+    width: u32,
+    height: u32,
+    _hdr_tex: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
+    hdr_blit_bg: wgpu::BindGroup,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    resolved_tex_id: TextureId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,6 +695,7 @@ pub struct RenderEngine {
     shadow_targets: ShadowTargets,
     spot_shadow_targets: SpotShadowTargets,
     env_probe_targets: EnvProbeTargets,
+    side_mirror_targets: [Option<SideMirrorTarget>; 2],
     shadow_cmp_sampler: wgpu::Sampler,
     env_linear_sampler: wgpu::Sampler,
     shadow_ub: wgpu::Buffer,
@@ -689,6 +718,7 @@ pub struct RenderEngine {
     atmospheric_fog_enabled: bool,
     active_shadow_pass: Option<ActiveShadowPass>,
     active_env_probe_face: Option<ActiveEnvProbeFace>,
+    active_side_mirror: Option<ActiveSideMirror>,
     active_render_phase: ActiveRenderPhase,
     prepass_ready_this_frame: bool,
     ao_ready_this_frame: bool,
@@ -700,6 +730,7 @@ pub struct RenderEngine {
     identity_blit_bg: wgpu::BindGroup,
     identity_hdr_blit_offset: u32,
     identity_env_mip_blit_offset: u32,
+    identity_linear_resolve_blit_offset: u32,
     msaa_color_valid: bool,
     depth_valid: bool,
     depth_1x_valid: bool,
@@ -1020,9 +1051,10 @@ impl RenderEngine {
 
         let identity_hdr_blit_offset = (small_uniform_stride_words * 4) as u32;
         let identity_env_mip_blit_offset = identity_hdr_blit_offset * 2;
+        let identity_linear_resolve_blit_offset = identity_hdr_blit_offset * 3;
         let identity_blit_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-identity-blit-ub"),
-            size: u64::from(identity_hdr_blit_offset) * 3,
+            size: u64::from(identity_hdr_blit_offset) * 4,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1048,6 +1080,17 @@ impl RenderEngine {
             &identity_blit_ub,
             u64::from(identity_env_mip_blit_offset),
             bytemuck::cast_slice(&id_env_mip_words),
+        );
+        let id_linear_resolve_words = pack_blit_uniforms_mode(
+            [0.0, 0.0, 1.0, 1.0],
+            true,
+            BlitColorMode::ResolveLinearOnly,
+            GlassRefractMode::Off,
+        );
+        queue.write_buffer(
+            &identity_blit_ub,
+            u64::from(identity_linear_resolve_blit_offset),
+            bytemuck::cast_slice(&id_linear_resolve_words),
         );
         let identity_blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-identity-blit-bg"),
@@ -1214,6 +1257,7 @@ impl RenderEngine {
             shadow_targets,
             spot_shadow_targets,
             env_probe_targets,
+            side_mirror_targets: [None, None],
             shadow_cmp_sampler,
             env_linear_sampler,
             shadow_ub,
@@ -1236,6 +1280,7 @@ impl RenderEngine {
             atmospheric_fog_enabled: false,
             active_shadow_pass: None,
             active_env_probe_face: None,
+            active_side_mirror: None,
             active_render_phase: ActiveRenderPhase::Scene,
             prepass_ready_this_frame: false,
             ao_ready_this_frame: false,
@@ -1246,6 +1291,7 @@ impl RenderEngine {
             identity_blit_bg,
             identity_hdr_blit_offset,
             identity_env_mip_blit_offset,
+            identity_linear_resolve_blit_offset,
             msaa_color_valid: true,
             depth_valid: true,
             depth_1x_valid: false,
@@ -1372,6 +1418,7 @@ impl RenderEngine {
         );
         if new_w != self.targets.hdr_width || new_h != self.targets.hdr_height {
             self.active_env_probe_face = None;
+            self.active_side_mirror = None;
             self.active_render_phase = ActiveRenderPhase::Scene;
             self.prepass_ready_this_frame = false;
             self.ao_ready_this_frame = false;
@@ -1453,6 +1500,7 @@ impl RenderEngine {
         }
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.flush();
         self.shadow_quality = quality;
         if req_layers == 0 || req_res == 0 {
@@ -1608,6 +1656,7 @@ impl RenderEngine {
             return;
         }
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
@@ -1868,7 +1917,170 @@ impl RenderEngine {
         if let Some(spot) = &self.spot_shadow_targets.active {
             total += (spot.layout.width as u64) * (spot.layout.height as u64) * 4;
         }
+        for mirror in self.side_mirror_targets.iter().flatten() {
+            // Rgba16Float (8 B) + Depth32Float (4 B) + resolved Rgba8UnormSrgb (4 B) = 16 B/px.
+            total += (mirror.width as u64) * (mirror.height as u64) * 16;
+        }
         total
+    }
+
+    /// Returns the resolved `Rgba8UnormSrgb` [`TextureId`] for a 3D side-mirror slot if allocated.
+    #[must_use]
+    pub fn side_mirror_texture_id(&self, slot: SideMirrorSlot) -> Option<TextureId> {
+        self.side_mirror_targets[slot.index()]
+            .as_ref()
+            .map(|t| t.resolved_tex_id)
+    }
+
+    /// Returns `true` when at least one lazy 3D side-mirror RTT target is currently allocated.
+    #[must_use]
+    pub fn has_side_mirror_targets(&self) -> bool {
+        self.side_mirror_targets.iter().any(Option::is_some)
+    }
+
+    /// Frees all lazily allocated 3D side-mirror HDR, depth, and resolved sRGB textures.
+    pub fn clear_side_mirror_targets(&mut self) {
+        self.active_side_mirror = None;
+        if self.side_mirror_targets.iter().all(Option::is_none) {
+            return;
+        }
+        self.flush();
+        for idx in 0..self.side_mirror_targets.len() {
+            if let Some(target) = self.side_mirror_targets[idx].take() {
+                self.destroy_texture(target.resolved_tex_id);
+            }
+        }
+    }
+
+    pub(super) fn ensure_side_mirror_target(
+        &mut self,
+        slot: SideMirrorSlot,
+        width: u32,
+        height: u32,
+    ) {
+        let max_dim = self.adapter_info.max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
+        let idx = slot.index();
+        if self.side_mirror_targets[idx]
+            .as_ref()
+            .is_some_and(|t| t.width == w && t.height == h)
+        {
+            return;
+        }
+        if self.side_mirror_targets[idx].is_some() {
+            self.flush();
+            if let Some(old) = self.side_mirror_targets[idx].take() {
+                self.destroy_texture(old.resolved_tex_id);
+            }
+        }
+
+        let hdr_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-side-mirror-hdr"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_blit_bg = create_tex_sampler_bg(
+            &self.device,
+            "openkor-side-mirror-hdr-blit-bg",
+            &self.pipeline.blit_tex_bgl,
+            &hdr_view,
+            &self.blit_linear_sampler,
+        );
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-side-mirror-depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let resolved_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("openkor-side-mirror-resolved-srgb"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let resolved_view = resolved_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        // Initialize resolved target to opaque black once on creation so sampling before the
+        // first mirror capture never observes undefined VRAM.
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("openkor-side-mirror-init-clear-enc"),
+            });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("openkor-side-mirror-init-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &resolved_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+        self.queue.submit(core::iter::once(encoder.finish()));
+
+        let (resolved_tex_id, slot_idx) = self.alloc_texture_slot();
+        let view_gen = self.next_view_gen;
+        self.next_view_gen = self.next_view_gen.wrapping_add(1);
+        self.textures[slot_idx].entry = Some(GpuTexture {
+            texture: resolved_tex,
+            view: resolved_view,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: w,
+            height: h,
+            mip_count: 1,
+            has_color_key: false,
+            view_gen,
+            used_in_epoch: 0,
+        });
+
+        self.side_mirror_targets[idx] = Some(SideMirrorTarget {
+            width: w,
+            height: h,
+            _hdr_tex: hdr_tex,
+            hdr_view,
+            hdr_blit_bg,
+            _depth_tex: depth_tex,
+            depth_view,
+            resolved_tex_id,
+        });
     }
 
     /// Updates dynamic environment cubemap & wet-road reflection quality, reallocating the
@@ -1897,6 +2109,7 @@ impl RenderEngine {
             return;
         }
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
@@ -2052,6 +2265,7 @@ impl RenderEngine {
             return self.targets.msaa_samples;
         }
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
@@ -2342,6 +2556,7 @@ impl RenderEngine {
 
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
@@ -2370,11 +2585,13 @@ impl RenderEngine {
     pub fn suspend_surface(&mut self) {
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.active_render_phase = ActiveRenderPhase::Scene;
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
         self.has_prev_camera_pose = false;
         self.flush();
+        self.clear_side_mirror_targets();
         self.targets.prepass = None;
         self.targets.ao = None;
         self.targets.ssr = None;

@@ -6,11 +6,13 @@
 //! (`src/truck/helicopter.cpp`) with lossless dual-locale CP1251 save name
 //! preservation (`"Прицеп3"`, `"Б.СОХР"`, `"Helicopter"`, `"QSAVE"`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use openkor_formats::cfbf::{CfbfError, CfbfStorage, OpenMode};
 use openkor_formats::cp1251::{decode_cp1251, encode_cp1251};
+use openkor_formats::ini::IniDocument;
 use openkor_formats::wire::truck::{
     KeyBindings376, NamedStreamHdr256, Pl1Avatar8, Pl1StateStreamV6, Pl1TimeStream, SaveThumbHdr100,
 };
@@ -40,6 +42,9 @@ pub const SAVE_STREAM_STAT: &str = "stat";
 pub const SAVE_STREAM_ANM: &str = "anm";
 /// Save sub-storage stream holding [`Pl1Thumbnail`] (`100 + 72 * 54 = 3988` bytes).
 pub const SAVE_STREAM_CONT: &str = "cont";
+/// Optional OpenKOR modular-vehicle remap stream (`[CAR_TYPES]` + `[VEHICLE_DESCRS]`).
+/// Omitted completely from vanilla saves so retail `.pl1` files remain 100% byte-identical.
+pub const SAVE_STREAM_OKOR_VEH: &str = "OKOR_VEH";
 
 /// Retail save thumbnail dimensions (`Shell_WriteThumbnail(..., 72, 54, ...)`).
 pub const THUMB_WIDTH: usize = 72;
@@ -272,7 +277,117 @@ impl Pl1Thumbnail {
     }
 }
 
-/// Complete five-stream payload of a single `.pl1` saved game (`listofgames/<saveName>`).
+/// Saved `CarTypeCatalog` index mapping for one modular vehicle (`[CAR_TYPES]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OkorVehCarTypeEntry {
+    pub vehicle_id: String,
+    pub inherit_retail_name: String,
+}
+
+/// Saved `AiWorld::vehicles` index mapping for one modular vehicle descriptor (`[VEHICLE_DESCRS]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OkorVehDescrEntry {
+    pub vehicle_id: String,
+    pub paint_slot: i32,
+    pub inherit_retail_name: String,
+}
+
+/// Conditional OpenKOR modular-vehicle index remap table persisted in CFBF stream `OKOR_VEH`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OkorVehMap {
+    pub car_types: BTreeMap<usize, OkorVehCarTypeEntry>,
+    pub vehicle_descrs: BTreeMap<usize, OkorVehDescrEntry>,
+}
+
+impl OkorVehMap {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.car_types.is_empty() && self.vehicle_descrs.is_empty()
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = String::new();
+        out.push_str("[CAR_TYPES]\n");
+        for (idx, entry) in &self.car_types {
+            out.push_str(&format!(
+                "{idx} = {}|{}\n",
+                entry.vehicle_id, entry.inherit_retail_name
+            ));
+        }
+        out.push_str("\n[VEHICLE_DESCRS]\n");
+        for (idx, entry) in &self.vehicle_descrs {
+            out.push_str(&format!(
+                "{idx} = {}|{}|{}\n",
+                entry.vehicle_id, entry.paint_slot, entry.inherit_retail_name
+            ));
+        }
+        out.into_bytes()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Pl1SaveError> {
+        let doc = IniDocument::parse(bytes);
+        let mut out = Self::default();
+        for k_bytes in doc.section_keys(b"CAR_TYPES") {
+            let Some(v_bytes) = doc.get_bytes(b"CAR_TYPES", k_bytes) else {
+                continue;
+            };
+            let k_str = std::str::from_utf8(k_bytes)
+                .map_err(|_| Pl1SaveError::InvalidStream("OKOR_VEH non-UTF8 CAR_TYPES key"))?;
+            let v_str = std::str::from_utf8(v_bytes)
+                .map_err(|_| Pl1SaveError::InvalidStream("OKOR_VEH non-UTF8 CAR_TYPES val"))?;
+            let Ok(idx) = k_str.trim().parse::<usize>() else {
+                continue;
+            };
+            let mut parts = v_str.split('|');
+            let Some(vehicle_id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let inherit_retail_name = parts.next().map_or("", str::trim).to_owned();
+            out.car_types.insert(
+                idx,
+                OkorVehCarTypeEntry {
+                    vehicle_id: vehicle_id.to_owned(),
+                    inherit_retail_name,
+                },
+            );
+        }
+        for k_bytes in doc.section_keys(b"VEHICLE_DESCRS") {
+            let Some(v_bytes) = doc.get_bytes(b"VEHICLE_DESCRS", k_bytes) else {
+                continue;
+            };
+            let k_str = std::str::from_utf8(k_bytes)
+                .map_err(|_| Pl1SaveError::InvalidStream("OKOR_VEH non-UTF8 VEHICLE_DESCRS key"))?;
+            let v_str = std::str::from_utf8(v_bytes)
+                .map_err(|_| Pl1SaveError::InvalidStream("OKOR_VEH non-UTF8 VEHICLE_DESCRS val"))?;
+            let Ok(idx) = k_str.trim().parse::<usize>() else {
+                continue;
+            };
+            let mut parts = v_str.split('|');
+            let Some(vehicle_id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let paint_slot = parts
+                .next()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 5);
+            let inherit_retail_name = parts.next().map_or("", str::trim).to_owned();
+            out.vehicle_descrs.insert(
+                idx,
+                OkorVehDescrEntry {
+                    vehicle_id: vehicle_id.to_owned(),
+                    paint_slot,
+                    inherit_retail_name,
+                },
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// Complete five-stream payload (plus optional `OKOR_VEH` remap stream) of a single `.pl1`
+/// saved game (`listofgames/<saveName>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pl1SaveStreams {
     /// Raw `XAI` (`TOTL`) bytes consumed/produced by `openkor_ai::world::AiWorld`.
@@ -285,6 +400,8 @@ pub struct Pl1SaveStreams {
     pub resources: WorldResourceTable,
     /// Optional save thumbnail (`cont`, 3988 bytes).
     pub thumbnail: Option<Pl1Thumbnail>,
+    /// Conditional modular-vehicle remap stream (`OKOR_VEH`), omitted when vanilla-only.
+    pub okor_veh: Option<OkorVehMap>,
 }
 
 /// High-level VFS-backed wrapper over a `.pl1` CFBF player profile.
@@ -429,12 +546,19 @@ impl Pl1Profile {
             Err(err) => return Err(err.into()),
         };
 
+        let okor_veh = match entry.read_stream_all(SAVE_STREAM_OKOR_VEH) {
+            Ok(bytes) => Some(OkorVehMap::decode(&bytes)?),
+            Err(CfbfError::NotFound) => None,
+            Err(err) => return Err(err.into()),
+        };
+
         Ok(Pl1SaveStreams {
             xai_bytes,
             env,
             stat,
             resources,
             thumbnail,
+            okor_veh,
         })
     }
 
@@ -472,6 +596,11 @@ impl Pl1Profile {
             None => Pl1Thumbnail::blank().encode(),
         };
         write_stream_exact(&entry, SAVE_STREAM_CONT, &thumb_bytes)?;
+        if let Some(ref okor_veh) = streams.okor_veh
+            && !okor_veh.is_empty()
+        {
+            write_stream_exact(&entry, SAVE_STREAM_OKOR_VEH, &okor_veh.encode())?;
+        }
         self.root.commit()?;
         Ok(())
     }

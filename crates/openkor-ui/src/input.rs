@@ -9,8 +9,8 @@ use crate::hud::{
     ContextPanelSnapshot, HudSnapshot, MapMode, TopHudConfig, top_dash_bar_layout_ex,
 };
 use crate::openkor_settings::{
-    GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, ReflectionQuality,
-    ShadowQuality,
+    CollisionPhysicsMode, GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings,
+    ReflectionQuality, ShadowQuality,
 };
 use openkor_vfs::Vfs;
 
@@ -91,6 +91,7 @@ pub enum UiInputEvent {
         vk: u8,
         pressed: bool,
         shift: bool,
+        ctrl: bool,
     },
     TextInput(String),
     PointerMove {
@@ -385,6 +386,12 @@ impl UiOptions {
             look_to_apex: self.openkor.look_to_apex,
             cab_inertia_pct: self.openkor.cab_inertia_pct,
         }
+    }
+
+    /// Builds a [`UiAction::SetOpenKorCollisionSolver`] reflecting the active `[PHYSICS]` mode.
+    #[must_use]
+    pub fn collision_solver_action(&self) -> UiAction {
+        UiAction::SetOpenKorCollisionSolver(self.openkor.collision_solver)
     }
 
     /// Builds a [`UiAction::SetPresentationPacing`] reflecting the active `openkor` display settings.
@@ -722,10 +729,20 @@ pub enum UiAction {
         look_to_apex: bool,
         cab_inertia_pct: u32,
     },
+    /// Update OpenKOR collision physics solver mode (`openkor.ini` `[PHYSICS]`, Deviation DEV-049).
+    SetOpenKorCollisionSolver(CollisionPhysicsMode),
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),
-    /// Hot-reload `materials.ini` layers & PBR sidecar maps via `Vfs` without restarting (`dev_menu` Tab 5, Deviation DEV-045).
+    /// Hot-reload `materials.ini` layers, PBR sidecar maps, and active 3D `.glb` cabin via `Vfs` without restarting (`Ctrl+F5` / `dev_menu` Tab 5, Deviation DEV-045 / DEV-047).
     DevReloadMaterials,
+    /// Toggle transient 0.5 s wall-clock auto-reload polling for the active 3D `.glb` cabin (`dev_menu` Tab 5, never persisted).
+    SetDevCabinAutoReload(bool),
+    /// Cycle named interior camera presets (`Cam_*` nodes in active 3D `.glb` cabin, `Ctrl+F6` / `dev_menu` Tab 5, Deviation DEV-047).
+    CycleCabinCamera,
+    /// Toggle quick lean-out interior camera (`Cam_LeanOutL` / `Cam_LeanOutR` ↔ `Cam_Driver`, `Ctrl+Shift+F6`, Deviation DEV-047).
+    ToggleCabinLeanOut,
+    /// Reset active 3D cabin camera preset to `Cam_Driver` and recenter look/seat offset (`Ctrl+Home`, Deviation DEV-047).
+    ResetCabinSeatOffset,
     /// Run a `.scn` scenario file inside the live session (`dev_menu` Tab 6).
     DevRunScenarioFile { path: String },
     /// Stop any running live `.scn` scenario (`dev_menu` Tab 6).

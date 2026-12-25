@@ -9,6 +9,7 @@ pub mod b3d;
 pub mod cfbf;
 pub mod cp1251;
 pub mod font;
+pub mod gltf;
 pub mod gzip;
 pub mod ini;
 pub mod msk;
@@ -18,6 +19,7 @@ pub mod png;
 pub mod resource;
 pub mod scene_res;
 pub mod txr;
+pub mod vehicle_mod;
 pub mod video;
 pub mod wire;
 

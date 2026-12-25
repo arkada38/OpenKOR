@@ -333,6 +333,12 @@ pub struct SceneAssetBank {
     material_overrides: MaterialOverrides,
     clusters: BTreeMap<ClusterId, ClusterResPack>,
     textures: BTreeMap<(ClusterId, usize, Option<u16>), TextureId>,
+    /// Deviation DEV-046: allows loose `{stem}.png` albedo overrides from `Vfs` (`false` in `Classic`).
+    allow_loose_albedo: bool,
+    /// Keys in `textures` currently populated from loose `{stem}.png` albedo overrides.
+    loose_albedo_overrides: BTreeSet<(ClusterId, usize, Option<u16>)>,
+    /// Keys in `textures` owned by dynamic runtime surfaces (`glass.txr`, `glass_env.txr`).
+    dynamic_texture_keys: BTreeSet<(ClusterId, usize, Option<u16>)>,
     pbr_sidecars: BTreeMap<(ClusterId, usize), PbrTextureMaps>,
     pbr_sidecar_count: usize,
     /// Per-directory lowercased `.png` filename index populated once via `Vfs::list_dir`
@@ -359,6 +365,9 @@ impl SceneAssetBank {
             material_overrides: MaterialOverrides::new(),
             clusters: BTreeMap::new(),
             textures: BTreeMap::new(),
+            allow_loose_albedo: true,
+            loose_albedo_overrides: BTreeSet::new(),
+            dynamic_texture_keys: BTreeSet::new(),
             pbr_sidecars: BTreeMap::new(),
             pbr_sidecar_count: 0,
             pbr_dir_pngs: BTreeMap::new(),
@@ -376,19 +385,43 @@ impl SceneAssetBank {
         self.set_material_overrides(overrides);
     }
 
-    /// Hot-reloads `materials.ini` across all `vfs` layers, reclassifies mounted clusters,
-    /// destroys uploaded PBR sidecar GPU textures, and clears sidecar directory caches so edited
-    /// `*_normal`/`*_roughness`/`*_metallic`/`*_emissive.png` maps reload on the next frame
-    /// (Deviation DEV-045). Returns `(override_rule_count, evicted_pbr_sets)`.
-    pub fn reload_materials_and_pbr(
+    /// Returns whether loose `{stem}.png` albedo overrides from `Vfs` are currently enabled.
+    #[inline]
+    #[must_use]
+    pub const fn allow_loose_albedo(&self) -> bool {
+        self.allow_loose_albedo
+    }
+
+    /// Returns the number of cached cluster texture slots currently backed by loose `.png` albedos.
+    #[inline]
+    #[must_use]
+    pub fn loose_albedo_override_count(&self) -> usize {
+        self.loose_albedo_overrides.len()
+    }
+
+    /// Toggles loose `{stem}.png` albedo overrides (Deviation DEV-046: disabled in `Classic`,
+    /// enabled in modern presets).
+    ///
+    /// Early-returns on no-op transitions so per-frame syncing never churns GPU caches. On
+    /// `Classic -> Modern`, evicts any previously cached retail texture whose stem now resolves
+    /// to a loose `.png` in `vfs`; on `Modern -> Classic`, evicts all overridden slots cleanly.
+    pub fn set_allow_loose_albedo(
         &mut self,
         engine: &mut RenderEngine,
-        vfs: &dyn Vfs,
-        path: &str,
-    ) -> (usize, usize) {
-        let overrides = MaterialOverrides::load_from_vfs(vfs, path);
-        let rule_count = overrides.len();
-        self.set_material_overrides(overrides);
+        allow: bool,
+        vfs: Option<&dyn Vfs>,
+    ) {
+        if self.allow_loose_albedo == allow {
+            return;
+        }
+        self.allow_loose_albedo = allow;
+        if !allow {
+            let _ = self.clear_pbr_sidecars(engine);
+        }
+        self.evict_loose_albedo_textures(engine, vfs);
+    }
+
+    fn clear_pbr_sidecars(&mut self, engine: &mut RenderEngine) -> usize {
         let sidecars = std::mem::take(&mut self.pbr_sidecars);
         let mut evicted_sets = 0usize;
         for (_, maps) in sidecars {
@@ -407,6 +440,92 @@ impl SceneAssetBank {
         }
         self.pbr_sidecar_count = 0;
         self.pbr_dir_pngs.clear();
+        evicted_sets
+    }
+
+    fn evict_loose_albedo_textures(
+        &mut self,
+        engine: &mut RenderEngine,
+        vfs: Option<&dyn Vfs>,
+    ) -> usize {
+        let mut evicted = 0usize;
+        let mut touched_clusters: BTreeSet<ClusterId> = BTreeSet::new();
+
+        // 1. Always evict currently overridden loose-albedo GPU textures.
+        let prev_overrides = std::mem::take(&mut self.loose_albedo_overrides);
+        for key in prev_overrides {
+            if let Some(id) = self.textures.remove(&key) {
+                engine.destroy_texture(id);
+                evicted += 1;
+                touched_clusters.insert(key.0);
+            }
+        }
+
+        // 2. When loose albedos are active and VFS is available, also evict any cached retail
+        //    texture slot whose stem now resolves to a loose `.png` (covering `Classic -> Modern`
+        //    and newly-added mod PNGs on hot reload) while preserving dynamic `glass*.txr` and
+        //    linear `bumpcoord` (`V8U8`) slots.
+        if self.allow_loose_albedo
+            && let Some(fs) = vfs
+        {
+            self.pbr_dir_pngs.clear();
+            type TexSlotKey = (ClusterId, usize, Option<u16>);
+            let candidates: Vec<(TexSlotKey, String, String)> = self
+                .textures
+                .keys()
+                .copied()
+                .filter(|k| !self.dynamic_texture_keys.contains(k))
+                .filter_map(|key| {
+                    let pack = self.clusters.get(&key.0)?;
+                    let entry = pack.res.texture_files.get(key.1)?;
+                    if entry.bumpcoord || is_dynamic_windscreen_texture(&entry.name) {
+                        return None;
+                    }
+                    let stem = sidecar_texture_stem(&entry.name);
+                    if stem.is_empty() {
+                        return None;
+                    }
+                    Some((key, pack.base_dir.clone(), stem))
+                })
+                .collect();
+            for (key, base_dir, stem) in candidates {
+                if self.has_loose_albedo_png(fs, &base_dir, &stem)
+                    && let Some(id) = self.textures.remove(&key)
+                {
+                    engine.destroy_texture(id);
+                    evicted += 1;
+                    touched_clusters.insert(key.0);
+                }
+            }
+        }
+
+        if !touched_clusters.is_empty() {
+            for cid in touched_clusters {
+                if let Some(pack) = self.clusters.get_mut(&cid) {
+                    pack.prewarm_cursor = 0;
+                }
+            }
+            self.all_prewarmed = false;
+        }
+        evicted
+    }
+
+    /// Hot-reloads `materials.ini` across all `vfs` layers, reclassifies mounted clusters,
+    /// destroys uploaded PBR sidecar and loose-albedo GPU textures, and clears directory caches so
+    /// edited `{stem}.png` albedos and `*_normal`/`*_roughness`/`*_metallic`/`*_emissive.png` maps
+    /// reload on the next frame (Deviations DEV-045, DEV-046).
+    /// Returns `(override_rule_count, evicted_pbr_sets)`.
+    pub fn reload_materials_and_pbr(
+        &mut self,
+        engine: &mut RenderEngine,
+        vfs: &dyn Vfs,
+        path: &str,
+    ) -> (usize, usize) {
+        let overrides = MaterialOverrides::load_from_vfs(vfs, path);
+        let rule_count = overrides.len();
+        self.set_material_overrides(overrides);
+        let evicted_sets = self.clear_pbr_sidecars(engine);
+        let _ = self.evict_loose_albedo_textures(engine, Some(vfs));
         (rule_count, evicted_sets)
     }
 
@@ -689,6 +808,46 @@ impl SceneAssetBank {
         if let Some(&id) = self.textures.get(&key) {
             return Ok(id);
         }
+        // Deviation DEV-046: check optional loose `{stem}.png` albedo override in `Vfs` before
+        // decoding embedded retail `.txr`/`.res` bytes (bypassed in `Classic`, skipping linear
+        // `V8U8` bumpcoord maps and dynamic runtime windscreen surfaces).
+        if self.allow_loose_albedo
+            && let Some(fs) = vfs
+            && !self.dynamic_texture_keys.contains(&key)
+        {
+            let probe = self.clusters.get(&cluster).and_then(|pack| {
+                let entry = pack.res.texture_files.get(tex_idx)?;
+                if entry.bumpcoord || is_dynamic_windscreen_texture(&entry.name) {
+                    return None;
+                }
+                let stem = sidecar_texture_stem(&entry.name);
+                (!stem.is_empty()).then(|| (pack.base_dir.clone(), stem))
+            });
+            if let Some((base_dir, stem)) = probe
+                && let Some(mut img) = self.load_loose_albedo_png(fs, &base_dir, &stem)
+            {
+                let has_alpha = img.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+                if has_alpha {
+                    dilate_transparent_edges_rgba8(&mut img.rgba, img.width, img.height);
+                }
+                let has_color_key = color_key.is_some();
+                let gen_mips = !has_color_key && !has_alpha;
+                let id = engine.upload_rgba8_mips_with_space(
+                    TextureId::INVALID,
+                    &[Rgba8MipLevel {
+                        width: img.width,
+                        height: img.height,
+                        data: &img.rgba,
+                    }],
+                    has_color_key,
+                    gen_mips,
+                    TextureColorSpace::Srgb,
+                )?;
+                self.textures.insert(key, id);
+                self.loose_albedo_overrides.insert(key);
+                return Ok(id);
+            }
+        }
         let pack = self.clusters.get(&cluster).ok_or_else(|| {
             RenderError::ResourceUnavailable(format!("cluster {cluster:?} not registered"))
         })?;
@@ -889,6 +1048,56 @@ impl SceneAssetBank {
         entries.contains(&file_key)
     }
 
+    fn loose_png_candidates(base_dir: &str, rel: String) -> [Option<String>; 2] {
+        if !base_dir.is_empty() {
+            [Some(join_asset_path(base_dir, &rel)), Some(rel)]
+        } else {
+            [Some(rel), None]
+        }
+    }
+
+    fn has_loose_albedo_png(&mut self, vfs: &dyn Vfs, base_dir: &str, stem: &str) -> bool {
+        Self::loose_png_candidates(base_dir, format!("{stem}.png"))
+            .into_iter()
+            .flatten()
+            .any(|path| self.dir_has_png(vfs, &path))
+    }
+
+    fn load_loose_albedo_png(
+        &mut self,
+        vfs: &dyn Vfs,
+        base_dir: &str,
+        stem: &str,
+    ) -> Option<PngImage> {
+        for path in Self::loose_png_candidates(base_dir, format!("{stem}.png"))
+            .into_iter()
+            .flatten()
+        {
+            if !self.dir_has_png(vfs, &path) {
+                continue;
+            }
+            match vfs.read(&path) {
+                Ok(bytes) => match decode_png_rgba8(&bytes) {
+                    Ok(img) => return Some(img),
+                    Err(err) => {
+                        log::warn!(
+                            "openkor-render: ignoring corrupt loose albedo PNG '{path}': {err}"
+                        );
+                        return None;
+                    }
+                },
+                Err(VfsError::NotFound(_)) => continue,
+                Err(err) => {
+                    log::warn!(
+                        "openkor-render: skipping unreadable loose albedo PNG '{path}': {err}"
+                    );
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     fn load_sidecar_png(
         &mut self,
         vfs: &dyn Vfs,
@@ -896,13 +1105,10 @@ impl SceneAssetBank {
         stem: &str,
         suffix: &str,
     ) -> Option<PngImage> {
-        let rel = format!("{stem}{suffix}.png");
-        let candidates: [Option<String>; 2] = if !base_dir.is_empty() {
-            [Some(join_asset_path(base_dir, &rel)), Some(rel)]
-        } else {
-            [Some(rel), None]
-        };
-        for path in candidates.into_iter().flatten() {
+        for path in Self::loose_png_candidates(base_dir, format!("{stem}{suffix}.png"))
+            .into_iter()
+            .flatten()
+        {
             if !self.dir_has_png(vfs, &path) {
                 continue;
             }
@@ -1158,6 +1364,20 @@ impl SceneAssetBank {
         })
     }
 
+    /// Returns an already-uploaded GPU [`TextureId`] for `(cluster, tex_idx, color_key)` if present.
+    #[must_use]
+    pub fn cached_texture_id(
+        &self,
+        cluster: ClusterId,
+        tex_idx: usize,
+        color_key: Option<u16>,
+    ) -> Option<TextureId> {
+        self.textures
+            .get(&(cluster, tex_idx, color_key))
+            .copied()
+            .filter(|id| id.is_valid())
+    }
+
     /// Uploads or updates an RGBA8 dynamic texture in place for `(cluster, tex_idx)` so
     /// procedural surfaces (`txr\glass.txr`, `txr\glass_env.txr`) never leak GPU textures.
     pub fn update_dynamic_rgba8_texture(
@@ -1187,6 +1407,8 @@ impl SceneAssetBank {
             TextureColorSpace::Srgb,
         )?;
         self.textures.insert(key, id);
+        self.dynamic_texture_keys.insert(key);
+        self.loose_albedo_overrides.remove(&key);
         Ok(id)
     }
 
@@ -1456,6 +1678,8 @@ impl SceneAssetBank {
             .filter(|(c, _, _)| *c == cluster)
             .collect();
         for k in tex_keys {
+            self.loose_albedo_overrides.remove(&k);
+            self.dynamic_texture_keys.remove(&k);
             if let Some(id) = self.textures.remove(&k) {
                 engine.destroy_texture(id);
             }
@@ -1511,6 +1735,8 @@ impl SceneAssetBank {
         for id in std::mem::take(&mut self.textures).into_values() {
             engine.destroy_texture(id);
         }
+        self.loose_albedo_overrides.clear();
+        self.dynamic_texture_keys.clear();
         for maps in std::mem::take(&mut self.pbr_sidecars).into_values() {
             destroy_pbr_maps(engine, maps);
         }
@@ -1671,6 +1897,14 @@ fn destroy_pbr_maps(engine: &mut RenderEngine, maps: PbrTextureMaps) {
     if maps.emissive.is_valid() {
         engine.destroy_texture(maps.emissive);
     }
+}
+
+/// Returns `true` for runtime-updated windscreen refraction/raindrop targets (`glass.txr`,
+/// `glass_env.txr`) that must never be overridden or evicted by loose static `.png` albedos.
+fn is_dynamic_windscreen_texture(entry_name: &str) -> bool {
+    let norm = entry_name.replace('\\', "/").to_ascii_lowercase();
+    let base = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    matches!(base, "glass.txr" | "glass_env.txr")
 }
 
 /// Normalizes a `.res` texture entry name (`txr\road01.txr`) to a forward-slash stem
@@ -2027,5 +2261,208 @@ mod tests {
                 0, 64, 255, 255, 100, 64, 255, 255, 200, 64, 255, 255, 255, 64, 255, 255
             ]
         );
+    }
+
+    #[test]
+    fn loose_albedo_png_override_classic_switch_hot_reload_colorkey_and_fallbacks() {
+        let _gpu_guard = crate::LIB_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use openkor_formats::png::encode_rgb_png;
+        use openkor_formats::scene_res::{SceneResFile, SceneResMode, TextureFileEntry};
+        use openkor_vfs::MemoryVfs;
+
+        let make_tga24 = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; 18];
+            buf[2] = 2; // uncompressed truecolor
+            buf[12] = 2;
+            buf[14] = 2;
+            buf[16] = 24;
+            buf[17] = 0x20;
+            for _ in 0..4 {
+                buf.extend_from_slice(&[b, g, r]);
+            }
+            buf
+        };
+        let make_bump_v8u8 = || -> Vec<u8> {
+            let mut buf = vec![0u8; 18];
+            buf[2] = 2;
+            buf[12] = 2;
+            buf[14] = 2;
+            buf[16] = 16;
+            buf[17] = 0x20;
+            buf.extend_from_slice(&[0u8; 8]);
+            buf
+        };
+
+        let tga_red = make_tga24(220, 20, 20);
+        let tga_blue = make_tga24(20, 20, 220);
+        let tga_bump = make_bump_v8u8();
+        let mut pack_bytes = Vec::new();
+        let r0 = {
+            let s = pack_bytes.len();
+            pack_bytes.extend_from_slice(&tga_red);
+            s..pack_bytes.len()
+        };
+        let r1 = {
+            let s = pack_bytes.len();
+            pack_bytes.extend_from_slice(&tga_blue);
+            s..pack_bytes.len()
+        };
+        let r2 = {
+            let s = pack_bytes.len();
+            pack_bytes.extend_from_slice(&tga_bump);
+            s..pack_bytes.len()
+        };
+        let r3 = {
+            let s = pack_bytes.len();
+            pack_bytes.extend_from_slice(&tga_red);
+            s..pack_bytes.len()
+        };
+        let r4 = {
+            let s = pack_bytes.len();
+            pack_bytes.extend_from_slice(&tga_blue);
+            s..pack_bytes.len()
+        };
+
+        let res = SceneResFile {
+            mode: SceneResMode::Binary,
+            palette_files: Vec::new(),
+            sound_files: Vec::new(),
+            back_files: Vec::new(),
+            mask_files: Vec::new(),
+            texture_files: vec![
+                TextureFileEntry {
+                    name: r"txr\cab_main.txr".into(),
+                    memfix: false,
+                    noload: false,
+                    bumpcoord: false,
+                    extra_param: 0,
+                    payload: Some(r0),
+                },
+                TextureFileEntry {
+                    name: r"txr\corrupt_slot.txr".into(),
+                    memfix: false,
+                    noload: false,
+                    bumpcoord: false,
+                    extra_param: 0,
+                    payload: Some(r1),
+                },
+                TextureFileEntry {
+                    name: r"txr\water_bump.txr".into(),
+                    memfix: false,
+                    noload: false,
+                    bumpcoord: true,
+                    extra_param: 0,
+                    payload: Some(r2),
+                },
+                TextureFileEntry {
+                    name: r"txr\late_added.txr".into(),
+                    memfix: false,
+                    noload: false,
+                    bumpcoord: false,
+                    extra_param: 0,
+                    payload: Some(r3),
+                },
+                TextureFileEntry {
+                    name: r"txr\glass.txr".into(),
+                    memfix: false,
+                    noload: false,
+                    bumpcoord: false,
+                    extra_param: 0,
+                    payload: Some(r4),
+                },
+            ],
+            colors: Vec::new(),
+            effects: Vec::new(),
+            sounds: Vec::new(),
+            materials: Vec::new(),
+        };
+
+        let vfs = MemoryVfs::new();
+        vfs.create_dir_all("COMMON/txr").unwrap();
+        let png_green = encode_rgb_png(2, 2, &[20, 220, 40, 255].repeat(4)).unwrap();
+        let png_yellow = encode_rgb_png(2, 2, &[230, 220, 30, 255].repeat(4)).unwrap();
+        vfs.write("COMMON/txr/cab_main.png", &png_green).unwrap();
+        vfs.write("COMMON/txr/corrupt_slot.png", b"not-a-valid-png")
+            .unwrap();
+        vfs.write("COMMON/txr/water_bump.png", &png_green).unwrap();
+        vfs.write("COMMON/txr/glass.png", &png_green).unwrap();
+
+        let mut engine = RenderEngine::new_offscreen(crate::RenderConfig {
+            width: 32,
+            height: 32,
+            ..Default::default()
+        })
+        .expect("offscreen engine");
+        let cid = ClusterId(0);
+        let mut bank = SceneAssetBank::new();
+        bank.register_cluster_res(cid, res, pack_bytes, "COMMON", Some(&vfs), false);
+
+        // 1. Start in Classic (`allow_loose_albedo = false`): retail texture caches first.
+        bank.set_allow_loose_albedo(&mut engine, false, Some(&vfs));
+        assert!(!bank.allow_loose_albedo());
+        let id_classic = bank
+            .get_or_upload_texture(&mut engine, cid, 0, None, Some(&vfs))
+            .expect("classic retail upload");
+        let id_classic_ckey = bank
+            .get_or_upload_texture(&mut engine, cid, 0, Some(0x07E0), Some(&vfs))
+            .expect("classic colorkey upload");
+        assert_eq!(bank.loose_albedo_override_count(), 0);
+
+        // 2. Switch Classic -> Modern: cached retail slots shadowed by loose PNG must evict & reload!
+        assert!(bank.has_loose_albedo_png(&vfs, "COMMON", "txr/cab_main"));
+        bank.set_allow_loose_albedo(&mut engine, true, Some(&vfs));
+        assert!(bank.allow_loose_albedo());
+        assert_eq!(bank.cached_texture_count(), 0);
+        // No-op repeat call must not disturb cache.
+        bank.set_allow_loose_albedo(&mut engine, true, Some(&vfs));
+        let id_mod = bank
+            .get_or_upload_texture(&mut engine, cid, 0, None, Some(&vfs))
+            .expect("modern loose albedo upload");
+        let id_mod_ckey = bank
+            .get_or_upload_texture(&mut engine, cid, 0, Some(0x07E0), Some(&vfs))
+            .expect("modern loose colorkey upload");
+        assert_ne!(id_mod, id_classic);
+        assert_ne!(id_mod_ckey, id_classic_ckey);
+        assert!(engine.texture_has_color_key(id_mod_ckey));
+        assert!(!engine.texture_has_color_key(id_mod));
+        assert_eq!(bank.loose_albedo_override_count(), 2);
+
+        // 3. Corrupt PNG warns and falls back to retail .txr cleanly (not recorded as loose override).
+        let id_corrupt_fb = bank
+            .get_or_upload_texture(&mut engine, cid, 1, None, Some(&vfs))
+            .expect("corrupt PNG must fall back to retail");
+        assert!(id_corrupt_fb.is_valid());
+        assert_eq!(bank.loose_albedo_override_count(), 2);
+
+        // 4. `bumpcoord` (V8U8) and dynamic `glass.txr` must bypass loose PNG overrides.
+        let id_bump = bank
+            .get_or_upload_texture(&mut engine, cid, 2, None, Some(&vfs))
+            .expect("bumpcoord retail");
+        assert!(id_bump.is_valid());
+        let id_glass = bank
+            .get_or_upload_texture(&mut engine, cid, 4, None, Some(&vfs))
+            .expect("glass retail");
+        assert!(id_glass.is_valid());
+        assert_eq!(bank.loose_albedo_override_count(), 2);
+
+        // 5. Cache retail slot 3 (`late_added.txr`), then add `late_added.png` and hot reload.
+        let id_late_retail = bank
+            .get_or_upload_texture(&mut engine, cid, 3, None, Some(&vfs))
+            .expect("late retail upload");
+        vfs.write("COMMON/txr/late_added.png", &png_yellow).unwrap();
+        let _ = bank.reload_materials_and_pbr(&mut engine, &vfs, "materials.ini");
+        assert_eq!(bank.loose_albedo_override_count(), 0);
+        let id_late_mod = bank
+            .get_or_upload_texture(&mut engine, cid, 3, None, Some(&vfs))
+            .expect("late loose albedo after hot reload");
+        assert_ne!(id_late_mod, id_late_retail);
+        assert_eq!(bank.loose_albedo_override_count(), 1);
+
+        // 6. Unload cluster frees every GPU texture with zero leaks.
+        bank.unload_cluster(&mut engine, cid);
+        assert_eq!(bank.loose_albedo_override_count(), 0);
+        assert_eq!(bank.cached_texture_count(), 0);
     }
 }

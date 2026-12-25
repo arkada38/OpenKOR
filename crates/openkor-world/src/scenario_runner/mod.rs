@@ -59,18 +59,14 @@ impl DmCatalog {
     pub fn build(host: &NativeWorldHost) -> Self {
         let mut out = Self::default();
         let types = &host.world.core.catalog.types;
-        let groups = types.type_groups;
         let count = types.active_count();
 
         let classify = |grp: i32| -> i32 {
-            if grp >= groups[3] && grp < groups[4] {
-                2 // tractor
-            } else if grp >= groups[4] && grp < groups[5] {
-                3 // semitrailer
-            } else if grp >= groups[2] && grp < groups[3] {
-                1 // lorry/truck
-            } else {
-                0 // car/jeep/police
+            match types.category_of(grp) {
+                Some(2) => 2, // tractor
+                Some(3) => 3, // semitrailer
+                Some(1) => 1, // lorry/truck
+                _ => 0,       // car/jeep/police
             }
         };
 

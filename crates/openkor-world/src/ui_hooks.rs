@@ -311,7 +311,10 @@ pub struct UiCbTarget {
 pub struct UiCbVehicleOrderInfo {
     pub model_idx: usize,
     pub color_idx: usize,
+    pub total_models: usize,
+    pub total_colors: usize,
     pub mask_name: String,
+    pub preview_vfs_path: Option<String>,
     pub model_display_name: String,
     /// Retail `ShellDealerInfo::d32` (`info.value_param`, engine power hp, `Dealer_Draw:7101`).
     pub power_hp: i32,
@@ -1525,11 +1528,14 @@ impl NativeWorldHost {
             (pd, logo, ids)
         });
 
-        // Retail `Ve_Class(t)` (`game_shell.cpp:8298-8302`): disallow swap for semi-tractors
-        // (`t >= type_groups[3] && t < type_groups[4]`).
-        let groups = self.world.core.catalog.types.type_groups;
-        let is_tractor = |t: i32| t >= groups[3] && t < groups[4];
-        let player_is_tractor = is_tractor(pdata.primary_tech_type);
+        // Retail `Ve_Class(t)` (`game_shell.cpp:8298-8302`): disallow swap for semi-tractors.
+        let player_is_tractor = self
+            .world
+            .core
+            .catalog
+            .types
+            .category_of(pdata.primary_tech_type)
+            == Some(2);
         let player_in_race = (pdata.flags & 0x4000) != 0;
 
         let mut drivers = Vec::with_capacity(hired_ids.len());
@@ -1537,7 +1543,13 @@ impl NativeWorldHost {
             let (hd, photo) = self.world.with_ai(&mut self.env, |ai, ah| {
                 (ai.get_player_data(hid, ah), ai.player_place_rank(hid, ah))
             });
-            let drv_is_tractor = is_tractor(hd.primary_tech_type);
+            let drv_is_tractor = self
+                .world
+                .core
+                .catalog
+                .types
+                .category_of(hd.primary_tech_type)
+                == Some(2);
             let drv_in_race = (hd.flags & 0x4000) != 0;
             drivers.push(UiExchangeDriverRow {
                 player_id: hid.raw(),
@@ -1897,7 +1909,8 @@ impl NativeWorldHost {
         cost
     }
 
-    /// Queries prepared vehicle order info for `model_idx ∈ 0..27`, `color_idx ∈ 0..4` (`BackF5tru.msk`).
+    /// Queries prepared vehicle order info for `model_idx ∈ 0..total_models` (`27` retail +
+    /// `buyable = true` modular vehicles) and `color_idx ∈ 0..total_colors`.
     /// Skips unavailable (`rc == 1`) models in `step_dir` (`+1` or `-1`) matching `Dealer_Draw:7087-7095`.
     pub fn ui_prepare_cb_vehicle_order(
         &mut self,
@@ -1907,22 +1920,68 @@ impl NativeWorldHost {
         step_dir: i8,
     ) -> Option<UiCbVehicleOrderInfo> {
         let tid = PlayerId::new(target_pid);
-        let step = if step_dir < 0 { 26usize } else { 1usize };
-        let mut cur = model_idx % 27;
-        for _ in 0..27 {
-            let model = cb_truck_ai_model_name(cur, color_idx)?;
+        let buyable_mods: Vec<(String, usize, Option<String>, &'static str)> = self
+            .mod_vehicles
+            .buyable_added_entries()
+            .map(|e| {
+                let fallback_mask = match e.manifest.category {
+                    openkor_formats::vehicle_mod::VehicleModCategory::Car => "m16\\bmw1.msk",
+                    openkor_formats::vehicle_mod::VehicleModCategory::Lorry => "m16\\zil1.msk",
+                    openkor_formats::vehicle_mod::VehicleModCategory::Tractor => "m16\\daf1.msk",
+                };
+                (
+                    e.id.clone(),
+                    e.paint_presets.len().clamp(1, 6),
+                    e.preview_path.clone(),
+                    fallback_mask,
+                )
+            })
+            .collect();
+        let total_models = 27 + buyable_mods.len();
+        let step = if step_dir < 0 {
+            total_models - 1
+        } else {
+            1usize
+        };
+        let mut cur = model_idx % total_models;
+        for _ in 0..total_models {
+            let (model, total_colors, clamped_color, mask_name, preview_vfs_path) = if cur < 27 {
+                let c = color_idx % 4;
+                let Some(m) = cb_truck_ai_model_name(cur, c) else {
+                    cur = (cur + step) % total_models;
+                    continue;
+                };
+                (
+                    m,
+                    4usize,
+                    c,
+                    format!("m16\\{}{}.msk", CB_TRUCK_MASK_PREFIXES[cur], c + 1),
+                    None,
+                )
+            } else {
+                let (ref id, preset_cnt, ref preview, fallback_mask) = buyable_mods[cur - 27];
+                let c = color_idx % preset_cnt;
+                (
+                    format!("MOD_{}_{}", id.to_ascii_uppercase(), c + 1),
+                    preset_cnt,
+                    c,
+                    fallback_mask.to_owned(),
+                    preview.clone(),
+                )
+            };
             let (rc, info_opt) = self.world.with_ai(&mut self.env, |ai, ah| {
                 ai.prepare_vehicle_order(tid, Some(&model), ah)
             });
             if rc != 1
                 && let Some(info) = info_opt
             {
-                let mask_name =
-                    format!("m16\\{}{}.msk", CB_TRUCK_MASK_PREFIXES[cur], color_idx + 1);
                 return Some(UiCbVehicleOrderInfo {
                     model_idx: cur,
-                    color_idx,
+                    color_idx: clamped_color,
+                    total_models,
+                    total_colors,
                     mask_name,
+                    preview_vfs_path,
                     model_display_name: info.vehicle_display_name,
                     // Retail `ai_host_adapter.cpp:1773-1775` + `Dealer_Draw:7101-7104`:
                     // `d32` ("МОЩНОСТЬ") = `value_param` (hp), `price` ("ГРУЗОПОДЪЕМН.") = `base_price` (kg).
@@ -1932,7 +1991,7 @@ impl NativeWorldHost {
                     order_fee: info.order_fee.round() as i32,
                 });
             }
-            cur = (cur + step) % 27;
+            cur = (cur + step) % total_models;
         }
         None
     }
@@ -1983,7 +2042,8 @@ impl NativeWorldHost {
         (1, cost_i32, used_car)
     }
 
-    /// Orders a custom vehicle via CB Radio (`AiWorld::order_vehicle`).
+    /// Orders a custom vehicle via CB Radio (`AiWorld::order_vehicle`), supporting both the 27
+    /// retail slots (`0..27`) and appended `buyable = true` modular vehicles (`>= 27`).
     pub fn ui_execute_cb_order_vehicle(
         &mut self,
         target_pid: u32,
@@ -1994,8 +2054,25 @@ impl NativeWorldHost {
             return false;
         };
         let tid = PlayerId::new(target_pid);
-        let Some(model) = cb_truck_ai_model_name(model_idx, color_idx) else {
-            return false;
+        let model = if model_idx < 27 {
+            let Some(m) = cb_truck_ai_model_name(model_idx, color_idx % 4) else {
+                return false;
+            };
+            m
+        } else {
+            let Some(entry) = self
+                .mod_vehicles
+                .buyable_added_entries()
+                .nth(model_idx - 27)
+            else {
+                return false;
+            };
+            let preset_cnt = entry.paint_presets.len().clamp(1, 6);
+            format!(
+                "MOD_{}_{}",
+                entry.id.to_ascii_uppercase(),
+                (color_idx % preset_cnt) + 1
+            )
         };
         let rc = self.world.with_ai(&mut self.env, |ai, ah| {
             ai.order_vehicle(pid, tid, Some(&model), ah)
@@ -3013,5 +3090,163 @@ mod tests {
         let money_after = host.world.ai.players[&pid].money;
         assert!(!host.ui_try_auto_unload_warehouse());
         assert_eq!(host.world.ai.players[&pid].money, money_after);
+    }
+
+    #[test]
+    fn cb_order_mod_vehicle_bypasses_dealer_assortment_and_preserves_world_rng() {
+        use crate::catalog::CarTypeRecord;
+        use crate::mod_vehicles::discover_and_register_mod_vehicles;
+        use openkor_ai::host::NullAiHost;
+        use openkor_ai::world::loaders::{build_vehicle_queues, markets_fill_assortments};
+        use openkor_ai::world::types::{
+            Parking, ParkingSlot, Player, VehicleClass, VehicleDescr, VehicleQueues,
+        };
+        use openkor_math::DVec3;
+        use openkor_vfs::{MemoryVfs, Vfs};
+        use std::sync::Arc;
+
+        let vfs = Arc::new(MemoryVfs::new());
+        vfs.create_dir_all("vehicles/scania_r500").unwrap();
+        vfs.write(
+            "vehicles/scania_r500/vehicle.ini",
+            b"[VEHICLE]\nschema_version = 1\ninherit = Zil\ncategory = tractor\ndisplay_name = Scania R500\n\n[PHYSICS]\nmass_kg = 9500\npower_hp = 500\n\n[ECONOMY]\nprice = 95000\npayload_kg = 18500\nbuyable = true\nai_traffic = false\n\n[PAINT]\npreset.0 = 0.85, 0.12, 0.10\npreset.1 = 0.12, 0.25, 0.65\n",
+        )
+        .unwrap();
+        // Minimal valid 0-wheel GLB (inherits 4-wheel mounts from Zil).
+        let json = br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[]}],"nodes":[]}"#;
+        let mut jb = json.to_vec();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        vfs.write("vehicles/scania_r500/exterior.glb", &glb)
+            .unwrap();
+        vfs.write(
+            "vehicles/scania_r500/preview.png",
+            &[0x89, b'P', b'N', b'G'],
+        )
+        .unwrap();
+
+        let mut host = NativeWorldHost::new(vfs.clone());
+        let zil = CarTypeRecord {
+            type_name: "Zil".to_owned(),
+            tech_name: "ZIL 133540".to_owned(),
+            category: 1,
+            base_cost: 6000.0,
+            wheel_count_2144: 4,
+            total_wheel_count_2148: 4,
+            ..CarTypeRecord::default()
+        };
+        host.world.core.catalog.types.records = vec![CarTypeRecord::default(); 80];
+        host.world.core.catalog.types.records[0] = zil;
+        host.world.core.catalog.types.type_groups = [1, 0, 0, 1, 1, 1, 1, 1];
+
+        host.mod_vehicles =
+            discover_and_register_mod_vehicles(vfs.as_ref(), &mut host.world.core.catalog);
+        assert_eq!(host.mod_vehicles.entries.len(), 1);
+
+        // Seed 1 retail tractor + 1 retail lorry so trailer cloning and RNG checks are realistic.
+        let mut retail_tractor = VehicleDescr {
+            index: 0,
+            id: "DAF_TRACTOR1".to_owned(),
+            tech_name: "Daf".to_owned(),
+            class: VehicleClass::Tractor,
+            allowed_kinds: vec![2, 7],
+            weight_param: 40_000.0,
+            value_param: 350.0,
+            tech_type_idx: 0,
+            owner_kind: 0,
+            display_name: "DAF".to_owned(),
+            trailer_indices: vec![99],
+            ..VehicleDescr::default()
+        };
+        retail_tractor.allow_ai_traffic = true;
+        host.world.ai.vehicles.push(retail_tractor);
+        host.world.ai.retail_vehicle_descr_count = 1;
+
+        // Baseline vanilla RNG trajectory before mod registration.
+        let mut rng_vanilla = host.world.ai.world_rng;
+        let mut q_vanilla = VehicleQueues::default();
+        build_vehicle_queues(
+            &host.world.ai.vehicles,
+            0,
+            0.5,
+            &mut rng_vanilla,
+            &mut q_vanilla,
+        );
+
+        host.register_mod_vehicles_into_ai();
+        assert_eq!(host.world.ai.vehicles.len(), 3); // 1 retail + 2 paint slots
+        assert_eq!(host.world.ai.vehicles[1].trailer_indices, vec![99]);
+        assert!(!host.world.ai.vehicles[1].allow_ai_traffic);
+        assert!(host.world.ai.vehicles[1].is_mod_buyable);
+
+        // Mod with `ai_traffic = false` MUST produce identical queues and world_rng state!
+        let mut rng_mod = host.world.ai.world_rng;
+        let mut q_mod = VehicleQueues::default();
+        build_vehicle_queues(&host.world.ai.vehicles, 0, 0.5, &mut rng_mod, &mut q_mod);
+        assert_eq!(q_vanilla, q_mod);
+        assert_eq!(rng_vanilla.next_mod(1_000_000), rng_mod.next_mod(1_000_000));
+
+        // Add a road node, parking slot (far from dealer) with empty assortment, and a dealer.
+        host.world
+            .ai
+            .road_net
+            .nodes
+            .push(openkor_road::RoadNodeGeom {
+                pos: DVec3::new(1000.0, 1000.0, 0.0),
+                ..openkor_road::RoadNodeGeom::default()
+            });
+        let mut park = Parking {
+            anchor_pos: DVec3::new(1000.0, 1000.0, 0.0),
+            assortment_cap: 0.0,
+            ..Parking::default()
+        };
+        park.slots.push(ParkingSlot {
+            node_id: 0,
+            flags: 4,
+            location: "Almazniy".to_owned(),
+            ..ParkingSlot::default()
+        });
+        host.world.ai.parkings.push(park);
+        let mut rng_asst = host.world.ai.world_rng;
+        let mut dummy_park = host.world.ai.parkings.clone();
+        let mut ah = NullAiHost::default();
+        markets_fill_assortments(
+            &mut dummy_park,
+            &host.world.ai.vehicles,
+            &mut rng_asst,
+            &mut ah,
+        );
+
+        let dealer_id = PlayerId::new(42);
+        let mut dealer = Player::new(dealer_id, "Dealer");
+        dealer.kind = 9; // regular dealer (not mafia)
+        dealer.parking_id = 0;
+        dealer.parking_slot = 0;
+        host.world.ai.players.insert(dealer_id, dealer);
+
+        // Model 27 = Scania R500, color 1 (2nd paint preset).
+        let info = host
+            .ui_prepare_cb_vehicle_order(42, 27, 1, 1)
+            .expect("mod vehicle must be orderable at any dealer");
+        assert_eq!(info.model_idx, 27);
+        assert_eq!(info.color_idx, 1);
+        assert_eq!(info.total_models, 28);
+        assert_eq!(info.total_colors, 2);
+        assert_eq!(info.model_display_name, "Scania R500");
+        assert_eq!(info.power_hp, 500);
+        assert_eq!(info.payload_kg, 18500);
+        assert_eq!(
+            info.preview_vfs_path.as_deref(),
+            Some("vehicles/scania_r500/preview.png")
+        );
     }
 }

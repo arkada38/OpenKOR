@@ -6,10 +6,13 @@
 //! macOS (Metal), and Android (Vulkan + surface suspend/resume).
 
 mod block_on;
+pub mod cabin_3d;
+pub mod cubemap_cabin;
 mod dev_menu_font8x16;
 pub mod engine;
 pub mod env_probe;
 pub mod formats_upload;
+pub mod gltf_upload;
 pub mod math;
 pub mod pixels;
 pub mod scene_submit;
@@ -19,8 +22,18 @@ pub mod shadows;
 pub mod spot_shadows;
 pub mod types;
 pub mod ui_renderer;
+pub mod vehicle_3d;
 pub mod world_emitters;
 
+pub use cabin_3d::{
+    Cabin3dBank, Cabin3dFrameState, Cabin3dManifest, CabinAxis, CabinCameraPreset, CabinCondition,
+    CabinGear, CabinPaintMode, CabinPartMode, CabinSpace, PivotSweepSpec, RETAIL_WIPER_SWEEP_RAD,
+    normalize_wiper_sweep, swizzle_gltf_metallic_roughness,
+};
+pub use cubemap_cabin::{
+    CUBEMAP_CABIN_SCHEMA_VERSION, CubeMapCabinBank, CubeMapCabinFrameState, CubeMapCabinManifest,
+    CubeMapFace,
+};
 pub use engine::{MAX_PROFILED_PASSES, PassTimingSample, RenderEngine};
 pub use env_probe::{
     ENV_PROBE_FACE_COUNT, ENV_PROBE_FAR_Z, ENV_PROBE_MAX_ROOM_DIST_M, ENV_PROBE_MIN_CLUTTER_DIST_M,
@@ -32,9 +45,11 @@ pub use formats_upload::{
     upload_msk_with_space, upload_sft_atlas, upload_txr, upload_txr_with_space,
 };
 pub use scene_submit::{
+    CYLINDER_GLASS_COLS, CYLINDER_GLASS_ROWS, CurvedCylinderGlass, CurvedCylinderGlassSample,
     FrameRenderParams, SceneSubmitStats, SceneSubmitter, SubmitPassMask,
-    build_light_aligned_view_state, build_mirror_camera, build_perspective_proj,
-    find_best_rooms_for_point, map_scene_light, mat3x4_to_col_major_4x4, room_geometry_bounds,
+    build_curved_cylinder_glass, build_light_aligned_view_state, build_mirror_camera,
+    build_perspective_proj, eval_curved_cylinder_glass_vertices, find_best_rooms_for_point,
+    map_scene_light, mat3x4_to_col_major_4x4, restore_retail_glass_space, room_geometry_bounds,
     shadow_casters_to_visibility_frame,
 };
 pub use semantic_material::{
@@ -57,6 +72,9 @@ pub use spot_shadows::{
 };
 pub use types::*;
 pub use ui_renderer::UiRenderer;
+pub use vehicle_3d::{
+    Vehicle3dBank, Vehicle3dDrawState, Vehicle3dLoadSpec, compute_wheel_local_mat,
+};
 pub use wgpu;
 pub use world_emitters::{
     CabDashboardParts, ChasePanelParts, ClusteredVehicleLight, CompiledWorldVehicle,

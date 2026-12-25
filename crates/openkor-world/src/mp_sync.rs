@@ -1120,6 +1120,7 @@ impl NativeWorldHost {
             });
             res.map_err(|e| NativeHostError::RoadLoad(format!("init {subdir}: {e}")))?;
             self.env.ai_loaded_subdir = subdir.to_owned();
+            self.register_mod_vehicles_into_ai();
         }
         Ok(())
     }

@@ -166,6 +166,8 @@ pub struct DevMenuState {
     pub supported_msaa_mask: u8,
     /// Transient in-shader diagnostic visualization mode (never written to INI).
     pub render_debug_view: RenderDebugView,
+    /// Transient `0.5 s` wall-clock auto-reload polling for active 3D `.glb` cabin (never persisted).
+    pub cabin_auto_reload: bool,
 
     // Tab 1: Vehicles & Trailers
     pub veh_cat_filter: i32, // -1 = all, 0 = car, 1 = truck, 2 = tractor
@@ -233,6 +235,7 @@ impl Default for DevMenuState {
             msaa_samples: 1,
             supported_msaa_mask: 0b111,
             render_debug_view: RenderDebugView::Off,
+            cabin_auto_reload: false,
             veh_cat_filter: -1,
             veh_selected: 0,
             veh_skin: 0,
@@ -272,6 +275,7 @@ impl DevMenuState {
         self.sim_paused = false;
         self.reveal_map = false;
         self.render_debug_view = RenderDebugView::Off;
+        self.cabin_auto_reload = false;
     }
 
     /// Advances status toast fade & 400 ms editbox caret blink timer.
@@ -1357,12 +1361,19 @@ impl DevMenuState {
             ));
             return;
         }
-        if UiRect::new(cx, cy + 124.0, 340.0, 28.0).contains(lx, ly) {
+        let (clr_rect, cam_rect) = debug_tab_traffic_cam_rects(cx, cy, left_w);
+        if clr_rect.contains(lx, ly) {
             actions.push(UiAction::DevClearNearbyTraffic);
             self.set_status("Ближайший ИИ-трафик сброшен");
             return;
         }
-        if UiRect::new(cx, cy + 158.0, 166.0, 26.0).contains(lx, ly) {
+        if cam_rect.contains(lx, ly) {
+            actions.push(UiAction::CycleCabinCamera);
+            self.set_status("Переключение камеры 3D-кабины...");
+            return;
+        }
+        let (msaa_rect, reload_pbr_rect, auto_cab_rect) = debug_tab_row_rects(cx, cy, left_w);
+        if msaa_rect.contains(lx, ly) {
             let mask = options.supported_msaa_mask | 0b001;
             let next = step_supported_msaa(options.openkor.msaa_samples, mask, 1);
             if next == options.openkor.msaa_samples && (mask & 0b110) == 0 {
@@ -1379,9 +1390,19 @@ impl DevMenuState {
             }
             return;
         }
-        if UiRect::new(cx + 174.0, cy + 158.0, 166.0, 26.0).contains(lx, ly) {
+        if reload_pbr_rect.contains(lx, ly) {
             actions.push(UiAction::DevReloadMaterials);
-            self.set_status("Перезагрузка materials.ini и PBR-карт...");
+            self.set_status("Перезагрузка PBR и 3D-кабины...");
+            return;
+        }
+        if auto_cab_rect.contains(lx, ly) {
+            self.cabin_auto_reload = !self.cabin_auto_reload;
+            actions.push(UiAction::SetDevCabinAutoReload(self.cabin_auto_reload));
+            self.set_status(if self.cabin_auto_reload {
+                "Авто-перезагрузка 3D-кабины (0.5с): ВКЛ"
+            } else {
+                "Авто-перезагрузка 3D-кабины: ВЫКЛ"
+            });
         }
     }
 
@@ -2456,15 +2477,16 @@ impl DevMenuState {
             r_debug_view.contains(px, py),
         );
 
-        let clr = UiRect::new(cx, cy + 124.0, 340.0, 28.0);
+        let (clr, cam_btn) = debug_tab_traffic_cam_rects(cx, cy, left_w);
         dm_button(
             dl,
             clr,
-            "Выгрузить / сбросить весь ИИ-трафик рядом",
+            "Сбросить ИИ-трафик рядом",
             false,
             clr.contains(px, py),
         );
-        let msaa_rect = UiRect::new(cx, cy + 158.0, 166.0, 26.0);
+        dm_button(dl, cam_btn, "Камера Каб", false, cam_btn.contains(px, py));
+        let (msaa_rect, reload_pbr_rect, auto_cab_rect) = debug_tab_row_rects(cx, cy, left_w);
         let msaa_btn_lbl = format!("MSAA: {}", msaa_label(self.msaa_samples));
         dm_button(
             dl,
@@ -2473,13 +2495,19 @@ impl DevMenuState {
             false,
             msaa_rect.contains(px, py),
         );
-        let reload_pbr_rect = UiRect::new(cx + 174.0, cy + 158.0, 166.0, 26.0);
         dm_button(
             dl,
             reload_pbr_rect,
-            "Hot-Reload PBR",
+            "Reload PBR/Каб",
             false,
             reload_pbr_rect.contains(px, py),
+        );
+        dm_checkbox(
+            dl,
+            auto_cab_rect,
+            "АвтоКаб",
+            self.cabin_auto_reload,
+            auto_cab_rect.contains(px, py),
         );
 
         let bottom_gap = 10.0;
@@ -2875,6 +2903,31 @@ fn debug_tab_columns(cx: f32, cw_in: f32) -> (f32, f32, f32) {
     let rx = cx + left_w + gap;
     let rw = (cw_in - left_w - gap).max(120.0);
     (left_w, rx, rw)
+}
+
+fn debug_tab_traffic_cam_rects(cx: f32, cy: f32, left_w: f32) -> (UiRect, UiRect) {
+    let gap = 6.0;
+    let cam_w = 104.0;
+    let clr_w = (left_w - cam_w - gap).max(180.0);
+    let y = cy + 124.0;
+    (
+        UiRect::new(cx, y, clr_w, 28.0),
+        UiRect::new(cx + clr_w + gap, y, cam_w, 28.0),
+    )
+}
+
+fn debug_tab_row_rects(cx: f32, cy: f32, left_w: f32) -> (UiRect, UiRect, UiRect) {
+    let gap = 6.0;
+    let avail = (left_w - gap * 2.0).max(280.0);
+    let msaa_w = (avail * 0.33).floor().clamp(96.0, 116.0);
+    let auto_w = (avail * 0.29).floor().clamp(88.0, 101.0);
+    let rel_w = (avail - msaa_w - auto_w).clamp(112.0, 124.0);
+    let y = cy + 158.0;
+    (
+        UiRect::new(cx, y, msaa_w, 26.0),
+        UiRect::new(cx + msaa_w + gap, y, rel_w, 26.0),
+        UiRect::new(cx + msaa_w + gap + rel_w + gap, y, auto_w, 26.0),
+    )
 }
 
 fn hud_gap_from_slider(lx: f32, rx: f32, rw: f32) -> u32 {
@@ -3542,5 +3595,60 @@ mod tests {
         }
         assert!(vfs.stat("dev_menu.ini").is_err());
         assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
+
+        // Verify Tab 5 row cy+158 (`MSAA`, `Reload PBR/Каб`, `[x] АвтоКаб`) fits cleanly inside
+        // `left_w` at both 620x440 and 1280x720 with zero overlap and zero config writes.
+        for (vw, vh) in [(620.0_f32, 440.0_f32), (1280.0_f32, 720.0_f32)] {
+            let w_rect = dm.clamped_window(vw, vh);
+            let lx0 = w_rect.x + 14.0;
+            let (lw, right_x, _) = debug_tab_columns(lx0, w_rect.w - 28.0);
+            let (r_msaa, r_rel, r_auto) = debug_tab_row_rects(lx0, w_rect.y + 78.0, lw);
+            assert!(r_msaa.x + r_msaa.w < r_rel.x);
+            assert!(r_rel.x + r_rel.w < r_auto.x);
+            assert!(r_auto.x + r_auto.w <= lx0 + lw + 0.5);
+            assert!(r_auto.x + r_auto.w < right_x);
+            assert!(w_rect.h - 78.0 - 216.0 >= 110.0);
+        }
+
+        // Clicking `Reload PBR/Каб` and `[x] АвтоКаб` dispatches actions without writing any INI.
+        let (lw_def, _, _) = debug_tab_columns(cx, win.w - 28.0);
+        let (_, r_rel_def, r_auto_def) = debug_tab_row_rects(cx, cy, lw_def);
+        let acts_rel = dm.handle_click(
+            r_rel_def.x + 10.0,
+            r_rel_def.y + 10.0,
+            1280.0,
+            720.0,
+            &snap,
+            &mut opts,
+            &vfs,
+        );
+        assert_eq!(acts_rel, vec![UiAction::DevReloadMaterials]);
+        let acts_auto = dm.handle_click(
+            r_auto_def.x + 10.0,
+            r_auto_def.y + 10.0,
+            1280.0,
+            720.0,
+            &snap,
+            &mut opts,
+            &vfs,
+        );
+        assert!(dm.cabin_auto_reload);
+        assert_eq!(acts_auto, vec![UiAction::SetDevCabinAutoReload(true)]);
+        let (_, r_cam_def) = debug_tab_traffic_cam_rects(cx, cy, lw_def);
+        let acts_cam = dm.handle_click(
+            r_cam_def.x + 10.0,
+            r_cam_def.y + 10.0,
+            1280.0,
+            720.0,
+            &snap,
+            &mut opts,
+            &vfs,
+        );
+        assert_eq!(acts_cam, vec![UiAction::CycleCabinCamera]);
+        dm.on_world_unloaded();
+        assert!(!dm.cabin_auto_reload);
+        assert!(vfs.stat("dev_menu.ini").is_err());
+        assert!(vfs.stat(crate::OPENKOR_INI_PATH).is_err());
+        assert!(vfs.stat("TRUCK.INI").is_err());
     }
 }

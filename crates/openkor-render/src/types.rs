@@ -85,6 +85,23 @@ pub const MSAA_MASK_1X: u8 = 1 << 0;
 pub const MSAA_MASK_2X: u8 = 1 << 1;
 pub const MSAA_MASK_4X: u8 = 1 << 2;
 
+/// Left/Right 3D offscreen side-mirror RTT target slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum SideMirrorSlot {
+    Left = 0,
+    Right = 1,
+}
+
+impl SideMirrorSlot {
+    /// Returns the `0`/`1` array index for this mirror slot.
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Per-flush TBDR pass-store and transient attachment telemetry reported by
 /// [`crate::RenderEngine::last_flush_stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

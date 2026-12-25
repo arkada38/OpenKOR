@@ -413,6 +413,57 @@ impl ReflectionQuality {
     }
 }
 
+/// Collision physics solver backend preference (`openkor.ini` `[PHYSICS] collision_solver`).
+///
+/// Kept as a leaf UI/config enum so `openkor-ui` stays independent of `openkor-physics`.
+// Deviation DEV-049: user-selectable Modern vs Classic collision solver preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CollisionPhysicsMode {
+    Classic = 0,
+    #[default]
+    Modern = 1,
+}
+
+impl CollisionPhysicsMode {
+    /// Parses a case-insensitive INI/CLI token (`modern` | `classic`).
+    #[must_use]
+    pub fn from_ini_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(Self::Classic),
+            "modern" => Some(Self::Modern),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase ASCII INI token written to `openkor.ini`.
+    #[must_use]
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Modern => "modern",
+        }
+    }
+
+    /// Russian UI label for Settings screen.
+    #[must_use]
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Classic => "Классическая",
+            Self::Modern => "Современная",
+        }
+    }
+
+    /// Toggles between [`Self::Modern`] and [`Self::Classic`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Classic => Self::Modern,
+            Self::Modern => Self::Classic,
+        }
+    }
+}
+
 /// Unified OpenKOR user-facing preferences persisted in `openkor.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenKorSettings {
@@ -457,6 +508,8 @@ pub struct OpenKorSettings {
     pub cab_inertia_pct: u32,
     // [TOUCH]
     pub touch_hud: TouchHudConfig,
+    // [PHYSICS] (Deviation DEV-049: orthogonal to graphics presets)
+    pub collision_solver: CollisionPhysicsMode,
 }
 
 impl Default for OpenKorSettings {
@@ -492,6 +545,7 @@ impl Default for OpenKorSettings {
                 steer_mode: TouchSteerMode::Buttons,
                 safe_inset_px: if cfg!(target_os = "android") { 36 } else { 0 },
             },
+            collision_solver: CollisionPhysicsMode::Modern,
         }
     }
 }
@@ -767,6 +821,12 @@ impl OpenKorSettings {
             s.touch_hud.safe_inset_px = v.min(TOUCH_MAX_SAFE_INSET_PX);
         }
 
+        if let Some(v) = doc.get_utf8("PHYSICS", "collision_solver")
+            && let Some(mode) = CollisionPhysicsMode::from_ini_str(&v)
+        {
+            s.collision_solver = mode;
+        }
+
         s
     }
 
@@ -907,6 +967,11 @@ impl OpenKorSettings {
         out.push_str("\r\n[TOUCH]\r\n");
         out.push_str(&format!("steer_mode={steer_str}\r\n"));
         out.push_str(&format!("safe_inset_px={}\r\n", touch_hud.safe_inset_px));
+        out.push_str("\r\n[PHYSICS]\r\n");
+        out.push_str(&format!(
+            "collision_solver={}\r\n",
+            self.collision_solver.as_ini_str()
+        ));
         out
     }
 
@@ -946,6 +1011,7 @@ pub struct OpenKorCliShadow {
     pub vsync: Option<bool>,
     pub max_fps: Option<u32>,
     pub render_interpolation: Option<bool>,
+    pub collision_solver: Option<CollisionPhysicsMode>,
 }
 
 impl OpenKorCliShadow {
@@ -1058,6 +1124,18 @@ impl OpenKorCliShadow {
         }
     }
 
+    /// Applies a CLI `--collision-solver` override without clobbering disk `collision_solver`.
+    pub fn override_collision_solver(
+        &mut self,
+        active: &mut OpenKorSettings,
+        mode: CollisionPhysicsMode,
+    ) {
+        if active.collision_solver != mode {
+            self.collision_solver.get_or_insert(active.collision_solver);
+            active.collision_solver = mode;
+        }
+    }
+
     /// Clears all graphics CLI shadows when the user explicitly selects a [`GraphicsPreset`] in UI.
     pub fn clear_graphics_shadows(&mut self) {
         self.preset = None;
@@ -1115,6 +1193,9 @@ impl OpenKorCliShadow {
         }
         if let Some(i) = self.render_interpolation {
             out.render_interpolation = i;
+        }
+        if let Some(cs) = self.collision_solver {
+            out.collision_solver = cs;
         }
         out
     }
@@ -1454,5 +1535,45 @@ mod tests {
         assert_eq!(clamped.steering_wheel_deg, 900);
         assert_eq!(clamped.mouse_look_sensitivity_pct, MOUSE_LOOK_SENS_PCT_MIN);
         assert_eq!(clamped.cab_inertia_pct, CAB_INERTIA_PCT_MAX);
+    }
+
+    #[test]
+    fn physics_collision_solver_roundtrip_malformed_fallback_preset_orthogonality_and_cli_shadow() {
+        let mut s = OpenKorSettings::default();
+        assert_eq!(s.collision_solver, CollisionPhysicsMode::Modern);
+
+        // Roundtrip Classic & Modern.
+        s.collision_solver = CollisionPhysicsMode::Classic;
+        let ini = s.encode_ini();
+        assert!(ini.contains("[PHYSICS]\r\ncollision_solver=classic\r\n"));
+        assert_eq!(
+            OpenKorSettings::parse_openkor_ini(ini.as_bytes()).collision_solver,
+            CollisionPhysicsMode::Classic
+        );
+
+        // Malformed value falls back cleanly to Modern.
+        let malformed =
+            OpenKorSettings::parse_openkor_ini(b"[PHYSICS]\r\ncollision_solver=banana\r\n");
+        assert_eq!(malformed.collision_solver, CollisionPhysicsMode::Modern);
+
+        // Orthogonal to GraphicsPreset::apply_preset.
+        let mut p = OpenKorSettings {
+            collision_solver: CollisionPhysicsMode::Classic,
+            ..OpenKorSettings::default()
+        };
+        p.apply_preset(GraphicsPreset::Ultra, 0b111);
+        assert_eq!(p.collision_solver, CollisionPhysicsMode::Classic);
+        p.apply_preset(GraphicsPreset::Classic, 0b111);
+        assert_eq!(p.collision_solver, CollisionPhysicsMode::Classic);
+
+        // CLI shadow preserves disk value when unrelated settings are saved.
+        let mut active = OpenKorSettings::default(); // disk: Modern
+        let mut shadow = OpenKorCliShadow::default();
+        shadow.override_collision_solver(&mut active, CollisionPhysicsMode::Classic);
+        assert_eq!(active.collision_solver, CollisionPhysicsMode::Classic);
+        assert_eq!(
+            shadow.settings_for_disk(&active).collision_solver,
+            CollisionPhysicsMode::Modern
+        );
     }
 }

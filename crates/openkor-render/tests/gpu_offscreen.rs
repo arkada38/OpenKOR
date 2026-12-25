@@ -8997,3 +8997,189 @@ fn phase7_2_gpu_instancing() {
         "final chunk's shadow caster must shadow center after mid-call flush (lit={sh_lit:?}, center={sh_center:?})"
     );
 }
+
+#[test]
+fn side_mirror_rtt_forward_hemi_preserves_main_pass_and_releases_vram() {
+    use openkor_render::{SideMirrorSlot, StageState};
+    let mut engine = new_test_engine_msaa(128, 128, 4);
+    let baseline_vram = engine.estimated_target_vram_bytes();
+    assert!(!engine.has_side_mirror_targets());
+    assert!(
+        engine
+            .side_mirror_texture_id(SideMirrorSlot::Left)
+            .is_none()
+    );
+
+    // Render left (64x128 portrait, bright cyan) and right (96x64 landscape, bright orange)
+    // side-mirror RTTs using `ForwardHemi`, then render a main 4x MSAA scene pass sampling the
+    // left mirror RTT on the left half and the right mirror RTT on the right half.
+    let id_mat = StageState::identity_matrix();
+    let hemi = ForwardHemiViewDesc {
+        sky_ambient: [1.0, 1.0, 1.0, 1.0],
+        ground_ambient: [1.0, 1.0, 1.0, 1.0],
+        hemi_up: [0.0, 0.0, 1.0],
+        directional_lights: &[],
+        local_lights: &[],
+    };
+    let mut mirror_st = Draw3DState {
+        is_rhw: false,
+        has_diffuse: true,
+        has_normal: true,
+        lighting_enable: true,
+        z_enable: true,
+        z_write_enable: true,
+        z_func: CompareFunc::LessEqual,
+        cull_mode: CullMode::None,
+        primitive: PrimitiveType::TriangleList,
+        world_matrix: id_mat,
+        view_matrix: id_mat,
+        proj_matrix: id_mat,
+        material: MaterialDesc {
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [1.0, 1.0, 1.0, 1.0],
+            ..MaterialDesc::default()
+        },
+        ..Default::default()
+    };
+    mirror_st.stages[0].color_op = 2;
+    mirror_st.stages[0].color_arg1 = 0;
+
+    let make_ndc_quad = |z: f32, color: [f32; 4]| -> [Vertex3D; 6] {
+        let rgba = rgba_u8(color);
+        let v = |x: f32, y: f32| Vertex3D {
+            pos: [x, y, z],
+            normal: [0.0, 0.0, 1.0],
+            color: rgba,
+            ..Default::default()
+        };
+        [
+            v(-1.0, -1.0),
+            v(1.0, -1.0),
+            v(1.0, 1.0),
+            v(-1.0, -1.0),
+            v(1.0, 1.0),
+            v(-1.0, 1.0),
+        ]
+    };
+
+    // Left mirror RTT: 64x128 cyan quad (z=0.5 occluding red z=0.8 under Reversed-Z).
+    engine.begin_forward_hemi_view(&hemi);
+    engine.begin_side_mirror_pass(SideMirrorSlot::Left, 64, 128, [0.0, 0.0, 0.0, 1.0]);
+    mirror_st.pixel_viewport = PixelViewport::full(64, 128);
+    mirror_st.logical_viewport = LogicalViewport::new(0.0, 0.0, 64.0, 128.0);
+    mirror_st.material.ambient = [0.0, 0.9, 0.9, 1.0];
+    mirror_st.material.diffuse = [0.0, 0.9, 0.9, 1.0];
+    engine
+        .draw_3d(&mirror_st, &make_ndc_quad(0.5, [1.0, 1.0, 1.0, 1.0]), None)
+        .unwrap();
+    mirror_st.material.ambient = [1.0, 0.0, 0.0, 1.0];
+    mirror_st.material.diffuse = [1.0, 0.0, 0.0, 1.0];
+    engine
+        .draw_3d(&mirror_st, &make_ndc_quad(0.8, [1.0, 1.0, 1.0, 1.0]), None)
+        .unwrap();
+    engine.end_side_mirror_pass();
+
+    // Right mirror RTT: 96x64 landscape orange quad.
+    engine.begin_side_mirror_pass(SideMirrorSlot::Right, 96, 64, [0.0, 0.0, 0.0, 1.0]);
+    mirror_st.pixel_viewport = PixelViewport::full(96, 64);
+    mirror_st.logical_viewport = LogicalViewport::new(0.0, 0.0, 96.0, 64.0);
+    mirror_st.material.ambient = [0.95, 0.45, 0.05, 1.0];
+    mirror_st.material.diffuse = [0.95, 0.45, 0.05, 1.0];
+    engine
+        .draw_3d(&mirror_st, &make_ndc_quad(0.5, [1.0, 1.0, 1.0, 1.0]), None)
+        .unwrap();
+    engine.end_side_mirror_pass();
+    engine.end_forward_hemi_view();
+
+    let left_tex = engine
+        .side_mirror_texture_id(SideMirrorSlot::Left)
+        .expect("left side mirror TextureId allocated");
+    let right_tex = engine
+        .side_mirror_texture_id(SideMirrorSlot::Right)
+        .expect("right side mirror TextureId allocated");
+    assert_eq!(engine.texture_info(left_tex), Some((64, 128, 1, false)));
+    assert_eq!(engine.texture_info(right_tex), Some((96, 64, 1, false)));
+    assert_eq!(
+        engine.texture_format(left_tex),
+        Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+    );
+    let expected_mirror_vram = (64 * 128 + 96 * 64) * 16;
+    assert_eq!(
+        engine.estimated_target_vram_bytes(),
+        baseline_vram + expected_mirror_vram
+    );
+
+    // Main 4x MSAA scene pass sampling both resolved mirror textures via unlit 3D quads.
+    let mut main_view = id_mat;
+    main_view[12] = 42.0;
+    engine.set_primary_camera_matrices(&main_view, &id_mat);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    let mut quad_st = Draw3DState {
+        is_rhw: false,
+        has_diffuse: false,
+        has_normal: false,
+        lighting_enable: false,
+        z_enable: false,
+        z_write_enable: false,
+        z_func: CompareFunc::Always,
+        cull_mode: CullMode::None,
+        primitive: PrimitiveType::TriangleList,
+        world_matrix: id_mat,
+        view_matrix: id_mat,
+        proj_matrix: id_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        ..Default::default()
+    };
+    quad_st.stages[0].color_op = 2; // SELECTARG1
+    quad_st.stages[0].color_arg1 = 2; // TEXTURE
+    let uv_quad = |x0: f32, x1: f32| -> [Vertex3D; 6] {
+        let v = |x: f32, y: f32, u: f32, v_coord: f32| Vertex3D {
+            pos: [x, y, 0.5],
+            uv0: [u, v_coord],
+            color: [255, 255, 255, 255],
+            ..Default::default()
+        };
+        [
+            v(x0, -1.0, 0.0, 1.0),
+            v(x1, -1.0, 1.0, 1.0),
+            v(x1, 1.0, 1.0, 0.0),
+            v(x0, -1.0, 0.0, 1.0),
+            v(x1, 1.0, 1.0, 0.0),
+            v(x0, 1.0, 0.0, 0.0),
+        ]
+    };
+    quad_st.stages[0].texture = left_tex;
+    engine.draw_3d(&quad_st, &uv_quad(-1.0, 0.0), None).unwrap();
+    quad_st.stages[0].texture = right_tex;
+    engine.draw_3d(&quad_st, &uv_quad(0.0, 1.0), None).unwrap();
+    engine.present().unwrap();
+
+    // Main 4x MSAA scene pass must remain unbroken (`scene_passes == 1`).
+    let stats = engine.last_flush_stats();
+    assert_eq!(stats.scene_passes, 1);
+
+    let fb = read_rgba(&mut engine, ReadbackSource::Scene);
+    let left_px = px_rgba(&fb, 128, 32, 64);
+    let right_px = px_rgba(&fb, 128, 96, 64);
+    assert!(
+        left_px[0] < 40 && left_px[1] > 180 && left_px[2] > 180,
+        "left mirror RTT must resolve cyan and preserve Reversed-Z occlusion: {left_px:?}"
+    );
+    assert!(
+        right_px[0] > 180 && right_px[1] > 70 && right_px[1] < 180 && right_px[2] < 60,
+        "right mirror RTT must resolve orange: {right_px:?}"
+    );
+
+    // Teardown releases all VRAM and invalidates mirror texture handles.
+    engine.clear_side_mirror_targets();
+    assert!(!engine.has_side_mirror_targets());
+    assert!(
+        engine
+            .side_mirror_texture_id(SideMirrorSlot::Left)
+            .is_none()
+    );
+    assert!(engine.texture_info(left_tex).is_none());
+    assert!(engine.texture_info(right_tex).is_none());
+    assert_eq!(engine.estimated_target_vram_bytes(), baseline_vram);
+}

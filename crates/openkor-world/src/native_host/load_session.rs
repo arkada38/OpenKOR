@@ -499,9 +499,16 @@ impl WorldLoadSession {
         host: &mut NativeWorldHost,
         profile_path: &str,
         dev: Option<Box<KeyBindings376>>,
-        streams: Pl1SaveStreams,
+        mut streams: Pl1SaveStreams,
         reset_ms: f64,
     ) -> Result<(), NativeHostError> {
+        let remap_warnings = crate::mod_vehicles::remap_loaded_save_mod_vehicles(
+            &mut streams,
+            &host.world.core.catalog,
+            &host.mod_vehicles,
+            &host.world.ai,
+        );
+        host.mod_vehicles.warnings.extend(remap_warnings);
         host.env.clock.world_reset(reset_ms);
         host.env.queue_tick = 0;
         host.env.input.apply_loaded_bindings(dev.map(|d| *d));

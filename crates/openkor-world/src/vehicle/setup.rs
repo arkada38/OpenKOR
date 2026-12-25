@@ -238,7 +238,7 @@ impl VehicleFleet {
         else {
             return;
         };
-        if ct < catalog.types.type_groups[2] || ct >= catalog.types.type_groups[4] {
+        if !matches!(catalog.types.category_of(ct), Some(1 | 2)) {
             return;
         }
         if mode == 1 {
@@ -292,8 +292,7 @@ impl VehicleFleet {
         let a = rec.bbox_size[0];
         let mut b = (f64::from(rec.bbox_size[1]) * 0.5) as f32;
         let c = rec.bbox_size[2];
-        let in_group3 =
-            v.car_type >= catalog.types.type_groups[4] && v.car_type < catalog.types.type_groups[5];
+        let in_group3 = catalog.types.category_of(v.car_type) == Some(3);
         if b < 3.0 || body.item.mass < 2000.0 || in_group3 {
             b = (f64::from(b) + f64::from(b)) as f32;
         }
@@ -661,8 +660,7 @@ impl VehicleFleet {
 
         let total_wheels = rec.total_wheel_count_2148.clamp(0, MAX_WHEELS as i32);
         let driven_wheels = rec.wheel_count_2144.clamp(0, MAX_WHEELS as i32);
-        let in_class3 =
-            car_type >= catalog.types.type_groups[4] && car_type < catalog.types.type_groups[5];
+        let in_class3 = catalog.types.category_of(car_type) == Some(3);
 
         let (body_mat, body_room, base_mass, initial_steps) = match fleet.get(body_id) {
             Some(b) => {

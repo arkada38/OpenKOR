@@ -217,24 +217,10 @@ pub fn switches_apply<H: SceneHost>(slots: &[DamageSlot], host: &mut H) {
 }
 
 /// Retail `CarType_Class` (`vehicle.cpp:310`): classifies `car_type` into `0..=5` using
-/// `CarTypeCatalog::type_groups` (`[2..=7]` = `g_typeClass1..g_typeClassEnd`, `0x6ce334..0x6ce348`).
+/// [`CarTypeCatalog::category_of`] (retail `type_groups[1..=7]` + modular `rec.category`).
 #[must_use]
-pub const fn car_type_class(type_groups: &[i32; 8], car_type: i32) -> i32 {
-    if car_type < type_groups[2] {
-        0
-    } else if car_type < type_groups[3] {
-        1
-    } else if car_type < type_groups[4] {
-        2
-    } else if car_type < type_groups[5] {
-        3
-    } else if car_type < type_groups[6] {
-        4
-    } else if car_type >= type_groups[7] {
-        0
-    } else {
-        5
-    }
+pub fn car_type_class(types: &crate::catalog::CarTypeCatalog, car_type: i32) -> i32 {
+    types.category_of(car_type).unwrap_or(0)
 }
 
 /// Retail `Wheels_Mean` (`vehicle.cpp:1130`): mean position and normal of touching saved wheels.

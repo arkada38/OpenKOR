@@ -106,6 +106,8 @@ pub enum UiPackId {
     Ind16,
     /// `LOAD.RES` (front-end menus & controls).
     Load,
+    /// Loose PNG image read directly from [`openkor_vfs::Vfs`] (e.g. `vehicles/<id>/preview.png`).
+    VfsPng,
 }
 
 impl UiPackId {
@@ -116,6 +118,7 @@ impl UiPackId {
             Self::Esc16 => "COMMON/esc16.RES",
             Self::Ind16 => "COMMON/ind16.RES",
             Self::Load => "LOAD.RES",
+            Self::VfsPng => "",
         }
     }
 }
@@ -153,6 +156,16 @@ impl UiImageRef {
     #[must_use]
     pub fn load(name: impl AsRef<str>) -> Self {
         Self::new(UiPackId::Load, name)
+    }
+
+    /// Creates a VFS-backed PNG image reference, preserving forward `/` separators.
+    #[inline]
+    #[must_use]
+    pub fn vfs_png(path: impl AsRef<str>) -> Self {
+        Self {
+            pack: UiPackId::VfsPng,
+            name: path.as_ref().trim().replace('\\', "/"),
+        }
     }
 }
 

@@ -7,11 +7,11 @@ use openkor_vfs::Vfs;
 use crate::draw_list::{TextAlign, UiColor, UiDrawList, UiFontId, UiImageRef, UiPackId, UiRect};
 use crate::input::{UiAction, UiOptions};
 use crate::openkor_settings::{
-    CAB_INERTIA_PCT_DEFAULT, CAB_INERTIA_PRESETS_PCT, DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS,
-    GraphicsPreset, MAP_ICON_SCALE_PRESETS_PCT, MAP_LINE_WIDTH_PRESETS_PCT,
-    MOUSE_LOOK_SENS_PRESETS_PCT, RENDER_SCALE_PCT_AUTO, RENDER_SCALE_PRESETS_PCT,
-    STEERING_WHEEL_DEG_DEFAULT, STEERING_WHEEL_DEG_PRESETS, ZOOM_XPYRAMID_CENTI_DEFAULT,
-    fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
+    CAB_INERTIA_PCT_DEFAULT, CAB_INERTIA_PRESETS_PCT, CollisionPhysicsMode,
+    DRAW_DISTANCE_PRESETS_PCT, FPS_CAP_PRESETS, GraphicsPreset, MAP_ICON_SCALE_PRESETS_PCT,
+    MAP_LINE_WIDTH_PRESETS_PCT, MOUSE_LOOK_SENS_PRESETS_PCT, RENDER_SCALE_PCT_AUTO,
+    RENDER_SCALE_PRESETS_PCT, STEERING_WHEEL_DEG_DEFAULT, STEERING_WHEEL_DEG_PRESETS,
+    ZOOM_XPYRAMID_CENTI_DEFAULT, fps_cap_label, msaa_label, step_preset_u32, step_supported_msaa,
 };
 use crate::widgets::RetailButtonSpec;
 
@@ -35,8 +35,8 @@ pub(super) const ID_GFX_PRESET_BOX: i32 = 326;
 /// Row left/right/body IDs: `340 + row * 3 + {0: body, 1: left, 2: right}`.
 pub(super) const ID_GFX_ROW_BASE: i32 = 340;
 
-/// Number of scrollable settings rows (`0..=24`).
-pub const GFX_ROW_COUNT: usize = 25;
+/// Number of scrollable settings rows (`0..=25`).
+pub const GFX_ROW_COUNT: usize = 26;
 /// Number of simultaneously visible settings rows in the viewport.
 pub const GFX_VISIBLE_ROWS: usize = 7;
 
@@ -454,13 +454,17 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
                 "Выкл".to_owned()
             },
         ),
-        _ => (
+        24 => (
             "Инерция кабины",
             if options.openkor.cab_inertia_pct == 0 {
                 "Выкл".to_owned()
             } else {
                 format!("{}%", options.openkor.cab_inertia_pct)
             },
+        ),
+        _ => (
+            "Физика столкн.",
+            options.openkor.collision_solver.label_ru().to_owned(),
         ),
     }
 }
@@ -689,6 +693,12 @@ pub(super) fn step_graphics_row(
             options.save_openkor_ini(vfs);
             actions.push(options.camera_settings_action());
         }
+        25 => {
+            options.openkor.collision_solver = options.openkor.collision_solver.toggle();
+            options.openkor_cli_shadow.collision_solver = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.collision_solver_action());
+        }
         _ => {}
     }
 }
@@ -714,10 +724,12 @@ pub(super) fn reset_graphics_defaults(
     options.openkor.mouse_look_sensitivity_pct = 100;
     options.openkor.look_to_apex = false;
     options.openkor.cab_inertia_pct = CAB_INERTIA_PCT_DEFAULT;
+    options.openkor.collision_solver = CollisionPhysicsMode::Modern;
     options.openkor_cli_shadow.clear_graphics_shadows();
     options.openkor_cli_shadow.vsync = None;
     options.openkor_cli_shadow.max_fps = None;
     options.openkor_cli_shadow.render_interpolation = None;
+    options.openkor_cli_shadow.collision_solver = None;
     options.gfx_quality = 100;
     options.gfx_detail = 100;
     options.save_openkor_ini(vfs);
@@ -725,6 +737,7 @@ pub(super) fn reset_graphics_defaults(
     actions.push(options.pacing_action());
     actions.push(options.display_hud_polish_action());
     actions.push(options.camera_settings_action());
+    actions.push(options.collision_solver_action());
     actions.push(UiAction::ApplyOptions(options.clone()));
 }
 

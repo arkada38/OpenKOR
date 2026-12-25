@@ -74,6 +74,9 @@ pub struct LiveGameConfig {
     pub ao_override: Option<bool>,
     /// Optional tri-state CLI override for 3D-only FXAA (`--fxaa`; `None` honors `openkor.ini`).
     pub fxaa_override: Option<bool>,
+    /// Optional tri-state CLI override for collision solver (`--collision-solver`; `None` honors `openkor.ini`).
+    // Deviation DEV-049: CLI override for Modern vs Classic collision solver.
+    pub collision_solver_override: Option<openkor_ui::CollisionPhysicsMode>,
     /// Enables retail `.avi` / `.bne` movie playback (intro, demo, in-game, end-game).
     pub enable_movies: bool,
     /// UDP game port for King Enhanced-compatible multiplayer (`--mp-port`, default `27877`).
@@ -110,6 +113,7 @@ impl Default for LiveGameConfig {
             bloom_override: None,
             ao_override: None,
             fxaa_override: None,
+            collision_solver_override: None,
             enable_movies: true,
             mp_port: DEFAULT_PORT,
             mp_send_rate_hz: DEFAULT_SEND_RATE_HZ,
@@ -181,6 +185,29 @@ impl FreeCamState {
     }
 }
 
+/// Wraps an angle in radians cleanly into `[-pi, pi]` (for 360° modular 3D cabins).
+#[inline]
+#[must_use]
+pub fn wrap_angle_pi(mut rad: f32) -> f32 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
+    let tau = core::f32::consts::TAU;
+    rad = (rad + core::f32::consts::PI).rem_euclid(tau) - core::f32::consts::PI;
+    rad
+}
+
+/// Optional camera look limits & driver eye offset supplied by an active 3D `.glb` cabin manifest
+/// (`[CAMERA]`, Deviation DEV-047).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CabLookLimits {
+    pub max_yaw_rad: f32,
+    pub max_pitch_up_rad: f32,
+    pub max_pitch_down_rad: f32,
+    pub wrap_yaw: bool,
+    pub eye_offset: Vec3,
+}
+
 /// Strictly presentation-only driving feel & camera state (`openkor.ini` `[CAMERA]`, Deviation DEV-043).
 ///
 /// Stepped solely inside `step_sim` at real render `dt` and read immutably during `render()`.
@@ -210,6 +237,26 @@ pub struct CameraFeelState {
     pub cab_xpyr: f32,
     /// Active viewport aspect ratio (`width / height`) used to tighten in-cab look on widescreens.
     pub viewport_aspect: f32,
+    /// Active 3D `.glb` cabin look limits & eye offset (`None` for retail `CABINES.B3D`).
+    pub custom_cab_limits: Option<CabLookLimits>,
+    /// Deviation DEV-050: per-cabin measured retail cylinder wall coverage `(left_rad, right_rad)`
+    /// minus safety margin (`None` falls back to conservative `88°/96°`).
+    pub retail_cab_walls_rad: Option<(f32, f32)>,
+    /// Deviation DEV-050: clamp discrete + combined retail cylinder look yaw on Hor+ widescreen
+    /// (`aspect > 1.34`, disabled in `Classic` and on 360° `.glb` cabins).
+    pub clamp_retail_widescreen_yaw: bool,
+    /// Target offset (m, cab-eye relative) from active `Cam_*` interior camera preset.
+    pub target_cab_preset_offset: Vec3,
+    /// Target yaw (rad) from active `Cam_*` interior camera preset.
+    pub target_cab_preset_yaw: f32,
+    /// Target pitch (rad) from active `Cam_*` interior camera preset.
+    pub target_cab_preset_pitch: f32,
+    /// Smoothly damped current `Cam_*` interior preset eye offset.
+    pub cur_cab_preset_offset: Vec3,
+    /// Smoothly damped current `Cam_*` interior preset yaw (rad).
+    pub cur_cab_preset_yaw: f32,
+    /// Smoothly damped current `Cam_*` interior preset pitch (rad).
+    pub cur_cab_preset_pitch: f32,
 }
 
 impl Default for CameraFeelState {
@@ -235,16 +282,31 @@ impl Default for CameraFeelState {
             inertia_roll_rad: 0.0,
             cab_xpyr: 1.6,
             viewport_aspect: 4.0 / 3.0,
+            custom_cab_limits: None,
+            retail_cab_walls_rad: None,
+            clamp_retail_widescreen_yaw: false,
+            target_cab_preset_offset: Vec3::ZERO,
+            target_cab_preset_yaw: 0.0,
+            target_cab_preset_pitch: 0.0,
+            cur_cab_preset_offset: Vec3::ZERO,
+            cur_cab_preset_yaw: 0.0,
+            cur_cab_preset_pitch: 0.0,
         }
     }
 }
 
 /// Computes FOV- and aspect-aware safe in-cab look limits `(min_yaw, max_yaw, min_pitch, max_pitch)`
-/// in radians (`+yaw` = left, `-yaw` = right, `+pitch` = up, `-pitch` = down) so the outer edges
-/// of the Hor+ widescreen frustum stay inside the modeled `CABINES.B3D` interior walls/dash/roof
-/// without exposing empty void behind the B-pillar, back wall, or dashboard floor.
+/// in radians (`+yaw` = left, `-yaw` = right, `+pitch` = up, `-pitch` = down) for explicit
+/// cylinder wall angles `(left_wall_rad, right_wall_rad)` (`DEV-050`) so the outer edges of the
+/// Hor+ widescreen frustum stay inside the modeled `CABINES.B3D` interior walls/dash/roof without
+/// exposing empty void behind the open back of the cylinder.
 #[must_use]
-pub fn cab_safe_look_bounds(xpyramid: f32, aspect: f32) -> (f32, f32, f32, f32) {
+pub fn cab_safe_look_bounds_for_walls(
+    xpyramid: f32,
+    aspect: f32,
+    left_wall_rad: f32,
+    right_wall_rad: f32,
+) -> (f32, f32, f32, f32) {
     let xpyr = if xpyramid.is_finite() {
         xpyramid.clamp(1.0, 2.4)
     } else {
@@ -259,19 +321,39 @@ pub fn cab_safe_look_bounds(xpyramid: f32, aspect: f32) -> (f32, f32, f32, f32) 
     let half_hfov = (xpyr * 0.5 * widescreen_scale).atan();
     let half_vfov = (xpyr * 0.375).atan();
 
-    // Modeled angular coverage of retail `COMMON/CABINES.B3D` from the driver's eye:
-    // left door B-pillar (~88 deg), passenger back wall (~96 deg), dash floor (~33.5 deg), roof (~45 deg).
-    const CAB_LEFT_WALL_RAD: f32 = 88.0_f32.to_radians();
-    const CAB_RIGHT_WALL_RAD: f32 = 96.0_f32.to_radians();
     const CAB_FLOOR_RAD: f32 = 33.5_f32.to_radians();
     const CAB_ROOF_RAD: f32 = 45.0_f32.to_radians();
 
-    let max_left_yaw = (CAB_LEFT_WALL_RAD - half_hfov).clamp(0.14, 1.05);
-    let max_right_yaw = (CAB_RIGHT_WALL_RAD - half_hfov).clamp(0.18, 1.15);
+    let lw = if left_wall_rad.is_finite() {
+        left_wall_rad.clamp(80.0_f32.to_radians(), 150.0_f32.to_radians())
+    } else {
+        88.0_f32.to_radians()
+    };
+    let rw = if right_wall_rad.is_finite() {
+        right_wall_rad.clamp(80.0_f32.to_radians(), 150.0_f32.to_radians())
+    } else {
+        96.0_f32.to_radians()
+    };
+
+    let max_left_yaw = (lw - half_hfov).clamp(0.14, core::f32::consts::FRAC_PI_2);
+    let max_right_yaw = (rw - half_hfov).clamp(0.18, core::f32::consts::FRAC_PI_2);
     let max_down_pitch = (CAB_FLOOR_RAD - half_vfov).clamp(0.0, 0.20);
     let max_up_pitch = (CAB_ROOF_RAD - half_vfov).clamp(0.05, 0.34);
 
     (-max_right_yaw, max_left_yaw, -max_down_pitch, max_up_pitch)
+}
+
+/// Computes FOV- and aspect-aware safe in-cab look limits `(min_yaw, max_yaw, min_pitch, max_pitch)`
+/// in radians (`+yaw` = left, `-yaw` = right, `+pitch` = up, `-pitch` = down) using conservative
+/// default retail cylinder wall angles (`88°` left, `96°` right).
+#[must_use]
+pub fn cab_safe_look_bounds(xpyramid: f32, aspect: f32) -> (f32, f32, f32, f32) {
+    cab_safe_look_bounds_for_walls(
+        xpyramid,
+        aspect,
+        88.0_f32.to_radians(),
+        96.0_f32.to_radians(),
+    )
 }
 
 impl CameraFeelState {
@@ -307,6 +389,90 @@ impl CameraFeelState {
             * 0.5
     }
 
+    /// Updates active custom 3D `.glb` cabin look limits (`None` restores retail `CABINES.B3D` bounds)
+    /// and re-clamps/wraps active mouse look cleanly.
+    pub fn set_custom_cab_limits(&mut self, limits: Option<CabLookLimits>) {
+        self.custom_cab_limits = limits;
+        if limits.is_none() {
+            self.clear_cab_camera_preset();
+        }
+        self.clamp_cab_mouse_look();
+    }
+
+    /// Sets the target `Cam_*` interior camera preset offset & look orientation.
+    /// When `snap` is `true`, updates the current pose immediately without damping.
+    pub fn set_cab_camera_preset(
+        &mut self,
+        offset: Vec3,
+        yaw_rad: f32,
+        pitch_rad: f32,
+        snap: bool,
+    ) {
+        let off = if offset.x.is_finite() && offset.y.is_finite() && offset.z.is_finite() {
+            offset
+        } else {
+            Vec3::ZERO
+        };
+        let yaw = wrap_angle_pi(yaw_rad);
+        let pitch = if pitch_rad.is_finite() {
+            pitch_rad.clamp(-1.45, 1.45)
+        } else {
+            0.0
+        };
+        self.target_cab_preset_offset = off;
+        self.target_cab_preset_yaw = yaw;
+        self.target_cab_preset_pitch = pitch;
+        if snap {
+            self.cur_cab_preset_offset = off;
+            self.cur_cab_preset_yaw = yaw;
+            self.cur_cab_preset_pitch = pitch;
+        }
+    }
+
+    /// Clears any active `Cam_*` interior camera preset offset/angles immediately.
+    pub fn clear_cab_camera_preset(&mut self) {
+        self.target_cab_preset_offset = Vec3::ZERO;
+        self.target_cab_preset_yaw = 0.0;
+        self.target_cab_preset_pitch = 0.0;
+        self.cur_cab_preset_offset = Vec3::ZERO;
+        self.cur_cab_preset_yaw = 0.0;
+        self.cur_cab_preset_pitch = 0.0;
+    }
+
+    /// Updates per-cabin retail cylinder widescreen look clamp settings (`DEV-050`).
+    pub fn set_retail_cab_widescreen_clamp(&mut self, enabled: bool, walls: Option<(f32, f32)>) {
+        self.clamp_retail_widescreen_yaw = enabled;
+        self.retail_cab_walls_rad = walls;
+        self.clamp_cab_mouse_look();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn retail_safe_look_bounds(&self) -> (f32, f32, f32, f32) {
+        if let Some((lw, rw)) = self.retail_cab_walls_rad {
+            cab_safe_look_bounds_for_walls(self.cab_xpyr, self.viewport_aspect, lw, rw)
+        } else {
+            cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect)
+        }
+    }
+
+    fn clamp_cab_mouse_look(&mut self) {
+        if let Some(lim) = self.custom_cab_limits {
+            if lim.wrap_yaw {
+                self.cab_mouse_yaw = wrap_angle_pi(self.cab_mouse_yaw);
+            } else {
+                self.cab_mouse_yaw = self.cab_mouse_yaw.clamp(-lim.max_yaw_rad, lim.max_yaw_rad);
+            }
+            self.cab_mouse_pitch = self
+                .cab_mouse_pitch
+                .clamp(-lim.max_pitch_down_rad, lim.max_pitch_up_rad);
+        } else {
+            let (min_yaw, max_yaw, min_pitch, max_pitch) = self.retail_safe_look_bounds();
+            self.cab_mouse_yaw = self.cab_mouse_yaw.clamp(min_yaw, max_yaw);
+            self.cab_mouse_pitch = self.cab_mouse_pitch.clamp(min_pitch, max_pitch);
+        }
+    }
+
     /// Updates active cab projection FOV (`xpyramid`) and viewport aspect ratio, re-clamping
     /// any active in-cab look offset so widening the window or zooming out never exposes cab gaps.
     pub fn sync_cab_view_geometry(&mut self, cab_xpyr: f32, viewport_aspect: f32) {
@@ -316,10 +482,7 @@ impl CameraFeelState {
         if viewport_aspect.is_finite() {
             self.viewport_aspect = viewport_aspect.clamp(1.0, 3.5);
         }
-        let (min_yaw, max_yaw, min_pitch, max_pitch) =
-            cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect);
-        self.cab_mouse_yaw = self.cab_mouse_yaw.clamp(min_yaw, max_yaw);
-        self.cab_mouse_pitch = self.cab_mouse_pitch.clamp(min_pitch, max_pitch);
+        self.clamp_cab_mouse_look();
     }
 
     /// Applies mouse/trackpad/touch drag delta `(dx, dy)` in pixels to cab look or exterior chase orbit.
@@ -329,19 +492,29 @@ impl CameraFeelState {
         }
         let sens = 0.0042 * self.mouse_look_sensitivity.clamp(0.25, 2.0);
         if in_cab {
-            let (min_yaw, max_yaw, min_pitch, max_pitch) =
-                cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect);
-            self.cab_mouse_yaw = (self.cab_mouse_yaw - dx * sens).clamp(min_yaw, max_yaw);
-            // Side door panels have slightly higher bottom borders than the center dashboard;
-            // taper downward pitch gently toward 0 near the side look limits.
-            let side_frac = if self.cab_mouse_yaw >= 0.0 {
-                (self.cab_mouse_yaw / max_yaw.max(1e-4)).clamp(0.0, 1.0)
+            if let Some(lim) = self.custom_cab_limits {
+                let raw_yaw = self.cab_mouse_yaw - dx * sens;
+                self.cab_mouse_yaw = if lim.wrap_yaw {
+                    wrap_angle_pi(raw_yaw)
+                } else {
+                    raw_yaw.clamp(-lim.max_yaw_rad, lim.max_yaw_rad)
+                };
+                self.cab_mouse_pitch = (self.cab_mouse_pitch - dy * sens)
+                    .clamp(-lim.max_pitch_down_rad, lim.max_pitch_up_rad);
             } else {
-                (-self.cab_mouse_yaw / (-min_yaw).max(1e-4)).clamp(0.0, 1.0)
-            };
-            let eff_min_pitch = min_pitch * (1.0 - 0.8 * side_frac);
-            self.cab_mouse_pitch =
-                (self.cab_mouse_pitch - dy * sens).clamp(eff_min_pitch, max_pitch);
+                let (min_yaw, max_yaw, min_pitch, max_pitch) = self.retail_safe_look_bounds();
+                self.cab_mouse_yaw = (self.cab_mouse_yaw - dx * sens).clamp(min_yaw, max_yaw);
+                // Side door panels have slightly higher bottom borders than the center dashboard;
+                // taper downward pitch gently toward 0 near the side look limits.
+                let side_frac = if self.cab_mouse_yaw >= 0.0 {
+                    (self.cab_mouse_yaw / max_yaw.max(1e-4)).clamp(0.0, 1.0)
+                } else {
+                    (-self.cab_mouse_yaw / (-min_yaw).max(1e-4)).clamp(0.0, 1.0)
+                };
+                let eff_min_pitch = min_pitch * (1.0 - 0.8 * side_frac);
+                self.cab_mouse_pitch =
+                    (self.cab_mouse_pitch - dy * sens).clamp(eff_min_pitch, max_pitch);
+            }
             self.cab_mouse_idle_secs = 0.0;
         } else {
             let mut y = self.chase_orbit_yaw - dx * sens;
@@ -513,19 +686,78 @@ impl CameraFeelState {
         } else {
             self.reset_inertia();
         }
+        // 5. Smoothly damp named `Cam_*` interior camera preset transitions (`Ctrl+F6` / lean-out).
+        let pk = 1.0 - (-10.0 * dt).exp();
+        let off_diff = self.target_cab_preset_offset - self.cur_cab_preset_offset;
+        if off_diff.length_sq() <= 1e-8 {
+            self.cur_cab_preset_offset = self.target_cab_preset_offset;
+        } else {
+            self.cur_cab_preset_offset += off_diff * pk;
+        }
+        let yaw_diff = wrap_angle_pi(self.target_cab_preset_yaw - self.cur_cab_preset_yaw);
+        if yaw_diff.abs() <= 1e-4 {
+            self.cur_cab_preset_yaw = self.target_cab_preset_yaw;
+        } else {
+            self.cur_cab_preset_yaw = wrap_angle_pi(self.cur_cab_preset_yaw + yaw_diff * pk);
+        }
+        let pitch_diff = self.target_cab_preset_pitch - self.cur_cab_preset_pitch;
+        if pitch_diff.abs() <= 1e-4 {
+            self.cur_cab_preset_pitch = self.target_cab_preset_pitch;
+        } else {
+            self.cur_cab_preset_pitch += pitch_diff * pk;
+        }
+    }
+
+    /// Evaluates the effective combined interior cab look yaw (`DEV-050`), applying combined
+    /// Hor+ widescreen cylinder clamping on retail `CABINES.B3D` cabins (`aspect > 1.34`) so
+    /// `slewed_discrete_yaw + free_yaw` never double-stacks past the measured cylinder walls.
+    #[must_use]
+    pub fn effective_cab_yaw(&self, slewed_discrete_yaw: f32) -> f32 {
+        if let Some(lim) = self.custom_cab_limits {
+            let raw_yaw = slewed_discrete_yaw
+                + self.cab_mouse_yaw
+                + self.cab_apex_yaw
+                + self.cur_cab_preset_yaw;
+            if lim.wrap_yaw {
+                wrap_angle_pi(raw_yaw)
+            } else {
+                raw_yaw.clamp(-lim.max_yaw_rad, lim.max_yaw_rad)
+            }
+        } else {
+            let (min_yaw, max_yaw, _, _) = self.retail_safe_look_bounds();
+            let free_yaw = (self.cab_mouse_yaw + self.cab_apex_yaw).clamp(min_yaw, max_yaw);
+            let combined = slewed_discrete_yaw + free_yaw;
+            if self.clamp_retail_widescreen_yaw && self.viewport_aspect > 1.34 {
+                combined.clamp(min_yaw, max_yaw)
+            } else {
+                combined
+            }
+        }
     }
 
     /// Builds the local cab head transform `R_roll * R_pitch * R_yaw * T_shift` applied identically
     /// to world `cam_world` (forward) and 3D `cab_view_mat` (inverse) so cabin pillars stay locked.
+    ///
+    /// Always subtracts `Cab_EyeFrame`'s unclamped `retail_target_yaw` (`DEV-050`) so widescreen
+    /// combined clamping never leaks the un-clamped `±90°` world rotation.
     #[must_use]
-    pub fn cab_local_head_matrix(&self, discrete_yaw_delta: f32) -> Option<Mat3x4> {
-        let (min_yaw, max_yaw, min_pitch, max_pitch) =
-            cab_safe_look_bounds(self.cab_xpyr, self.viewport_aspect);
-        let free_yaw = (self.cab_mouse_yaw + self.cab_apex_yaw).clamp(min_yaw, max_yaw);
-        let total_yaw = discrete_yaw_delta + free_yaw;
-        let total_pitch = self.cab_mouse_pitch.clamp(min_pitch, max_pitch) + self.inertia_pitch_rad;
+    pub fn cab_local_head_matrix_for(
+        &self,
+        slewed_discrete_yaw: f32,
+        retail_target_yaw: f32,
+    ) -> Option<Mat3x4> {
+        let total_yaw = self.effective_cab_yaw(slewed_discrete_yaw) - retail_target_yaw;
+        let (clamped_pitch, eye_offset) = if let Some(lim) = self.custom_cab_limits {
+            let cp = (self.cab_mouse_pitch + self.cur_cab_preset_pitch)
+                .clamp(-lim.max_pitch_down_rad, lim.max_pitch_up_rad);
+            (cp, lim.eye_offset + self.cur_cab_preset_offset)
+        } else {
+            let (_, _, min_pitch, max_pitch) = self.retail_safe_look_bounds();
+            (self.cab_mouse_pitch.clamp(min_pitch, max_pitch), Vec3::ZERO)
+        };
+        let total_pitch = clamped_pitch + self.inertia_pitch_rad;
         let total_roll = self.inertia_roll_rad;
-        let shift = self.inertia_offset_local;
+        let shift = self.inertia_offset_local + eye_offset;
         let has_rot = total_yaw.abs() > 1e-5 || total_pitch.abs() > 1e-5 || total_roll.abs() > 1e-5;
         let has_shift = shift.x.abs() > 1e-5 || shift.y.abs() > 1e-5 || shift.z.abs() > 1e-5;
         if !has_rot && !has_shift {
@@ -545,6 +777,12 @@ impl CameraFeelState {
             m = m.mul_mat(&Mat3x4::translation(shift));
         }
         Some(m)
+    }
+
+    /// Compatibility wrapper when only `discrete_yaw_delta` is supplied (`retail_target_yaw = 0`).
+    #[must_use]
+    pub fn cab_local_head_matrix(&self, discrete_yaw_delta: f32) -> Option<Mat3x4> {
+        self.cab_local_head_matrix_for(discrete_yaw_delta, 0.0)
     }
 
     /// Returns `true` when any exterior chase mouse orbit or zoom offset is active.
@@ -833,6 +1071,30 @@ pub(super) fn discrete_cab_look_yaw(look_dir: i32) -> f32 {
         2 => f32::from_bits(1_070_141_403),  // +pi/2 (+90 deg)
         _ => 0.0,
     }
+}
+
+/// Widescreen-aware discrete cab look yaw target (`DEV-050`): clamps retail `±90°` glance angles
+/// inside the cabin's measured cylinder walls on Hor+ widescreen (`aspect > 1.34`) when enabled,
+/// preserving exact retail `±90°` on `4:3`, `Classic`, and 360° `.glb` cabins.
+#[inline]
+#[must_use]
+pub(super) fn discrete_cab_look_yaw_clamped(
+    look_dir: i32,
+    xpyramid: f32,
+    aspect: f32,
+    walls: Option<(f32, f32)>,
+    clamp_widescreen: bool,
+) -> f32 {
+    let raw = discrete_cab_look_yaw(look_dir);
+    if !clamp_widescreen || !aspect.is_finite() || aspect <= 1.34 {
+        return raw;
+    }
+    let (min_yaw, max_yaw, _, _) = if let Some((lw, rw)) = walls {
+        cab_safe_look_bounds_for_walls(xpyramid, aspect, lw, rw)
+    } else {
+        cab_safe_look_bounds(xpyramid, aspect)
+    };
+    raw.clamp(min_yaw, max_yaw)
 }
 
 /// Smoothly slews interior cab look yaw toward `target` (matching retail 3D cabin turn pace,
@@ -1339,5 +1601,38 @@ mod tests {
             !locked.wrote.load(Ordering::SeqCst),
             "save_truck_ini_options must abort without overwriting TRUCK.INI on non-NotFound read error"
         );
+    }
+
+    #[test]
+    fn cabin_camera_preset_smoothly_interpolates_and_clears_on_retail() {
+        use openkor_math::Vec3;
+
+        use super::{CabLookLimits, CameraFeelState};
+
+        let mut feel = CameraFeelState::default();
+        feel.set_custom_cab_limits(Some(CabLookLimits {
+            max_yaw_rad: core::f32::consts::PI,
+            max_pitch_up_rad: 1.0,
+            max_pitch_down_rad: 1.0,
+            wrap_yaw: true,
+            eye_offset: Vec3::new(0.0, 0.05, 0.0),
+        }));
+        feel.set_cab_camera_preset(Vec3::new(-0.4, -0.1, 0.02), 1.5, -0.1, false);
+        assert!(feel.cur_cab_preset_offset.nearly_equal(Vec3::ZERO));
+        for _ in 0..80 {
+            feel.step(0.02, 0.0, None, Vec3::ZERO, 0.0, true, false);
+        }
+        assert!((feel.cur_cab_preset_offset.x - (-0.4)).abs() < 1e-3);
+        assert!((feel.cur_cab_preset_yaw - 1.5).abs() < 1e-3);
+        assert!((feel.cur_cab_preset_pitch - (-0.1)).abs() < 1e-3);
+        let head = feel
+            .cab_local_head_matrix(0.0)
+            .expect("head matrix with preset");
+        assert!((head.m[9] - (-0.4)).abs() < 1e-3);
+        assert!((head.m[10] - (-0.05)).abs() < 1e-3);
+        // Switching back to retail cabin clears preset immediately.
+        feel.set_custom_cab_limits(None);
+        assert!(feel.cur_cab_preset_offset.nearly_equal(Vec3::ZERO));
+        assert_eq!(feel.cur_cab_preset_yaw, 0.0);
     }
 }

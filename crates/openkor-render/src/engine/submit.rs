@@ -23,21 +23,21 @@ use crate::types::{
     ForwardHemiViewDesc, InstanceTransform, MAX_SHADER_LIGHTS, OverlayVertex, PBR_MAP_EMISSIVE,
     PBR_MAP_METALLIC, PBR_MAP_NORMAL, PBR_MAP_ROUGHNESS, PassStoreStats, PixelFormat,
     PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect, ShadowDrawDesc,
-    StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
+    SideMirrorSlot, StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
 use super::init::{acquire_surface_frame, align_up_u64};
 use super::profiler::{
     BLOOM_PASS_LABEL, CAB_3D_PASS_LABEL, DEPTH_RESOLVE_PASS_LABEL, ENV_PROBE_PASS_LABEL,
     FXAA_PASS_LABEL, GTAO_PASS_LABEL, POST_SSR_1X_PASS_LABEL, PREPASS_PASS_LABEL,
-    SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL, SSR_PASS_LABEL,
+    SHADOW_CSM_PASS_LABEL, SHADOW_SPOT_PASS_LABEL, SIDE_MIRROR_PASS_LABEL, SSR_PASS_LABEL,
 };
 use super::resources::{create_tex_sampler_bg, push_aligned_uniform};
 use super::{
     ActiveEnvProbeFace, ActiveLightingView, ActiveRenderPhase, ActiveShadowCascade,
-    ActiveShadowPass, ActiveSpotShadowTile, ClusteredLightingState, DrawGeometrySource,
-    ForwardHemiLightingState, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH, PendingOp,
-    REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
+    ActiveShadowPass, ActiveSideMirror, ActiveSpotShadowTile, ClusteredLightingState,
+    DrawGeometrySource, ForwardHemiLightingState, GpuStaticBuffer, MAX_STAGING_BYTES_PER_FLUSH,
+    PendingOp, REVERSED_Z_FAR, RenderEngine, SCENE_LDR_FORMAT, TexBindGroupKey, TexBindTarget,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,12 +64,31 @@ fn record_3d_draw_stats(stats: &mut PassStoreStats, instance_count: u32) {
 }
 
 impl RenderEngine {
+    #[inline]
+    fn active_aux_1x_dims(&self) -> Option<(u32, u32)> {
+        if self.active_env_probe_face.is_some() {
+            let res = self.env_probe_targets.active_resolution();
+            Some((res, res))
+        } else if let Some(mirror) = &self.active_side_mirror {
+            self.side_mirror_targets[mirror.slot.index()]
+                .as_ref()
+                .map(|t| (t.width, t.height))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn in_aux_1x_pass(&self) -> bool {
+        self.active_env_probe_face.is_some() || self.active_side_mirror.is_some()
+    }
+
     /// Returns `true` when the active render phase will sample mod sidecar PBR maps
-    /// (`Prepass` or a modern `Clustered`/`ForwardHemi` view outside `EnvProbe`).
+    /// (`Prepass` or a modern `Clustered`/`ForwardHemi` view outside `EnvProbe` / `SideMirror`).
     #[inline]
     #[must_use]
     pub fn pbr_sidecars_active(&self) -> bool {
-        if self.active_env_probe_face.is_some() {
+        if self.in_aux_1x_pass() {
             return false;
         }
         self.active_lighting_view.is_some()
@@ -82,7 +101,7 @@ impl RenderEngine {
     #[inline]
     #[must_use]
     pub fn uses_per_draw_lights(&self, is_sky: bool) -> bool {
-        if self.active_env_probe_face.is_none()
+        if !self.in_aux_1x_pass()
             && matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. })
         {
             return false;
@@ -318,6 +337,7 @@ impl RenderEngine {
     /// layer with `LoadOp::Load` (`clear = false`) so earlier casters are never erased.
     pub fn begin_shadow_cascade(&mut self, layer: u8, light_view_proj: &[f32; 16]) {
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         self.end_active_shadow_pass();
         if u32::from(layer) >= self.shadow_targets.active_layers() {
             return;
@@ -355,6 +375,7 @@ impl RenderEngine {
         light_view_proj: &[f32; 16],
     ) {
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         self.end_active_shadow_pass();
         let layout = self.spot_shadow_targets.active_layout();
         if !layout.is_enabled()
@@ -395,6 +416,7 @@ impl RenderEngine {
     pub fn begin_env_probe_face(&mut self, face: u8, clear_color: [f32; 4]) {
         self.end_active_shadow_pass();
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         if face >= 6 || self.env_probe_targets.active.is_none() {
             return;
         }
@@ -436,6 +458,68 @@ impl RenderEngine {
             }
             self.pending_ops
                 .push(PendingOp::GenerateEnvProbeMips { face: active.face });
+        }
+    }
+
+    /// Opens an offscreen `1×` `Rgba16Float` + `Depth32Float` 3D side-mirror RTT pass (`ForwardHemi`
+    /// only — never `Clustered`) for `slot`, lazily allocating or resizing the slot's HDR, depth,
+    /// and resolved `Rgba8UnormSrgb` [`TextureId`] targets to `(width, height)`.
+    ///
+    /// While open, `draw_3d*` / `clear` route into the mirror target without setting `hdr_dirty`,
+    /// latching `primary_view_proj`, or splitting the main 4× MSAA `ScenePass`.
+    pub fn begin_side_mirror_pass(
+        &mut self,
+        slot: SideMirrorSlot,
+        width: u32,
+        height: u32,
+        clear_color: [f32; 4],
+    ) {
+        self.end_active_shadow_pass();
+        self.end_env_probe_face();
+        self.end_side_mirror_pass();
+        self.end_active_render_phase();
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.ensure_side_mirror_target(slot, width, height);
+        let lin_hdr = |c: f32| {
+            if !c.is_finite() || c <= 0.0 {
+                0.0
+            } else if c > 1.0 {
+                c
+            } else {
+                crate::pixels::srgb_to_linear_f32(c)
+            }
+        };
+        let linear_color = [
+            lin_hdr(clear_color[0]),
+            lin_hdr(clear_color[1]),
+            lin_hdr(clear_color[2]),
+            clear_color[3],
+        ];
+        let needed_bytes = self.frame_uniform_stride_words * 4;
+        self.maybe_flush_for_staging(needed_bytes);
+        self.active_side_mirror = Some(ActiveSideMirror {
+            slot,
+            clear_color: linear_color,
+            staged: false,
+            needs_clear: true,
+        });
+        self.ensure_active_side_mirror_staged();
+    }
+
+    /// Closes the currently open 3D side-mirror pass and resolves its `Rgba16Float` HDR target
+    /// into the slot's `Rgba8UnormSrgb` [`TextureId`] (`ResolveLinearOnly` + hardware sRGB encode).
+    pub fn end_side_mirror_pass(&mut self) {
+        if let Some(active) = self.active_side_mirror.take() {
+            if active.staged {
+                self.pending_ops.push(PendingOp::EndSideMirror);
+            }
+            if let Some(tex_id) = self.side_mirror_texture_id(active.slot) {
+                self.mark_texture_used_in_epoch(tex_id);
+            }
+            self.pending_ops
+                .push(PendingOp::ResolveSideMirror { slot: active.slot });
         }
     }
 
@@ -495,6 +579,7 @@ impl RenderEngine {
         }
         self.end_active_shadow_pass();
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         self.end_active_render_phase();
         self.sync_desktop_and_post_targets();
         if self.targets.prepass.is_none() {
@@ -577,6 +662,7 @@ impl RenderEngine {
         }
         self.end_active_shadow_pass();
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         self.end_active_render_phase();
         if self.targets.ssr.is_none() {
             return;
@@ -664,6 +750,7 @@ impl RenderEngine {
         self.ao_ready_this_frame = false;
         self.end_active_shadow_pass();
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         self.end_active_render_phase();
         let needed_bytes = self.frame_uniform_stride_words * 4;
         self.maybe_flush_for_staging(needed_bytes);
@@ -701,6 +788,7 @@ impl RenderEngine {
         }
         self.end_active_shadow_pass();
         self.end_env_probe_face();
+        self.end_side_mirror_pass();
         self.end_active_render_phase();
         let needed_bytes = self.frame_uniform_stride_words * 4;
         self.maybe_flush_for_staging(needed_bytes);
@@ -752,6 +840,24 @@ impl RenderEngine {
             active.needs_clear = false;
             self.pending_ops.push(PendingOp::BeginEnvProbeFace {
                 face,
+                clear,
+                clear_color,
+            });
+        }
+    }
+
+    fn ensure_active_side_mirror_staged(&mut self) {
+        if let Some(active) = &mut self.active_side_mirror {
+            if active.staged {
+                return;
+            }
+            let slot = active.slot;
+            let clear = active.needs_clear;
+            let clear_color = active.clear_color;
+            active.staged = true;
+            active.needs_clear = false;
+            self.pending_ops.push(PendingOp::BeginSideMirror {
+                slot,
                 clear,
                 clear_color,
             });
@@ -1105,25 +1211,28 @@ impl RenderEngine {
             color[3],
         ];
 
-        if self.active_env_probe_face.is_some() {
-            let env_res = self.env_probe_targets.active_resolution();
-            if env_res == 0 {
+        if let Some((aux_w, aux_h)) = self.active_aux_1x_dims() {
+            if aux_w == 0 || aux_h == 0 {
                 return;
             }
             let clamped = match rect {
                 None => ScissorRect {
                     x: 0,
                     y: 0,
-                    width: env_res,
-                    height: env_res,
+                    width: aux_w,
+                    height: aux_h,
                 },
-                Some(r) => match clamp_scissor_rect(r, env_res, env_res) {
+                Some(r) => match clamp_scissor_rect(r, aux_w, aux_h) {
                     Some(c) => c,
                     None => return,
                 },
             };
             self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
-            self.ensure_active_env_probe_face_staged();
+            if self.active_env_probe_face.is_some() {
+                self.ensure_active_env_probe_face_staged();
+            } else {
+                self.ensure_active_side_mirror_staged();
+            }
             let uniform_offset = self.push_clear_uniform(linear_color, z);
             self.pending_ops.push(PendingOp::ClearEnvProbe {
                 flags,
@@ -1487,8 +1596,8 @@ impl RenderEngine {
             allow_aniso,
         );
         let is_sky = (state.semantic_material.flags & SurfaceFlags::IS_SKY) != 0;
-        let in_env_probe = self.active_env_probe_face.is_some();
-        let pbr_eligible = !in_env_probe
+        let in_aux_1x = self.in_aux_1x_pass();
+        let pbr_eligible = !in_aux_1x
             && !is_sky
             && !state.is_rhw
             && s0_active
@@ -1547,17 +1656,19 @@ impl RenderEngine {
         };
         self.ensure_tex_bind_group(tex_bg_key);
         self.ensure_active_lighting_view_staged(state.is_rhw, is_sky);
-        let in_post_ssr_1x = !in_env_probe
+        let in_post_ssr_1x = !in_aux_1x
             && matches!(
                 self.active_render_phase,
                 ActiveRenderPhase::PostSsr1x { .. }
             );
         let in_cab_msaa =
-            !in_env_probe && matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. });
-        if in_env_probe {
+            !in_aux_1x && matches!(self.active_render_phase, ActiveRenderPhase::CabMsaa { .. });
+        if self.active_env_probe_face.is_some() {
             // Strictly AFTER `maybe_flush_for_staging`, `ensure_tex_bind_group`, and
             // `ensure_active_lighting_view_staged` so a mid-frame flush resumes cleanly.
             self.ensure_active_env_probe_face_staged();
+        } else if self.active_side_mirror.is_some() {
+            self.ensure_active_side_mirror_staged();
         } else if in_post_ssr_1x || in_cab_msaa {
             self.ensure_active_render_phase_staged();
         }
@@ -1579,7 +1690,7 @@ impl RenderEngine {
 
         // In `CabMsaa`, force `alpha_to_coverage = false` (falling back to `MAY_DISCARD` +
         // `FORCE_OPAQUE_ALPHA`) so A2C never double-attenuates resolved alpha in `cab_1x`.
-        let key_msaa = if in_env_probe || in_post_ssr_1x || in_cab_msaa {
+        let key_msaa = if in_aux_1x || in_post_ssr_1x || in_cab_msaa {
             1
         } else {
             self.targets.msaa_samples
@@ -1592,7 +1703,7 @@ impl RenderEngine {
         );
 
         // 1. FrameUniforms (@group(0) @binding(0)), deduplicated across consecutive draws.
-        let eff_debug_view = if in_env_probe {
+        let eff_debug_view = if in_aux_1x {
             RenderDebugView::Off
         } else {
             self.render_debug_view
@@ -1603,7 +1714,7 @@ impl RenderEngine {
             match &self.active_lighting_view {
                 None => (FrameLightingPack::classic(eff_debug_view), true),
                 Some(ActiveLightingView::Clustered(c)) => {
-                    if state.view_matrix == c.view_matrix {
+                    if !in_aux_1x && state.view_matrix == c.view_matrix {
                         (
                             FrameLightingPack {
                                 lighting_mode: 1,
@@ -1685,7 +1796,7 @@ impl RenderEngine {
                 ),
             }
         };
-        if !in_env_probe {
+        if !in_aux_1x {
             lighting_pack.time_secs = self.frame_time_secs;
             lighting_pack.wetness = self.surface_wetness;
             lighting_pack.rain_intensity = self.rain_intensity;
@@ -1745,7 +1856,7 @@ impl RenderEngine {
             self.frame_index,
             &lighting_pack,
         );
-        if !in_env_probe && !in_cab_msaa && !state.is_rhw && !self.primary_view_proj_latched {
+        if !in_aux_1x && !in_cab_msaa && !state.is_rhw && !self.primary_view_proj_latched {
             self.curr_view = state.view_matrix;
             self.curr_proj_rev = reverse_z_proj_matrix(&state.proj_matrix);
             self.curr_view_proj = view_proj;
@@ -1815,8 +1926,7 @@ impl RenderEngine {
             base_pipeline_key.alpha_to_coverage,
             final_pbr_mask,
         );
-        let debug_view_on =
-            !in_env_probe && !matches!(self.render_debug_view, RenderDebugView::Off);
+        let debug_view_on = !in_aux_1x && !matches!(self.render_debug_view, RenderDebugView::Off);
         let shading_mode: u8 = if !lighting_on {
             0
         } else {
@@ -1832,13 +1942,13 @@ impl RenderEngine {
         // coherently via uniforms), eliminating mid-game PSO splits across material/weather changes
         // while keeping `ShadowQuality::Off` at `false`.
         let shadows_active = self.shadow_quality != crate::ShadowQuality::Off;
-        let shadows_on = !in_env_probe
+        let shadows_on = !in_aux_1x
             && lighting_pack.lighting_mode != 2
             && !is_sky
             && !state.is_rhw
             && shadows_active
             && (lighting_on || is_water || debug_view_on);
-        let reflections_on = !in_env_probe
+        let reflections_on = !in_aux_1x
             && self.reflection_quality.is_enabled()
             && lighting_pack.lighting_mode != 2
             && !is_sky
@@ -1855,7 +1965,7 @@ impl RenderEngine {
         // Pass 5 depth-equal optimization: preserve `PackedMaterialUniforms` and `decal_depth_bias`
         // from unmodified `Draw3DState`, and ONLY disable depth writes on non-blended originally
         // Z-writing draws (keeping `z_func = LessEqual` -> hardware `GreaterEqual`).
-        if !in_env_probe
+        if !in_aux_1x
             && !in_post_ssr_1x
             && !in_cab_msaa
             && self.prepass_ready_this_frame
@@ -1865,7 +1975,7 @@ impl RenderEngine {
         {
             pipeline_key.z_write_enable = false;
         }
-        if in_env_probe || in_post_ssr_1x {
+        if in_aux_1x || in_post_ssr_1x {
             self.ensure_env_probe_pipeline(pipeline_key);
         } else {
             self.ensure_scene_pipeline(pipeline_key);
@@ -1901,13 +2011,9 @@ impl RenderEngine {
         vertices: &[Vertex3D],
         indices: Option<&[u32]>,
     ) -> Result<(), RenderError> {
-        let in_env_probe = self.active_env_probe_face.is_some();
-        let (vp_w, vp_h) = if in_env_probe {
-            let res = self.env_probe_targets.active_resolution();
-            (res, res)
-        } else {
-            (self.targets.hdr_width, self.targets.hdr_height)
-        };
+        let aux_dims = self.active_aux_1x_dims();
+        let in_env_probe = aux_dims.is_some();
+        let (vp_w, vp_h) = aux_dims.unwrap_or((self.targets.hdr_width, self.targets.hdr_height));
         let Some(clamped_vp) = clamp_pixel_viewport(state.pixel_viewport, vp_w, vp_h) else {
             return Ok(());
         };
@@ -2029,13 +2135,9 @@ impl RenderEngine {
         if instances.is_empty() {
             return Ok(());
         }
-        let in_env_probe = self.active_env_probe_face.is_some();
-        let (vp_w, vp_h) = if in_env_probe {
-            let res = self.env_probe_targets.active_resolution();
-            (res, res)
-        } else {
-            (self.targets.hdr_width, self.targets.hdr_height)
-        };
+        let aux_dims = self.active_aux_1x_dims();
+        let in_env_probe = aux_dims.is_some();
+        let (vp_w, vp_h) = aux_dims.unwrap_or((self.targets.hdr_width, self.targets.hdr_height));
         let Some(clamped_vp) = clamp_pixel_viewport(state.pixel_viewport, vp_w, vp_h) else {
             return Ok(());
         };
@@ -2356,13 +2458,9 @@ impl RenderEngine {
                 total_indices.1
             )));
         }
-        let in_env_probe = self.active_env_probe_face.is_some();
-        let (vp_w, vp_h) = if in_env_probe {
-            let res = self.env_probe_targets.active_resolution();
-            (res, res)
-        } else {
-            (self.targets.hdr_width, self.targets.hdr_height)
-        };
+        let aux_dims = self.active_aux_1x_dims();
+        let in_env_probe = aux_dims.is_some();
+        let (vp_w, vp_h) = aux_dims.unwrap_or((self.targets.hdr_width, self.targets.hdr_height));
         let Some(clamped_vp) = clamp_pixel_viewport(state.pixel_viewport, vp_w, vp_h) else {
             return Ok(());
         };
@@ -2463,7 +2561,7 @@ impl RenderEngine {
         scissor: Option<ScissorRect>,
         vertices: &[Vertex2D],
     ) {
-        if self.active_env_probe_face.is_some()
+        if self.in_aux_1x_pass()
             || matches!(self.active_render_phase, ActiveRenderPhase::Prepass { .. })
             || vertices.len() < 3
         {
@@ -2944,6 +3042,17 @@ impl RenderEngine {
             GenerateEnvProbeMips {
                 face: u8,
             },
+            SideMirrorPass {
+                slot: SideMirrorSlot,
+                clear: bool,
+                closed: bool,
+                clear_color: [f32; 4],
+                start: usize,
+                end: usize,
+            },
+            ResolveSideMirror {
+                slot: SideMirrorSlot,
+            },
             Prepass {
                 clear: bool,
                 closed: bool,
@@ -3012,6 +3121,7 @@ impl RenderEngine {
                 | PendingOp::EndShadowCascade
                 | PendingOp::EndSpotShadowTile
                 | PendingOp::EndEnvProbeFace
+                | PendingOp::EndSideMirror
                 | PendingOp::EndPrepass
                 | PendingOp::EndPostSsr1x
                 | PendingOp::EndCabMsaa => {
@@ -3174,6 +3284,44 @@ impl RenderEngine {
                 }
                 PendingOp::GenerateEnvProbeMips { face } => {
                     segments.push(PlannedSegment::GenerateEnvProbeMips { face: *face });
+                    idx += 1;
+                }
+                PendingOp::BeginSideMirror {
+                    slot,
+                    clear,
+                    clear_color,
+                } => {
+                    let slot = *slot;
+                    let clear = *clear;
+                    let clear_color = *clear_color;
+                    idx += 1;
+                    let start = idx;
+                    while idx < ops.len()
+                        && matches!(
+                            ops[idx],
+                            PendingOp::ClearEnvProbe { .. }
+                                | PendingOp::DrawEnvProbe { .. }
+                                | PendingOp::CullClusteredView { .. }
+                        )
+                    {
+                        idx += 1;
+                    }
+                    let end = idx;
+                    let closed = idx < ops.len() && matches!(ops[idx], PendingOp::EndSideMirror);
+                    if closed {
+                        idx += 1;
+                    }
+                    segments.push(PlannedSegment::SideMirrorPass {
+                        slot,
+                        clear,
+                        closed,
+                        clear_color,
+                        start,
+                        end,
+                    });
+                }
+                PendingOp::ResolveSideMirror { slot } => {
+                    segments.push(PlannedSegment::ResolveSideMirror { slot: *slot });
                     idx += 1;
                 }
                 PendingOp::BeginSpotShadowTile { .. } => {
@@ -3477,6 +3625,40 @@ impl RenderEngine {
                     self.encode_env_probe_mips(&mut encoder, face);
                     self.profiler
                         .record_cpu_pass(ENV_PROBE_PASS_LABEL, cpu_start.elapsed());
+                }
+                PlannedSegment::SideMirrorPass {
+                    slot,
+                    clear,
+                    closed,
+                    clear_color,
+                    start,
+                    end,
+                } => {
+                    let ts_token = self
+                        .profiler
+                        .reserve_pass_timestamps(SIDE_MIRROR_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_side_mirror_pass(
+                        &mut encoder,
+                        slot,
+                        clear,
+                        closed,
+                        clear_color,
+                        &ops[start..end],
+                        ts_token,
+                        &mut stats,
+                    );
+                    self.profiler
+                        .record_cpu_pass(SIDE_MIRROR_PASS_LABEL, cpu_start.elapsed());
+                }
+                PlannedSegment::ResolveSideMirror { slot } => {
+                    let ts_token = self
+                        .profiler
+                        .reserve_pass_timestamps(SIDE_MIRROR_PASS_LABEL);
+                    let cpu_start = std::time::Instant::now();
+                    self.encode_resolve_side_mirror(&mut encoder, slot, ts_token);
+                    self.profiler
+                        .record_cpu_pass(SIDE_MIRROR_PASS_LABEL, cpu_start.elapsed());
                 }
                 PlannedSegment::Prepass {
                     clear,
@@ -4002,6 +4184,7 @@ impl RenderEngine {
             self.active_lighting_view = None;
             self.active_shadow_pass = None;
             self.active_env_probe_face = None;
+            self.active_side_mirror = None;
             self.active_render_phase = ActiveRenderPhase::Scene;
         } else {
             if let Some(active) = &mut self.active_lighting_view {
@@ -4026,6 +4209,12 @@ impl RenderEngine {
             {
                 face.staged = false;
                 face.needs_clear = false;
+            }
+            if let Some(mirror) = &mut self.active_side_mirror
+                && mirror.staged
+            {
+                mirror.staged = false;
+                mirror.needs_clear = false;
             }
             match &mut self.active_render_phase {
                 ActiveRenderPhase::Scene => {}
@@ -4061,6 +4250,7 @@ impl RenderEngine {
         self.active_lighting_view = None;
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
+        self.active_side_mirror = None;
         self.end_active_render_phase();
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
@@ -4507,6 +4697,9 @@ impl RenderEngine {
                 | PendingOp::DrawEnvProbe { .. }
                 | PendingOp::EndEnvProbeFace
                 | PendingOp::GenerateEnvProbeMips { .. }
+                | PendingOp::BeginSideMirror { .. }
+                | PendingOp::EndSideMirror
+                | PendingOp::ResolveSideMirror { .. }
                 | PendingOp::BeginPrepass { .. }
                 | PendingOp::DrawPrepass { .. }
                 | PendingOp::EndPrepass
@@ -5714,6 +5907,126 @@ impl RenderEngine {
         ts_token: Option<(usize, u32, u32)>,
         stats: &mut PassStoreStats,
     ) {
+        let Some(probe) = &self.env_probe_targets.active else {
+            return;
+        };
+        let Some(face_view) = probe
+            .mip_views
+            .get(usize::from(face))
+            .and_then(|mips| mips.first())
+        else {
+            return;
+        };
+        let res = probe.resolution;
+        self.encode_aux_1x_pass(
+            encoder,
+            "openkor-env-probe-face-pass",
+            face_view,
+            &probe.depth_view,
+            res,
+            res,
+            clear,
+            closed,
+            clear_color,
+            ops,
+            ts_token,
+            stats,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_side_mirror_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: SideMirrorSlot,
+        clear: bool,
+        closed: bool,
+        clear_color: [f32; 4],
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
+    ) {
+        let Some(target) = &self.side_mirror_targets[slot.index()] else {
+            return;
+        };
+        self.encode_aux_1x_pass(
+            encoder,
+            "openkor-side-mirror-pass",
+            &target.hdr_view,
+            &target.depth_view,
+            target.width,
+            target.height,
+            clear,
+            closed,
+            clear_color,
+            ops,
+            ts_token,
+            stats,
+        );
+    }
+
+    fn encode_resolve_side_mirror(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: SideMirrorSlot,
+        ts_token: Option<(usize, u32, u32)>,
+    ) {
+        let Some(target) = &self.side_mirror_targets[slot.index()] else {
+            return;
+        };
+        let Some(dst) = self.get_texture(target.resolved_tex_id) else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("openkor-side-mirror-resolve-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.profiler.timestamp_writes(ts_token),
+            ..Default::default()
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            target.width as f32,
+            target.height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(0, 0, target.width, target.height);
+        pass.set_pipeline(&self.pipeline.blit_glass_srgb_pipeline);
+        pass.set_bind_group(
+            0,
+            &self.identity_blit_bg,
+            &[self.identity_linear_resolve_blit_offset],
+        );
+        pass.set_bind_group(1, &target.hdr_blit_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_aux_1x_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &'static str,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        clear: bool,
+        closed: bool,
+        clear_color: [f32; 4],
+        ops: &[PendingOp],
+        ts_token: Option<(usize, u32, u32)>,
+        stats: &mut PassStoreStats,
+    ) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BoundBuf {
             Staging3D,
@@ -5727,17 +6040,6 @@ impl RenderEngine {
             Clear,
         }
 
-        let Some(probe) = &self.env_probe_targets.active else {
-            return;
-        };
-        let Some(face_view) = probe
-            .mip_views
-            .get(usize::from(face))
-            .and_then(|mips| mips.first())
-        else {
-            return;
-        };
-        let res = probe.resolution;
         let color_load = if clear {
             wgpu::LoadOp::Clear(wgpu::Color {
                 r: f64::from(clear_color[0]),
@@ -5759,9 +6061,9 @@ impl RenderEngine {
             wgpu::StoreOp::Store
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("openkor-env-probe-face-pass"),
+            label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: face_view,
+                view: color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: color_load,
@@ -5770,7 +6072,7 @@ impl RenderEngine {
                 depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &probe.depth_view,
+                view: depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: depth_load,
                     store: depth_store,
@@ -5806,7 +6108,7 @@ impl RenderEngine {
                         (false, true) => &self.pipeline.env_probe_clear_depth_pipeline,
                         (false, false) => continue,
                     };
-                    pass.set_viewport(0.0, 0.0, res as f32, res as f32, 0.0, 1.0);
+                    pass.set_viewport(0.0, 0.0, target_w as f32, target_h as f32, 0.0, 1.0);
                     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
                     pass.set_pipeline(pl);
                     pass.set_bind_group(0, clear_bg, &[*uniform_offset]);
@@ -6485,6 +6787,9 @@ impl RenderEngine {
                 | PendingOp::DrawEnvProbe { .. }
                 | PendingOp::EndEnvProbeFace
                 | PendingOp::GenerateEnvProbeMips { .. }
+                | PendingOp::BeginSideMirror { .. }
+                | PendingOp::EndSideMirror
+                | PendingOp::ResolveSideMirror { .. }
                 | PendingOp::BeginPrepass { .. }
                 | PendingOp::DrawPrepass { .. }
                 | PendingOp::EndPrepass

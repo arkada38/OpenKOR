@@ -1862,3 +1862,414 @@ fn place_world_preserves_cg_physics_room_across_portal_boundary() {
     assert_eq!(host.last_relink_room, Some(HostNodeHandle(1)));
     assert_eq!(fleet.get(id).unwrap().item.room, HostNodeHandle(2));
 }
+
+#[test]
+fn modern_guardrail_slide_advances_forward_without_catapult_or_rollback() {
+    use openkor_physics::collision_solver::CollisionSolverMode;
+
+    // Static vertical guardrail at x = 2.0 (normal = -X).
+    struct GuardrailHost {
+        inner: MockSceneHost,
+    }
+    impl SceneHost for GuardrailHost {
+        fn node_root(&mut self, node: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(node)
+        }
+        fn node_parent(&mut self, node: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(node)
+        }
+        fn node_name(&mut self, node: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(node)
+        }
+        fn query_room_transition(
+            &mut self,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(room, from, to)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(room, from, to)
+        }
+        fn node_get_local_matrix(&mut self, node: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(node)
+        }
+        fn node_get_world_matrix(&mut self, node: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(node)
+        }
+        fn node_apply_matrix(&mut self, node: HostNodeHandle, mat: Mat3x4, checked: bool) {
+            self.inner.node_apply_matrix(node, mat, checked);
+        }
+        fn switch_select(&mut self, node: HostNodeHandle, idx: i32, checked: bool) {
+            self.inner.switch_select(node, idx, checked);
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            _skip: Option<MoverId>,
+            _room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+            _radius: f32,
+        ) -> Option<SceneQueryHit> {
+            if matches!(
+                kind,
+                SceneQueryKind::HullScene | SceneQueryKind::HullSceneFallback
+            ) && to.x > 2.0
+                && from.x <= to.x
+            {
+                let dx = (to.x - from.x).max(1e-5);
+                let t = ((2.0 - from.x) / dx).clamp(0.0, 1.0);
+                let pt = Vec3::new(
+                    2.0,
+                    from.y + (to.y - from.y) * t,
+                    from.z + (to.z - from.z) * t,
+                );
+                return Some(SceneQueryHit {
+                    point: pt,
+                    normal: Vec3::new(-1.0, 0.0, 0.0),
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                });
+            }
+            None
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn is_net_guest(&self) -> bool {
+            false
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn on_fx_event(&mut self, event: SceneFxEvent) {
+            self.inner.on_fx_event(event);
+        }
+        fn on_knock_over_node(&mut self, cmd: SceneKnockOverCmd) {
+            self.inner.on_knock_over_node(cmd);
+        }
+        fn on_fatal(&mut self, msg: &str) {
+            self.inner.on_fatal(msg);
+        }
+    }
+
+    let mut fleet = MoverFleet::new();
+    fleet.set_collision_solver(CollisionSolverMode::Modern);
+    let mut ids = ObjectIdPool::new();
+    let mut host = GuardrailHost {
+        inner: MockSceneHost::standard(),
+    };
+    let id = fleet.spawn_body(
+        &SpawnMoverParams {
+            kind: MoverKind::VehicleBody,
+            room: HostNodeHandle(1),
+            host_node: HostNodeHandle(10),
+            ..SpawnMoverParams::default()
+        },
+        &mut ids,
+        &mut host,
+    );
+    fleet.add_point(id, 0, [1.0, 2.0, -0.5], 0);
+    fleet.add_point(id, 0, [1.0, -2.0, -0.5], 0);
+    fleet.update_planes(id);
+
+    let dt = 1.0 / 60.0_f32;
+    if let Some(b) = fleet.get_mut(id) {
+        b.item.mass = 9_000.0;
+        b.item.mass_3268 = 9_000.0;
+        b.item.inertia_v404 = [12_000.0, 28_000.0, 30_000.0];
+        b.item.inertia_3288 = [12_000.0, 28_000.0, 30_000.0];
+        b.item.mat500 = Mat3x4::translation(Vec3::new(0.95, 0.0, 1.0));
+        b.item.mat548 = b.item.mat500;
+        b.item.mat596 = b.item.mat500.inverse();
+        b.item.mat644 = b.item.mat596;
+        b.item.vel = [6.0, 25.0, 0.0];
+        b.item.frame_move_3148 = [6.0 * dt, 25.0 * dt, 0.0];
+        b.item.frame_spin_3160 = [0.0; 3];
+        b.move_mode = 3;
+    }
+
+    let _ = fleet.item_apply_84(id, dt, 0, &mut host);
+    let b = fleet.get(id).unwrap();
+    assert!(
+        b.item.mat500.m[10] > 0.15,
+        "truck should slide forward along guardrail without dead-stop rollback: y={}",
+        b.item.mat500.m[10]
+    );
+    assert!(
+        b.item.vel[1] > 20.0,
+        "truck should retain forward speed during guardrail scrape: vel={:?}",
+        b.item.vel
+    );
+    assert!(
+        b.item.vel[2].abs() < 1.5,
+        "guardrail scrape must not catapult truck vertically: vel={:?}",
+        b.item.vel
+    );
+}
+
+#[test]
+fn modern_road_seam_filter_preserves_flipped_truck_ground_contact() {
+    use openkor_physics::collision_solver::CollisionSolverMode;
+
+    let mut fleet = MoverFleet::new();
+    fleet.set_collision_solver(CollisionSolverMode::Modern);
+    let mut ids = ObjectIdPool::new();
+    let mut host = MockSceneHost::standard();
+    host.scene_hit = Some(SceneQueryHit {
+        point: Vec3::new(0.0, 0.0, 0.0),
+        normal: Vec3::new(0.0, 0.0, 1.0),
+        dir: Vec3::new(0.0, 1.0, 0.0),
+        raw_flags: 1,
+        ..SceneQueryHit::default()
+    });
+
+    let id = fleet.spawn_body(
+        &SpawnMoverParams {
+            kind: MoverKind::VehicleBody,
+            room: HostNodeHandle(1),
+            host_node: HostNodeHandle(20),
+            ..SpawnMoverParams::default()
+        },
+        &mut ids,
+        &mut host,
+    );
+    // Add an underbody point with `first_vals = 3` (retail `pts_b`).
+    fleet.add_point(id, 0, [0.0, 0.0, -0.5], 3);
+    fleet.update_planes(id);
+
+    // 1. Upright vehicle grazing an upward road seam (vel_z = -0.2 < 1.5) is suppressed.
+    if let Some(b) = fleet.get_mut(id) {
+        b.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+        b.item.vel = [0.0, 20.0, -0.2];
+        b.contact_mode_3588 = 0;
+    }
+    let mut cs_upright = ContactSet::new();
+    let next_pose = Mat3x4::translation(Vec3::new(0.0, 0.3, 1.0));
+    let hits_upright = fleet.sweep_points(id, &next_pose, &mut cs_upright, 0, &mut host);
+    assert_eq!(
+        hits_upright, 0,
+        "grazing upward road seam on upright underbody point should be suppressed"
+    );
+
+    // 2. Flipped upside-down vehicle (`m[8] = -1.0`) MUST still detect ground contact!
+    if let Some(b) = fleet.get_mut(id) {
+        let mut flipped = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+        flipped.m[0] = -1.0;
+        flipped.m[8] = -1.0;
+        b.item.mat500 = flipped;
+        b.item.vel = [0.0, 5.0, -0.2];
+        b.first_cursor = 0;
+    }
+    let mut cs_flipped = ContactSet::new();
+    let hits_flipped = fleet.sweep_points(id, &next_pose, &mut cs_flipped, 0, &mut host);
+    assert_eq!(
+        hits_flipped, 1,
+        "flipped truck must preserve upward ground contact"
+    );
+}
+
+#[test]
+fn modern_mode_skips_legacy_neighbour_mesh_while_preserving_sharp_triggers() {
+    use crate::host::SharpPointGroup;
+    use openkor_physics::collision_solver::CollisionSolverMode;
+
+    struct SharpHost {
+        inner: MockSceneHost,
+    }
+    impl SceneHost for SharpHost {
+        fn node_root(&mut self, node: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(node)
+        }
+        fn node_parent(&mut self, node: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(node)
+        }
+        fn node_name(&mut self, node: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(node)
+        }
+        fn query_room_transition(
+            &mut self,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(room, from, to)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(room, from, to)
+        }
+        fn node_get_local_matrix(&mut self, node: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(node)
+        }
+        fn node_get_world_matrix(&mut self, node: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(node)
+        }
+        fn node_apply_matrix(&mut self, node: HostNodeHandle, mat: Mat3x4, checked: bool) {
+            self.inner.node_apply_matrix(node, mat, checked);
+        }
+        fn switch_select(&mut self, node: HostNodeHandle, idx: i32, checked: bool) {
+            self.inner.switch_select(node, idx, checked);
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            _skip: Option<MoverId>,
+            _room: HostNodeHandle,
+            _from: Vec3,
+            _to: Vec3,
+            _radius: f32,
+        ) -> Option<SceneQueryHit> {
+            if kind == SceneQueryKind::BodySharpPoint {
+                return Some(SceneQueryHit {
+                    point: Vec3::new(0.0, 1.0, 1.0),
+                    normal: Vec3::new(0.0, -1.0, 0.0),
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                });
+            }
+            if kind == SceneQueryKind::BodyLocalSegment {
+                panic!("Modern mode must skip legacy body_neighbour_contacts");
+            }
+            None
+        }
+        fn query_sharp_points(
+            &mut self,
+            _room: HostNodeHandle,
+            _center: Vec3,
+            _radius: f32,
+        ) -> Vec<SharpPointGroup> {
+            vec![SharpPointGroup {
+                local_points: vec![Vec3::new(0.0, 1.0, 1.0)],
+                node_world_mat: Mat3x4::IDENTITY,
+                is_sphere: false,
+                radius: 0.0,
+                node: HostNodeHandle(78),
+                list_obj: HostNodeHandle(77),
+                message: Some(SharpPointMessage {
+                    msg: 2,
+                    kind: 1,
+                    value_word: 0,
+                    target_handle: HostNodeHandle::NULL,
+                    text_pair: (String::new(), String::new()),
+                }),
+            }]
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn is_net_guest(&self) -> bool {
+            false
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn on_fx_event(&mut self, event: SceneFxEvent) {
+            self.inner.on_fx_event(event);
+        }
+        fn on_knock_over_node(&mut self, cmd: SceneKnockOverCmd) {
+            self.inner.on_knock_over_node(cmd);
+        }
+        fn on_fatal(&mut self, msg: &str) {
+            self.inner.on_fatal(msg);
+        }
+    }
+
+    let mut fleet = MoverFleet::new();
+    fleet.set_collision_solver(CollisionSolverMode::Modern);
+    let mut ids = ObjectIdPool::new();
+    let mut host = SharpHost {
+        inner: MockSceneHost::standard(),
+    };
+    let a = fleet.spawn_body(
+        &SpawnMoverParams {
+            kind: MoverKind::VehicleBody,
+            room: HostNodeHandle(1),
+            host_node: HostNodeHandle(30),
+            ..SpawnMoverParams::default()
+        },
+        &mut ids,
+        &mut host,
+    );
+    let b_id = fleet.spawn_body(
+        &SpawnMoverParams {
+            kind: MoverKind::VehicleBody,
+            room: HostNodeHandle(1),
+            host_node: HostNodeHandle(31),
+            ..SpawnMoverParams::default()
+        },
+        &mut ids,
+        &mut host,
+    );
+    if let Some(ma) = fleet.get_mut(a) {
+        ma.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+        ma.item.mat596 = ma.item.mat500.inverse();
+        ma.item.radius_3272 = 3.0;
+        ma.item.contact_slots[0] = Some(b_id);
+        ma.item.slot_dist_sq[0] = 1.0;
+    }
+    if let Some(mb) = fleet.get_mut(b_id) {
+        mb.item.body_type_392 = 2;
+        mb.item.radius_3272 = 3.0;
+    }
+
+    let mut scale = 1.0_f32;
+    let mut val = 0.0_f32;
+    let next_pose = Mat3x4::translation(Vec3::new(0.0, 0.5, 1.0));
+    let _ = fleet.nearest_contact_full(a, &next_pose, &mut scale, &mut val, 0, &mut host);
+    let ma = fleet.get(a).unwrap();
+    assert_eq!(
+        ma.item.sign_obj,
+        HostNodeHandle(77),
+        "Modern mode must still deliver sign/tree/gate sharp point triggers"
+    );
+    assert_ne!(ma.item.flags_892 & 4, 0);
+}

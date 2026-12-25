@@ -1824,7 +1824,11 @@ impl AiWorld {
                         "",
                     ));
                 }
-                if asst.contains(&veh_idx) { 0 } else { 1 }
+                if asst.contains(&veh_idx) || v.is_mod_buyable {
+                    0
+                } else {
+                    1
+                }
             }
         };
         (res, Some(info))

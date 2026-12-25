@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use openkor_app::build_layered_host_vfs;
 use openkor_oracle::rec::ReplaySession;
 use openkor_oracle::scenario::{decode_scn_bytes, load_from_text};
+use openkor_world::CollisionSolverMode;
 use openkor_world::scenario_runner::{HeadlessSession, HeadlessSessionConfig, ScenarioRunner};
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -26,12 +27,24 @@ fn env_non_empty(key: &str) -> Option<String> {
 struct HeadlessCli {
     game_dir: PathBuf,
     mod_dirs: Vec<PathBuf>,
+    collision_solver: CollisionSolverMode,
+}
+
+fn parse_collision_solver_token(raw: &str) -> Result<CollisionSolverMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "classic" => Ok(CollisionSolverMode::Classic),
+        "modern" => Ok(CollisionSolverMode::Modern),
+        _ => Err(format!(
+            "invalid collision solver '{raw}' (expected classic or modern)"
+        )),
+    }
 }
 
 fn parse_headless_cli<I>(
     iter: I,
     default_game_dir: PathBuf,
     env_mod_dirs: Option<&OsStr>,
+    env_collision_solver: Option<&str>,
 ) -> Result<HeadlessCli, String>
 where
     I: IntoIterator<Item = String>,
@@ -44,6 +57,10 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    let mut collision_solver = match env_collision_solver {
+        Some(raw) => parse_collision_solver_token(raw)?,
+        None => CollisionSolverMode::Classic,
+    };
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -60,16 +77,32 @@ where
                         .ok_or_else(|| "--mod-dir requires a path".to_owned())?,
                 ));
             }
+            "--collision-solver" => {
+                let raw = args.next().ok_or_else(|| {
+                    "--collision-solver requires one of: classic, modern".to_owned()
+                })?;
+                collision_solver = parse_collision_solver_token(&raw)?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(HeadlessCli { game_dir, mod_dirs })
+    Ok(HeadlessCli {
+        game_dir,
+        mod_dirs,
+        collision_solver,
+    })
 }
 
 fn main() -> ExitCode {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env_mods = env::var_os("OPENKOR_MOD_DIRS");
-    let cli = match parse_headless_cli(env::args().skip(1), cwd, env_mods.as_deref()) {
+    let env_cs = env_non_empty("OPENKOR_COLLISION_SOLVER");
+    let cli = match parse_headless_cli(
+        env::args().skip(1),
+        cwd,
+        env_mods.as_deref(),
+        env_cs.as_deref(),
+    ) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("[OPENKOR-HEADLESS] {err}");
@@ -155,6 +188,7 @@ fn main() -> ExitCode {
         save_roundtrip_exit,
         load_roundtrip,
         emit_dump: dump_path.is_some(),
+        collision_solver: cli.collision_solver,
     };
     let mut session = HeadlessSession::new(vfs, replay, scenario, config);
 
@@ -213,10 +247,12 @@ mod tests {
             .map(str::to_owned),
             PathBuf::from("/cwd"),
             Some(with_empty.as_os_str()),
+            None,
         )
         .expect("parse headless cli");
 
         assert_eq!(cli.game_dir, PathBuf::from("/game"));
+        assert_eq!(cli.collision_solver, CollisionSolverMode::Classic);
         // Env mod dirs come first, CLI mod dirs appended after so CLI overrides env in last-wins order.
         assert_eq!(
             cli.mod_dirs,
@@ -232,10 +268,44 @@ mod tests {
             std::iter::empty(),
             PathBuf::from("/cwd"),
             Some(OsStr::new("")),
+            None,
         )
         .unwrap();
         assert_eq!(empty.game_dir, PathBuf::from("/cwd"));
+        assert_eq!(empty.collision_solver, CollisionSolverMode::Classic);
         assert!(empty.mod_dirs.is_empty());
-        assert!(parse_headless_cli(["--mod-dir".to_owned()], PathBuf::from("/cwd"), None).is_err());
+        assert!(
+            parse_headless_cli(["--mod-dir".to_owned()], PathBuf::from("/cwd"), None, None)
+                .is_err()
+        );
+
+        // Opt-in OPENKOR_COLLISION_SOLVER and CLI --collision-solver precedence.
+        let env_modern = parse_headless_cli(
+            std::iter::empty(),
+            PathBuf::from("/cwd"),
+            None,
+            Some("modern"),
+        )
+        .unwrap();
+        assert_eq!(env_modern.collision_solver, CollisionSolverMode::Modern);
+
+        let cli_wins = parse_headless_cli(
+            ["--collision-solver".to_owned(), "classic".to_owned()],
+            PathBuf::from("/cwd"),
+            None,
+            Some("modern"),
+        )
+        .unwrap();
+        assert_eq!(cli_wins.collision_solver, CollisionSolverMode::Classic);
+
+        assert!(
+            parse_headless_cli(
+                ["--collision-solver".to_owned(), "invalid".to_owned()],
+                PathBuf::from("/cwd"),
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 }

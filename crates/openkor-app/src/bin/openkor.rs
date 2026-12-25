@@ -309,6 +309,16 @@ where
                     _ => opts.live.fxaa_override = Some(parsed),
                 }
             }
+            "--collision-solver" => {
+                let v = args.next().ok_or_else(|| {
+                    "--collision-solver requires one of: modern, classic".to_owned()
+                })?;
+                let parsed =
+                    openkor_ui::CollisionPhysicsMode::from_ini_str(&v).ok_or_else(|| {
+                        format!("invalid --collision-solver: {v} (expected modern or classic)")
+                    })?;
+                opts.live.collision_solver_override = Some(parsed);
+            }
             "--chase" => opts.live.start_chase_camera = true,
             "--skip-menu" => opts.skip_menu = true,
             "--no-mirror" => opts.live.show_mirror = false,
@@ -796,5 +806,29 @@ mod tests {
             assert!(parse(&[flag, "high"]).is_err());
             assert!(parse(&[flag, "maybe"]).is_err());
         }
+    }
+
+    #[test]
+    fn parse_cli_validates_collision_solver_flag() {
+        assert_eq!(
+            parse(&[]).expect("default").live.collision_solver_override,
+            None
+        );
+        assert_eq!(
+            parse(&["--collision-solver", "modern"])
+                .expect("modern")
+                .live
+                .collision_solver_override,
+            Some(openkor_ui::CollisionPhysicsMode::Modern)
+        );
+        assert_eq!(
+            parse(&["--collision-solver", "CLASSIC"])
+                .expect("classic")
+                .live
+                .collision_solver_override,
+            Some(openkor_ui::CollisionPhysicsMode::Classic)
+        );
+        assert!(parse(&["--collision-solver"]).is_err());
+        assert!(parse(&["--collision-solver", "fast"]).is_err());
     }
 }

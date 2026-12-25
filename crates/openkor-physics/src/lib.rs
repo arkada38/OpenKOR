@@ -9,6 +9,7 @@
 pub mod ai_driver;
 pub mod cab_dynamics;
 pub mod chassis_step;
+pub mod collision_solver;
 pub mod copter;
 pub mod copter_controller;
 pub mod drivetrain;

@@ -492,6 +492,13 @@ pub struct VehicleDescr {
     pub trailer_indices: Vec<i32>,
     pub active_count: i32,
     pub cost_ratio: f64,
+    /// True for modular vehicles (`buyable = true`) orderable via CB Radio at any dealer
+    /// regardless of that dealer's rolled assortment. Retail vehicles leave this `false`.
+    pub is_mod_buyable: bool,
+    /// True when this vehicle may enter AI traffic queues, dealer assortments, and random
+    /// AI spawns. Retail vehicles default to `true`; modular vehicles default to `false`
+    /// unless `[ECONOMY] ai_traffic = true` so `world_rng` stays 100% vanilla.
+    pub allow_ai_traffic: bool,
 }
 
 impl Default for VehicleDescr {
@@ -512,6 +519,8 @@ impl Default for VehicleDescr {
             trailer_indices: Vec::new(),
             active_count: 0,
             cost_ratio: 1.0,
+            is_mod_buyable: false,
+            allow_ai_traffic: true,
         }
     }
 }

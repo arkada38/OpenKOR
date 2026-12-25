@@ -110,10 +110,11 @@ impl From<std::io::Error> for PngError {
     }
 }
 
-/// Encodes an `RGBA8` top-down pixel buffer into a lossless 24-bit Truecolour RGB PNG.
-///
-/// Alpha bytes and any trailing bytes past `width * height * 4` are ignored.
-pub fn encode_rgb_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PngError> {
+fn validate_rgba_dims(
+    width: u32,
+    height: u32,
+    rgba_len: usize,
+) -> Result<(usize, usize, usize), PngError> {
     if width == 0 || height == 0 || width > MAX_PNG_U31 || height > MAX_PNG_U31 {
         return Err(PngError::InvalidDimensions { width, height });
     }
@@ -126,12 +127,38 @@ pub fn encode_rgb_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, P
     let Some(expected) = row_rgba.checked_mul(h) else {
         return Err(PngError::InvalidDimensions { width, height });
     };
-    if rgba.len() < expected {
+    if rgba_len < expected {
         return Err(PngError::BufferTooShort {
             expected,
-            actual: rgba.len(),
+            actual: rgba_len,
         });
     }
+    Ok((w, row_rgba, expected))
+}
+
+fn finish_png_chunks(width: u32, height: u32, color_type: u8, compressed: &[u8]) -> Vec<u8> {
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = color_type;
+
+    // Signature (8) + IHDR (25) + IDAT framing (12) + IEND (12) = 57 bytes overhead.
+    let mut out = Vec::with_capacity(57 + compressed.len());
+    out.extend_from_slice(&PNG_SIGNATURE);
+    write_chunk(&mut out, *b"IHDR", &ihdr);
+    for idat in compressed.chunks(MAX_PNG_U31 as usize) {
+        write_chunk(&mut out, *b"IDAT", idat);
+    }
+    write_chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+/// Encodes an `RGBA8` top-down pixel buffer into a lossless 24-bit Truecolour RGB PNG.
+///
+/// Alpha bytes and any trailing bytes past `width * height * 4` are ignored.
+pub fn encode_rgb_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PngError> {
+    let (w, row_rgba, expected) = validate_rgba_dims(width, height, rgba.len())?;
 
     let pixels = &rgba[..expected];
     // `3 * w + 1 <= 4 * w` for every `w >= 1`, so this cannot overflow after `row_rgba` succeeds.
@@ -156,22 +183,24 @@ pub fn encode_rgb_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, P
         encoder.write_all(&scanline)?;
     }
     let compressed = encoder.finish()?;
+    Ok(finish_png_chunks(width, height, 2, &compressed))
+}
 
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // color type: Truecolour RGB
+/// Encodes an `RGBA8` top-down pixel buffer into a lossless 32-bit Truecolour RGBA PNG.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PngError> {
+    let (_, row_rgba, expected) = validate_rgba_dims(width, height, rgba.len())?;
 
-    // Signature (8) + IHDR (25) + IDAT framing (12) + IEND (12) = 57 bytes overhead.
-    let mut out = Vec::with_capacity(57 + compressed.len());
-    out.extend_from_slice(&PNG_SIGNATURE);
-    write_chunk(&mut out, *b"IHDR", &ihdr);
-    for idat in compressed.chunks(MAX_PNG_U31 as usize) {
-        write_chunk(&mut out, *b"IDAT", idat);
+    let pixels = &rgba[..expected];
+    let mut scanline = vec![0u8; row_rgba + 1];
+    scanline[0] = 0; // PNG None filter (bpp = 4)
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    for row in pixels.chunks_exact(row_rgba) {
+        scanline[1..].copy_from_slice(row);
+        encoder.write_all(&scanline)?;
     }
-    write_chunk(&mut out, *b"IEND", &[]);
-    Ok(out)
+    let compressed = encoder.finish()?;
+    Ok(finish_png_chunks(width, height, 6, &compressed))
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {

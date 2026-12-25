@@ -258,7 +258,7 @@ impl CabFleet {
 
         let mt = body_frame.inverse();
         let mut wheel_count = rec.wheel_count_2144;
-        if car_type >= catalog.types.type_groups[4] && car_type < catalog.types.type_groups[5] {
+        if catalog.types.category_of(car_type) == Some(3) {
             wheel_count += 1;
             if wheel_count >= 8 {
                 host.on_fatal(&format!(
