@@ -4,8 +4,8 @@ use crate::host::{
 };
 use crate::ids::{ModelId, MoverId};
 use crate::moving_bodies::{
-    ContactSample, bodies_overlap, bodies_touch, bodies_touch_test, body_nearest_contact_select,
-    body_point_contact, body_reset_points_lift, body_segment_near_box,
+    ContactSample, MAX_BODY_PLANES, PlaneRecord, bodies_overlap, bodies_touch, bodies_touch_test,
+    body_nearest_contact_select, body_point_contact, body_reset_points_lift, body_segment_near_box,
 };
 use crate::moving_items::{item_move_fraction, record_contact};
 use crate::object_ids::{check_point_xy_out_of_box, vec3_out_of_box};
@@ -18,6 +18,112 @@ use super::registry::MoverFleet;
 use super::types::{
     AXIS_UP, HIT_WAKE_BIAS, HIT_WAKE_SCALE, MoverKind, MovingBodyState, NEIGHBOUR_DIST_SENTINEL,
 };
+
+/// Deviation DEV-052: returns the convex hull planes used by patched vehicle-to-vehicle
+/// sweeps and overlap separation. Validates that `body.planes` has unit-length normals
+/// strictly enclosing the hull centroid; if retail data is malformed (notably retail
+/// `[8] Bus`, whose top plane `(0, 0, +1, +3.2)` defines an empty half-space `z <= -3.2`),
+/// synthesizes the 6 axis-aligned bounding planes from CG-local `body.box_bounds`.
+pub(super) fn effective_hull_planes(
+    body: &MovingBodyState,
+) -> ([PlaneRecord; MAX_BODY_PLANES], usize) {
+    let mut out = [PlaneRecord::default(); MAX_BODY_PLANES];
+    let n = body.planes.len().min(MAX_BODY_PLANES);
+    let centroid = if !body.first_pts.is_empty() {
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut sz = 0.0_f64;
+        for pt in &body.first_pts {
+            sx += f64::from(pt[0]);
+            sy += f64::from(pt[1]);
+            sz += f64::from(pt[2]);
+        }
+        let inv = 1.0 / (body.first_pts.len() as f64);
+        [sx * inv, sy * inv, sz * inv]
+    } else if body.box_bounds[1] > body.box_bounds[0]
+        && body.box_bounds[2] > body.box_bounds[3]
+        && body.box_bounds[4] > body.box_bounds[5]
+    {
+        [
+            0.5 * (f64::from(body.box_bounds[0]) + f64::from(body.box_bounds[1])),
+            0.5 * (f64::from(body.box_bounds[3]) + f64::from(body.box_bounds[2])),
+            0.5 * (f64::from(body.box_bounds[5]) + f64::from(body.box_bounds[4])),
+        ]
+    } else {
+        [0.0; 3]
+    };
+
+    if n >= 6 {
+        let mut valid = true;
+        for pl in &body.planes[..n] {
+            let nx = f64::from(pl.normal[0]);
+            let ny = f64::from(pl.normal[1]);
+            let nz = f64::from(pl.normal[2]);
+            let n2 = nx * nx + ny * ny + nz * nz;
+            if !(0.5..=2.0).contains(&n2) {
+                valid = false;
+                break;
+            }
+            let dist = (centroid[0] - f64::from(pl.point[0])) * nx
+                + (centroid[1] - f64::from(pl.point[1])) * ny
+                + (centroid[2] - f64::from(pl.point[2])) * nz;
+            if ge_or_unordered(dist, -0.05) {
+                valid = false;
+                break;
+            }
+        }
+        if valid {
+            out[..n].copy_from_slice(&body.planes[..n]);
+            return (out, n);
+        }
+    }
+
+    // Fallback: synthesize 6 axis-aligned planes from `box_bounds` (`[minX, maxX, maxY, minY, maxZ, minZ]`).
+    let min_x = body.box_bounds[0];
+    let max_x = body.box_bounds[1];
+    let max_y = body.box_bounds[2];
+    let min_y = body.box_bounds[3];
+    let max_z = body.box_bounds[4];
+    let min_z = body.box_bounds[5];
+    if max_x > min_x && max_y > min_y && max_z > min_z {
+        out[0] = PlaneRecord {
+            normal: [-1.0, 0.0, 0.0],
+            d: min_x,
+            point: [min_x, 0.0, 0.0],
+        };
+        out[1] = PlaneRecord {
+            normal: [1.0, 0.0, 0.0],
+            d: -max_x,
+            point: [max_x, 0.0, 0.0],
+        };
+        out[2] = PlaneRecord {
+            normal: [0.0, -1.0, 0.0],
+            d: min_y,
+            point: [0.0, min_y, 0.0],
+        };
+        out[3] = PlaneRecord {
+            normal: [0.0, 1.0, 0.0],
+            d: -max_y,
+            point: [0.0, max_y, 0.0],
+        };
+        out[4] = PlaneRecord {
+            normal: [0.0, 0.0, -1.0],
+            d: min_z,
+            point: [0.0, 0.0, min_z],
+        };
+        out[5] = PlaneRecord {
+            normal: [0.0, 0.0, 1.0],
+            d: -max_z,
+            point: [0.0, 0.0, max_z],
+        };
+        return (out, 6);
+    }
+
+    if n > 0 {
+        out[..n].copy_from_slice(&body.planes[..n]);
+    }
+    (out, n)
+}
 
 impl MoverFleet {
     // -----------------------------------------------------------------------
@@ -182,8 +288,10 @@ impl MoverFleet {
         }
     }
 
-    /// Deviation DEV-052: Cyrus-Beck convex slab clipping with inward-motion gating and
-    /// virtual vertical-edge corner deflection (`<= min(0.25, 0.35 * half_x)`, `0°..55°`).
+    /// Deviation DEV-052: Cyrus-Beck convex slab clipping with validated hull planes,
+    /// inward-motion gating + deep-interior anti-tunneling, sloped hood/windshield ramp
+    /// flattening on horizontal sweeps, and virtual vertical-edge corner deflection
+    /// (`<= min(0.25, 0.35 * half_x)`, `0°..55°`).
     #[must_use]
     pub fn body_segment_contact_patched(
         &self,
@@ -194,12 +302,15 @@ impl MoverFleet {
     ) -> Option<SceneQueryHit> {
         const MIN_INWARD_COS: f64 = 0.05;
         const MIN_INWARD_STEP: f64 = 1.0e-4;
+        const DEEP_INSIDE_DEPTH_M: f64 = -0.12;
+        const RAMP_HORIZ_MIN: f64 = 0.15;
+        const RAMP_Z_MIN: f64 = 0.15;
         const CORNER_BEVEL_MAX_M: f64 = 0.25;
         const CORNER_BEVEL_WIDTH_RATIO: f64 = 0.35;
         const CORNER_DEFLECT_MAX_RAD: f64 = 55.0_f64 * std::f64::consts::PI / 180.0;
 
         let body = self.get(body_id)?;
-        let plane_count = body.planes.len().min(crate::moving_bodies::MAX_BODY_PLANES);
+        let (planes, plane_count) = effective_hull_planes(body);
         if plane_count == 0 {
             return None;
         }
@@ -214,17 +325,19 @@ impl MoverFleet {
         ];
         let eps64 = f64::from(eps);
 
-        let mut from_dist = [0.0_f64; crate::moving_bodies::MAX_BODY_PLANES];
-        let mut along = [0.0_f64; crate::moving_bodies::MAX_BODY_PLANES];
+        let mut from_dist = [0.0_f64; MAX_BODY_PLANES];
+        let mut to_dist = [0.0_f64; MAX_BODY_PLANES];
+        let mut along = [0.0_f64; MAX_BODY_PLANES];
         let mut from_inside = true;
         let mut enter_idx: Option<usize> = None;
         let mut t_enter = 0.0_f64;
         let mut t_exit = 1.0_f64;
         let mut nearest_idx: Option<usize> = None;
         let mut nearest_dist = 0.0_f64;
+        let mut nearest_b = f64::NEG_INFINITY;
 
         for i in 0..plane_count {
-            let pl = &body.planes[i];
+            let pl = &planes[i];
             let nx = f64::from(pl.normal[0]);
             let ny = f64::from(pl.normal[1]);
             let nz = f64::from(pl.normal[2]);
@@ -243,6 +356,10 @@ impl MoverFleet {
                 return None;
             }
             from_dist[i] = da;
+            to_dist[i] = db;
+            if db > nearest_b {
+                nearest_b = db;
+            }
             along[i] = seg[0] * nx + seg[1] * ny + seg[2] * nz;
             if da > 0.0 {
                 from_inside = false;
@@ -284,6 +401,30 @@ impl MoverFleet {
                     best = Some(i);
                 }
             }
+            // Deep-interior anti-tunneling: if a fast vertex is embedded > 12 cm inside every
+            // face and continues plunging deeper toward the hull center rather than exiting,
+            // resolve against the entry face crossed most recently (`min from_dist / along`).
+            if best.is_none() && nearest_dist < DEEP_INSIDE_DEPTH_M && nearest_b <= 0.0 {
+                let cx = 0.5 * (f64::from(body.box_bounds[0]) + f64::from(body.box_bounds[1]));
+                let cy = 0.5 * (f64::from(body.box_bounds[3]) + f64::from(body.box_bounds[2]));
+                let cz = 0.5 * (f64::from(body.box_bounds[5]) + f64::from(body.box_bounds[4]));
+                let toward_center = seg[0] * (f64::from(a_loc.x) - cx)
+                    + seg[1] * (f64::from(a_loc.y) - cy)
+                    + seg[2] * (f64::from(a_loc.z) - cz)
+                    < 0.0;
+                if toward_center && nearest_b <= nearest_dist + 1.0e-4 {
+                    let mut best_t = f64::INFINITY;
+                    for i in 0..plane_count {
+                        if along[i] < inward_min && to_dist[i] < from_dist[i] {
+                            let t_back = from_dist[i] / along[i];
+                            if t_back >= 0.0 && t_back < best_t {
+                                best_t = t_back;
+                                best = Some(i);
+                            }
+                        }
+                    }
+                }
+            }
             (best?, a_loc)
         } else {
             let idx = enter_idx?;
@@ -298,12 +439,25 @@ impl MoverFleet {
             (idx, hl)
         };
 
-        let base_n = body.planes[plane_idx].normal;
+        let base_n = planes[plane_idx].normal;
         let mut local_n = [
             f64::from(base_n[0]),
             f64::from(base_n[1]),
             f64::from(base_n[2]),
         ];
+
+        // Flatten sloped hood/windshield/underbelly ramp planes to horizontal XY during
+        // predominantly horizontal vehicle sweeps so convex hull wedges do not launch
+        // oncoming trucks into the air; flat roofs/floors (`horiz_n <= 0.15`) and vertical
+        // drops (`|seg.z| >= seg_horiz`) remain untouched.
+        let horiz_n = openkor_math::safe_sqrt(local_n[0] * local_n[0] + local_n[1] * local_n[1]);
+        let seg_horiz = openkor_math::safe_sqrt(seg[0] * seg[0] + seg[1] * seg[1]);
+        if horiz_n > RAMP_HORIZ_MIN && local_n[2].abs() > RAMP_Z_MIN && seg_horiz > seg[2].abs() {
+            let cand = [local_n[0] / horiz_n, local_n[1] / horiz_n, 0.0];
+            if seg[0] * cand[0] + seg[1] * cand[1] < 0.0 {
+                local_n = cand;
+            }
+        }
 
         // Virtual vertical-edge chamfer: smoothly deflect front/rear bumper corner hits
         // laterally while leaving centered bumper impacts 100% head-on.
@@ -1076,11 +1230,16 @@ impl MoverFleet {
         }) else {
             return 0;
         };
+        let patches = self.collision_patches();
         let dt = host.frame_time() as f32;
         let mut c_mat = Mat3x4::IDENTITY;
+        let mut c_mat_ready = false;
         let mut total = 0usize;
         for i in 0..6 {
             let Some(o_id) = slots[i] else {
+                if patches {
+                    continue;
+                }
                 break;
             };
             let Some((o_saved_vel, o_rad, o_type, o_m1, o_host_node)) = self.get(o_id).map(|o| {
@@ -1092,6 +1251,9 @@ impl MoverFleet {
                     o.item.host_node,
                 )
             }) else {
+                if patches {
+                    continue;
+                }
                 break;
             };
             let d = ((f64::from(o_saved_vel[2]) - f64::from(b_saved_vel[2])).abs()
@@ -1101,12 +1263,19 @@ impl MoverFleet {
                 + f64::from(o_rad)
                 + f64::from(b_rad);
             if f64::from(dist_sq[i]) > d * d {
+                // Deviation DEV-052: a nearby small car or prop can fail the radius test while
+                // a slightly farther large oncoming bus/tractor (larger `o_rad` & closing speed)
+                // is already within reach; continue scanning remaining neighbour slots.
+                if patches {
+                    continue;
+                }
                 break;
             }
             if o_type == 1 || o_type == 2 {
-                if i == 0 {
+                if (!patches && i == 0) || (patches && !c_mat_ready) {
                     let b_rel = b_m2.mul_mat(m);
                     c_mat = b_rel.inverse();
+                    c_mat_ready = true;
                 }
                 let r_mat = o_m1.mul_mat(&c_mat);
                 let first = out.len();

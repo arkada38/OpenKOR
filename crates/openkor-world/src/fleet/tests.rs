@@ -2701,3 +2701,412 @@ fn dev052_anti_catapult_wall_response_wheel_support_filter_and_vertical_wall_fri
         "ground/roof bounce must remain bit-exact retail"
     );
 }
+
+#[test]
+fn dev052_bus_malformed_planes_deep_interior_neighbour_scan_and_no_tractor_somersault() {
+    use crate::moving_bodies::plane_set_with_point;
+
+    let mut fleet = MoverFleet::new();
+    fleet.set_collision_patches(true);
+    let mut ids = ObjectIdPool::new();
+    let mut host = MockSceneHost::standard();
+    host.frame_dt = 1.0 / 60.0;
+    host.restitution = 0.5;
+
+    // 1. Reproduce retail `[8] Bus` exact corrupted planes (`planes[0]` has `+3.2` instead of `-3.2`,
+    // making its half-space intersection empty). Patched sweep and overlap separation must fall back
+    // to valid `box_bounds` planes so Storm cannot drive through the Bus (head-on or broadside).
+    let bus = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 14.0, 1.0),
+        [1.48, 6.19, 1.675],
+        6_535.0,
+    );
+    {
+        let b = fleet.get_mut(bus).unwrap();
+        b.item.mat692 = Mat3x4::IDENTITY;
+        b.first_pts = vec![
+            [1.48, 6.38, 3.2],
+            [1.48, 6.38, 0.2],
+            [-1.48, 6.38, 3.2],
+            [-1.48, 6.38, 0.2],
+            [1.48, -6.0, 3.2],
+            [1.48, -6.0, 0.2],
+            [-1.48, -6.0, 3.2],
+            [-1.48, -6.0, 0.2],
+            [-1.44, 3.2, -0.15],
+            [1.44, 3.2, -0.15],
+            [-1.49, -3.0, -0.15],
+            [1.49, -3.0, -0.15],
+        ];
+        b.first_vals = vec![0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3];
+        b.local_planes = vec![
+            plane_set_with_point([0.0, 0.0, 1.0, 3.2]), // retail sign bug: z <= -3.2
+            plane_set_with_point([0.0, 1.0, 0.0, -6.0]),
+            plane_set_with_point([-1.0, 0.0, 0.0, -1.48]),
+            plane_set_with_point([1.0, 0.0, 0.0, -1.48]),
+            plane_set_with_point([0.0, -1.0, 0.0, -6.38]),
+            plane_set_with_point([0.0, 0.0, -1.0, 0.2]),
+        ];
+        b.item.radius_3272 = 6.57;
+    }
+    fleet.update_planes(bus);
+
+    // Broadside sweep into the Bus's 6.2m vertex-free middle section MUST hit Bus's side face.
+    let side_hit = fleet
+        .body_segment_contact_patched([-2.0, 14.0, 1.5], [-1.0, 14.0, 1.5], bus, 0.01)
+        .expect("malformed Bus planes must fall back to valid AABB hull");
+    assert!(
+        side_hit.normal.x < -0.95,
+        "broadside sweep must hit Bus -X side: {:?}",
+        side_hit.normal
+    );
+
+    // Overlap separation against the Bus MUST work despite Bus's corrupted retail planes.
+    let storm = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 3.0, 1.0),
+        [1.58, 5.35, 1.4],
+        12_000.0,
+    );
+    {
+        let s = fleet.get_mut(storm).unwrap();
+        s.item.mat692 = Mat3x4::IDENTITY;
+        s.item.radius_3272 = 5.89;
+        s.item.contact_slots[0] = Some(bus);
+    }
+    fleet.update_planes(storm);
+    assert!(
+        fleet.shift_out_of_neighbour_overlap(storm, &mut host),
+        "overlap separation must separate Storm from malformed-plane Bus"
+    );
+    assert!(
+        fleet.get(storm).unwrap().item.mat500.m[10] < 3.0,
+        "Storm must be pushed backward away from Bus"
+    );
+
+    // 2. Deep-interior anti-tunneling: a vertex already embedded 0.35m inside the Bus rear
+    // and closer to the side wall (0.20m) moving deeper along +Y must hit the rear entry face,
+    // while reversing out along -Y must return None so vehicles never stick.
+    let deep_in = fleet
+        .body_segment_contact_patched([1.28, 8.35, 1.5], [1.28, 8.95, 1.5], bus, 0.01)
+        .expect("deeply embedded inward-moving vertex must not phase through hull");
+    assert!(
+        deep_in.normal.y < -0.9,
+        "deep-interior hit must select rear entry face: {:?}",
+        deep_in.normal
+    );
+    assert!(
+        fleet
+            .body_segment_contact_patched([1.28, 8.35, 1.5], [1.28, 7.85, 1.5], bus, 0.01)
+            .is_none(),
+        "reversing out of deep overlap must not stick"
+    );
+
+    // 3. `body_neighbour_contacts`: a nearby small car in slot 0 failing the sphere reach check
+    // must NOT prevent a larger oncoming Bus in slot 1 from registering under `collision_patches`.
+    let small_car = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host,
+        MoverKind::ParkedCar,
+        Vec3::new(8.5, 2.0, 1.0),
+        [0.8, 1.6, 0.7],
+        1_000.0,
+    );
+    fleet.get_mut(small_car).unwrap().item.radius_3272 = 1.9;
+    {
+        let s = fleet.get_mut(storm).unwrap();
+        s.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 2.5, 1.0));
+        s.item.mat596 = s.item.mat500.inverse();
+        s.item.saved_vel_3300 = [0.0, 36.0, 0.0];
+        s.item.contact_slots = [Some(small_car), Some(bus), None, None, None, None];
+        // Slot 0 distance 8.5m > (36/60 + 1.9 + 5.89 = 8.39m), slot 1 distance 11.5m < (56/60 + 6.57 + 5.89 = 13.39m).
+        s.item.slot_dist_sq = [8.5 * 8.5, 11.5 * 11.5, 1e7, 1e7, 1e7, 1e7];
+    }
+    fleet.get_mut(bus).unwrap().item.saved_vel_3300 = [0.0, -20.0, 0.0];
+    let step_m = Mat3x4::translation(Vec3::new(0.0, 3.1, 1.0));
+    let mut cs_patched = ContactSet::new();
+    let hits_patched = fleet.body_neighbour_contacts(storm, &step_m, &mut cs_patched, &mut host);
+    assert!(
+        hits_patched > 0,
+        "slot 1 Bus must be detected even when slot 0 small car fails reach check"
+    );
+    // Retail parity (`collision_patches = false`) preserves the original `break` on slot 0.
+    fleet.set_collision_patches(false);
+    let mut cs_retail = ContactSet::new();
+    let hits_retail = fleet.body_neighbour_contacts(storm, &step_m, &mut cs_retail, &mut host);
+    assert_eq!(hits_retail, 0, "retail mode must preserve slot-0 break");
+    fleet.set_collision_patches(true);
+
+    // 4. Sloped hood ramp flattening: Freightliner's 64° sloped hood `(0, 0.43, 0.90)` hit
+    // horizontally must flatten to horizontal `(0, 1, 0)`, while a flat roof stays vertical.
+    let freight = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 20.0, 1.0),
+        [1.38, 3.16, 1.46],
+        7_000.0,
+    );
+    {
+        let f = fleet.get_mut(freight).unwrap();
+        f.item.mat692 = Mat3x4::IDENTITY;
+        f.first_pts = vec![
+            [-1.38, -3.05, -0.5],
+            [1.38, -3.05, -0.5],
+            [-1.38, -3.05, 0.0],
+            [1.38, -3.05, 0.0],
+            [-1.38, 3.26, -0.5],
+            [1.38, 3.26, -0.5],
+            [-1.38, 3.26, 0.6],
+            [1.38, 3.26, 0.6],
+            [-1.38, -0.6, 2.43],
+            [1.38, -0.6, 2.43],
+        ];
+        f.local_planes = vec![
+            plane_set_with_point([-1.0, 0.0, 0.0, -1.38]),
+            plane_set_with_point([1.0, 0.0, 0.0, -1.38]),
+            plane_set_with_point([0.0, 1.0, 0.0, -3.26]),
+            plane_set_with_point([0.0, -1.0, 0.0, -3.05]),
+            plane_set_with_point([0.0, 0.43, 0.90, -1.94]),
+            plane_set_with_point([0.0, 0.0, -1.0, -1.02]),
+            plane_set_with_point([0.0, -0.70, 0.71, -2.15]),
+        ];
+    }
+    fleet.update_planes(freight);
+    // Horizontal sweep into Freightliner's sloped front hood at z = 1.2 (world 2.2):
+    let ramp_hit = fleet
+        .body_segment_contact_patched([0.0, 24.0, 2.2], [0.0, 21.5, 2.2], freight, 0.01)
+        .expect("horizontal sweep into Freightliner hood must register");
+    assert!(
+        ramp_hit.normal.z.abs() < 1e-4 && ramp_hit.normal.y > 0.99,
+        "sloped hood hit horizontally must flatten to horizontal normal: {:?}",
+        ramp_hit.normal
+    );
+    // Vertical drop onto the sloped hood preserves upward normal component.
+    let drop_hit = fleet
+        .body_segment_contact_patched([0.0, 21.0, 4.5], [0.0, 21.0, 2.0], freight, 0.01)
+        .expect("vertical drop onto hood must register");
+    assert!(
+        drop_hit.normal.z > 0.8,
+        "vertical drop must preserve upward hood normal: {:?}",
+        drop_hit.normal
+    );
+
+    // 5. Grounded high-speed Storm (12t, +35 m/s) vs oncoming Kamaz tractor (5.1t, -20 m/s):
+    // even with a sloped ramp normal and high corner contact point, patched `resolve_bodies_impulse`
+    // must prevent sky launches (`vz <= 2.0 m/s`) and somersault pitch/roll (`|wx| <= 1.6`, `|wy| <= 2.0`)
+    // while keeping strong horizontal yaw spin on offset corner impacts.
+    let kamaz = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 8.6, 1.0),
+        [1.30, 3.235, 1.4],
+        5_100.0,
+    );
+    let setup_pair = |f: &mut MoverFleet| {
+        if let Some(s) = f.get_mut(storm) {
+            s.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+            s.item.mat596 = s.item.mat500.inverse();
+            s.item.mat3172 = s.item.mat500;
+            s.item.vel = [0.0, 35.0, 0.0];
+            s.item.saved_vel_3300 = [0.0, 35.0, 0.0];
+            s.item.local_spin = [0.0; 3];
+            s.item.saved_spin_3312 = [0.0; 3];
+            s.item.mass = 12_000.0;
+            s.item.mass_3268 = 12_000.0;
+            s.item.inertia_v404 = [29_622.0, 10_986.0, 38_608.0];
+            s.item.inertia_3288 = [29_622.0, 10_986.0, 38_608.0];
+        }
+        if let Some(k) = f.get_mut(kamaz) {
+            k.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 8.6, 1.0));
+            k.item.mat596 = k.item.mat500.inverse();
+            k.item.mat3172 = k.item.mat500;
+            k.item.vel = [0.0, -20.0, 0.0];
+            k.item.saved_vel_3300 = [0.0, -20.0, 0.0];
+            k.item.local_spin = [0.0; 3];
+            k.item.saved_spin_3312 = [0.0; 3];
+            k.item.mass = 5_100.0;
+            k.item.mass_3268 = 5_100.0;
+            k.item.inertia_v404 = [4_873.0, 3_298.0, 7_321.0];
+            k.item.inertia_3288 = [4_873.0, 3_298.0, 7_321.0];
+        }
+    };
+
+    // Retail path reproduces the catastrophic launch & somersault on a sloped ramp hit.
+    fleet.set_collision_patches(false);
+    setup_pair(&mut fleet);
+    assert!(fleet.resolve_bodies_impulse(
+        storm,
+        kamaz,
+        [0.0, 5.35, 2.0],
+        [0.0, -0.43, -0.90],
+        &mut host,
+    ));
+    let retail_vz = fleet.get(kamaz).unwrap().item.vel[2];
+    let retail_pitch = fleet.get(kamaz).unwrap().item.local_spin[0].abs();
+    assert!(
+        retail_vz > 10.0 && retail_pitch > 5.0,
+        "retail baseline must reproduce ramp launch/somersault: vz={retail_vz} pitch={retail_pitch}"
+    );
+
+    // Patched path keeps the tractor grounded and somersault-free on both sloped and offset corner hits.
+    fleet.set_collision_patches(true);
+    setup_pair(&mut fleet);
+    assert!(fleet.resolve_bodies_impulse(
+        storm,
+        kamaz,
+        [0.0, 5.35, 2.0],
+        [0.0, -0.43, -0.90],
+        &mut host,
+    ));
+    let patched_v = fleet.get(kamaz).unwrap().item.vel;
+    let patched_w = fleet.get(kamaz).unwrap().item.local_spin;
+    assert!(
+        patched_v[2].abs() < 0.5,
+        "patched co-planar impact must not launch tractor upward: {patched_v:?}"
+    );
+    assert!(
+        patched_w[0].abs() <= 1.6 + 1e-4 && patched_w[1].abs() <= 2.0 + 1e-4,
+        "patched heavy tractor pitch/roll spin must stay grounded: {patched_w:?}"
+    );
+    assert!(
+        patched_v[1] > 15.0,
+        "patched impact must still transfer full horizontal momentum: {patched_v:?}"
+    );
+
+    // Offset corner hit preserves dramatic horizontal yaw spin while suppressing pitch somersault.
+    setup_pair(&mut fleet);
+    assert!(fleet.resolve_bodies_impulse(
+        storm,
+        kamaz,
+        [1.3, 5.35, 2.0],
+        [0.0, -1.0, 0.0],
+        &mut host,
+    ));
+    let corner_w = fleet.get(kamaz).unwrap().item.local_spin;
+    assert!(
+        corner_w[2].abs() > 4.0,
+        "offset corner hit must preserve strong yaw spin: {corner_w:?}"
+    );
+    assert!(
+        corner_w[0].abs() <= 1.6 + 1e-4,
+        "offset corner hit must suppress pitch somersault: {corner_w:?}"
+    );
+
+    // 6. Mover-to-mover step must skip infinite-plane `points_below_plane` teleportation.
+    setup_pair(&mut fleet);
+    {
+        let s = fleet.get_mut(storm).unwrap();
+        s.item.mat548 = s.item.mat500;
+        s.item.mat644 = s.item.mat596;
+        s.item.mat1888 = s.item.mat500;
+        s.item.mat1696 = Mat3x4::translation(Vec3::new(0.0, 0.5, 1.0));
+        s.item.frame_move_3148 = [0.0, 0.5, 0.0];
+        s.item.frame_spin_3160 = [0.0; 3];
+        s.item.hist_idx_1432 = 0;
+        s.item.max_hist_1680 = 4;
+        s.item.allow_body_contact_1688 = false; // isolate step pose pushout
+        s.item.q1464 = SceneQueryHit {
+            point: Vec3::new(1.58, 5.35, 1.0),
+            normal: Vec3::new(0.819, -0.574, 0.0), // 55° corner-deflected plane
+            hit_mover: Some(kamaz),
+            raw_flags: 1,
+            ..SceneQueryHit::default()
+        };
+    }
+    fleet.step_moving_item(storm, 0, 0.2, &mut host);
+    let pos_after = fleet.get(storm).unwrap().item.mat1792;
+    assert!(
+        pos_after.m[9].abs() < 0.05 && (pos_after.m[10] - 0.1).abs() < 0.05,
+        "mover-to-mover step must not teleport Storm sideways via infinite-plane pushout: pos=({}, {}, {})",
+        pos_after.m[9],
+        pos_after.m[10],
+        pos_after.m[11]
+    );
+
+    // 7. End-to-end multi-frame head-on simulation (30 frames @ 60 Hz):
+    // Storm (12t, +36 m/s) collides head-on with oncoming malformed-plane Bus (6.5t, -20 m/s):
+    // Storm must NEVER tunnel past the Bus center (`storm.y < bus.y - 4.0` every frame).
+    {
+        let s = fleet.get_mut(storm).unwrap();
+        s.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+        s.item.mat596 = s.item.mat500.inverse();
+        s.item.mat548 = s.item.mat500;
+        s.item.mat644 = s.item.mat596;
+        s.item.mat3172 = s.item.mat500;
+        s.item.vel = [0.0, 36.0, 0.0];
+        s.item.saved_vel_3300 = [0.0, 36.0, 0.0];
+        s.item.local_spin = [0.0; 3];
+        s.item.saved_spin_3312 = [0.0; 3];
+        s.item.allow_body_contact_1688 = true;
+        s.item.contact_slots = [Some(bus), None, None, None, None, None];
+        s.item.slot_dist_sq = [12.0 * 12.0, 1e7, 1e7, 1e7, 1e7, 1e7];
+    }
+    {
+        let b = fleet.get_mut(bus).unwrap();
+        b.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 12.0, 1.0));
+        b.item.mat596 = b.item.mat500.inverse();
+        b.item.mat548 = b.item.mat500;
+        b.item.mat644 = b.item.mat596;
+        b.item.mat3172 = b.item.mat500;
+        b.item.vel = [0.0, -20.0, 0.0];
+        b.item.saved_vel_3300 = [0.0, -20.0, 0.0];
+        b.item.local_spin = [0.0; 3];
+        b.item.saved_spin_3312 = [0.0; 3];
+        b.item.mass = 6_535.0;
+        b.item.mass_3268 = 6_535.0;
+        b.item.inertia_v404 = [21_358.0, 5_319.0, 25_588.0];
+        b.item.inertia_3288 = [21_358.0, 5_319.0, 25_588.0];
+        b.item.contact_slots = [Some(storm), None, None, None, None, None];
+        b.item.slot_dist_sq = [12.0 * 12.0, 1e7, 1e7, 1e7, 1e7, 1e7];
+    }
+    let dt = host.frame_dt as f32;
+    for frame in 0..30 {
+        host.game_t += host.frame_dt;
+        let sy = fleet.get(storm).unwrap().item.mat500.m[10];
+        let by = fleet.get(bus).unwrap().item.mat500.m[10];
+        let dy = by - sy;
+        for (id, other) in [(storm, bus), (bus, storm)] {
+            if let Some(m) = fleet.get_mut(id) {
+                m.item.saved_vel_3300 = m.item.vel;
+                m.item.saved_spin_3312 = m.item.local_spin;
+                m.item.mat548 = m.item.mat500;
+                m.item.mat644 = m.item.mat596;
+                m.item.frame_move_3148 =
+                    [m.item.vel[0] * dt, m.item.vel[1] * dt, m.item.vel[2] * dt];
+                m.item.frame_spin_3160 = [
+                    m.item.local_spin[0] * dt,
+                    m.item.local_spin[1] * dt,
+                    m.item.local_spin[2] * dt,
+                ];
+                m.item.contact_slots = [Some(other), None, None, None, None, None];
+                m.item.slot_dist_sq = [dy * dy, 1e7, 1e7, 1e7, 1e7, 1e7];
+            }
+        }
+        fleet.item_apply_84(storm, dt, 0, &mut host);
+        fleet.item_apply_84(bus, dt, 0, &mut host);
+        let sy_after = fleet.get(storm).unwrap().item.mat500.m[10];
+        let by_after = fleet.get(bus).unwrap().item.mat500.m[10];
+        let bus_vz = fleet.get(bus).unwrap().item.vel[2];
+        let bus_pitch = fleet.get(bus).unwrap().item.local_spin[0].abs();
+        assert!(
+            by_after - sy_after > 8.0,
+            "frame {frame}: Storm must never drive through Bus: storm_y={sy_after:.2} bus_y={by_after:.2}"
+        );
+        assert!(
+            bus_vz < 3.0 && bus_pitch <= 2.0,
+            "frame {frame}: Bus must stay grounded without somersault: vz={bus_vz:.2} pitch={bus_pitch:.2}"
+        );
+    }
+}

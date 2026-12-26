@@ -22,7 +22,7 @@ use openkor_physics::chassis_step::{
 };
 
 use super::registry::MoverFleet;
-use super::sweeps::ContactSet;
+use super::sweeps::{ContactSet, effective_hull_planes};
 use super::types::{
     AXIS_UP, MAX_ITEM_SPEED, MoverKind, MovingBodyState, MovingItemState, NEIGHBOUR_DIST_SENTINEL,
 };
@@ -38,6 +38,18 @@ const OVERLAP_MIN_MUTUAL_SHARE: f64 = 0.15;
 const OVERLAP_MAX_MUTUAL_SHARE: f64 = 0.85;
 /// Deviation DEV-052: reduced tangential friction for vertical static walls (`|n.z| < 0.5`).
 const VERTICAL_WALL_FRICTION_MU: f64 = 0.35;
+/// Deviation DEV-052: grounded vehicle-to-vehicle impact guards preventing unrealistic
+/// mid-air somersaults and ski-jump launches from sloped convex hulls or corner lever arms.
+const COPLANAR_UP_DOT_MIN: f64 = 0.5;
+const COPLANAR_HEIGHT_DIFF_MAX: f64 = 1.5;
+const HORIZ_NORMAL_MIN_LEN: f64 = 0.15;
+const MIN_IMPULSE_LEVER_ARM_M: f64 = 0.1;
+const MAX_VEHICLE_IMPACT_UP_VEL: f64 = 2.0;
+const HEAVY_VEHICLE_MASS_KG: f32 = 3_000.0;
+const HEAVY_IMPACT_MAX_PITCH_SPIN: f32 = 1.6;
+const HEAVY_IMPACT_MAX_ROLL_SPIN: f32 = 2.0;
+const LIGHT_IMPACT_MAX_PITCH_SPIN: f32 = 2.5;
+const LIGHT_IMPACT_MAX_ROLL_SPIN: f32 = 3.0;
 
 #[inline]
 fn body_can_shift_out_of_overlap(b: &MovingBodyState) -> bool {
@@ -129,11 +141,11 @@ fn find_hull_penetration(
 
     let mut test_faces =
         |owner: &MovingBodyState, owner_pose: &Mat3x4, pts: &[Vec3], sign: f32| -> bool {
-            for pl in owner
-                .planes
-                .iter()
-                .take(crate::moving_bodies::MAX_BODY_PLANES)
-            {
+            let (planes, plane_count) = effective_hull_planes(owner);
+            if plane_count == 0 {
+                return false;
+            }
+            for pl in &planes[..plane_count] {
                 let n = transform_dir_mat(owner_pose, pl.normal);
                 let plane_pos = transform_pt_mat(owner_pose, pl.point);
                 let mut min_dist = 0.0_f64;
@@ -277,14 +289,81 @@ impl MoverFleet {
             mass: m.mass_3268,
             inertia: m.inertia_3288,
         };
+        let mut eff_point = contact_point;
+        let mut eff_normal = contact_normal;
+        let mut coplanar_up: Option<Vec3> = None;
+        let old_vel_a = ba.item.vel;
+        let old_spin_a = ba.item.local_spin;
+        let mass_a = ba.item.mass_3268;
+        let old_vel_b = bb.item.vel;
+        let old_spin_b = bb.item.local_spin;
+        let mass_b = bb.item.mass_3268;
+
+        // Deviation DEV-052: for co-planar upright vehicle-to-vehicle collisions, remove
+        // vertical ramp slope from `contact_normal` and project `contact_point` onto the
+        // pair's mid-CG plane along the road/vehicle up axis so single-corner height offsets
+        // and undersized retail pitch inertia do not launch trucks into mid-air somersaults.
+        if self.collision_patches()
+            && ba.item.body_type_392 == 2
+            && bb.item.body_type_392 == 2
+            && matches!(ba.kind, MoverKind::VehicleBody | MoverKind::ParkedCar)
+            && matches!(bb.kind, MoverKind::VehicleBody | MoverKind::ParkedCar)
+        {
+            let ma = &ba.item.mat3172.m;
+            let mb = &bb.item.mat3172.m;
+            let up_a = Vec3::new(ma[6], ma[7], ma[8]);
+            let up_b = Vec3::new(mb[6], mb[7], mb[8]);
+            if up_a.dot(up_b) > COPLANAR_UP_DOT_MIN {
+                let avg_raw = up_a + up_b;
+                let avg_len = avg_raw.length();
+                if avg_len > 1.0e-6 {
+                    let avg_up = Vec3::new(
+                        (f64::from(avg_raw.x) / avg_len) as f32,
+                        (f64::from(avg_raw.y) / avg_len) as f32,
+                        (f64::from(avg_raw.z) / avg_len) as f32,
+                    );
+                    let pos_a = Vec3::new(ma[9], ma[10], ma[11]);
+                    let pos_b = Vec3::new(mb[9], mb[10], mb[11]);
+                    if f64::from(avg_up.z) > COPLANAR_UP_DOT_MIN
+                        && (pos_a - pos_b).dot(avg_up).abs() < COPLANAR_HEIGHT_DIFF_MAX
+                    {
+                        coplanar_up = Some(avg_up);
+                        let n_v = v3(eff_normal);
+                        let n_horiz = n_v - avg_up.scale(n_v.dot(avg_up) as f32);
+                        let nh_len = n_horiz.length();
+                        if nh_len > HORIZ_NORMAL_MIN_LEN {
+                            eff_normal = [
+                                (f64::from(n_horiz.x) / nh_len) as f32,
+                                (f64::from(n_horiz.y) / nh_len) as f32,
+                                (f64::from(n_horiz.z) / nh_len) as f32,
+                            ];
+                        }
+                        let mid = Vec3::new(
+                            (0.5 * (f64::from(pos_a.x) + f64::from(pos_b.x))) as f32,
+                            (0.5 * (f64::from(pos_a.y) + f64::from(pos_b.y))) as f32,
+                            (0.5 * (f64::from(pos_a.z) + f64::from(pos_b.z))) as f32,
+                        );
+                        let pt_v = v3(eff_point);
+                        let dz = (pt_v - mid).dot(avg_up);
+                        let adj_pt = pt_v - avg_up.scale(dz as f32);
+                        if (adj_pt - pos_a).length() > MIN_IMPULSE_LEVER_ARM_M
+                            && (adj_pt - pos_b).length() > MIN_IMPULSE_LEVER_ARM_M
+                        {
+                            eff_point = arr3(adj_pt);
+                        }
+                    }
+                }
+            }
+        }
+
         let inp = BodiesImpulseInput {
             body_a: pack(&ba.item),
             body_b: pack(&bb.item),
-            contact_point,
-            contact_normal,
+            contact_point: eff_point,
+            contact_normal: eff_normal,
             restitution: host.restitution(),
         };
-        let out = bodies_impulse(&inp);
+        let mut out = bodies_impulse(&inp);
         if out.pre_check_fail != 0 {
             let lim = if out.pre_check_fail <= 2 {
                 MAX_ITEM_SPEED
@@ -297,6 +376,44 @@ impl MoverFleet {
         }
         if out.out_of_box {
             host.on_fatal("Bodies_Impulse output out of box");
+        }
+        if let Some(avg_up) = coplanar_up {
+            let clamp_body = |old_v: [f32; 3],
+                              old_s: [f32; 3],
+                              mass: f32,
+                              new_v: &mut [f32; 3],
+                              new_s: &mut [f32; 3]| {
+                let old_up = v3(old_v).dot(avg_up);
+                let max_up = old_up.max(0.0) + MAX_VEHICLE_IMPACT_UP_VEL;
+                let cur_up = v3(*new_v).dot(avg_up);
+                if cur_up > max_up {
+                    let excess = (cur_up - max_up) as f32;
+                    *new_v = arr3(v3(*new_v) - avg_up.scale(excess));
+                }
+                let (pitch_cap, roll_cap) = if mass >= HEAVY_VEHICLE_MASS_KG {
+                    (HEAVY_IMPACT_MAX_PITCH_SPIN, HEAVY_IMPACT_MAX_ROLL_SPIN)
+                } else {
+                    (LIGHT_IMPACT_MAX_PITCH_SPIN, LIGHT_IMPACT_MAX_ROLL_SPIN)
+                };
+                let max_pitch = old_s[0].abs().max(pitch_cap);
+                let max_roll = old_s[1].abs().max(roll_cap);
+                new_s[0] = new_s[0].clamp(-max_pitch, max_pitch);
+                new_s[1] = new_s[1].clamp(-max_roll, max_roll);
+            };
+            clamp_body(
+                old_vel_a,
+                old_spin_a,
+                mass_a,
+                &mut out.new_vel_a,
+                &mut out.new_spin_a,
+            );
+            clamp_body(
+                old_vel_b,
+                old_spin_b,
+                mass_b,
+                &mut out.new_vel_b,
+                &mut out.new_spin_b,
+            );
         }
         // Exact retail call order: a vel/spin, then b vel/spin.
         self.set_velocity(a, out.new_vel_a, "Bodies_Impulse A", host);

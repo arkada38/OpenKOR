@@ -424,6 +424,7 @@ impl MoverFleet {
         on_hit: &mut dyn FnMut(&mut Self, MoverId, Vec3, Vec3, &mut H),
     ) {
         let now = host.game_time() as f32;
+        let patches = self.collision_patches();
         let (pose, has_moving_104, below_lowest, q912_snapshot, prev_step_room, m1888_pos) = {
             let Some(b) = self.get_mut(id) else {
                 return;
@@ -477,9 +478,14 @@ impl MoverFleet {
             b.item.step_dt_1452 = pose.new_f1452;
             b.item.mat1792 = pose.mat1792;
 
+            let has_moving = b.item.q912.hit_mover.is_some();
+
             // SceneObj_5820c0 -> Points_BelowPlane iterates Points_Next (mode 0: first_pts,
             // mode 1: active_pts with active_flags != 0, advancing and wrapping the cursor).
-            let below = if b.item.body_type_392 == 2 {
+            // Deviation DEV-052: skip infinite-plane pushout for mover-to-mover contacts so
+            // tilted or corner-deflected contact planes of another finite vehicle never
+            // teleport opposite vertices meters upward or sideways in a single substep.
+            let below = if b.item.body_type_392 == 2 && !(patches && has_moving) {
                 let mut pts_buf = [[0.0_f32; 3]; 20];
                 let mut count = 0usize;
                 if b.contact_mode_3588 == 0 {
@@ -517,7 +523,6 @@ impl MoverFleet {
             } else {
                 None
             };
-            let has_moving = b.item.q912.hit_mover.is_some();
             (
                 pose,
                 has_moving,
