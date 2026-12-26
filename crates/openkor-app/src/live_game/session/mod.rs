@@ -354,6 +354,11 @@ impl LiveGameSession {
                 .openkor_cli_shadow
                 .override_fxaa(&mut ui.options.openkor, fxaa);
         }
+        if let Some(cp) = config.collision_patches_override {
+            ui.options
+                .openkor_cli_shadow
+                .override_collision_patches(&mut ui.options.openkor, cp);
+        }
         ui.dev_menu.sync_from_openkor(&ui.options);
         renderer.no_lod = ui.options.openkor.no_lod;
         renderer.draw_distance_scale = ui.options.openkor.draw_distance_scale();
@@ -565,6 +570,7 @@ impl LiveGameSession {
         };
         let init_opts = session.ui.options.clone();
         session.apply_graphics_and_controller_options(&init_opts, false);
+        session.sync_effective_collision_patches();
         if session.world_loaded {
             session.host.env.scene.graph.snap_dynamic_poses();
             session.rebuild_map_cache();
@@ -1209,11 +1215,25 @@ impl LiveGameSession {
         }
     }
 
+    /// Synchronizes `MoverFleet`'s DEV-052 collision patches flag with `openkor.ini` `[PHYSICS]`,
+    /// forcing `false` (exact retail) whenever a `.tr` replay is playing or recording so retail
+    /// input-log replays remain 100% deterministic.
+    // Deviation DEV-052: centralized effective collision patches guard across UI/CLI/replays.
+    pub fn sync_effective_collision_patches(&mut self) {
+        let effective = if self.playing_replay.is_some() || self.recording_replay.is_some() {
+            false
+        } else {
+            self.ui.options.openkor.collision_patches
+        };
+        self.host.world.core.fleet.set_collision_patches(effective);
+    }
+
     /// Flushes any active live `.tr` recording (`<name>.tr` + `<name>.mvp`) via `Vfs`.
     pub fn finalize_replay_recording(&mut self) {
         let Some(rec) = self.recording_replay.take() else {
             return;
         };
+        self.sync_effective_collision_patches();
         if rec.frames.is_empty() {
             return;
         }
@@ -2261,6 +2281,7 @@ impl LiveGameSession {
             } else {
                 // Reached EOF cleanly: stop playback, unlock analog gate, and pause on final frame.
                 self.playing_replay = None;
+                self.sync_effective_collision_patches();
                 self.host.env.input.clear_keys();
                 self.host.env.input.clear_analog_axes();
                 self.host.set_gamepad_analog_enabled(false);

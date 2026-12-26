@@ -289,7 +289,7 @@ where
                 };
                 opts.live.reflections_override = Some(parsed);
             }
-            "--bloom" | "--ao" | "--fxaa" => {
+            "--bloom" | "--ao" | "--fxaa" | "--collision-patches" => {
                 let flag = arg.as_str();
                 let v = args
                     .next()
@@ -306,7 +306,8 @@ where
                 match flag {
                     "--bloom" => opts.live.bloom_override = Some(parsed),
                     "--ao" => opts.live.ao_override = Some(parsed),
-                    _ => opts.live.fxaa_override = Some(parsed),
+                    "--fxaa" => opts.live.fxaa_override = Some(parsed),
+                    _ => opts.live.collision_patches_override = Some(parsed),
                 }
             }
             "--chase" => opts.live.start_chase_camera = true,
@@ -357,7 +358,7 @@ where
             "-h" | "--help" => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--reflections off|low|medium|high|ultra] [--bloom on|off] [--ao on|off] [--fxaa on|off] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
+                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--reflections off|low|medium|high|ultra] [--bloom on|off] [--ao on|off] [--fxaa on|off] [--collision-patches on|off] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
                 );
                 return Err(String::new());
             }
@@ -791,10 +792,28 @@ mod tests {
             assert_eq!(p.live.ao_override, Some(expected));
             assert_eq!(p.live.fxaa_override, Some(expected));
         }
-        for flag in ["--bloom", "--ao", "--fxaa"] {
+        for flag in ["--bloom", "--ao", "--fxaa", "--collision-patches"] {
             assert!(parse(&[flag]).is_err());
             assert!(parse(&[flag, "high"]).is_err());
             assert!(parse(&[flag, "maybe"]).is_err());
         }
+        assert_eq!(
+            parse(&[]).expect("default").live.collision_patches_override,
+            None
+        );
+        assert_eq!(
+            parse(&["--collision-patches", "on"])
+                .expect("on")
+                .live
+                .collision_patches_override,
+            Some(true)
+        );
+        assert_eq!(
+            parse(&["--collision-patches", "off"])
+                .expect("off")
+                .live
+                .collision_patches_override,
+            Some(false)
+        );
     }
 }

@@ -1432,6 +1432,8 @@ impl NativeHostEnv {
                     v.not_towed_20936 = 1;
                 }
             }
+            core.vehicles
+                .sync_mover_collision_meta(car, &mut core.fleet);
             if veh_kind == VehicleKind::Trailer {
                 core.cabs.set_auto_gearbox(cab_id, 0);
                 core.cabs.start_engine(cab_id, &mut core.histories, self);

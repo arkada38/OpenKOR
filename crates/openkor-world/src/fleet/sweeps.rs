@@ -182,6 +182,195 @@ impl MoverFleet {
         }
     }
 
+    /// Deviation DEV-052: Cyrus-Beck convex slab clipping with inward-motion gating and
+    /// virtual vertical-edge corner deflection (`<= min(0.25, 0.35 * half_x)`, `0°..55°`).
+    #[must_use]
+    pub fn body_segment_contact_patched(
+        &self,
+        a: [f32; 3],
+        b: [f32; 3],
+        body_id: MoverId,
+        eps: f32,
+    ) -> Option<SceneQueryHit> {
+        const MIN_INWARD_COS: f64 = 0.05;
+        const MIN_INWARD_STEP: f64 = 1.0e-4;
+        const CORNER_BEVEL_MAX_M: f64 = 0.25;
+        const CORNER_BEVEL_WIDTH_RATIO: f64 = 0.35;
+        const CORNER_DEFLECT_MAX_RAD: f64 = 55.0_f64 * std::f64::consts::PI / 180.0;
+
+        let body = self.get(body_id)?;
+        let plane_count = body.planes.len().min(crate::moving_bodies::MAX_BODY_PLANES);
+        if plane_count == 0 {
+            return None;
+        }
+        let mat1 = body.active_matrix();
+        let mat2 = body.active_inv_matrix();
+        let a_loc = pb_through(&mat2, a);
+        let b_loc = pb_through(&mat2, b);
+        let seg = [
+            f64::from(b_loc.x) - f64::from(a_loc.x),
+            f64::from(b_loc.y) - f64::from(a_loc.y),
+            f64::from(b_loc.z) - f64::from(a_loc.z),
+        ];
+        let eps64 = f64::from(eps);
+
+        let mut from_dist = [0.0_f64; crate::moving_bodies::MAX_BODY_PLANES];
+        let mut along = [0.0_f64; crate::moving_bodies::MAX_BODY_PLANES];
+        let mut from_inside = true;
+        let mut enter_idx: Option<usize> = None;
+        let mut t_enter = 0.0_f64;
+        let mut t_exit = 1.0_f64;
+        let mut nearest_idx: Option<usize> = None;
+        let mut nearest_dist = 0.0_f64;
+
+        for i in 0..plane_count {
+            let pl = &body.planes[i];
+            let nx = f64::from(pl.normal[0]);
+            let ny = f64::from(pl.normal[1]);
+            let nz = f64::from(pl.normal[2]);
+            let px = f64::from(pl.point[0]);
+            let py = f64::from(pl.point[1]);
+            let pz = f64::from(pl.point[2]);
+            let da = (f64::from(a_loc.x) - px) * nx
+                + (f64::from(a_loc.y) - py) * ny
+                + (f64::from(a_loc.z) - pz) * nz
+                - eps64;
+            let db = (f64::from(b_loc.x) - px) * nx
+                + (f64::from(b_loc.y) - py) * ny
+                + (f64::from(b_loc.z) - pz) * nz
+                - eps64;
+            if da > 0.0 && db > 0.0 {
+                return None;
+            }
+            from_dist[i] = da;
+            along[i] = seg[0] * nx + seg[1] * ny + seg[2] * nz;
+            if da > 0.0 {
+                from_inside = false;
+                let denom = da - db;
+                if denom > 0.0 {
+                    let t = da / denom;
+                    if enter_idx.is_none() || t > t_enter {
+                        enter_idx = Some(i);
+                        t_enter = t;
+                    }
+                }
+            } else {
+                if db > 0.0 {
+                    let denom = da - db;
+                    if denom < 0.0 {
+                        let t = da / denom;
+                        if t < t_exit {
+                            t_exit = t;
+                        }
+                    }
+                }
+                if nearest_idx.is_none() || da > nearest_dist {
+                    nearest_idx = Some(i);
+                    nearest_dist = da;
+                }
+            }
+        }
+
+        let (plane_idx, hit_local) = if from_inside {
+            let seg_len =
+                openkor_math::safe_sqrt(seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2]);
+            let inward_min = -(MIN_INWARD_COS * seg_len).max(MIN_INWARD_STEP);
+            let mut best: Option<usize> = None;
+            for i in 0..plane_count {
+                if from_dist[i] > nearest_dist - 2.0 * eps64
+                    && along[i] < inward_min
+                    && best.is_none_or(|bi| along[i] < along[bi])
+                {
+                    best = Some(i);
+                }
+            }
+            (best?, a_loc)
+        } else {
+            let idx = enter_idx?;
+            if t_enter > t_exit {
+                return None;
+            }
+            let hl = Vec3::new(
+                (f64::from(a_loc.x) + seg[0] * t_enter) as f32,
+                (f64::from(a_loc.y) + seg[1] * t_enter) as f32,
+                (f64::from(a_loc.z) + seg[2] * t_enter) as f32,
+            );
+            (idx, hl)
+        };
+
+        let base_n = body.planes[plane_idx].normal;
+        let mut local_n = [
+            f64::from(base_n[0]),
+            f64::from(base_n[1]),
+            f64::from(base_n[2]),
+        ];
+
+        // Virtual vertical-edge chamfer: smoothly deflect front/rear bumper corner hits
+        // laterally while leaving centered bumper impacts 100% head-on.
+        if local_n[1].abs() > 0.7 && local_n[2].abs() < 0.5 {
+            let min_x = f64::from(body.box_bounds[0]);
+            let max_x = f64::from(body.box_bounds[1]);
+            let half_x = 0.5 * (max_x - min_x);
+            if half_x > 0.4 {
+                let bevel = CORNER_BEVEL_MAX_M.min(half_x * CORNER_BEVEL_WIDTH_RATIO);
+                let hx = f64::from(hit_local.x);
+                let dist_to_side = (max_x - hx).min(hx - min_x);
+                if dist_to_side < bevel {
+                    let u = ((bevel - dist_to_side) / bevel).clamp(0.0, 1.0);
+                    let theta = u * CORNER_DEFLECT_MAX_RAD;
+                    let sx = if hx >= 0.5 * (min_x + max_x) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let sy = if local_n[1] >= 0.0 { 1.0 } else { -1.0 };
+                    let (sin_t, cos_t) = theta.sin_cos();
+                    let cand = [sx * sin_t, sy * cos_t, local_n[2] * cos_t];
+                    let cand_len = openkor_math::safe_sqrt(
+                        cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2],
+                    );
+                    if cand_len > 1.0e-6 {
+                        let cand_n = [cand[0] / cand_len, cand[1] / cand_len, cand[2] / cand_len];
+                        let face_dot = cand_n[0] * local_n[0]
+                            + cand_n[1] * local_n[1]
+                            + cand_n[2] * local_n[2];
+                        let seg_ok = !from_inside
+                            || (seg[0] * cand_n[0] + seg[1] * cand_n[1] + seg[2] * cand_n[2]) < 0.0;
+                        if face_dot > 0.4 && seg_ok {
+                            local_n = cand_n;
+                        }
+                    }
+                }
+            }
+        }
+
+        let world_pt = if from_inside {
+            v3(a)
+        } else {
+            pb_through(&mat1, arr3(hit_local))
+        };
+        let world_nrm = Vec3::new(
+            (f64::from(mat1.m[0]) * local_n[0]
+                + f64::from(mat1.m[3]) * local_n[1]
+                + f64::from(mat1.m[6]) * local_n[2]) as f32,
+            (f64::from(mat1.m[1]) * local_n[0]
+                + f64::from(mat1.m[4]) * local_n[1]
+                + f64::from(mat1.m[7]) * local_n[2]) as f32,
+            (f64::from(mat1.m[2]) * local_n[0]
+                + f64::from(mat1.m[5]) * local_n[1]
+                + f64::from(mat1.m[8]) * local_n[2]) as f32,
+        );
+        Some(SceneQueryHit {
+            point: world_pt,
+            normal: world_nrm,
+            dir: v3(b),
+            hit_mover: Some(body_id),
+            hit_node: body.item.host_node,
+            raw_flags: 1,
+            ..SceneQueryHit::default()
+        })
+    }
+
     /// Mirrors `Body_SegmentContact` (`moving_bodies.cpp:836-854`).
     #[must_use]
     pub fn body_segment_contact(
@@ -313,6 +502,8 @@ impl MoverFleet {
             sweep_nrm,
             sweep_axis,
             sweep_two,
+            on_wheel_suspension,
+            contact_mode_3588,
         )) = self.get(id).map(|b| {
             (
                 b.item.room,
@@ -323,11 +514,16 @@ impl MoverFleet {
                 b.sweep_plane_normal_5164,
                 b.sweep_face_axis_5176,
                 b.sweep_plane_two_sided_5188,
+                b.on_wheel_suspension,
+                b.contact_mode_3588,
             )
         })
         else {
             return 0;
         };
+        const WHEEL_POINT_SUPPORT_COS: f64 = 0.5;
+        let body_up = [wm.m[6], wm.m[7], wm.m[8]];
+        let filter_wheel_support = self.collision_patches() && on_wheel_suspension;
 
         let mut hits = 0usize;
         loop {
@@ -364,9 +560,41 @@ impl MoverFleet {
                 (a, b_pt, hr)
             };
 
-            let mut query_hit =
-                host.query_scene(SceneQueryKind::HullScene, Some(id), hit_room, a, b_pt, 0.0);
-            let mut hit_ok = query_hit.is_some_and(|h| (h.raw_flags & 1) != 0);
+            // Deviation DEV-052: wheel-mount hull points (`first_vals == 3`) on suspension
+            // do not support the body against upward asphalt normals (Car_V wheels hold support),
+            // preventing body roll against a wall from catapulting the chassis upward.
+            let is_wheel_pt = filter_wheel_support
+                && ((flags & 512) != 0 || contact_mode_3588 == 0)
+                && self
+                    .get(id)
+                    .and_then(|b| b.first_vals.get(one_based_i - 1).copied())
+                    == Some(3);
+            let drop_wheel_support = |qh: Option<SceneQueryHit>| -> (Option<SceneQueryHit>, bool) {
+                if let Some(h) = qh
+                    && (h.raw_flags & 1) != 0
+                {
+                    if is_wheel_pt {
+                        let up_dot = f64::from(h.normal.x) * f64::from(body_up[0])
+                            + f64::from(h.normal.y) * f64::from(body_up[1])
+                            + f64::from(h.normal.z) * f64::from(body_up[2]);
+                        if up_dot > WHEEL_POINT_SUPPORT_COS {
+                            return (None, false);
+                        }
+                    }
+                    (Some(h), true)
+                } else {
+                    (qh, false)
+                }
+            };
+
+            let (mut query_hit, mut hit_ok) = drop_wheel_support(host.query_scene(
+                SceneQueryKind::HullScene,
+                Some(id),
+                hit_room,
+                a,
+                b_pt,
+                0.0,
+            ));
             if !hit_ok {
                 let mut skip = false;
                 if (flags & 16) != 0 {
@@ -413,15 +641,14 @@ impl MoverFleet {
                     }
                 }
                 if !skip {
-                    query_hit = host.query_scene(
+                    (query_hit, hit_ok) = drop_wheel_support(host.query_scene(
                         SceneQueryKind::HullSceneFallback,
                         Some(id),
                         hit_room,
                         a,
                         b_pt,
                         0.0,
-                    );
-                    hit_ok = query_hit.is_some_and(|h| (h.raw_flags & 1) != 0);
+                    ));
                 }
             }
 
@@ -504,23 +731,54 @@ impl MoverFleet {
         const BX_BACKOFF: f64 = f64::from_bits(0x3f84_7ae1_47ae_147b); // 0.01
         const BX_SEG_EPS: f32 = f32::from_bits(0x3c23_d70a); // 0.01f
 
-        let (wb, b_host_node) = match self.get(b_id) {
-            Some(b) => (b.active_matrix(), b.item.host_node),
+        let (wb, b_host_node, b_kind, b_is_tractor, b_is_trailer) = match self.get(b_id) {
+            Some(b) => (
+                b.active_matrix(),
+                b.item.host_node,
+                b.kind,
+                b.is_tractor,
+                b.is_trailer,
+            ),
             None => return 0,
         };
-        let (o_type, o_mat692, o_mat1, o_mat2, o_bounds, o_model_node, o_host_node) =
-            match self.get(o_id) {
-                Some(o) => (
-                    o.item.body_type_392,
-                    o.item.mat692,
-                    o.active_matrix(),
-                    o.active_inv_matrix(),
-                    o.box_bounds,
-                    o.item.model_node,
-                    o.item.host_node,
-                ),
-                None => return 0,
-            };
+        let (
+            o_type,
+            o_mat692,
+            o_mat1,
+            o_mat2,
+            o_bounds,
+            o_model_node,
+            o_host_node,
+            o_kind,
+            o_is_tractor,
+            o_is_trailer,
+            o_plane_count,
+        ) = match self.get(o_id) {
+            Some(o) => (
+                o.item.body_type_392,
+                o.item.mat692,
+                o.active_matrix(),
+                o.active_inv_matrix(),
+                o.box_bounds,
+                o.item.model_node,
+                o.item.host_node,
+                o.kind,
+                o.is_tractor,
+                o.is_trailer,
+                o.planes.len(),
+            ),
+            None => return 0,
+        };
+
+        // Deviation DEV-052: for vehicle-to-vehicle contacts with convex `vehicle.tech` planes
+        // (excluding tractor<->trailer pairs so fifth-wheel hitch clearance uses retail B3D),
+        // sweep convex `planes` directly instead of concave visual B3D meshes.
+        let use_convex_vehicle_hull = self.collision_patches()
+            && o_type == 2
+            && o_plane_count >= 6
+            && matches!(b_kind, MoverKind::VehicleBody | MoverKind::ParkedCar)
+            && matches!(o_kind, MoverKind::VehicleBody | MoverKind::ParkedCar)
+            && !((b_is_tractor && o_is_trailer) || (b_is_trailer && o_is_tractor));
 
         let mut count = 0usize;
         while let Some((one_based_r, pt)) = self.points_next(b_id) {
@@ -533,52 +791,62 @@ impl MoverFleet {
             let mut hit_res: Option<SceneQueryHit> = None;
 
             if o_type != 2 || body_segment_near_box(&o_mat2, o_bounds, p, q) {
-                let c_mat = o_mat692.mul_mat(&o_mat1);
-                let ci_mat = c_mat.inverse();
-                let lp = pb_through(&ci_mat, p);
-                let lq = pb_through(&ci_mat, q);
-                let query = host.query_scene(
-                    SceneQueryKind::BodyLocalSegment,
-                    Some(o_id),
-                    o_model_node,
-                    lp,
-                    lq,
-                    0.0,
-                );
-                if let Some(mut wq) = query.filter(|h| (h.raw_flags & 1) != 0) {
-                    let wp = arr3(pb_through(&c_mat, arr3(wq.point)));
-                    let nn = arr3(wq.normal);
-                    let wn = [
-                        (f64::from(c_mat.m[3]) * f64::from(nn[1])
-                            + f64::from(c_mat.m[6]) * f64::from(nn[2])
-                            + f64::from(c_mat.m[0]) * f64::from(nn[0]))
-                            as f32,
-                        (f64::from(c_mat.m[1]) * f64::from(nn[0])
-                            + f64::from(c_mat.m[4]) * f64::from(nn[1])
-                            + f64::from(c_mat.m[7]) * f64::from(nn[2]))
-                            as f32,
-                        (f64::from(c_mat.m[2]) * f64::from(nn[0])
-                            + f64::from(c_mat.m[5]) * f64::from(nn[1])
-                            + f64::from(c_mat.m[8]) * f64::from(nn[2]))
-                            as f32,
-                    ];
-                    if vec3_out_of_box(wp, 10_000.0) || vec3_out_of_box(nn, 2.0) {
-                        host.on_fatal("Box_PointContacts: contact point or normal out of bounds");
+                if use_convex_vehicle_hull {
+                    hit_res = self.body_segment_contact_patched(p, q, o_id, BX_SEG_EPS);
+                } else {
+                    let c_mat = o_mat692.mul_mat(&o_mat1);
+                    let ci_mat = c_mat.inverse();
+                    let lp = pb_through(&ci_mat, p);
+                    let lq = pb_through(&ci_mat, q);
+                    let query = host.query_scene(
+                        SceneQueryKind::BodyLocalSegment,
+                        Some(o_id),
+                        o_model_node,
+                        lp,
+                        lq,
+                        0.0,
+                    );
+                    if let Some(mut wq) = query.filter(|h| (h.raw_flags & 1) != 0) {
+                        let wp = arr3(pb_through(&c_mat, arr3(wq.point)));
+                        let nn = arr3(wq.normal);
+                        let wn = [
+                            (f64::from(c_mat.m[3]) * f64::from(nn[1])
+                                + f64::from(c_mat.m[6]) * f64::from(nn[2])
+                                + f64::from(c_mat.m[0]) * f64::from(nn[0]))
+                                as f32,
+                            (f64::from(c_mat.m[1]) * f64::from(nn[0])
+                                + f64::from(c_mat.m[4]) * f64::from(nn[1])
+                                + f64::from(c_mat.m[7]) * f64::from(nn[2]))
+                                as f32,
+                            (f64::from(c_mat.m[2]) * f64::from(nn[0])
+                                + f64::from(c_mat.m[5]) * f64::from(nn[1])
+                                + f64::from(c_mat.m[8]) * f64::from(nn[2]))
+                                as f32,
+                        ];
+                        if vec3_out_of_box(wp, 10_000.0) || vec3_out_of_box(nn, 2.0) {
+                            host.on_fatal(
+                                "Box_PointContacts: contact point or normal out of bounds",
+                            );
+                        }
+                        wq.point = v3(wp);
+                        wq.normal = v3(wn);
+                        wq.hit_mover = Some(if sign > 0 { o_id } else { b_id });
+                        wq.hit_node = if sign > 0 { o_host_node } else { b_host_node };
+                        hit_res = Some(wq);
+                    } else if o_type == 2 {
+                        if self.collision_patches() {
+                            hit_res = self.body_segment_contact_patched(p, q, o_id, BX_SEG_EPS);
+                        } else if let Some(mut seg_hit) =
+                            self.body_segment_contact(p, q, o_id, BX_SEG_EPS)
+                        {
+                            seg_hit.dir = if o_model_node.is_null() && o_host_node.is_null() {
+                                Vec3::ZERO
+                            } else {
+                                lq
+                            };
+                            hit_res = Some(seg_hit);
+                        }
                     }
-                    wq.point = v3(wp);
-                    wq.normal = v3(wn);
-                    wq.hit_mover = Some(if sign > 0 { o_id } else { b_id });
-                    wq.hit_node = if sign > 0 { o_host_node } else { b_host_node };
-                    hit_res = Some(wq);
-                } else if o_type == 2
-                    && let Some(mut seg_hit) = self.body_segment_contact(p, q, o_id, BX_SEG_EPS)
-                {
-                    seg_hit.dir = if o_model_node.is_null() && o_host_node.is_null() {
-                        Vec3::ZERO
-                    } else {
-                        lq
-                    };
-                    hit_res = Some(seg_hit);
                 }
             }
 
@@ -1557,7 +1825,10 @@ impl MoverFleet {
         host: &mut H,
         on_hit: &mut dyn FnMut(&mut Self, MoverId, Vec3, Vec3, &mut H),
     ) -> bool {
-        let Some((kind, net_slave)) = self.get(id).map(|b| (b.kind, b.item.net_slave_372)) else {
+        let Some((kind, net_slave)) = self.get_mut(id).map(|b| {
+            b.is_at_rest = false;
+            (b.kind, b.item.net_slave_372)
+        }) else {
             return false;
         };
         let mut flags = flags_in;

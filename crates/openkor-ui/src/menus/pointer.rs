@@ -1750,6 +1750,10 @@ impl UiScreen {
                                 != saved_openkor.map_line_width_pct
                             || options.openkor.map_icon_scale_pct
                                 != saved_openkor.map_icon_scale_pct;
+                        let physics_changed = options.openkor.collision_patches
+                            != saved_openkor.collision_patches
+                            || options.openkor_cli_shadow.collision_patches
+                                != saved_cli_shadow.collision_patches;
                         options.openkor = **saved_openkor;
                         options.openkor_cli_shadow = **saved_cli_shadow;
                         options.save_openkor_ini(vfs);
@@ -1759,6 +1763,9 @@ impl UiScreen {
                         }
                         if polish_changed {
                             actions.push(options.display_hud_polish_action());
+                        }
+                        if physics_changed {
+                            actions.push(options.collision_patches_action());
                         }
                     }
                     if retail_changed {

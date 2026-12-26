@@ -773,23 +773,22 @@ pub fn moving_item_step_history_unwind(
 // ---------------------------------------------------------------------------
 // MovingItem_PointBounce friction split & MovingItem_BodyContact motion frame
 
-/// Post-`Body_MovingPointImpulse` normal/tangent friction velocity split
-/// (`MovingItem_PointBounce`, `moving_items.cpp:2855-2885`).
-///
-/// Preserves unsimplified `(e + e) / mass`, `f64` final `x` sum, and `f32` `y`/`z` sums.
+/// Post-`Body_MovingPointImpulse` normal/tangent friction velocity split with configurable
+/// Coulomb friction coefficient `mu` (Deviation DEV-052: `mu = 0.35` for vertical walls).
 #[must_use]
-pub fn point_bounce_friction(
+pub fn point_bounce_friction_mu(
     old_vel: [f32; 3],
     post_vel: [f32; 3],
     nb: [f32; 3],
     mass: f32,
+    mu: f64,
 ) -> [f32; 3] {
     let d0 = f64::from(post_vel[0] - old_vel[0]);
     let d1 = f64::from(post_vel[1] - old_vel[1]);
     let d2 = f64::from(post_vel[2] - old_vel[2]);
     let e = ((d2 * f64::from(nb[2]) + f64::from(nb[0]) * d0) + d1 * f64::from(nb[1])).abs()
         * f64::from(mass);
-    let loss = ((e + e) / f64::from(mass)) as f32;
+    let loss = ((e * mu) / f64::from(mass)) as f32;
     let v40 = (nb[2] * post_vel[2] + nb[0] * post_vel[0]) + nb[1] * post_vel[1];
 
     let c1 = f64::from(post_vel[2] * nb[1] - post_vel[1] * nb[2]);
@@ -813,6 +812,20 @@ pub fn point_bounce_friction(
     let v108 = v40 * nb[1];
     let v112 = v40 * nb[2];
     [(nx + x) as f32, v96 + v108, v100 + v112]
+}
+
+/// Post-`Body_MovingPointImpulse` normal/tangent friction velocity split
+/// (`MovingItem_PointBounce`, `moving_items.cpp:2855-2885`).
+///
+/// IEEE-754 `e * 2.0` is bit-identical to `e + e` for every `f64` value.
+#[must_use]
+pub fn point_bounce_friction(
+    old_vel: [f32; 3],
+    post_vel: [f32; 3],
+    nb: [f32; 3],
+    mass: f32,
+) -> [f32; 3] {
+    point_bounce_friction_mu(old_vel, post_vel, nb, mass, 2.0)
 }
 
 /// Computes `b->mat3172` for `MovingItem_BodyContact` when `fl & 0x8000000` is set

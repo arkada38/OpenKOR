@@ -656,6 +656,7 @@ impl VehicleFleet {
             body.damage_slots = crate::fleet::make_vehicle_damage_slots(host);
         }
         fleet.update_planes(body_id);
+        self.sync_mover_collision_meta(id, fleet);
         self.car_set_inertia(id, fleet, catalog, host);
 
         let total_wheels = rec.total_wheel_count_2148.clamp(0, MAX_WHEELS as i32);

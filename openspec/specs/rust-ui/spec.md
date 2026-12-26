@@ -387,3 +387,14 @@ When `HudSnapshot::mp_mode != 0`, `UiController` (keyboard, gamepad, and touch q
 #### Scenario: Ctrl+F5 and Tab 5 reload controls work cleanly at 620x440 and 760x540 without conflicts or config writes
 - **WHEN** `UiController` receives `Ctrl+F5` (both during normal driving without opening `CbRadio` and while `F11` is open) and bare `F5` (still opening `CbRadio`), and `DevMenuState` renders `F11` Tab 5 at minimum (`620×440`) and default (`760×540`) sizes, clicks `"Reload PBR/Каб"` and `[x] АвтоКаб`, and calls `on_world_unloaded()`
 - **THEN** `Ctrl+F5` and `"Reload PBR/Каб"` emit `UiAction::DevReloadMaterials` without triggering `CbRadio`, `[x] АвтоКаб` emits `UiAction::SetDevCabinAutoReload(true)`, all three controls fit within `353 px` with zero hitbox overlap or label clipping while preserving `box_y = cy + 216` (`box_h >= 110 px`), neither `TRUCK.INI` nor `openkor.ini` is modified, and `on_world_unloaded()` resets the flag to `false`
+
+### Requirement: `openkor.ini` `[PHYSICS]` Collision Patches Persistence and UI Toggle
+`openkor-ui` SHALL persist `collision_patches` (`bool`, default `true`) in `openkor.ini` under `[PHYSICS]` (`collision_patches=1|0`, never touching `TRUCK.INI`), support non-persistent CLI shadowing, emit `UiAction::SetOpenKorCollisionPatches(bool)`, and expose a preset-independent `"Физика столкн."` (`"Улучш."` / `"Оригинал"`) toggle row in the Graphics/Settings panel.
+
+#### Scenario: Settings roundtrip preserves `[PHYSICS] collision_patches` and protects CLI shadow
+- **WHEN** `openkor.ini` is saved and reloaded via `Vfs`, with or without an active `OpenKorCliShadow::override_collision_patches` override
+- **THEN** `[PHYSICS] collision_patches` roundtrips losslessly (`1` or `0`), defaults to `true` when absent, and a CLI override does not clobber the persisted disk value until explicitly changed by the user in UI.
+
+#### Scenario: Graphics/Settings panel toggles collision patches live
+- **WHEN** the user toggles the `"Физика столкн."` row in either the Main Menu or in-game Graphics/Settings panel
+- **THEN** `OpenKorSettings::collision_patches` flips between `true` (`"Улучш."`) and `false` (`"Оригинал"`), persists to `openkor.ini`, emits `UiAction::SetOpenKorCollisionPatches`, and leaves `GraphicsPreset` unchanged.

@@ -142,6 +142,7 @@ impl LiveGameSession {
                 | UiAction::SetOpenKorGraphics { .. }
                 | UiAction::SetOpenKorDisplayHudPolish { .. }
                 | UiAction::SetOpenKorCameraSettings { .. }
+                | UiAction::SetOpenKorCollisionPatches(_)
                 | UiAction::SetRenderDebugView(_)
                 | UiAction::DevReloadMaterials
                 | UiAction::SetDevCabinAutoReload(_)
@@ -210,6 +211,7 @@ impl LiveGameSession {
                 self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_patches();
                 self.reset_touch_input_session();
                 self.ui.options.mp.arcade = options.arcade;
                 self.config.driver_name = driver_name.clone();
@@ -236,6 +238,7 @@ impl LiveGameSession {
                 self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_patches();
                 self.reset_touch_input_session();
                 let drv = self.ui.active_driver.clone();
                 let sp = self.ui.options.sp;
@@ -252,6 +255,7 @@ impl LiveGameSession {
                 self.stop_active_cutscene();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_patches();
                 self.reset_touch_input_session();
                 self.config.quicksave_profile = profile_path.clone();
                 self.enqueue_world_load(PendingWorldLoadKind::LoadSave {
@@ -491,6 +495,7 @@ impl LiveGameSession {
                         self.recording_replay = None;
                         self.playing_replay =
                             Some(ActiveReplayPlayback::new(replay_name.clone(), replay));
+                        self.sync_effective_collision_patches();
                         self.enqueue_world_load(PendingWorldLoadKind::NewGame {
                             driver_name: drv,
                             options: sp,
@@ -589,6 +594,7 @@ impl LiveGameSession {
                 self.flush_cab_fov_if_dirty();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_patches();
                 self.ffb_state
                     .reset(&mut self.gamepads, self.sim_now_ms.max(0.0) as u64);
                 if self.world_loaded {
@@ -654,6 +660,7 @@ impl LiveGameSession {
                 self.flush_cab_fov_if_dirty();
                 self.finalize_replay_recording();
                 self.playing_replay = None;
+                self.sync_effective_collision_patches();
                 self.ffb_state
                     .reset(&mut self.gamepads, self.sim_now_ms.max(0.0) as u64);
                 self.should_quit = true;
@@ -1604,6 +1611,10 @@ impl LiveGameSession {
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }
+            }
+            UiAction::SetOpenKorCollisionPatches(enabled) => {
+                self.ui.options.openkor.collision_patches = enabled;
+                self.sync_effective_collision_patches();
             }
             UiAction::DevReloadMaterials => {
                 self.pending_reload_materials = true;

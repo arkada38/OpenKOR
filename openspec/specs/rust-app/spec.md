@@ -511,3 +511,14 @@ When a native CubeMap cabin (`CubeMapCabinBank`) is active in non-`Classic` pres
 #### Scenario: CubeMap mirror overrides reposition, resize, disable, and hot-reload side mirrors on the cube shell
 - **WHEN** a CubeMap cabin active in Modern preset defines `[MIRROR_L]` (`yaw_deg`, `pitch_deg`, `width`, `height`, `tilt_deg`) and `[MIRROR_R]` (`enabled = 0`) in `cabin_cube.ini`, and later updates `[MIRROR_L]` and reloads
 - **THEN** the left mirror quad snaps onto the CubeMap cube face at the configured direction, angular dimensions, and tilt across both Pass 1.5 culling and Pass 5.25b drawing, the disabled right mirror skips both Pass 1.5 RTT rendering and Pass 5.25b drawing cleanly, and reloading `cabin_cube.ini` applies the updated coordinates on the next frame
+
+### Requirement: Interactive Collision Patches Wiring, CLI Override, and `.tr` Replay Determinism Guard
+`openkor-app` SHALL expose `--collision-patches <on|off>` on `openkor` (defaulting to `openkor.ini`, where interactive default is `true`) and `--collision-patches` on `openkor-headless` (default `false`), synchronize `MoverFleet::set_collision_patches` across session lifecycle transitions and UI toggles, and force `false` during `.tr` replay playback or recording.
+
+#### Scenario: Live toggle updates simulation and `.tr` replay forces retail determinism
+- **WHEN** an interactive `LiveGameSession` starts with default settings, receives `UiAction::SetOpenKorCollisionPatches(false)`/`(true)`, and later enters and exits `.tr` replay playback or recording
+- **THEN** `MoverFleet::collision_patches()` tracks the live toggle during normal play, is forced to `false` for the entire duration of `.tr` playback or recording (ignoring mid-replay UI toggles), and restores the user's preference once playback ends or recording finalizes.
+
+#### Scenario: CLI flags validate values and honor headless retail default
+- **WHEN** `openkor` is invoked with `--collision-patches off` or `--collision-patches on`, or `openkor-headless` is invoked without `--collision-patches`
+- **THEN** `openkor` validates the flag (rejecting invalid tokens) and overrides the session without clobbering `openkor.ini`, while `openkor-headless` defaults to `collision_patches = false`.

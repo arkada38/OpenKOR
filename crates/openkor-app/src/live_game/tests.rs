@@ -12091,6 +12091,61 @@ fn retail_cylinder_cabin_remaster_all_28_cabins_emissive_custom_and_oracle_parit
 }
 
 #[test]
+fn live_session_collision_patches_toggle_and_tr_replay_guard() {
+    use openkor_world::tr_replay::{TrReplay, TrReplayHeader};
+
+    let mem_vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    let vfs_arc: Arc<dyn Vfs> = Arc::clone(&mem_vfs) as Arc<dyn Vfs>;
+    let mut live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs_arc)),
+        UiController::new(false, "COLLPATCH.pl1"),
+        LiveGameConfig::default(),
+        false,
+    );
+
+    // Interactive default is `true` -> sync enables DEV-052 patches on MoverFleet.
+    live.sync_effective_collision_patches();
+    assert!(live.ui.options.openkor.collision_patches);
+    assert!(live.host.world.core.fleet.collision_patches());
+
+    // Live UI toggle switches to false and back to true immediately.
+    live.execute_ui_actions(vec![UiAction::SetOpenKorCollisionPatches(false)]);
+    assert!(!live.host.world.core.fleet.collision_patches());
+    live.execute_ui_actions(vec![UiAction::SetOpenKorCollisionPatches(true)]);
+    assert!(live.host.world.core.fleet.collision_patches());
+
+    // Active `.tr` replay playback forces `false` even across mid-replay UI toggles,
+    // and restores user preference (`true`) once playback ends.
+    live.playing_replay = Some(ActiveReplayPlayback::new(
+        "guard_test".to_owned(),
+        TrReplay {
+            header: TrReplayHeader::default(),
+            frames: Vec::new(),
+        },
+    ));
+    live.sync_effective_collision_patches();
+    assert!(!live.host.world.core.fleet.collision_patches());
+    live.execute_ui_actions(vec![UiAction::SetOpenKorCollisionPatches(true)]);
+    assert!(
+        !live.host.world.core.fleet.collision_patches(),
+        "mid-replay UI toggle must not break retail determinism during .tr playback"
+    );
+    live.playing_replay = None;
+    live.sync_effective_collision_patches();
+    assert!(live.host.world.core.fleet.collision_patches());
+
+    // Active `.tr` recording also forces `false` and restores preference on finalize_replay_recording().
+    live.recording_replay = Some(TrReplay {
+        header: TrReplayHeader::default(),
+        frames: Vec::new(),
+    });
+    live.sync_effective_collision_patches();
+    assert!(!live.host.world.core.fleet.collision_patches());
+    live.finalize_replay_recording();
+    assert!(live.host.world.core.fleet.collision_patches());
+}
+
+#[test]
 fn cubemap_retail_cabin_painter_order_360_hot_reload_and_oracle_invariance() {
     use openkor_formats::png::encode_rgba_png;
     use openkor_render::{CubeMapFace, ReadbackFormat, ReadbackSource};

@@ -19,6 +19,9 @@ pub struct HeadlessSessionConfig {
     pub save_roundtrip_exit: bool,
     pub load_roundtrip: Option<String>,
     pub emit_dump: bool,
+    /// Deviation DEV-052: opt-in surgical collision physics patches (`false` by default for
+    /// exact retail Oracle/scenario parity).
+    pub collision_patches: bool,
 }
 
 pub struct HeadlessSession {
@@ -45,8 +48,13 @@ impl HeadlessSession {
         scenario: Option<ScenarioRunner>,
         config: HeadlessSessionConfig,
     ) -> Self {
+        let mut host = NativeWorldHost::new(vfs);
+        host.world
+            .core
+            .fleet
+            .set_collision_patches(config.collision_patches);
         Self {
-            host: NativeWorldHost::new(vfs),
+            host,
             menu: HeadlessMenuShell::default(),
             replay,
             scenario,

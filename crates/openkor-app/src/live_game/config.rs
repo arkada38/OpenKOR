@@ -74,6 +74,9 @@ pub struct LiveGameConfig {
     pub ao_override: Option<bool>,
     /// Optional tri-state CLI override for 3D-only FXAA (`--fxaa`; `None` honors `openkor.ini`).
     pub fxaa_override: Option<bool>,
+    /// Optional tri-state CLI override for DEV-052 surgical collision patches (`--collision-patches`; `None` honors `openkor.ini`).
+    // Deviation DEV-052: CLI override for patched vs exact retail collisions.
+    pub collision_patches_override: Option<bool>,
     /// Enables retail `.avi` / `.bne` movie playback (intro, demo, in-game, end-game).
     pub enable_movies: bool,
     /// UDP game port for King Enhanced-compatible multiplayer (`--mp-port`, default `27877`).
@@ -110,6 +113,7 @@ impl Default for LiveGameConfig {
             bloom_override: None,
             ao_override: None,
             fxaa_override: None,
+            collision_patches_override: None,
             enable_movies: true,
             mp_port: DEFAULT_PORT,
             mp_send_rate_hz: DEFAULT_SEND_RATE_HZ,

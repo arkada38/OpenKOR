@@ -26,6 +26,7 @@ fn env_non_empty(key: &str) -> Option<String> {
 struct HeadlessCli {
     game_dir: PathBuf,
     mod_dirs: Vec<PathBuf>,
+    collision_patches: bool,
 }
 
 fn parse_headless_cli<I>(
@@ -44,6 +45,7 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    let mut collision_patches = false;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -60,10 +62,17 @@ where
                         .ok_or_else(|| "--mod-dir requires a path".to_owned())?,
                 ));
             }
+            "--collision-patches" => {
+                collision_patches = true;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(HeadlessCli { game_dir, mod_dirs })
+    Ok(HeadlessCli {
+        game_dir,
+        mod_dirs,
+        collision_patches,
+    })
 }
 
 fn main() -> ExitCode {
@@ -155,6 +164,7 @@ fn main() -> ExitCode {
         save_roundtrip_exit,
         load_roundtrip,
         emit_dump: dump_path.is_some(),
+        collision_patches: cli.collision_patches,
     };
     let mut session = HeadlessSession::new(vfs, replay, scenario, config);
 
@@ -236,6 +246,14 @@ mod tests {
         .unwrap();
         assert_eq!(empty.game_dir, PathBuf::from("/cwd"));
         assert!(empty.mod_dirs.is_empty());
+        assert!(!empty.collision_patches);
+        let patched = parse_headless_cli(
+            ["--collision-patches".to_owned()],
+            PathBuf::from("/cwd"),
+            None,
+        )
+        .unwrap();
+        assert!(patched.collision_patches);
         assert!(parse_headless_cli(["--mod-dir".to_owned()], PathBuf::from("/cwd"), None).is_err());
     }
 }

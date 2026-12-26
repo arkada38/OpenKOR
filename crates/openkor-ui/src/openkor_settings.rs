@@ -455,6 +455,9 @@ pub struct OpenKorSettings {
     pub look_to_apex: bool,
     /// Presentation-only cab head inertia intensity (`0..=100`, `0` = Classic rigid cab, default `50`).
     pub cab_inertia_pct: u32,
+    // [PHYSICS] (Deviation DEV-052: opt-out surgical collision physics patches)
+    /// Enables DEV-052 surgical collision physics patches (`true` = patched, `false` = exact retail `v8.0`).
+    pub collision_patches: bool,
     // [TOUCH]
     pub touch_hud: TouchHudConfig,
 }
@@ -488,6 +491,7 @@ impl Default for OpenKorSettings {
             mouse_look_sensitivity_pct: 100,
             look_to_apex: false,
             cab_inertia_pct: CAB_INERTIA_PCT_DEFAULT,
+            collision_patches: true,
             touch_hud: TouchHudConfig {
                 steer_mode: TouchSteerMode::Buttons,
                 safe_inset_px: if cfg!(target_os = "android") { 36 } else { 0 },
@@ -755,6 +759,10 @@ impl OpenKorSettings {
             s.cab_inertia_pct = v.min(CAB_INERTIA_PCT_MAX);
         }
 
+        if let Some(v) = parse_bool_field(&doc, "PHYSICS", "collision_patches") {
+            s.collision_patches = v;
+        }
+
         if let Some(v) = doc.get_utf8("TOUCH", "steer_mode") {
             let trimmed = v.trim();
             if trimmed.eq_ignore_ascii_case("slider") {
@@ -904,6 +912,11 @@ impl OpenKorSettings {
             "cab_inertia_pct={}\r\n",
             self.cab_inertia_pct.min(CAB_INERTIA_PCT_MAX)
         ));
+        out.push_str("\r\n[PHYSICS]\r\n");
+        out.push_str(&format!(
+            "collision_patches={}\r\n",
+            i32::from(self.collision_patches)
+        ));
         out.push_str("\r\n[TOUCH]\r\n");
         out.push_str(&format!("steer_mode={steer_str}\r\n"));
         out.push_str(&format!("safe_inset_px={}\r\n", touch_hud.safe_inset_px));
@@ -946,6 +959,7 @@ pub struct OpenKorCliShadow {
     pub vsync: Option<bool>,
     pub max_fps: Option<u32>,
     pub render_interpolation: Option<bool>,
+    pub collision_patches: Option<bool>,
 }
 
 impl OpenKorCliShadow {
@@ -1058,6 +1072,15 @@ impl OpenKorCliShadow {
         }
     }
 
+    /// Applies a CLI `--collision-patches` override without clobbering disk `collision_patches`.
+    pub fn override_collision_patches(&mut self, active: &mut OpenKorSettings, enabled: bool) {
+        if active.collision_patches != enabled {
+            self.collision_patches
+                .get_or_insert(active.collision_patches);
+            active.collision_patches = enabled;
+        }
+    }
+
     /// Clears all graphics CLI shadows when the user explicitly selects a [`GraphicsPreset`] in UI.
     pub fn clear_graphics_shadows(&mut self) {
         self.preset = None;
@@ -1115,6 +1138,9 @@ impl OpenKorCliShadow {
         }
         if let Some(i) = self.render_interpolation {
             out.render_interpolation = i;
+        }
+        if let Some(cp) = self.collision_patches {
+            out.collision_patches = cp;
         }
         out
     }
@@ -1454,5 +1480,30 @@ mod tests {
         assert_eq!(clamped.steering_wheel_deg, 900);
         assert_eq!(clamped.mouse_look_sensitivity_pct, MOUSE_LOOK_SENS_PCT_MIN);
         assert_eq!(clamped.cab_inertia_pct, CAB_INERTIA_PCT_MAX);
+    }
+
+    #[test]
+    fn physics_collision_patches_roundtrip_and_cli_shadow() {
+        let mut s = OpenKorSettings::default();
+        assert!(s.collision_patches, "interactive default must be true");
+
+        s.collision_patches = false;
+        let ini = s.encode_ini();
+        assert!(ini.contains("[PHYSICS]\r\ncollision_patches=0\r\n"));
+        assert_eq!(OpenKorSettings::parse_openkor_ini(ini.as_bytes()), s);
+
+        let absent = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=classic\r\n");
+        assert!(absent.collision_patches);
+
+        let mut active = OpenKorSettings::default();
+        let mut shadow = OpenKorCliShadow::default();
+        shadow.override_collision_patches(&mut active, false);
+        assert!(!active.collision_patches);
+        assert!(
+            shadow.settings_for_disk(&active).collision_patches,
+            "CLI override must not clobber persisted disk value"
+        );
+        shadow.collision_patches = None;
+        assert!(!shadow.settings_for_disk(&active).collision_patches);
     }
 }

@@ -8,7 +8,7 @@ use crate::moving_items::{
     points_below_plane,
 };
 use crate::object_ids::check_point_xy_out_of_box;
-use crate::{arr3, v3};
+use crate::{arr3, le_or_unordered, v3};
 use openkor_math::{Mat3x4, Vec3};
 
 use super::registry::MoverFleet;
@@ -705,12 +705,12 @@ impl MoverFleet {
             );
             return;
         }
-        self.point_bounce(
-            id,
-            arr3(q912_snapshot.point),
-            arr3(q912_snapshot.normal),
-            host,
-        );
+        let bounce_pt = if self.collision_patches() {
+            self.wall_response_point(id, arr3(q912_snapshot.point), arr3(q912_snapshot.normal))
+        } else {
+            arr3(q912_snapshot.point)
+        };
+        self.point_bounce(id, bounce_pt, arr3(q912_snapshot.normal), host);
 
         let unwind = {
             let Some(b) = self.get(id) else {
@@ -750,6 +750,38 @@ impl MoverFleet {
             self.set_spin(id, uw_spin, "MovingItem_Step unwind", host);
             self.set_velocity(id, uw_vel, "MovingItem_Step unwind", host);
         }
+    }
+
+    /// Deviation DEV-052: projects lateral static-wall smooth bounce impacts onto the body's
+    /// center-of-mass height for wheeled vehicles on suspension, eliminating wall-roll catapults
+    /// while preserving longitudinal pitch on head-on impacts.
+    #[must_use]
+    pub(crate) fn wall_response_point(
+        &self,
+        id: MoverId,
+        point: [f32; 3],
+        normal: [f32; 3],
+    ) -> [f32; 3] {
+        const SUPPORT_NORMAL_Z: f64 = 0.6;
+        let Some(b) = self.get(id) else {
+            return point;
+        };
+        if !b.on_wheel_suspension || f64::from(normal[2]).abs() > SUPPORT_NORMAL_Z {
+            return point;
+        }
+        let m = &b.item.mat3172.m;
+        let side = (f64::from(normal[0]) * f64::from(m[0])
+            + f64::from(normal[1]) * f64::from(m[1])
+            + f64::from(normal[2]) * f64::from(m[2]))
+        .abs();
+        let front = (f64::from(normal[0]) * f64::from(m[3])
+            + f64::from(normal[1]) * f64::from(m[4])
+            + f64::from(normal[2]) * f64::from(m[5]))
+        .abs();
+        if le_or_unordered(side, front) {
+            return point;
+        }
+        [point[0], point[1], m[11]]
     }
 
     /// Mirrors `MovingItem_Step` (`moving_items.cpp:2035-2214`) with default deferred vehicle hit queue.

@@ -35,8 +35,8 @@ pub(super) const ID_GFX_PRESET_BOX: i32 = 326;
 /// Row left/right/body IDs: `340 + row * 3 + {0: body, 1: left, 2: right}`.
 pub(super) const ID_GFX_ROW_BASE: i32 = 340;
 
-/// Number of scrollable settings rows (`0..=24`).
-pub const GFX_ROW_COUNT: usize = 25;
+/// Number of scrollable settings rows (`0..=25`).
+pub const GFX_ROW_COUNT: usize = 26;
 /// Number of simultaneously visible settings rows in the viewport.
 pub const GFX_VISIBLE_ROWS: usize = 7;
 
@@ -454,12 +454,20 @@ pub(super) fn row_label_and_value(row_idx: usize, options: &UiOptions) -> (&'sta
                 "Выкл".to_owned()
             },
         ),
-        _ => (
+        24 => (
             "Инерция кабины",
             if options.openkor.cab_inertia_pct == 0 {
                 "Выкл".to_owned()
             } else {
                 format!("{}%", options.openkor.cab_inertia_pct)
+            },
+        ),
+        _ => (
+            "Физика столкн.",
+            if options.openkor.collision_patches {
+                "Улучш.".to_owned()
+            } else {
+                "Оригинал".to_owned()
             },
         ),
     }
@@ -689,6 +697,12 @@ pub(super) fn step_graphics_row(
             options.save_openkor_ini(vfs);
             actions.push(options.camera_settings_action());
         }
+        25 => {
+            options.openkor.collision_patches = !options.openkor.collision_patches;
+            options.openkor_cli_shadow.collision_patches = None;
+            options.save_openkor_ini(vfs);
+            actions.push(options.collision_patches_action());
+        }
         _ => {}
     }
 }
@@ -714,10 +728,12 @@ pub(super) fn reset_graphics_defaults(
     options.openkor.mouse_look_sensitivity_pct = 100;
     options.openkor.look_to_apex = false;
     options.openkor.cab_inertia_pct = CAB_INERTIA_PCT_DEFAULT;
+    options.openkor.collision_patches = true;
     options.openkor_cli_shadow.clear_graphics_shadows();
     options.openkor_cli_shadow.vsync = None;
     options.openkor_cli_shadow.max_fps = None;
     options.openkor_cli_shadow.render_interpolation = None;
+    options.openkor_cli_shadow.collision_patches = None;
     options.gfx_quality = 100;
     options.gfx_detail = 100;
     options.save_openkor_ini(vfs);
@@ -725,6 +741,7 @@ pub(super) fn reset_graphics_defaults(
     actions.push(options.pacing_action());
     actions.push(options.display_hud_polish_action());
     actions.push(options.camera_settings_action());
+    actions.push(options.collision_patches_action());
     actions.push(UiAction::ApplyOptions(options.clone()));
 }
 

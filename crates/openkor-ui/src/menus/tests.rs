@@ -2050,7 +2050,7 @@ fn unified_scrollable_graphics_menu_main_ring_esc_mp_and_four_inputs() {
         Some(super::graphics_panel::ID_GFX_SCROLL_TRACK)
     );
     let _ = esc.handle_pointer_move(tx, ty_bot, 1920.0, 1080.0, &mut ptr, &mut opts);
-    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 18, .. }));
+    assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 19, .. }));
     let _ = esc.handle_pointer_move(tx, ty_top, 1920.0, 1080.0, &mut ptr, &mut opts);
     assert!(matches!(esc, UiScreen::OpenKorGraphics { scroll: 0, .. }));
 
@@ -2580,4 +2580,33 @@ fn graphics_panel_row1_auto_render_scale_label_and_stepping() {
             ..
         }]
     ));
+}
+
+#[test]
+fn graphics_panel_row25_collision_patches_toggle_preset_independence_and_cancel() {
+    let vfs = MemoryVfs::new();
+    let mut opts = UiOptions::default();
+    opts.openkor
+        .apply_preset(crate::GraphicsPreset::High, 0b111);
+    assert!(opts.openkor.collision_patches);
+    assert_eq!(
+        super::graphics_panel::row_label_and_value(25, &opts),
+        ("Физика столкн.", "Улучш.".to_owned())
+    );
+
+    let mut actions = Vec::new();
+    super::graphics_panel::step_graphics_row(25, 1, &mut opts, &vfs, &mut actions);
+    assert!(!opts.openkor.collision_patches);
+    assert_eq!(opts.openkor.preset, crate::GraphicsPreset::High);
+    assert_eq!(
+        super::graphics_panel::row_label_and_value(25, &opts),
+        ("Физика столкн.", "Оригинал".to_owned())
+    );
+    assert_eq!(actions, vec![UiAction::SetOpenKorCollisionPatches(false)]);
+
+    // `reset_graphics_defaults` restores collision_patches = true and emits action.
+    let mut reset_acts = Vec::new();
+    super::graphics_panel::reset_graphics_defaults(&mut opts, &vfs, &mut reset_acts);
+    assert!(opts.openkor.collision_patches);
+    assert!(reset_acts.contains(&UiAction::SetOpenKorCollisionPatches(true)));
 }

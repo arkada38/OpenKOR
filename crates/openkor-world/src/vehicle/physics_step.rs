@@ -1144,6 +1144,7 @@ impl VehicleFleet {
         if let Some(b) = fleet.get_mut(body_id) {
             b.item.frame_phase_3556 = 2;
         }
+        self.sync_mover_collision_meta(id, fleet);
         fleet.save_state(body_id);
         fleet.update_lying(body_id, host);
 

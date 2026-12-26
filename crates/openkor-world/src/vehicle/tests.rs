@@ -2967,3 +2967,101 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
         "vehicle > 7m away from burning pump must not ignite"
     );
 }
+
+#[test]
+fn dev052_overlap_shifted_syncs_cab_pose_without_contact_flags_and_clears_flag() {
+    let mut tw = TruckWorld::new();
+    let mut host = MockVehHost::default();
+    let rec = seed_truck_record(4, -2.0);
+    tw.core.catalog.types.records.push(rec);
+    tw.core.catalog.types.type_groups[0] = 1;
+
+    let car = spawn_full_vehicle(
+        &mut tw,
+        &mut host,
+        VehicleKind::Standard,
+        0,
+        500_001,
+        Vec3::new(0.0, 0.0, 2.0),
+    );
+    let (body, cab) = {
+        let v = tw.core.vehicles.get_mut(car).unwrap();
+        v.in_mode_10924 = 1;
+        (v.body, v.cab.unwrap())
+    };
+    let initial_cab_x = tw.core.cabs.get(cab).unwrap().pose.mat16.m[9];
+
+    // 1. With `flags_892 == 0` and `overlap_shifted == false`, `sync_dirty_cab_poses` leaves cab untouched.
+    let unshifted_mat = Mat3x4::translation(Vec3::new(3.0, 0.0, 2.0));
+    if let Some(b) = tw.core.fleet.get_mut(body) {
+        b.item.flags_892 = 0;
+        b.overlap_shifted = false;
+    }
+    tw.core
+        .fleet
+        .set_position_v35(body, HostNodeHandle(1), &unshifted_mat, &mut host);
+    tw.core.vehicles.sync_dirty_cab_poses(
+        &mut tw.core.fleet,
+        &mut tw.core.cabs,
+        None,
+        &tw.core.catalog,
+        &tw.core.startup,
+        &mut host,
+    );
+    assert!(
+        (tw.core.cabs.get(cab).unwrap().pose.mat16.m[9] - initial_cab_x).abs() < 1e-4,
+        "cab pose must not update when flags_892 == 0 and overlap_shifted == false"
+    );
+
+    // 2. With `flags_892 == 0` and `overlap_shifted == true`, `sync_dirty_cab_poses` pushes pose to CabFleet and clears flag.
+    let shifted_mat_1 = Mat3x4::translation(Vec3::new(4.5, 0.0, 2.0));
+    if let Some(b) = tw.core.fleet.get_mut(body) {
+        b.item.flags_892 = 0;
+        b.overlap_shifted = true;
+    }
+    tw.core
+        .fleet
+        .set_position_v35(body, HostNodeHandle(1), &shifted_mat_1, &mut host);
+    tw.core.vehicles.sync_dirty_cab_poses(
+        &mut tw.core.fleet,
+        &mut tw.core.cabs,
+        None,
+        &tw.core.catalog,
+        &tw.core.startup,
+        &mut host,
+    );
+    assert!(
+        (tw.core.cabs.get(cab).unwrap().pose.mat16.m[9] - 4.5).abs() < 1e-3,
+        "sync_dirty_cab_poses must forward overlap_shifted pose to CabFleet"
+    );
+    assert!(
+        !tw.core.fleet.get(body).unwrap().overlap_shifted,
+        "sync_dirty_cab_poses must clear overlap_shifted"
+    );
+
+    // 3. `car_54c8d0` also forwards `overlap_shifted == true` with `flags_892 == 0` and clears the flag.
+    let shifted_mat_2 = Mat3x4::translation(Vec3::new(7.25, 0.0, 2.0));
+    if let Some(b) = tw.core.fleet.get_mut(body) {
+        b.item.flags_892 = 0;
+        b.overlap_shifted = true;
+    }
+    tw.core.vehicles.car_54c8d0(
+        car,
+        HostNodeHandle(1),
+        &shifted_mat_2,
+        &mut tw.core.fleet,
+        &mut tw.core.cabs,
+        &mut tw.core.copters,
+        &tw.core.catalog,
+        &tw.core.startup,
+        &mut host,
+    );
+    assert!(
+        (tw.core.cabs.get(cab).unwrap().pose.mat16.m[9] - 7.25).abs() < 1e-3,
+        "car_54c8d0 must forward overlap_shifted pose to CabFleet"
+    );
+    assert!(
+        !tw.core.fleet.get(body).unwrap().overlap_shifted,
+        "car_54c8d0 must clear overlap_shifted"
+    );
+}

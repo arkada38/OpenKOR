@@ -394,6 +394,16 @@ pub struct MovingBodyState {
     pub attached_body: Option<MoverId>,
     pub damage_slots: Vec<DamageSlot>,
     pub scenery: SceneryBodyExtra,
+    /// Deviation DEV-052: `true` for wheeled vehicles driven by `Car_V` suspension (`cab.is_some() && copter.is_none()`).
+    pub on_wheel_suspension: bool,
+    /// Deviation DEV-052: `true` when owned by a `VehicleKind::Tractor`.
+    pub is_tractor: bool,
+    /// Deviation DEV-052: `true` when owned by a `VehicleKind::Trailer`.
+    pub is_trailer: bool,
+    /// Deviation DEV-052: `true` while the owning vehicle took the sleep branch (`car_body_step_sleep`).
+    pub is_at_rest: bool,
+    /// Deviation DEV-052: set by `shift_out_of_neighbour_overlap` so `CabFleet` pose sync runs even when `flags_892 == 0`.
+    pub overlap_shifted: bool,
 }
 
 impl Default for MovingBodyState {
@@ -433,6 +443,11 @@ impl Default for MovingBodyState {
             attached_body: None,
             damage_slots: Vec::new(),
             scenery: SceneryBodyExtra::default(),
+            on_wheel_suspension: false,
+            is_tractor: false,
+            is_trailer: false,
+            is_at_rest: false,
+            overlap_shifted: false,
         }
     }
 }

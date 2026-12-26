@@ -1862,3 +1862,842 @@ fn place_world_preserves_cg_physics_room_across_portal_boundary() {
     assert_eq!(host.last_relink_room, Some(HostNodeHandle(1)));
     assert_eq!(fleet.get(id).unwrap().item.room, HostNodeHandle(2));
 }
+
+fn setup_convex_vehicle_box(
+    fleet: &mut MoverFleet,
+    ids: &mut ObjectIdPool,
+    host: &mut MockSceneHost,
+    kind: MoverKind,
+    pos: Vec3,
+    half: [f32; 3],
+    mass: f32,
+) -> MoverId {
+    let id = fleet.spawn_body(
+        &SpawnMoverParams {
+            kind,
+            room: HostNodeHandle(1),
+            host_node: HostNodeHandle(100 + fleet.len() as u64),
+            local_mat: Mat3x4::translation(pos),
+            ..SpawnMoverParams::default()
+        },
+        ids,
+        host,
+    );
+    let [hx, hy, hz] = half;
+    let corners = [
+        [-hx, -hy, -hz],
+        [hx, -hy, -hz],
+        [-hx, hy, -hz],
+        [hx, hy, -hz],
+        [-hx, -hy, hz],
+        [hx, -hy, hz],
+        [-hx, hy, hz],
+        [hx, hy, hz],
+    ];
+    for c in corners {
+        fleet.add_point(id, 0, c, 0);
+    }
+    if let Some(b) = fleet.get_mut(id) {
+        b.item.body_type_392 = 2;
+        b.move_mode = 3;
+        b.item.mass = mass;
+        b.item.mass_3268 = mass;
+        b.item.radius_3272 = (hx * hx + hy * hy + hz * hz).sqrt();
+        b.item.radius_3280 = hx;
+        b.item.mat500 = Mat3x4::translation(pos);
+        b.item.mat596 = b.item.mat500.inverse();
+        b.item.mat548 = b.item.mat500;
+        b.item.mat644 = b.item.mat596;
+        b.item.saved_room = HostNodeHandle(1);
+        b.item.step_room = HostNodeHandle(1);
+        b.local_planes = vec![
+            plane_set_with_point([-1.0, 0.0, 0.0, -hx]),
+            plane_set_with_point([1.0, 0.0, 0.0, -hx]),
+            plane_set_with_point([0.0, -1.0, 0.0, -hy]),
+            plane_set_with_point([0.0, 1.0, 0.0, -hy]),
+            plane_set_with_point([0.0, 0.0, -1.0, -hz]),
+            plane_set_with_point([0.0, 0.0, 1.0, -hz]),
+        ];
+    }
+    fleet.update_planes(id);
+    id
+}
+
+#[test]
+fn dev052_convex_sweeps_corner_deflection_piercing_and_tractor_trailer_exclusion() {
+    struct SnagHost {
+        inner: MockSceneHost,
+        body_local_calls: usize,
+    }
+    impl SceneHost for SnagHost {
+        fn node_root(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(n)
+        }
+        fn node_parent(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(n)
+        }
+        fn node_name(&mut self, n: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(n)
+        }
+        fn query_room_transition(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(r, f, t)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(r, f, t)
+        }
+        fn node_get_local_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(n)
+        }
+        fn node_get_world_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(n)
+        }
+        fn node_apply_matrix(&mut self, n: HostNodeHandle, m: Mat3x4, c: bool) {
+            self.inner.node_apply_matrix(n, m, c);
+        }
+        fn switch_select(&mut self, n: HostNodeHandle, i: i32, c: bool) {
+            self.inner.switch_select(n, i, c);
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            skip: Option<MoverId>,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+            radius: f32,
+        ) -> Option<SceneQueryHit> {
+            if kind == SceneQueryKind::BodyLocalSegment {
+                self.body_local_calls += 1;
+                // Simulate concave ZIL rear taillight bar end-cap returning a dead-stop normal.
+                return Some(SceneQueryHit {
+                    point: from,
+                    normal: Vec3::new(0.0, -1.0, 0.0),
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                });
+            }
+            self.inner.query_scene(kind, skip, room, from, to, radius)
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn is_net_guest(&self) -> bool {
+            false
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn place_world_relink(&mut self, _: HostNodeHandle, _: HostNodeHandle, _: Mat3x4, _: bool) {
+        }
+        fn on_fx_event(&mut self, _: SceneFxEvent) {}
+        fn on_knock_over_node(&mut self, _: SceneKnockOverCmd) {}
+        fn on_fatal(&mut self, msg: &str) {
+            self.inner.on_fatal(msg);
+        }
+    }
+
+    let mut fleet = MoverFleet::new();
+    assert!(
+        !fleet.collision_patches(),
+        "MoverFleet default must be retail false"
+    );
+    let mut ids = ObjectIdPool::new();
+    let mut base_host = MockSceneHost::standard();
+    let zil = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut base_host,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 0.0, 1.0),
+        [1.3, 4.0, 1.2],
+        10_000.0,
+    );
+    let car = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut base_host,
+        MoverKind::VehicleBody,
+        Vec3::new(2.15, -6.3, 1.0),
+        [0.9, 2.2, 0.7],
+        1_200.0,
+    );
+
+    // 1. Corner deflection vs centered bumper hit in `body_segment_contact_patched`.
+    let corner_hit = fleet
+        .body_segment_contact_patched([1.25, -4.3, 1.0], [1.25, -3.9, 1.0], zil, 0.01)
+        .expect("outer corner hit should register");
+    assert!(
+        corner_hit.normal.x > 0.55 && corner_hit.normal.y < -0.4,
+        "outer corner hit must deflect strongly laterally: {:?}",
+        corner_hit.normal
+    );
+    let center_hit = fleet
+        .body_segment_contact_patched([0.0, -4.3, 1.0], [0.0, -3.9, 1.0], zil, 0.01)
+        .expect("centered bumper hit should register");
+    assert!(
+        center_hit.normal.x.abs() < 1e-4 && center_hit.normal.y < -0.99,
+        "centered bumper hit must remain 100% head-on: {:?}",
+        center_hit.normal
+    );
+
+    // 2. Fast corner-piercing segment (`!from_inside && !to_inside`) is caught by Cyrus-Beck.
+    let pierce_hit = fleet
+        .body_segment_contact_patched([1.0, -4.4, 1.0], [1.6, -3.6, 1.0], zil, 0.01)
+        .expect("corner-piercing segment must not tunnel");
+    assert!(pierce_hit.point.y < -3.9 && pierce_hit.normal.x > 0.3);
+
+    // 3. Already-inside tangential slide returns None (no false floor/side sticking).
+    assert!(
+        fleet
+            .body_segment_contact_patched([1.28, -1.0, 1.0], [1.28, 1.0, 1.0], zil, 0.01)
+            .is_none(),
+        "tangential slide inside expanded hull must not produce false contact"
+    );
+
+    // 4. `box_point_contacts`: with `collision_patches = true`, VehicleBody <-> VehicleBody
+    // skips concave `BodyLocalSegment` (0 calls); with `false`, retail calls `BodyLocalSegment`.
+    fleet.set_collision_patches(true);
+    let mut snag_host = SnagHost {
+        inner: MockSceneHost::standard(),
+        body_local_calls: 0,
+    };
+    let mut cs = ContactSet::new();
+    let step_m = Mat3x4::translation(Vec3::new(2.15, -6.0, 1.0));
+    let n_patched = fleet.box_point_contacts(car, &step_m, &mut cs, zil, 1, &mut snag_host);
+    assert_eq!(
+        snag_host.body_local_calls, 0,
+        "patched vehicle sweep must bypass B3D"
+    );
+    assert!(n_patched > 0);
+    assert!(
+        cs.samples[0].normal[0] > 0.5,
+        "glancing sweep must carry corner-deflected lateral normal: {:?}",
+        cs.samples[0].normal
+    );
+
+    // 5. Tractor <-> Trailer keeps retail B3D `BodyLocalSegment` clearance.
+    fleet.get_mut(zil).unwrap().is_tractor = true;
+    fleet.get_mut(car).unwrap().is_trailer = true;
+    let mut cs_tt = ContactSet::new();
+    let _ = fleet.box_point_contacts(car, &step_m, &mut cs_tt, zil, 1, &mut snag_host);
+    assert!(
+        snag_host.body_local_calls > 0,
+        "tractor<->trailer must retain retail B3D sweep"
+    );
+
+    // 6. Retail (`collision_patches = false`) always calls `BodyLocalSegment`.
+    fleet.get_mut(zil).unwrap().is_tractor = false;
+    fleet.get_mut(car).unwrap().is_trailer = false;
+    fleet.set_collision_patches(false);
+    snag_host.body_local_calls = 0;
+    let mut cs_retail = ContactSet::new();
+    let _ = fleet.box_point_contacts(car, &step_m, &mut cs_retail, zil, 1, &mut snag_host);
+    assert!(snag_host.body_local_calls > 0);
+}
+
+#[test]
+fn dev052_anti_sticking_substep_projection_end_leg_rest_guard_and_mass_overlap() {
+    struct WallHost {
+        inner: MockSceneHost,
+        block_wall: bool,
+    }
+    impl SceneHost for WallHost {
+        fn node_root(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(n)
+        }
+        fn node_parent(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(n)
+        }
+        fn node_name(&mut self, n: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(n)
+        }
+        fn query_room_transition(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(r, f, t)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(r, f, t)
+        }
+        fn node_get_local_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(n)
+        }
+        fn node_get_world_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(n)
+        }
+        fn node_apply_matrix(&mut self, n: HostNodeHandle, m: Mat3x4, c: bool) {
+            self.inner.node_apply_matrix(n, m, c);
+        }
+        fn switch_select(&mut self, n: HostNodeHandle, i: i32, c: bool) {
+            self.inner.switch_select(n, i, c);
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            skip: Option<MoverId>,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+            radius: f32,
+        ) -> Option<SceneQueryHit> {
+            if self.block_wall
+                && matches!(
+                    kind,
+                    SceneQueryKind::HullScene | SceneQueryKind::HullSceneFallback
+                )
+            {
+                return Some(SceneQueryHit {
+                    point: from,
+                    normal: Vec3::new(1.0, 0.0, 0.0),
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                });
+            }
+            self.inner.query_scene(kind, skip, room, from, to, radius)
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn is_net_guest(&self) -> bool {
+            false
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn place_world_relink(&mut self, _: HostNodeHandle, _: HostNodeHandle, _: Mat3x4, _: bool) {
+        }
+        fn on_fx_event(&mut self, _: SceneFxEvent) {}
+        fn on_knock_over_node(&mut self, _: SceneKnockOverCmd) {}
+        fn on_fatal(&mut self, msg: &str) {
+            self.inner.on_fatal(msg);
+        }
+    }
+
+    let mut fleet = MoverFleet::new();
+    fleet.set_collision_patches(true);
+    let mut ids = ObjectIdPool::new();
+    let mut host = WallHost {
+        inner: MockSceneHost::standard(),
+        block_wall: false,
+    };
+    host.inner.frame_dt = 0.05;
+
+    let heavy = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host.inner,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 0.0, 1.0),
+        [1.2, 3.0, 1.0],
+        10_000.0,
+    );
+    let light = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host.inner,
+        MoverKind::VehicleBody,
+        Vec3::new(2.0, 0.0, 1.0), // 0.4m overlap (1.2 + 1.2 - 2.0)
+        [1.2, 2.0, 1.0],
+        1_000.0,
+    );
+    fleet.get_mut(heavy).unwrap().item.contact_slots[0] = Some(light);
+    fleet.get_mut(light).unwrap().item.contact_slots[0] = Some(heavy);
+
+    // 1. Substep translation projection removes inward component while keeping forward slide.
+    {
+        let b = fleet.get_mut(heavy).unwrap();
+        b.item.vel = [4.0, 10.0, 0.0];
+        b.item.flight_dt_1448 = 0.05;
+        b.item.step_dt_1452 = 0.05;
+        b.item.hist_idx_1432 = 0;
+        b.item.mat1792 = b.item.mat500;
+        b.item.step_queries[0] = SceneQueryHit {
+            point: Vec3::new(1.2, 0.0, 1.0),
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+            hit_mover: Some(light),
+            ..SceneQueryHit::default()
+        };
+    }
+    fleet.flight_speeds(heavy);
+    let fm = fleet.get(heavy).unwrap().item.frame_move_3148;
+    assert!(
+        fm[0].abs() < 1e-4,
+        "inward step into neighbor must be zeroed: {fm:?}"
+    );
+    assert!(
+        fm[1] > 0.45,
+        "tangential forward slide must be preserved: {fm:?}"
+    );
+
+    // 2. `end_leg` commits `mat1792` (not `mat548`) when substep budget expires on a live mover.
+    {
+        let b = fleet.get_mut(heavy).unwrap();
+        b.item.hist_idx_1432 = 5;
+        b.item.max_hist_1680 = 4;
+        b.item.extra_hist_1684 = 0;
+        b.item.mat548 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+        b.item.mat1792 = Mat3x4::translation(Vec3::new(0.0, 0.3, 1.0));
+        b.item.q912.hit_mover = Some(light);
+        b.item.vel = [0.0, 6.0, 0.0];
+    }
+    assert!(fleet.end_leg(heavy, &mut host));
+    let b = fleet.get(heavy).unwrap();
+    assert!(
+        (b.item.mat500.m[10] - 0.3).abs() < 1e-4,
+        "must commit mat1792"
+    );
+    assert!(
+        (b.item.speed_888 - 6.0).abs() < 1e-3,
+        "speed_888 must refresh"
+    );
+
+    // 3. Mass-weighted horizontal overlap separation for awake `VehicleBody` pairs (`state_1200 == 0`).
+    fleet.get_mut(heavy).unwrap().item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+    fleet.get_mut(heavy).unwrap().item.mat596 = fleet.get(heavy).unwrap().item.mat500.inverse();
+    fleet.get_mut(heavy).unwrap().item.mat548 = fleet.get(heavy).unwrap().item.mat500;
+    fleet.get_mut(heavy).unwrap().item.vel = [0.0; 3];
+    fleet.get_mut(heavy).unwrap().item.local_spin = [0.0; 3];
+    fleet.get_mut(heavy).unwrap().item.flags_1196 = 8 | 2;
+    fleet.get_mut(heavy).unwrap().item.flags_892 = 1;
+    // Flat ground contact on q912 would trigger RestPose unless guarded by `shifted_out_of_overlap`.
+    fleet.get_mut(heavy).unwrap().item.q912.hit_mover = None;
+    fleet.get_mut(heavy).unwrap().item.q912.normal = Vec3::new(0.0, 0.0, 1.0);
+
+    fleet.settle_body(heavy, &mut host);
+    let heavy_dx = -fleet.get(heavy).unwrap().item.mat500.m[9];
+    assert!(
+        heavy_dx > 0.01 && heavy_dx < 0.025,
+        "heavy truck (10t vs 1t) must take clamped 0.15 mutual share (~0.0146m) and not revert in RestPose: dx={heavy_dx}"
+    );
+    assert!(fleet.get(heavy).unwrap().overlap_shifted);
+
+    // Light car gets the complementary large share (~0.85 capped by max_shift = 1.5*0.05 = 0.075).
+    fleet.get_mut(heavy).unwrap().item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+    fleet.get_mut(heavy).unwrap().item.mat596 = fleet.get(heavy).unwrap().item.mat500.inverse();
+    fleet.settle_body(light, &mut host);
+    let light_dx = fleet.get(light).unwrap().item.mat500.m[9] - 2.0;
+    assert!(
+        light_dx > heavy_dx * 3.0,
+        "lighter car must shift much further than heavy truck: light_dx={light_dx} heavy_dx={heavy_dx}"
+    );
+
+    // 4. Static wall blocks overlap shift cleanly.
+    fleet.get_mut(heavy).unwrap().item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+    fleet.get_mut(heavy).unwrap().item.mat596 = fleet.get(heavy).unwrap().item.mat500.inverse();
+    host.block_wall = true;
+    assert!(!fleet.shift_out_of_neighbour_overlap(heavy, &mut host));
+    assert!((fleet.get(heavy).unwrap().item.mat500.m[9]).abs() < 1e-6);
+
+    // 5. Coupled tractor-trailer skips own `attached_body` while still separating from third-party traffic.
+    host.block_wall = false;
+    let trailer = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host.inner,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, -4.0, 1.0),
+        [1.2, 3.0, 1.0],
+        8_000.0,
+    );
+    fleet.get_mut(heavy).unwrap().attached_body = Some(trailer);
+    fleet.get_mut(heavy).unwrap().item.contact_slots[0] = Some(trailer);
+    fleet.get_mut(heavy).unwrap().item.contact_slots[1] = Some(light);
+    fleet.get_mut(light).unwrap().item.mat500 = Mat3x4::translation(Vec3::new(2.0, 0.0, 1.0));
+    fleet.get_mut(light).unwrap().item.mat596 = fleet.get(light).unwrap().item.mat500.inverse();
+    assert!(fleet.shift_out_of_neighbour_overlap(heavy, &mut host));
+    assert!(
+        fleet.get(heavy).unwrap().item.mat500.m[9] < -0.005,
+        "rig must still shift horizontally away from third-party car while skipping attached trailer"
+    );
+
+    // 6. Unhitched tractor <-> semitrailer skips horizontal overlap push-out (fifth-wheel clearance),
+    // and a `None` hole in slot 0 does not skip remaining neighbors in slot 1.
+    fleet.get_mut(heavy).unwrap().attached_body = None;
+    fleet.get_mut(heavy).unwrap().is_tractor = true;
+    fleet.get_mut(trailer).unwrap().is_trailer = true;
+    fleet.get_mut(heavy).unwrap().item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+    fleet.get_mut(heavy).unwrap().item.mat596 = fleet.get(heavy).unwrap().item.mat500.inverse();
+    fleet.get_mut(trailer).unwrap().item.mat500 = Mat3x4::translation(Vec3::new(2.0, 0.0, 1.0));
+    fleet.get_mut(trailer).unwrap().item.mat596 = fleet.get(trailer).unwrap().item.mat500.inverse();
+    fleet.get_mut(heavy).unwrap().item.contact_slots =
+        [Some(trailer), None, None, None, None, None];
+    assert!(
+        !fleet.shift_out_of_neighbour_overlap(heavy, &mut host),
+        "unhitched tractor <-> semitrailer must not be pushed apart horizontally"
+    );
+
+    // Slot 0 = None (despawned hole), Slot 1 = overlapping car -> still separates!
+    fleet.get_mut(heavy).unwrap().item.contact_slots = [None, Some(light), None, None, None, None];
+    assert!(
+        fleet.shift_out_of_neighbour_overlap(heavy, &mut host),
+        "None hole in contact_slots[0] must not stop overlap separation for slot 1"
+    );
+
+    // 7. Upward sloped-road normal on wheel-mount points (`first_vals == 3`) with `on_wheel_suspension`
+    // must NOT abort overlap separation (while vertical walls still do).
+    struct SlopedRoadHost {
+        inner: MockSceneHost,
+    }
+    impl SceneHost for SlopedRoadHost {
+        fn node_root(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(n)
+        }
+        fn node_parent(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(n)
+        }
+        fn node_name(&mut self, n: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(n)
+        }
+        fn query_room_transition(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(r, f, t)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(r, f, t)
+        }
+        fn node_get_local_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(n)
+        }
+        fn node_get_world_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(n)
+        }
+        fn node_apply_matrix(&mut self, n: HostNodeHandle, m: Mat3x4, c: bool) {
+            self.inner.node_apply_matrix(n, m, c);
+        }
+        fn switch_select(&mut self, n: HostNodeHandle, i: i32, c: bool) {
+            self.inner.switch_select(n, i, c);
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            _skip: Option<MoverId>,
+            _room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+            _radius: f32,
+        ) -> Option<SceneQueryHit> {
+            if kind == SceneQueryKind::HullScene && from.z < 0.3 {
+                // Upward sloped road normal under compressed wheel point.
+                return Some(SceneQueryHit {
+                    point: from,
+                    normal: Vec3::new(0.2, 0.0, 0.98),
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                });
+            }
+            None
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn is_net_guest(&self) -> bool {
+            false
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn place_world_relink(&mut self, _: HostNodeHandle, _: HostNodeHandle, _: Mat3x4, _: bool) {
+        }
+        fn on_fx_event(&mut self, _: SceneFxEvent) {}
+        fn on_knock_over_node(&mut self, _: SceneKnockOverCmd) {}
+        fn on_fatal(&mut self, msg: &str) {
+            self.inner.on_fatal(msg);
+        }
+    }
+    let mut slope_host = SlopedRoadHost {
+        inner: MockSceneHost::standard(),
+    };
+    slope_host.inner.frame_dt = 0.05;
+    {
+        let b = fleet.get_mut(heavy).unwrap();
+        b.is_tractor = false;
+        b.on_wheel_suspension = true;
+        b.item.mat500 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.0));
+        b.item.mat596 = b.item.mat500.inverse();
+        b.first_pts = vec![[1.0, 1.0, -0.9], [1.0, 1.0, 0.5]];
+        b.first_vals = vec![3, 0];
+    }
+    assert!(
+        fleet.shift_out_of_neighbour_overlap(heavy, &mut slope_host),
+        "upward road hit on wheel point must not abort horizontal overlap separation"
+    );
+}
+
+#[test]
+fn dev052_anti_catapult_wall_response_wheel_support_filter_and_vertical_wall_friction() {
+    struct GuardrailHost {
+        inner: MockSceneHost,
+    }
+    impl SceneHost for GuardrailHost {
+        fn node_root(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(n)
+        }
+        fn node_parent(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(n)
+        }
+        fn node_name(&mut self, n: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(n)
+        }
+        fn query_room_transition(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(r, f, t)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            r: HostNodeHandle,
+            f: Vec3,
+            t: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(r, f, t)
+        }
+        fn node_get_local_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(n)
+        }
+        fn node_get_world_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(n)
+        }
+        fn node_apply_matrix(&mut self, n: HostNodeHandle, m: Mat3x4, c: bool) {
+            self.inner.node_apply_matrix(n, m, c);
+        }
+        fn switch_select(&mut self, n: HostNodeHandle, i: i32, c: bool) {
+            self.inner.switch_select(n, i, c);
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            skip: Option<MoverId>,
+            room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+            radius: f32,
+        ) -> Option<SceneQueryHit> {
+            match kind {
+                SceneQueryKind::HullScene => Some(SceneQueryHit {
+                    point: from,
+                    normal: Vec3::new(0.0, 0.0, 1.0), // upward road asphalt hit
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                }),
+                SceneQueryKind::HullSceneFallback => Some(SceneQueryHit {
+                    point: from,
+                    normal: Vec3::new(-1.0, 0.0, 0.0), // lateral guardrail hit
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                }),
+                _ => self.inner.query_scene(kind, skip, room, from, to, radius),
+            }
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn is_net_guest(&self) -> bool {
+            false
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn place_world_relink(&mut self, _: HostNodeHandle, _: HostNodeHandle, _: Mat3x4, _: bool) {
+        }
+        fn on_fx_event(&mut self, _: SceneFxEvent) {}
+        fn on_knock_over_node(&mut self, _: SceneKnockOverCmd) {}
+        fn on_fatal(&mut self, msg: &str) {
+            self.inner.on_fatal(msg);
+        }
+    }
+
+    let mut fleet = MoverFleet::new();
+    fleet.set_collision_patches(true);
+    let mut ids = ObjectIdPool::new();
+    let mut host = GuardrailHost {
+        inner: MockSceneHost::standard(),
+    };
+    let truck = setup_convex_vehicle_box(
+        &mut fleet,
+        &mut ids,
+        &mut host.inner,
+        MoverKind::VehicleBody,
+        Vec3::new(0.0, 0.0, 1.5),
+        [1.2, 3.0, 1.0],
+        8_000.0,
+    );
+    {
+        let b = fleet.get_mut(truck).unwrap();
+        b.on_wheel_suspension = true;
+        b.item.mat3172 = Mat3x4::translation(Vec3::new(0.0, 0.0, 1.5));
+        b.first_pts = vec![[1.1, 2.0, -0.9]];
+        b.first_vals = vec![3]; // wheel-mount point
+    }
+
+    // 1. `wall_response_point`: lateral wall projects to COM Z (1.5), head-on preserves low bumper Z (0.4).
+    let side_pt = fleet.wall_response_point(truck, [1.2, 0.5, 0.4], [-1.0, 0.0, 0.0]);
+    assert!(
+        (side_pt[2] - 1.5).abs() < 1e-5,
+        "lateral hit must project to COM height"
+    );
+    let head_pt = fleet.wall_response_point(truck, [0.0, 3.0, 0.4], [0.0, -1.0, 0.0]);
+    assert!(
+        (head_pt[2] - 0.4).abs() < 1e-5,
+        "head-on hit must preserve bumper pitch height"
+    );
+
+    // 2. `sweep_points`: upward asphalt hit on wheel point (`first_vals == 3`) is discarded,
+    // allowing `HullSceneFallback` lateral guardrail hit to register instead.
+    let mut cs = ContactSet::new();
+    let step_m = Mat3x4::translation(Vec3::new(0.2, 1.0, 1.4));
+    let hits = fleet.sweep_points(truck, &step_m, &mut cs, 0, &mut host);
+    assert_eq!(hits, 1);
+    assert!(
+        cs.samples[0].normal[0] < -0.9,
+        "upward asphalt hit must be dropped so fallback lateral guardrail hit registers: {:?}",
+        cs.samples[0].normal
+    );
+
+    // 3. Vertical-wall friction uses mu = 0.35 (much less forward speed loss than retail mu = 2.0),
+    // while ground/roof contact (`|n.z| >= 0.5`) stays bit-identical to retail mu = 2.0.
+    let run_bounce = |patched: bool, normal: [f32; 3], vel: [f32; 3]| -> [f32; 3] {
+        let mut f = MoverFleet::new();
+        f.set_collision_patches(patched);
+        let mut p = ObjectIdPool::new();
+        let mut h = MockSceneHost::standard();
+        let id = setup_convex_vehicle_box(
+            &mut f,
+            &mut p,
+            &mut h,
+            MoverKind::VehicleBody,
+            Vec3::new(0.0, 0.0, 1.5),
+            [1.2, 3.0, 1.0],
+            8_000.0,
+        );
+        if let Some(b) = f.get_mut(id) {
+            b.item.mat3172 = b.item.mat500;
+            b.item.vel = vel;
+            b.item.inertia_3288 = [20_000.0, 20_000.0, 20_000.0];
+        }
+        f.point_bounce(id, [1.2, 0.0, 1.5], normal, &mut h);
+        f.get(id).unwrap().item.vel
+    };
+
+    let v_wall_retail = run_bounce(false, [-1.0, 0.0, 0.0], [4.0, 20.0, 0.0]);
+    let v_wall_patched = run_bounce(true, [-1.0, 0.0, 0.0], [4.0, 20.0, 0.0]);
+    assert!(
+        v_wall_patched[1] > v_wall_retail[1] + 4.0,
+        "vertical wall must preserve much more sliding speed: patched={} retail={}",
+        v_wall_patched[1],
+        v_wall_retail[1]
+    );
+
+    let v_ground_retail = run_bounce(false, [0.0, 0.0, 1.0], [0.0, 20.0, -4.0]);
+    let v_ground_patched = run_bounce(true, [0.0, 0.0, 1.0], [0.0, 20.0, -4.0]);
+    assert_eq!(
+        v_ground_patched, v_ground_retail,
+        "ground/roof bounce must remain bit-exact retail"
+    );
+}

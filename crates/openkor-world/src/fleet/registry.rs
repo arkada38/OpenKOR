@@ -44,12 +44,26 @@ pub struct MoverFleet {
     dirty_vehicle_vel: Vec<MoverId>,
     /// Deferred vcall 37 (`Car_SetSpin` -> `CabFleet::set_velocity`) targets updated by `set_spin`/`set_world_spin`.
     dirty_vehicle_spin: Vec<MoverId>,
+    /// Deviation DEV-052: opt-in surgical collision physics patches on top of retail TOI + `Car_V`
+    /// (`false` = exact bit-compatible retail `v8.0`, default for `MoverFleet` / headless / replays).
+    collision_patches: bool,
 }
 
 impl MoverFleet {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns whether DEV-052 surgical collision physics patches are active.
+    #[must_use]
+    pub const fn collision_patches(&self) -> bool {
+        self.collision_patches
+    }
+
+    /// Enables or disables DEV-052 surgical collision physics patches at runtime.
+    pub fn set_collision_patches(&mut self, enabled: bool) {
+        self.collision_patches = enabled;
     }
 
     #[must_use]

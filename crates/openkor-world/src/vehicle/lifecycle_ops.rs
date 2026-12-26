@@ -565,6 +565,26 @@ impl VehicleFleet {
         }
     }
 
+    /// Deviation DEV-052: syncs wheeled-suspension and tractor/trailer role flags from
+    /// `TruckCarState` onto its owning `MovingBodyState`.
+    pub fn sync_mover_collision_meta(&self, id: TruckCarId, fleet: &mut MoverFleet) {
+        let Some((body_id, on_wheel, is_tractor, is_trailer)) = self.get(id).map(|v| {
+            (
+                v.body,
+                v.cab.is_some() && v.copter.is_none(),
+                v.kind == VehicleKind::Tractor,
+                v.kind == VehicleKind::Trailer,
+            )
+        }) else {
+            return;
+        };
+        if let Some(b) = fleet.get_mut(body_id) {
+            b.on_wheel_suspension = on_wheel;
+            b.is_tractor = is_tractor;
+            b.is_trailer = is_trailer;
+        }
+    }
+
     /// Retail `Car_54c8d0` (`vehicle.cpp:1988`, vcall 35 on body): sets body position + copter + mode-1 cab.
     #[allow(clippy::too_many_arguments)]
     pub fn car_54c8d0<H: SceneHost>(
@@ -593,12 +613,20 @@ impl VehicleFleet {
         }
         if in_mode == 1
             && let Some(cid) = cab_id
-            && let Some(b) = fleet.get(body_id)
+            && let Some((flags_892, overlap_shifted, b_room, b_mat)) =
+                fleet.get_mut(body_id).map(|b| {
+                    (
+                        b.item.flags_892,
+                        std::mem::take(&mut b.overlap_shifted),
+                        b.item.room,
+                        b.item.mat500,
+                    )
+                })
         {
-            if b.item.flags_892 != 0 {
+            if flags_892 != 0 || overlap_shifted {
                 cabs.put_down(cid, 1, room, mat, catalog, startup, host);
             } else if cabs.get(cid).is_some_and(|c| c.snap.tipped_13124 != 0) {
-                cabs.place_at(cid, b.item.room, &b.item.mat500);
+                cabs.place_at(cid, b_room, &b_mat);
             }
         }
     }
@@ -1399,6 +1427,7 @@ impl VehicleFleet {
             c.engine.pedal_brake_10000 = 1.0;
         }
         self.car_apply_type_vec(id, fleet, cabs, catalog, startup, host);
+        self.sync_mover_collision_meta(id, fleet);
         id
     }
 

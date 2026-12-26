@@ -951,7 +951,10 @@ impl VehicleFleet {
             if in_mode != 1 {
                 continue;
             }
-            if flags_892 != 0 {
+            let overlap_shifted = fleet
+                .get_mut(bid)
+                .is_some_and(|b| std::mem::take(&mut b.overlap_shifted));
+            if flags_892 != 0 || overlap_shifted {
                 cabs.put_down(cid, 1, room, &mat, catalog, startup, host);
             } else if cabs.get(cid).is_some_and(|c| c.snap.tipped_13124 != 0)
                 && let Some((b_room, b_mat)) = fleet.get(bid).map(|b| (b.item.room, b.item.mat500))
@@ -1214,6 +1217,9 @@ impl VehicleFleet {
         host: &mut H,
     ) {
         const SLEEP_LEADER_DIST_SQ: f64 = f64::from_bits(0x40c3_8800_0000_0000);
+        if let Some(b) = fleet.get_mut(body_id) {
+            b.is_at_rest = true;
+        }
         if let Some(cid) = cab_id {
             if let Some(cab) = cabs.get_mut(cid) {
                 cab.engine.pending_skip_10112 = 1;

@@ -830,6 +830,14 @@ impl VehicleFleet {
         ) else {
             return;
         };
+        self.sync_mover_collision_meta(tractor, fleet);
+        self.sync_mover_collision_meta(trailer, fleet);
+        if let Some(tb) = fleet.get_mut(tr_body) {
+            tb.is_at_rest = false;
+        }
+        if let Some(lb) = fleet.get_mut(tl_body) {
+            lb.is_at_rest = false;
+        }
         if let Some(tr_mode) = fleet.get(tr_body).map(|b| b.move_mode)
             && let Some(lb) = fleet.get_mut(tl_body)
         {
