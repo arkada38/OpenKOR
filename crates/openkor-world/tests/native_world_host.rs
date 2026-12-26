@@ -414,3 +414,82 @@ fn room_al_012_closed_loop_quad_does_not_block_driving_or_911() {
         "truck must accelerate freely after 911 recovery in room_al_012, moved={moved:.2} m"
     );
 }
+
+#[test]
+fn dev053_gas_station_close_pass_does_not_detonate_while_direct_ram_does() {
+    let gdir = game_dir();
+    if !gdir.join("ENV/ae.b3d").exists() {
+        return;
+    }
+    let vfs = Arc::new(OverlayVfs::new(&gdir));
+    let mut host = NativeWorldHost::new(vfs);
+    host.start_new_game("PumpTestDriver")
+        .expect("start_new_game");
+
+    let pcar = host
+        .world
+        .core
+        .player_view
+        .validated_player_car(&host.world.core.vehicles)
+        .expect("player car");
+    let pbody = host.world.core.vehicles.get(pcar).unwrap().body;
+    let gas_vk = host.env.input.bindings.primary_keys[0] as usize;
+    let mut now_ms = 0.0_f64;
+
+    // 1. Close parallel pass past `ae_032` pumps (`x = 364.0, y = 742 / 750 / 759, z = 5.0`)
+    //    at `dx = +1.5 m` (`x = 365.5`): previously blew up pump 2 at `y = 735.6` despite
+    //    passing beside the pump; with DEV-053 the truck physically brushes the pumps at > 5 m/s
+    //    and advances past `y = 750` without detonating the station.
+    host.ui_teleport_to_xyz(365.5, 720.0, 5.8, 0.0, false);
+    host.env.ui_events.pending_gas_pump_explosions.clear();
+    host.env.input.set_key(gas_vk, true);
+    let mut max_spd = 0.0_f32;
+    for _ in 0..600 {
+        now_ms += FRAME_STEP_MS;
+        host.step_frame(now_ms);
+        let b = host.world.core.fleet.get(pbody).unwrap();
+        max_spd = max_spd.max(b.item.vel[0].hypot(b.item.vel[1]));
+        if b.active_matrix().m[10] > 768.0 {
+            break;
+        }
+    }
+    host.env.input.set_key(gas_vk, false);
+    let end_y = host.world.core.fleet.get(pbody).unwrap().active_matrix().m[10];
+    assert!(
+        end_y > 750.0 && max_spd > 5.0,
+        "truck must drive at > 5 m/s past the ae_032 pumps (y=742..750), ended at y={end_y:.2} max_spd={max_spd:.1}"
+    );
+    assert!(
+        host.env.ui_events.pending_gas_pump_explosions.is_empty(),
+        "close parallel pass beside ae_032 pump must NOT detonate gas station"
+    );
+
+    // 2. Direct frontal ram into `ae_032` pump 1 (`x = 364.0, y = 750.0`) from the west apron
+    //    (heading +X, `yaw = -pi/2`, so no canopy pillar blocks the pump — pillar is at y = 749.0):
+    //    MUST reliably detonate the gas station.
+    host.ui_teleport_to_xyz(340.0, 750.0, 5.8, -core::f32::consts::FRAC_PI_2, false);
+    host.env.ui_events.pending_gas_pump_explosions.clear();
+    host.env.input.set_key(gas_vk, true);
+    let mut detonated = false;
+    let mut max_x = 340.0_f32;
+    let mut max_spd = 0.0_f32;
+    for _ in 0..300 {
+        now_ms += FRAME_STEP_MS;
+        host.step_frame(now_ms);
+        let b = host.world.core.fleet.get(pbody).unwrap();
+        let m = b.active_matrix();
+        max_x = max_x.max(m.m[9]);
+        max_spd = max_spd.max(b.item.vel[0].hypot(b.item.vel[1]));
+        if !host.env.ui_events.pending_gas_pump_explosions.is_empty() {
+            detonated = true;
+            break;
+        }
+    }
+    host.env.input.set_key(gas_vk, false);
+    let end_m = host.world.core.fleet.get(pbody).unwrap().active_matrix();
+    assert!(
+        detonated,
+        "direct frontal ram into ae_032 pump 1 must detonate gas station (end=({:.2},{:.2}), max_x={max_x:.2}, max_spd={max_spd:.1})",
+        end_m.m[9], end_m.m[10]
+    );
+}

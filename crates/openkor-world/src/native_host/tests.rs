@@ -1183,7 +1183,7 @@ fn gas_station_pump_explosion_chain_reaction_switches_instance_and_disables_refu
     }
     assert_eq!(host.env.ui_events.pending_gas_pump_explosions.len(), 1);
     let p0 = host.env.ui_events.pending_gas_pump_explosions[0].pos;
-    assert!((p0.x - 92.0).abs() < 1e-3 && (p0.y - 201.0).abs() < 1e-3);
+    assert!((p0.x - 91.0).abs() < 1e-3 && (p0.y - 201.0).abs() < 1e-3);
     assert_eq!(host.env.world_items[&4031].lit_mask, 0b01);
     assert_eq!(host.env.world_items[&4032].lit_mask, 0);
     // Station A refuel `a=14` is now disabled, while Station B remains intact!

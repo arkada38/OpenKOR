@@ -125,6 +125,62 @@ pub(super) fn effective_hull_planes(
     (out, n)
 }
 
+/// Deviation DEV-053: verifies that a `sharp_benzo` (`msg = 2, kind = 3`) contact is a genuine
+/// structural impact into the fuel pump rather than a parallel side-graze or corner-aura clip.
+/// Applies identically to player and AI vehicles.
+pub(crate) fn is_real_pump_impact(
+    saved_vel: [f32; 3],
+    hit_normal: [f32; 3],
+    pump_world: [f32; 3],
+    inv_mat: &Mat3x4,
+    box_bounds: [f32; 6],
+) -> bool {
+    const PUMP_MIN_NORMAL_SPEED: f64 = 5.0; // >= 18 km/h inward along contact normal
+    const PUMP_MIN_IMPACT_COS: f64 = 0.70; // <= ~45 deg from contact normal (rejects grazes)
+
+    let v = v3(saved_vel);
+    let spd = v.length();
+    if lt_or_unordered(spd, PUMP_MIN_NORMAL_SPEED) {
+        return false;
+    }
+    let n = v3(hit_normal);
+    let n_len = n.length();
+    if !n_len.is_finite() || n_len < 1e-4 {
+        return false;
+    }
+    // `record_contact` flips `hit_normal` to point from the pump INTO the vehicle;
+    // inward closing speed toward the pump is `-dot(v, n / |n|)`.
+    let v_into = -(f64::from(v.x) * f64::from(n.x)
+        + f64::from(v.y) * f64::from(n.y)
+        + f64::from(v.z) * f64::from(n.z))
+        / n_len;
+    if lt_or_unordered(v_into, PUMP_MIN_NORMAL_SPEED) {
+        return false;
+    }
+    if lt_or_unordered(v_into / spd, PUMP_MIN_IMPACT_COS) {
+        return false;
+    }
+
+    // Reject close parallel passes where the pump center passes outside the vehicle's actual
+    // cross-section along the impact axis (e.g., clipping the 0.45 m trigger sphere on tight roads).
+    let min_x = box_bounds[0];
+    let max_x = box_bounds[1];
+    let max_y = box_bounds[2];
+    let min_y = box_bounds[3];
+    if max_x > min_x && max_y > min_y {
+        let p_loc = v3(pump_world).transform_point(inv_mat);
+        let v_loc = v.transform_dir(inv_mat);
+        if v_loc.y.abs() >= v_loc.x.abs() {
+            if p_loc.x < min_x || p_loc.x > max_x {
+                return false;
+            }
+        } else if p_loc.y < min_y || p_loc.y > max_y {
+            return false;
+        }
+    }
+    true
+}
+
 impl MoverFleet {
     // -----------------------------------------------------------------------
     // Stage 4b-7b2-3c: Rigid-Body Sweeps, Flight Loop, Gate/Sign & Unload
@@ -1304,7 +1360,7 @@ impl MoverFleet {
     }
 
     /// Mirrors `Item_OnMessage` (`moving_items.cpp:755-807`), handling road signs (`1,2,4,5,6`)
-    /// and race-gate pass checks (`k == 3`, `|v452| >= 5.0` -> `host.on_gate_passed`).
+    /// and gas-pump / race-gate pass checks (`k == 3`, `|v452| >= 5.0` -> `host.on_gate_passed`).
     pub fn item_on_message<H: SceneHost>(
         &mut self,
         id: MoverId,
@@ -1312,6 +1368,20 @@ impl MoverFleet {
         node: HostNodeHandle,
         list_obj: HostNodeHandle,
         hit_point: [f32; 3],
+        host: &mut H,
+    ) -> i32 {
+        self.item_on_message_inner(id, msg, node, list_obj, hit_point, None, host)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn item_on_message_inner<H: SceneHost>(
+        &mut self,
+        id: MoverId,
+        msg: &SharpPointMessage,
+        node: HostNodeHandle,
+        list_obj: HostNodeHandle,
+        hit_point: [f32; 3],
+        pump_impact_ok: Option<bool>,
         host: &mut H,
     ) -> i32 {
         const GATE_MIN_SPEED: f32 = f32::from_bits(0x40a0_0000); // 5.0f
@@ -1350,8 +1420,10 @@ impl MoverFleet {
                     Some(b) => (b.item.saved_vel_452, b.item.room, b.pos536()),
                     None => return 0,
                 };
-                let spd = v3(saved_vel).length();
-                if !lt_or_unordered(spd, f64::from(GATE_MIN_SPEED)) {
+                let trigger_ok = pump_impact_ok.unwrap_or_else(|| {
+                    !lt_or_unordered(v3(saved_vel).length(), f64::from(GATE_MIN_SPEED))
+                });
+                if trigger_ok {
                     let gate_slot = (msg.value_word & 0xFFFF) as i32;
                     if gate_slot > 2 {
                         host.on_fatal(&format!("Item_OnMessage: invalid gate slot {gate_slot}"));
@@ -1387,16 +1459,20 @@ impl MoverFleet {
     ) -> i32 {
         const IP_MARGIN: f32 = f32::from_bits(0x4000_0000); // 2.0f
 
-        let Some((room, c, speed_3460, rad_3272, m1, m2)) = self.get(id).map(|b| {
-            (
-                b.item.room,
-                b.item.center_3436,
-                b.item.speed_3460,
-                b.item.radius_3272,
-                b.active_matrix(),
-                b.active_inv_matrix(),
-            )
-        }) else {
+        let Some((room, c, speed_3460, rad_3272, m1, m2, saved_vel_452, box_bounds)) =
+            self.get(id).map(|b| {
+                (
+                    b.item.room,
+                    b.item.center_3436,
+                    b.item.speed_3460,
+                    b.item.radius_3272,
+                    b.active_matrix(),
+                    b.active_inv_matrix(),
+                    b.item.saved_vel_452,
+                    b.box_bounds,
+                )
+            })
+        else {
             return 0;
         };
         let dt = host.frame_time();
@@ -1466,9 +1542,26 @@ impl MoverFleet {
                 };
                 if h > 0 {
                     if let Some(ref msg) = grp.message {
-                        let hit_pt = out.samples.last().map_or(wp, |s| s.point);
-                        msg_hits +=
-                            self.item_on_message(id, msg, grp.node, grp.list_obj, hit_pt, host);
+                        let (hit_pt, hit_nrm) = out
+                            .samples
+                            .last()
+                            .map_or((wp, [0.0; 3]), |s| (s.point, s.normal));
+                        // Deviation DEV-053: require a genuine structural impact into the fuel
+                        // pump (inward normal speed >= 5 m/s, impact angle <= ~45 deg, and pump
+                        // center within the vehicle's cross-section) identically for player and AI
+                        // so close parallel passes on tight roads do not detonate gas stations.
+                        let pump_impact_ok = (msg.msg == 2 && msg.kind == 3).then(|| {
+                            is_real_pump_impact(saved_vel_452, hit_nrm, wp, &m2, box_bounds)
+                        });
+                        msg_hits += self.item_on_message_inner(
+                            id,
+                            msg,
+                            grp.node,
+                            grp.list_obj,
+                            hit_pt,
+                            pump_impact_ok,
+                            host,
+                        );
                     } else if let Some(b) = self.get_mut(id) {
                         b.item.step_flags_3464 |= 4;
                     }

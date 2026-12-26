@@ -109,23 +109,42 @@ impl VehicleFleet {
                     return 0;
                 }
                 // Deviation DEV-023: shift 2-bit pump masks for pumps 0, 1, and 2 (retail
-                // tested `(mask & 12) == 1` and `(mask & 48) == 1`,
-                // which were always false), transform pump local X offsets (`-9`, `-1`, `+8`) by
-                // `station_mat`, and compare against the vehicle's world flame point.
-                const PUMP_SLOTS: [(u32, f32); 3] = [(0, -9.0_f32), (2, -1.0_f32), (4, 8.0_f32)];
+                // tested `(mask & 12) == 1` and `(mask & 48) == 1`, which were always false, and
+                // used an identity matrix instead of `station_mat`), evaluate actual pump fire
+                // centers `(-9, 1, 1)`, `(0, 1, 1)`, `(8, 1, 1)` with a tightened `2.5 m` radius
+                // (`6.25 m^2`) so adjacent highway traffic is outside the flame column, and
+                // require `2.0 s` of continuous exposure before ignition so vehicles driving past
+                // tight roadside stations (`au_030`, `aj_025`) do not instantly burst into flames.
+                const PUMP_SLOTS: [(u32, f32); 3] = [(0, -9.0_f32), (2, 0.0_f32), (4, 8.0_f32)];
+                const FIRE_ZONE_RADIUS_SQ: f64 = 2.5 * 2.5;
+                const FIRE_ZONE_IGNITE_DELAY_SECS: f64 = 2.0;
+                const FIRE_ZONE_MAX_STEP_SECS: f64 = 0.25;
                 let lamp_local = car_type_record(catalog, car_type)
                     .map_or(Vec3::ZERO, |r| v3(r.cam_lamp_vecs_1856[4]));
+                let now = host.game_time();
                 if let Some(body) = fleet.get(body_id) {
                     let w_pt = transform_point_mat(&body.item.mat500, lamp_local);
                     let near_burning_pump = PUMP_SLOTS.iter().any(|&(shift, x_off)| {
                         ((mask >> shift) & 3) == 1 && {
                             let p_ref =
-                                transform_point_mat(&station_mat, Vec3::new(x_off, 0.0, 0.0));
-                            (w_pt - p_ref).length_sq() < 49.0
+                                transform_point_mat(&station_mat, Vec3::new(x_off, 1.0, 1.0));
+                            (w_pt - p_ref).length_sq() < FIRE_ZONE_RADIUS_SQ
                         }
                     });
                     if near_burning_pump && let Some(v) = self.get_mut(id) {
-                        v.effect_21568.start(0.0, host.game_time() as f32);
+                        let dt = now - v.give_way.fire_zone_last_time;
+                        if dt > 0.0 && dt <= FIRE_ZONE_MAX_STEP_SECS {
+                            v.give_way.fire_zone_exposure_secs += dt as f32;
+                        } else if dt < 0.0 || dt > FIRE_ZONE_MAX_STEP_SECS {
+                            v.give_way.fire_zone_exposure_secs = 0.0;
+                        }
+                        v.give_way.fire_zone_last_time = now;
+                        if f64::from(v.give_way.fire_zone_exposure_secs)
+                            >= FIRE_ZONE_IGNITE_DELAY_SECS
+                        {
+                            v.effect_21568.start(0.0, now as f32);
+                            v.give_way.fire_zone_exposure_secs = 0.0;
+                        }
                     }
                 }
                 0
@@ -1160,11 +1179,20 @@ impl VehicleFleet {
         }
 
         // Non-reentrant `Light_Set` event query -> `Car_HandleEvent`.
+        let now_gt = host.game_time();
         if let Some((room, pos)) = fleet.get(body_id).map(|b| (b.item.room, v3(b.pos536()))) {
             let events = host.query_light_set_events(room, pos);
             for ev in events {
                 let _ = self.car_handle_event(id, ev, fleet, cabs, catalog, host);
             }
+        }
+        // Deviation DEV-023: reset fire-zone dwell timer once per step only if no FireZone event
+        // matched a burning pump this tick (handles overlapping twin stations such as `cc.b3d`).
+        if let Some(v) = self.get_mut(id)
+            && v.give_way.fire_zone_last_time != now_gt
+        {
+            v.give_way.fire_zone_exposure_secs = 0.0;
+            v.give_way.fire_zone_last_time = f64::NEG_INFINITY;
         }
         if self.get(id).is_some_and(|v| v.i20320 != 0) {
             out_flags |= 32;
@@ -1179,7 +1207,6 @@ impl VehicleFleet {
         // Fire propagation & fuel/burnout drain (`sync_flags & 0x100`, `vehicle.cpp:6695-6758`).
         let mv_dt = host.main_view_dt() as f32;
         let mv_now = host.main_view_time();
-        let now_gt = host.game_time();
         if (sync_flags & 0x100) != 0 {
             let burn_dur = self.globals.fire_drain_div_6796c4;
             if let Some(v) = self.get_mut(id) {

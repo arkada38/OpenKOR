@@ -546,7 +546,7 @@ impl NativeHostEnv {
             return;
         }
         const PUMP_OFFSETS: [Vec3; 3] = [
-            Vec3::new(-8.0, 1.0, 1.0),
+            Vec3::new(-9.0, 1.0, 1.0),
             Vec3::new(0.0, 1.0, 1.0),
             Vec3::new(8.0, 1.0, 1.0),
         ];

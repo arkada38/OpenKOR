@@ -737,6 +737,10 @@ pub struct GiveWayState {
     pub fault_amount_20628: f32,
     pub other_body_20632: Option<MoverId>,
     pub fire_contact_timer_20524: f32,
+    /// Deviation DEV-023: continuous exposure seconds inside a burning gas pump's flame zone.
+    pub fire_zone_exposure_secs: f32,
+    /// Deviation DEV-023: last `game_time()` when `CarSceneEvent::FireZone` was evaluated.
+    pub fire_zone_last_time: f64,
 }
 
 impl Default for GiveWayState {
@@ -753,6 +757,8 @@ impl Default for GiveWayState {
             fault_amount_20628: 0.0,
             other_body_20632: None,
             fire_contact_timer_20524: 0.0,
+            fire_zone_exposure_secs: 0.0,
+            fire_zone_last_time: f64::NEG_INFINITY,
         }
     }
 }

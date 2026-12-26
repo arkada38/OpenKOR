@@ -2815,24 +2815,51 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
         car
     };
 
-    // Pump 0 burning (`mask = 0b00_00_01`, local X = -9.0) ignites nearby vehicle.
+    // Helper to step FireZone exposure in 0.1 s increments up to `duration_secs`.
+    let step_fire_zone = |tw: &mut TruckWorld,
+                          host: &mut MockVehHost,
+                          car: TruckCarId,
+                          mask: i32,
+                          smat: Mat3x4,
+                          duration_secs: f64| {
+        let steps = (duration_secs / 0.1).round() as usize;
+        let t0 = host.game_t + 10.0; // start after a fresh gap so exposure begins at 0
+        for i in 0..=steps {
+            host.game_t = t0 + i as f64 * 0.1;
+            tw.core.vehicles.car_handle_event(
+                car,
+                CarSceneEvent::FireZone {
+                    mask,
+                    station_mat: smat,
+                },
+                &tw.core.fleet,
+                &mut tw.core.cabs,
+                &tw.core.catalog,
+                host,
+            );
+        }
+    };
+
+    // Pump 0 burning (`mask = 0b00_00_01`, local `(-9, 1, 1)`): brief pass (1.0 s) must NOT ignite,
+    // sustained dwell (2.1 s) within 2.5 m MUST ignite.
     let car_p0 = spawn_at(
         &mut tw,
         &mut host,
         200_300,
-        station_origin + Vec3::new(-9.0, -1.5, 0.0),
+        station_origin + Vec3::new(-9.0, 2.0, 1.0),
     );
-    tw.core.vehicles.car_handle_event(
-        car_p0,
-        CarSceneEvent::FireZone {
-            mask: 0b00_00_01,
-            station_mat,
-        },
-        &tw.core.fleet,
-        &mut tw.core.cabs,
-        &tw.core.catalog,
-        &mut host,
+    step_fire_zone(&mut tw, &mut host, car_p0, 0b00_00_01, station_mat, 1.0);
+    assert_eq!(
+        tw.core
+            .vehicles
+            .get(car_p0)
+            .unwrap()
+            .effect_21568
+            .state_10176,
+        0,
+        "brief 1.0s pass near burning pump 0 must not instantly ignite"
     );
+    step_fire_zone(&mut tw, &mut host, car_p0, 0b00_00_01, station_mat, 2.1);
     assert_eq!(
         tw.core
             .vehicles
@@ -2841,27 +2868,17 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
             .effect_21568
             .state_10176,
         1,
-        "burning pump 0 must ignite nearby vehicle"
+        "lingering >2.0s inside burning pump 0 flame zone must ignite vehicle"
     );
 
-    // Pump 1 burning (`mask = 0b00_01_00`, local X = -1.0) ignites nearby vehicle.
+    // Pump 1 burning (`mask = 0b00_01_00`, local `(0, 1, 1)`) ignites lingering nearby vehicle.
     let car_p1 = spawn_at(
         &mut tw,
         &mut host,
         200_301,
-        station_origin + Vec3::new(-1.0, 2.0, 0.0),
+        station_origin + Vec3::new(0.0, 2.5, 1.0),
     );
-    tw.core.vehicles.car_handle_event(
-        car_p1,
-        CarSceneEvent::FireZone {
-            mask: 0b00_01_00,
-            station_mat,
-        },
-        &tw.core.fleet,
-        &mut tw.core.cabs,
-        &tw.core.catalog,
-        &mut host,
-    );
+    step_fire_zone(&mut tw, &mut host, car_p1, 0b00_01_00, station_mat, 2.1);
     assert_eq!(
         tw.core
             .vehicles
@@ -2870,15 +2887,14 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
             .effect_21568
             .state_10176,
         1,
-        "burning pump 1 must ignite nearby vehicle"
+        "burning pump 1 must ignite lingering nearby vehicle"
     );
 
-    // Pump 2 burning (`mask = 0b01_00_00`, local X = +8.0) on a 90° Z-rotated station:
-    // local (+8, 0, 0) maps to rotated world offset (~0, +8, 0) or (~0, -8, 0) via station_mat.
+    // Pump 2 burning (`mask = 0b01_00_00`, local `(8, 1, 1)`) on a 90° Z-rotated station.
     let rot_station_mat = Mat3x4::rotation_z(core::f32::consts::FRAC_PI_2).mul_mat(&station_mat);
-    let rot_p2_world = transform_point_mat(&rot_station_mat, Vec3::new(8.0, 0.0, 0.0));
+    let rot_p2_world = transform_point_mat(&rot_station_mat, Vec3::new(8.0, 1.0, 1.0));
     assert!(
-        (rot_p2_world.x - station_origin.x).abs() < 1e-3
+        (rot_p2_world.x - station_origin.x).abs() < 1.5
             && (rot_p2_world.y - station_origin.y).abs() > 7.5,
         "90-degree rotated pump 2 must move off X onto Y axis"
     );
@@ -2888,17 +2904,7 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
         200_302,
         rot_p2_world + Vec3::new(1.0, 0.0, 0.0),
     );
-    tw.core.vehicles.car_handle_event(
-        car_p2,
-        CarSceneEvent::FireZone {
-            mask: 0b01_00_00,
-            station_mat: rot_station_mat,
-        },
-        &tw.core.fleet,
-        &mut tw.core.cabs,
-        &tw.core.catalog,
-        &mut host,
-    );
+    step_fire_zone(&mut tw, &mut host, car_p2, 0b01_00_00, rot_station_mat, 2.1);
     assert_eq!(
         tw.core
             .vehicles
@@ -2907,27 +2913,18 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
             .effect_21568
             .state_10176,
         1,
-        "burning pump 2 on rotated station must ignite nearby vehicle"
+        "burning pump 2 on rotated station must ignite lingering nearby vehicle"
     );
 
-    // Burnt-out pump (`mask = 0b11_11_11`) or distant vehicle (> 7m) must NOT ignite.
+    // Burnt-out pump (`mask = 0b11_11_11`) or highway-lane vehicle (3.0 m away, outside 2.5 m radius)
+    // must NOT ignite even after lingering > 2 s.
     let car_burnt = spawn_at(
         &mut tw,
         &mut host,
         200_303,
-        station_origin + Vec3::new(-9.0, 0.0, 0.0),
+        station_origin + Vec3::new(-9.0, 1.0, 1.0),
     );
-    tw.core.vehicles.car_handle_event(
-        car_burnt,
-        CarSceneEvent::FireZone {
-            mask: 0b11_11_11,
-            station_mat,
-        },
-        &tw.core.fleet,
-        &mut tw.core.cabs,
-        &tw.core.catalog,
-        &mut host,
-    );
+    step_fire_zone(&mut tw, &mut host, car_burnt, 0b11_11_11, station_mat, 2.5);
     assert_eq!(
         tw.core
             .vehicles
@@ -2943,19 +2940,9 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
         &mut tw,
         &mut host,
         200_304,
-        station_origin + Vec3::new(-9.0, 8.0, 0.0),
+        station_origin + Vec3::new(-9.0, -2.25, 1.0), // 3.25 m from pump at y=1.0 (highway lane)
     );
-    tw.core.vehicles.car_handle_event(
-        car_far,
-        CarSceneEvent::FireZone {
-            mask: 0b00_00_01,
-            station_mat,
-        },
-        &tw.core.fleet,
-        &mut tw.core.cabs,
-        &tw.core.catalog,
-        &mut host,
-    );
+    step_fire_zone(&mut tw, &mut host, car_far, 0b00_00_01, station_mat, 3.0);
     assert_eq!(
         tw.core
             .vehicles
@@ -2964,8 +2951,68 @@ fn gas_station_fire_zone_recognizes_all_three_blown_pumps_in_station_frame() {
             .effect_21568
             .state_10176,
         0,
-        "vehicle > 7m away from burning pump must not ignite"
+        "vehicle on adjacent highway lane (> 2.5 m from burning pump) must not ignite"
     );
+
+    // Overlapping twin gas stations (like retail `cc.b3d` stations 4033/4034): a second
+    // non-burning FireZone event on the same tick (in either order) must NOT cancel the burning
+    // station's dwell timer.
+    let twin_mat = Mat3x4::translation(station_origin + Vec3::new(0.0, 29.0, 0.0));
+    for (order_idx, burning_first) in [true, false].into_iter().enumerate() {
+        let car_twin = spawn_at(
+            &mut tw,
+            &mut host,
+            200_310 + order_idx as i32,
+            station_origin + Vec3::new(-9.0, 2.0, 1.0),
+        );
+        let t0 = host.game_t + 10.0;
+        for i in 0..=21 {
+            host.game_t = t0 + i as f64 * 0.1;
+            let events = if burning_first {
+                [
+                    CarSceneEvent::FireZone {
+                        mask: 0b00_00_01,
+                        station_mat,
+                    },
+                    CarSceneEvent::FireZone {
+                        mask: 0,
+                        station_mat: twin_mat,
+                    },
+                ]
+            } else {
+                [
+                    CarSceneEvent::FireZone {
+                        mask: 0,
+                        station_mat: twin_mat,
+                    },
+                    CarSceneEvent::FireZone {
+                        mask: 0b00_00_01,
+                        station_mat,
+                    },
+                ]
+            };
+            for ev in events {
+                tw.core.vehicles.car_handle_event(
+                    car_twin,
+                    ev,
+                    &tw.core.fleet,
+                    &mut tw.core.cabs,
+                    &tw.core.catalog,
+                    &mut host,
+                );
+            }
+        }
+        assert_eq!(
+            tw.core
+                .vehicles
+                .get(car_twin)
+                .unwrap()
+                .effect_21568
+                .state_10176,
+            1,
+            "overlapping non-burning twin station (burning_first={burning_first}) must not cancel ignition"
+        );
+    }
 }
 
 #[test]

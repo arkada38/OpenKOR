@@ -3110,3 +3110,267 @@ fn dev052_bus_malformed_planes_deep_interior_neighbour_scan_and_no_tractor_somer
         );
     }
 }
+
+#[test]
+fn dev053_gas_pump_detonation_requires_real_impact_not_parallel_graze() {
+    use super::sweeps::is_real_pump_impact;
+
+    // Retail ZilR CG-local bounds: half-width 1.30 m, length [-5.69, +6.03].
+    let zil_bounds = [-1.30_f32, 1.30, 6.03, -5.69, 3.15, -0.69];
+    let inv_id = Mat3x4::IDENTITY;
+
+    // 1. Direct frontal impact (>= 5 m/s, pump within bumper width) -> detonates.
+    assert!(is_real_pump_impact(
+        [0.0, 10.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 6.4, 0.75],
+        &inv_id,
+        zil_bounds,
+    ));
+    // Off-center front bumper impact (x = 1.10 within ±1.30) -> detonates.
+    assert!(is_real_pump_impact(
+        [0.0, 8.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [1.10, 6.4, 0.75],
+        &inv_id,
+        zil_bounds,
+    ));
+    // Broadside skid impact (vx = 7.5 m/s into pump along body length) -> detonates.
+    assert!(is_real_pump_impact(
+        [7.5, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [1.7, 1.0, 0.75],
+        &inv_id,
+        zil_bounds,
+    ));
+    // 45-degree world-angle direct approach into pump -> detonates.
+    let rot45 = Mat3x4::rotation_z(core::f32::consts::FRAC_PI_4);
+    let inv45 = rot45.inverse();
+    let fwd45 = openkor_math::Vec3::new(0.0, 1.0, 0.0).transform_point(&rot45);
+    assert!(is_real_pump_impact(
+        [fwd45.x * 9.0, fwd45.y * 9.0, 0.0],
+        [-fwd45.x, -fwd45.y, 0.0],
+        [fwd45.x * 6.4, fwd45.y * 6.4, 0.75],
+        &inv45,
+        zil_bounds,
+    ));
+
+    // 2. Slow frontal bump (< 5.0 m/s) -> must NOT detonate.
+    assert!(!is_real_pump_impact(
+        [0.0, 4.5, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 6.4, 0.75],
+        &inv_id,
+        zil_bounds,
+    ));
+
+    // 3. High-speed parallel side-wall graze (20 m/s forward, normal purely lateral) -> must NOT detonate.
+    assert!(!is_real_pump_impact(
+        [0.0, 20.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [1.65, 0.0, 0.75],
+        &inv_id,
+        zil_bounds,
+    ));
+
+    // 4. Tight roadside corner-aura clip (au_030 / aj_025 highway right lane: dx = 1.65 m outside
+    //    ±1.30 m bumper, normal = (-0.78, -0.62, 0) at 18 m/s) -> must NOT detonate.
+    assert!(!is_real_pump_impact(
+        [0.0, 18.0, 0.0],
+        [-0.78, -0.62, 0.0],
+        [1.65, 6.3, 0.75],
+        &inv_id,
+        zil_bounds,
+    ));
+    // Same check for wide Storm (half-width 1.58 m) passing on au_030 (dx = 1.65 m):
+    let storm_bounds = [-1.58_f32, 1.58, 5.35, -5.35, 3.0, -0.7];
+    assert!(!is_real_pump_impact(
+        [0.0, 18.0, 0.0],
+        [-0.60, -0.80, 0.0],
+        [1.65, 5.6, 0.75],
+        &inv_id,
+        storm_bounds,
+    ));
+
+    // 5. Asset-free end-to-end `item_point_contacts` wiring check (covers `item_sphere_contact` ->
+    //    `record_contact` normal flip -> `is_real_pump_impact` -> `on_gate_passed`).
+    use crate::host::SharpPointGroup;
+    struct PumpContactHost {
+        inner: MockSceneHost,
+        sharp_groups: Vec<SharpPointGroup>,
+        sphere_hit_normal: Vec3,
+        gates: Vec<i32>,
+    }
+    impl SceneHost for PumpContactHost {
+        fn node_root(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_root(n)
+        }
+        fn node_parent(&mut self, n: HostNodeHandle) -> HostNodeHandle {
+            self.inner.node_parent(n)
+        }
+        fn node_name(&mut self, n: HostNodeHandle) -> Option<String> {
+            self.inner.node_name(n)
+        }
+        fn query_room_transition(
+            &mut self,
+            r: HostNodeHandle,
+            a: Vec3,
+            b: Vec3,
+        ) -> Option<HostNodeHandle> {
+            self.inner.query_room_transition(r, a, b)
+        }
+        fn lookup_room_with_flag(
+            &mut self,
+            r: HostNodeHandle,
+            a: Vec3,
+            b: Vec3,
+        ) -> (Option<HostNodeHandle>, bool) {
+            self.inner.lookup_room_with_flag(r, a, b)
+        }
+        fn node_get_local_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_local_matrix(n)
+        }
+        fn node_get_world_matrix(&mut self, n: HostNodeHandle) -> Mat3x4 {
+            self.inner.node_get_world_matrix(n)
+        }
+        fn node_apply_matrix(&mut self, n: HostNodeHandle, m: Mat3x4, c: bool) {
+            self.inner.node_apply_matrix(n, m, c)
+        }
+        fn switch_select(&mut self, n: HostNodeHandle, i: i32, c: bool) {
+            self.inner.switch_select(n, i, c)
+        }
+        fn query_scene(
+            &mut self,
+            kind: SceneQueryKind,
+            _skip: Option<MoverId>,
+            _room: HostNodeHandle,
+            from: Vec3,
+            to: Vec3,
+            _radius: f32,
+        ) -> Option<SceneQueryHit> {
+            if kind == SceneQueryKind::BodySharpSphere {
+                Some(SceneQueryHit {
+                    point: from,
+                    normal: self.sphere_hit_normal,
+                    dir: to,
+                    raw_flags: 1,
+                    ..SceneQueryHit::default()
+                })
+            } else {
+                None
+            }
+        }
+        fn game_time(&mut self) -> f64 {
+            self.inner.game_time()
+        }
+        fn frame_time(&mut self) -> f64 {
+            self.inner.frame_time()
+        }
+        fn main_view_time(&mut self) -> f64 {
+            self.inner.main_view_time()
+        }
+        fn main_view_dt(&mut self) -> f64 {
+            self.inner.main_view_dt()
+        }
+        fn rng_i32(&mut self) -> i32 {
+            self.inner.rng_i32()
+        }
+        fn gravity(&self) -> Vec3 {
+            self.inner.gravity()
+        }
+        fn restitution(&self) -> f32 {
+            self.inner.restitution()
+        }
+        fn camera_matrix(&self) -> Mat3x4 {
+            self.inner.camera_matrix()
+        }
+        fn is_net_guest(&self) -> bool {
+            self.inner.is_net_guest()
+        }
+        fn on_fx_event(&mut self, e: SceneFxEvent) {
+            self.inner.on_fx_event(e)
+        }
+        fn on_knock_over_node(&mut self, c: SceneKnockOverCmd) {
+            self.inner.on_knock_over_node(c)
+        }
+        fn on_fatal(&mut self, m: &str) {
+            self.inner.on_fatal(m)
+        }
+        fn query_sharp_points(
+            &mut self,
+            _room: HostNodeHandle,
+            _center: Vec3,
+            _radius: f32,
+        ) -> Vec<SharpPointGroup> {
+            self.sharp_groups.clone()
+        }
+        fn on_gate_passed(&mut self, _room: HostNodeHandle, _pos: Vec3, gate_slot: i32) -> bool {
+            self.gates.push(gate_slot);
+            true
+        }
+    }
+
+    let mut fleet = MoverFleet::new();
+    let mut ids = ObjectIdPool::new();
+    let mut host = PumpContactHost {
+        inner: MockSceneHost::standard(),
+        sharp_groups: Vec::new(),
+        sphere_hit_normal: Vec3::new(1.0, 0.0, 0.0),
+        gates: Vec::new(),
+    };
+    let id = fleet.spawn_body(&SpawnMoverParams::default(), &mut ids, &mut host);
+    {
+        let b = fleet.get_mut(id).unwrap();
+        b.item.body_type_392 = 2;
+        b.move_mode = 3;
+        b.item.radius_3272 = 8.0;
+        b.item.speed_3460 = 15.0;
+        b.item.mat500 = Mat3x4::IDENTITY;
+        b.item.mat596 = Mat3x4::IDENTITY;
+        b.item.saved_vel_452 = [0.0, 15.0, 0.0];
+        b.box_bounds = zil_bounds;
+    }
+    let pump_msg = SharpPointMessage {
+        msg: 2,
+        kind: 3,
+        value_word: 2,
+        target_handle: HostNodeHandle::NULL,
+        text_pair: (String::new(), String::new()),
+    };
+    let step_m = Mat3x4::translation(Vec3::new(0.0, 0.25, 0.0));
+
+    // (a) Parallel side-graze (outward truck normal +X -> record_contact flips to -X, pump at x=1.65):
+    // solid contact & flags_892 |= 4 are preserved, but on_gate_passed must NOT fire.
+    host.sphere_hit_normal = Vec3::new(1.0, 0.0, 0.0);
+    host.sharp_groups = vec![SharpPointGroup {
+        node: HostNodeHandle::NULL,
+        list_obj: HostNodeHandle::NULL,
+        node_world_mat: Mat3x4::IDENTITY,
+        local_points: vec![Vec3::new(1.65, 0.0, 0.75)],
+        is_sphere: true,
+        radius: 0.45,
+        message: Some(pump_msg.clone()),
+    }];
+    let mut cs_graze = ContactSet::new();
+    let res_graze = fleet.item_point_contacts(id, &step_m, &mut cs_graze, &mut host);
+    assert_eq!(
+        res_graze, -1,
+        "solid sharp-sphere contact must still record"
+    );
+    assert_eq!(cs_graze.len(), 1);
+    assert_ne!(fleet.get(id).unwrap().item.flags_892 & 4, 0);
+    assert!(
+        host.gates.is_empty(),
+        "parallel graze in item_point_contacts must NOT trigger gas pump detonation"
+    );
+
+    // (b) Direct frontal ram (outward truck normal +Y -> record_contact flips to -Y, pump at x=0.0):
+    // MUST trigger on_gate_passed(slot=2) and increment gate_bonus_hits.
+    host.sphere_hit_normal = Vec3::new(0.0, 1.0, 0.0);
+    host.sharp_groups[0].local_points = vec![Vec3::new(0.0, 6.4, 0.75)];
+    let mut cs_ram = ContactSet::new();
+    let res_ram = fleet.item_point_contacts(id, &step_m, &mut cs_ram, &mut host);
+    assert_eq!(res_ram, -1);
+    assert_eq!(host.gates, vec![2]);
+    assert_eq!(fleet.get(id).unwrap().item.gate_bonus_hits, 1);
+}
