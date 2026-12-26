@@ -10545,6 +10545,673 @@ fn side_mirror_3d_projection_scaling_and_frustum_culling_across_yaw() {
     assert!(feel.cab_local_head_matrix(0.0).is_some());
 }
 
+#[test]
+fn shell_locked_side_mirrors_alignment_sway_invariance_and_cubemap_overrides() {
+    use super::renderer::{
+        CabinMirrorShell, cabin_has_truck_donor, physical_side_mirror_distance,
+        remap_retail_mirror_ray, remapped_retail_mirror_pitch, resolve_modern_side_mirror_quad,
+        sanitize_neck_angle_deg, side_mirror_outward_offset,
+    };
+    use openkor_render::{CubeMapMirrorOverride, build_perspective_proj};
+    use openkor_scene::{PortalViewState, VisibilityCamera, build_d3d_camera_matrices};
+    use openkor_world::catalog::{CarTypeCatalog, CarTypeRecord};
+
+    let center_of = |corners: [[f32; 3]; 4]| -> Vec3 {
+        let mut s = [0.0_f32; 3];
+        for c in &corners {
+            s[0] += c[0] * 0.25;
+            s[1] += c[1] * 0.25;
+            s[2] += c[2] * 0.25;
+        }
+        Vec3::new(s[0], s[1], s[2])
+    };
+    let yaw_pitch_deg = |v: Vec3| -> (f32, f32) {
+        (
+            v.x.atan2(v.y).to_degrees(),
+            v.z.atan2(v.x.hypot(v.y)).to_degrees(),
+        )
+    };
+
+    // (a) Retail ZIL truck mirror lifts cleanly into side windows; narrow passenger cars clear A-pillars.
+    // Retail ZIL (`vehicle.tech`): OV after av_sink ≈ (-0.58, 1.05, 0.63), P0 = (-1.81, 2.31, 0.09),
+    // P2 = (1.60, 1.32, 0.44), bbox_width = 2.60, neck = (+60, -65), cab_radius = 1.75.
+    let zil_eye = Vec3::new(-0.58, 1.05, 0.63);
+    let zil_p0 = Vec3::new(-1.81, 2.31, 0.09);
+    let zil_p2 = Vec3::new(1.60, 1.32, 0.44);
+    let zil_w = 2.60_f32;
+    let zil_cyl = CabinMirrorShell::Cylinder { radius: 1.75 };
+    let zil_l = resolve_modern_side_mirror_quad(
+        zil_p0, zil_eye, zil_w, 60.0, true, false, 1080, zil_cyl, None, None, None,
+    )
+    .expect("ZIL left quad");
+    let zil_pit_l = remapped_retail_mirror_pitch(zil_p0, zil_eye, zil_w, 60.0, true, false);
+    let zil_r = resolve_modern_side_mirror_quad(
+        zil_p2, zil_eye, zil_w, -65.0, false, false, 1080, zil_cyl, None, zil_pit_l, None,
+    )
+    .expect("ZIL right quad");
+    let zil_lc = center_of(zil_l.glass_corners);
+    let zil_rc = center_of(zil_r.glass_corners);
+    let (zl_yaw, zl_pit) = yaw_pitch_deg(zil_lc);
+    let (zr_yaw, zr_pit) = yaw_pitch_deg(zil_rc);
+    assert!(
+        zl_yaw < -46.0 && zl_pit > -14.0 && zl_pit < 5.0,
+        "ZIL left mirror must clear -44 deg A-pillar and lift into window (yaw={zl_yaw}, pitch={zl_pit})"
+    );
+    assert!(
+        zr_yaw > 78.0 && zr_pit > -6.0 && zr_pit < -1.0,
+        "ZIL right mirror must follow equal-height geometry atan(tan(pitL)*D_L/D_R) inside right window (yaw={zr_yaw}, pitch={zr_pit})"
+    );
+    let d_l = physical_side_mirror_distance(zil_w, true, false);
+    let d_r = physical_side_mirror_distance(zil_w, false, false);
+    let expected_zr_pit = (zl_pit.to_radians().tan() * (d_l / d_r))
+        .atan()
+        .to_degrees();
+    assert!(
+        (zr_pit - expected_zr_pit).abs() < 1e-3,
+        "right mirror pitch must satisfy exact equal-height law tan(pitR)=tan(pitL)*(D_L/D_R)"
+    );
+
+    // Narrow passenger cars (`Oka`, `Offroad`): must clear their `-42 deg` left A-pillar.
+    let oka_eye = Vec3::new(-0.24, -0.02, 0.54);
+    let oka_p0 = Vec3::new(-1.21, 1.08, 0.23);
+    let oka_l = resolve_modern_side_mirror_quad(
+        oka_p0,
+        oka_eye,
+        1.40,
+        50.0,
+        true,
+        true,
+        720,
+        CabinMirrorShell::Cylinder { radius: 2.406 },
+        None,
+        None,
+        None,
+    )
+    .expect("Oka left quad");
+    let oka_lc = center_of(oka_l.glass_corners);
+    let (oka_yaw, _) = yaw_pitch_deg(oka_lc);
+    assert!(
+        oka_yaw < -44.0,
+        "Oka left mirror must clear -42 deg left A-pillar (yaw={oka_yaw})"
+    );
+
+    // (b) Exact shell locking on Cylinder (`hypot(x, y) == radius`) and Cube (`max(|x|,|y|,|z|) == half_extent`),
+    //     and ZERO parallax drift between mirror center and an adjacent shell point under head sway!
+    assert!(
+        (zil_lc.x.hypot(zil_lc.y) - 1.75).abs() < 1e-4,
+        "cylinder mirror center must lie on cab_radius=1.75 (got {})",
+        zil_lc.x.hypot(zil_lc.y)
+    );
+    assert!(
+        (oka_lc.x.hypot(oka_lc.y) - 2.406).abs() < 1e-4,
+        "Oka mirror center must lie on cab_radius=2.406"
+    );
+    let zil_cube = CabinMirrorShell::Cube { half_extent: 1.75 };
+    let zil_l_cube = resolve_modern_side_mirror_quad(
+        zil_p0, zil_eye, zil_w, 60.0, true, false, 1080, zil_cube, None, None, None,
+    )
+    .expect("ZIL cube left quad");
+    let cube_lc = center_of(zil_l_cube.glass_corners);
+    let max_c = cube_lc.x.abs().max(cube_lc.y.abs()).max(cube_lc.z.abs());
+    assert!(
+        (max_c - 1.75).abs() < 1e-4,
+        "CubeMap mirror center must lie on cube face half_extent=1.75 (got {max_c})"
+    );
+
+    // Verify zero relative drift under head translation `delta_head` against a coincident window point on the shell.
+    let proj_mat = build_perspective_proj(1.6, 1.2, false, Some(16.0 / 9.0));
+    let project_px = |p: Vec3, head_offset: Vec3| -> (f32, f32) {
+        let cam = VisibilityCamera {
+            view_mat: Mat3x4::translation(head_offset).inverse(),
+            proj_mat,
+            viewport_width: 1280,
+            viewport_height: 720,
+            near_z: 0.05,
+            far_z: 50.0,
+            has_d3d_device: true,
+            ..VisibilityCamera::default()
+        };
+        let rv = PortalViewState::from_camera(&cam);
+        let dvp = rv.to_device_viewport(&rv, [0, 0, 1280, 720]);
+        let (v4, _) = build_d3d_camera_matrices(&rv.cam_view_mat, &rv.proj_mat, rv.near_z, None);
+        let vx = v4[0] * p.x + v4[4] * p.y + v4[8] * p.z + v4[12];
+        let vy = v4[1] * p.x + v4[5] * p.y + v4[9] * p.z + v4[13];
+        let vz = v4[2] * p.x + v4[6] * p.y + v4[10] * p.z + v4[14];
+        let cx =
+            dvp.proj_4x4[0] * vx + dvp.proj_4x4[4] * vy + dvp.proj_4x4[8] * vz + dvp.proj_4x4[12];
+        let cy =
+            dvp.proj_4x4[1] * vx + dvp.proj_4x4[5] * vy + dvp.proj_4x4[9] * vz + dvp.proj_4x4[13];
+        let cw =
+            dvp.proj_4x4[3] * vx + dvp.proj_4x4[7] * vy + dvp.proj_4x4[11] * vz + dvp.proj_4x4[15];
+        (
+            (cx / cw * 0.5 + 0.5) * 1280.0,
+            (0.5 - cy / cw * 0.5) * 720.0,
+        )
+    };
+    // Compute cylinder-wall reference point independently of `zil_lc`'s radius so any shell-lock
+    // regression produces non-zero drift under sway.
+    let d = zil_lc.normalized();
+    let shell_window_pt = d * (1.75 / d.x.hypot(d.y));
+    // Sway perpendicular to the left-mirror ray so both X and Y shift substantially on screen.
+    let sway = Vec3::new(0.08, 0.06, 0.14);
+    let (mx0, my0) = project_px(zil_lc, Vec3::ZERO);
+    let (mx1, my1) = project_px(zil_lc, sway);
+    let (wx0, wy0) = project_px(shell_window_pt, Vec3::ZERO);
+    let (wx1, wy1) = project_px(shell_window_pt, sway);
+    assert!(
+        (mx1 - mx0).abs() > 15.0 && (my1 - my0).abs() > 15.0,
+        "sway must visibly shift mirror and window frame (dx={}, dy={})",
+        mx1 - mx0,
+        my1 - my0
+    );
+    assert!(((mx1 - wx1) - (mx0 - wx0)).abs() < 1e-3);
+    assert!(((my1 - wy1) - (my0 - wy0)).abs() < 1e-3);
+    // Contrast: an unlocked mirror at 1.6x depth drifts strongly relative to the shell on the same bump!
+    let unlocked_pt = zil_lc * 1.6;
+    let (ux0, uy0) = project_px(unlocked_pt, Vec3::ZERO);
+    let (ux1, uy1) = project_px(unlocked_pt, sway);
+    assert!(
+        ((ux1 - wx1) - (ux0 - wx0)).abs() > 8.0 && ((uy1 - wy1) - (uy0 - wy0)).abs() > 8.0,
+        "unlocked depth must exhibit measurable sway parallax drift against the cabin shell"
+    );
+
+    // (c) Physical distance calibrated to CABINES.B3D L/R window perspective (`~2.5-2.85x` on wide
+    //     trucks, `~1.8x` on vans/cars) keeps identical mirrors occupying ~50% of both side windows
+    //     across ALL trucks and cars — including Volvo/Offroad where retail `tvCameraPosition1`
+    //     sits farther than `tvCameraPosition3`!
+    let ang_h_l = zil_l.glass_h / (zil_lc.length() as f32);
+    let ang_h_r = zil_r.glass_h / (zil_rc.length() as f32);
+    assert!(
+        ang_h_l / ang_h_r > 2.85 && ang_h_l / ang_h_r < 3.25,
+        "ZIL left mirror must be ~3.0x angularly larger than right to match CABINES.B3D windows (L={ang_h_l}, R={ang_h_r}, ratio={})",
+        ang_h_l / ang_h_r
+    );
+    assert!(
+        (zil_l.bezel_u_max - 166.0 / 169.0).abs() < 1e-5,
+        "hi-res left bezel must crop retail m16\\mirrlh.msk x=168 garbage line"
+    );
+    assert!((zil_r.bezel_u_max - 1.0).abs() < 1e-6);
+    // Volvo (retail `|p0-ov|=2.68 > |p2-ov|=2.35`) must STILL have a ~2.4x larger left mirror.
+    let volvo_eye = Vec3::new(-0.54, 2.05, 0.78);
+    let volvo_l = resolve_modern_side_mirror_quad(
+        Vec3::new(-2.25, 3.82, 0.10),
+        volvo_eye,
+        2.47,
+        60.0,
+        true,
+        false,
+        1080,
+        zil_cyl,
+        None,
+        None,
+        None,
+    )
+    .expect("Volvo left");
+    let volvo_r = resolve_modern_side_mirror_quad(
+        Vec3::new(1.60, 2.38, 0.58),
+        volvo_eye,
+        2.47,
+        -60.0,
+        false,
+        false,
+        1080,
+        zil_cyl,
+        None,
+        remapped_retail_mirror_pitch(
+            Vec3::new(-2.25, 3.82, 0.10),
+            volvo_eye,
+            2.47,
+            60.0,
+            true,
+            false,
+        ),
+        None,
+    )
+    .expect("Volvo right");
+    let volvo_ang_l = volvo_l.glass_h / (center_of(volvo_l.glass_corners).length() as f32);
+    let volvo_ang_r = volvo_r.glass_h / (center_of(volvo_r.glass_corners).length() as f32);
+    assert!(
+        volvo_ang_l / volvo_ang_r > 2.3,
+        "Volvo left mirror must stay ~2.4x larger than right despite long retail p0 ray (ratio={})",
+        volvo_ang_l / volvo_ang_r
+    );
+
+    // `BUS` (`cab=Mercedes`) and `GAZELLE` (`cab=Gazel`) in `category == 0` inherit full-size
+    // truck side mirrors from their truck donor cabins (`MERCEDES` / `SOBOL`), while true cars do not.
+    let mut catalog = CarTypeCatalog {
+        type_groups: [5, 0, 3, 5, 5, 5, 5, 5],
+        records: vec![CarTypeRecord::default(); 5],
+        cache_valid: true,
+    };
+    catalog.records[0].cab_cl_name = "Gazel".to_owned();
+    catalog.records[1].cab_cl_name = "Mercedes".to_owned();
+    catalog.records[2].cab_cl_name = "BMW".to_owned();
+    catalog.records[3].cab_cl_name = "Gazel".to_owned(); // SOBOL (cat 1)
+    catalog.records[4].cab_cl_name = "Mercedes".to_owned(); // MERCEDES (cat 1)
+    assert!(cabin_has_truck_donor(&catalog, "Gazel"));
+    assert!(cabin_has_truck_donor(&catalog, "Mercedes"));
+    assert!(!cabin_has_truck_donor(&catalog, "BMW"));
+    assert!(!cabin_has_truck_donor(&catalog, ""));
+
+    // (d) CubeMap `[MIRROR_L]`/`[MIRROR_R]` overrides, `enabled = false` suppression, and small-width
+    //     RTT aspect preservation when `width = 0.04` on `half_extent = 0.5` yields `glass_w < 0.05`.
+    let disabled = CubeMapMirrorOverride {
+        enabled: false,
+        ..CubeMapMirrorOverride::default()
+    };
+    assert!(
+        resolve_modern_side_mirror_quad(
+            zil_p2,
+            zil_eye,
+            zil_w,
+            -65.0,
+            false,
+            false,
+            1080,
+            zil_cube,
+            Some(disabled),
+            zil_pit_l,
+            None,
+        )
+        .is_none(),
+        "enabled = false must suppress mirror cleanly"
+    );
+    let compact_ov = CubeMapMirrorOverride {
+        enabled: true,
+        yaw_deg: Some(-52.0),
+        pitch_deg: Some(-6.0),
+        width: Some(0.04),
+        height: Some(0.12),
+        tilt_deg: Some(12.0),
+    };
+    let compact_q = resolve_modern_side_mirror_quad(
+        zil_p0,
+        zil_eye,
+        zil_w,
+        60.0,
+        true,
+        false,
+        1080,
+        CabinMirrorShell::Cube { half_extent: 0.5 },
+        Some(compact_ov),
+        None,
+        None,
+    )
+    .expect("compact CubeMap override quad");
+    let compact_c = center_of(compact_q.glass_corners);
+    let (ov_yaw, ov_pit) = yaw_pitch_deg(compact_c);
+    assert!((ov_yaw - (-52.0)).abs() < 1e-3);
+    assert!((ov_pit - (-6.0)).abs() < 1e-3);
+    assert!(
+        (compact_c
+            .x
+            .abs()
+            .max(compact_c.y.abs())
+            .max(compact_c.z.abs())
+            - 0.5)
+            .abs()
+            < 1e-4
+    );
+    assert!(
+        compact_q.glass_w < 0.05,
+        "width=0.04 on half_extent=0.5 exercises glass_w < 0.05 (got {})",
+        compact_q.glass_w
+    );
+    let fov_w = (compact_q.glass_h / compact_q.glass_w.max(1e-4)).clamp(0.25, 4.0);
+    assert!(
+        (fov_w - 3.0).abs() < 1e-4,
+        "relaxed phys_w.max(1e-4) denominator must preserve exact 0.12/0.04 = 3.0 aspect (got {fov_w})"
+    );
+
+    // (e) Corrupt/wrong-sign/out-of-range neck angles, `lk_y <= 0.1` fallback, and degenerate rays.
+    assert_eq!(sanitize_neck_angle_deg(60.0, true), 60.0);
+    assert_eq!(sanitize_neck_angle_deg(-60.0, true), 60.0);
+    assert_eq!(sanitize_neck_angle_deg(5.0, true), 60.0);
+    assert_eq!(sanitize_neck_angle_deg(500.0, true), 60.0);
+    assert_eq!(sanitize_neck_angle_deg(f32::NAN, true), 60.0);
+    assert_eq!(sanitize_neck_angle_deg(-75.0, false), -75.0);
+    assert_eq!(sanitize_neck_angle_deg(75.0, false), -65.0);
+    assert_eq!(sanitize_neck_angle_deg(-5.0, false), -65.0);
+    assert_eq!(sanitize_neck_angle_deg(-300.0, false), -65.0);
+    assert_eq!(sanitize_neck_angle_deg(f32::INFINITY, false), -65.0);
+
+    let behind = Vec3::new(0.0, -2.0, -0.5);
+    assert_eq!(
+        remap_retail_mirror_ray(behind, 60.0),
+        behind,
+        "lk_y <= 0.1 must fall back to raw eye_to_mirror"
+    );
+    let zero_out = side_mirror_outward_offset(false, zil_w);
+    assert!(
+        resolve_modern_side_mirror_quad(
+            Vec3::new(zero_out, 0.0, 0.0),
+            Vec3::ZERO,
+            zil_w,
+            60.0,
+            true,
+            false,
+            1080,
+            zil_cyl,
+            None,
+            None,
+            None,
+        )
+        .is_none(),
+        "zero ray must return None instead of placing mirror at eye origin"
+    );
+    assert!(
+        resolve_modern_side_mirror_quad(
+            Vec3::new(f32::NAN, 1.0, 0.0),
+            Vec3::ZERO,
+            zil_w,
+            60.0,
+            true,
+            false,
+            1080,
+            zil_cyl,
+            None,
+            None,
+            None,
+        )
+        .is_none(),
+        "NaN ray must return None"
+    );
+
+    // Extreme CubeMap yaw/tilt overrides must never collapse edge-on or flip left-to-right.
+    for (is_left, yaw_deg, tilt_deg) in [(false, 120.0_f32, 18.0_f32), (true, -50.0, -50.0)] {
+        let ov = CubeMapMirrorOverride {
+            enabled: true,
+            yaw_deg: Some(yaw_deg),
+            pitch_deg: Some(0.0),
+            width: None,
+            height: None,
+            tilt_deg: Some(tilt_deg),
+        };
+        let q = resolve_modern_side_mirror_quad(
+            zil_p0,
+            zil_eye,
+            zil_w,
+            60.0,
+            is_left,
+            false,
+            1080,
+            zil_cube,
+            Some(ov),
+            None,
+            None,
+        )
+        .expect("extreme override quad");
+        let qc = center_of(q.glass_corners);
+        let anchor_yaw = qc.x.atan2(qc.y);
+        let r_cam = Vec3::new(anchor_yaw.cos(), -anchor_yaw.sin(), 0.0);
+        let r_quad = Vec3::new(
+            q.glass_corners[1][0] - q.glass_corners[0][0],
+            q.glass_corners[1][1] - q.glass_corners[0][1],
+            0.0,
+        )
+        .normalized();
+        let facing_dot = r_quad.x * r_cam.x + r_quad.y * r_cam.y;
+        assert!(
+            facing_dot >= 75.0_f32.to_radians().cos() - 1e-4,
+            "mirror quad must stay front-facing (is_left={is_left}, yaw={yaw_deg}, tilt={tilt_deg}, dot={facing_dot})"
+        );
+    }
+
+    // Invalid/zero/infinite base vehicle rays paired with full yaw+pitch override without explicit
+    // width/height still use finite physical cab distance (never blow up 7x or collapse to 0x0).
+    let full_dir_ov = CubeMapMirrorOverride {
+        enabled: true,
+        yaw_deg: Some(-48.0),
+        pitch_deg: Some(-8.0),
+        width: None,
+        height: None,
+        tilt_deg: None,
+    };
+    let expected_phys_d = physical_side_mirror_distance(zil_w, true, false);
+    for bad_pt in [
+        Vec3::new(zero_out, 0.0, 0.0),
+        Vec3::new(f32::NAN, 1.0, 0.0),
+        Vec3::new(f32::INFINITY, 1.0, 0.0),
+    ] {
+        let q = resolve_modern_side_mirror_quad(
+            bad_pt,
+            zil_eye,
+            zil_w,
+            60.0,
+            true,
+            false,
+            1080,
+            zil_cube,
+            Some(full_dir_ov),
+            None,
+            None,
+        )
+        .expect("full yaw+pitch override with bad base ray");
+        let sd = center_of(q.glass_corners).length() as f32;
+        assert!((q.glass_w - 0.18 * (sd / expected_phys_d)).abs() < 1e-4);
+        assert!((q.glass_h - 0.44 * (sd / expected_phys_d)).abs() < 1e-4);
+    }
+
+    // Manual `[MIRROR_L]`/`[MIRROR_R]` `yaw_deg`/`pitch_deg` overrides must remain authoritative
+    // and never be nudged by `CabinWindowMap`, even if the target cell is opaque.
+    let mut opaque_with_hole = openkor_render::CabinWindowMap::new_opaque();
+    for pb in 25..45 {
+        for yb in 30..60 {
+            opaque_with_hole.set_clear(yb, pb, true);
+        }
+    }
+    let q_manual = resolve_modern_side_mirror_quad(
+        zil_p0,
+        zil_eye,
+        zil_w,
+        60.0,
+        true,
+        false,
+        1080,
+        zil_cube,
+        Some(full_dir_ov),
+        None,
+        Some(&opaque_with_hole),
+    )
+    .expect("manual override quad with window map");
+    let mc = center_of(q_manual.glass_corners);
+    let my = mc.x.atan2(mc.y).to_degrees();
+    let mp = mc.z.atan2(mc.x.hypot(mc.y)).to_degrees();
+    assert!((my - (-48.0)).abs() < 1e-2, "manual yaw overridden: {my}");
+    assert!((mp - (-8.0)).abs() < 1e-2, "manual pitch overridden: {mp}");
+
+    // (f) Classic `side_mirror_outward_offset` stays bit-identical.
+    assert!((side_mirror_outward_offset(true, 1.8) - 0.04).abs() < 1e-6);
+}
+
+#[test]
+fn retail_cabin_window_map_clears_peterbilt_international_mack_bus_and_gazelle_mirrors() {
+    use super::renderer::{
+        CabinMirrorShell, build_retail_cabin_window_map, cabin_has_truck_donor,
+        inspect_retail_cylinder_cabin, physical_side_mirror_distance, remapped_retail_mirror_pitch,
+        resolve_modern_side_mirror_quad, sanitize_neck_angle_deg,
+        side_mirror_angular_half_extents_deg,
+    };
+    use openkor_render::SceneAssetBank;
+    use openkor_scene::SceneGraph;
+    use openkor_vfs::HostFs;
+    use openkor_world::catalog::CarTypeCatalog;
+
+    let gdir = std::env::var_os("OPENKOR_GAME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(game_dir);
+    if !gdir.join("COMMON/CABINES.B3D").is_file() {
+        return;
+    }
+    let vfs = HostFs::with_root(&gdir);
+    let cab_b3d = vfs.read("COMMON/CABINES.B3D").expect("CABINES.B3D");
+    let cab_res = vfs.read("COMMON/CABINES.RES").expect("CABINES.RES");
+    let mut graph = SceneGraph::new();
+    let cluster = graph
+        .load_cluster_bytes("CABINES", &cab_b3d, Some(&cab_res), None)
+        .expect("load CABINES cluster");
+    let mut assets = SceneAssetBank::new();
+    assets
+        .register_cluster_from_vfs(cluster, &vfs, "COMMON/CABINES.RES", true)
+        .expect("register CABINES.RES");
+
+    let tech_bytes = vfs.read("vehicle.tech").expect("vehicle.tech");
+    let catalog = CarTypeCatalog::parse_vehicle_tech(&tech_bytes).expect("parse vehicle.tech");
+
+    let center_of = |corners: [[f32; 3]; 4]| -> Vec3 {
+        let mut s = [0.0_f32; 3];
+        for c in &corners {
+            s[0] += c[0] * 0.25;
+            s[1] += c[1] * 0.25;
+            s[2] += c[2] * 0.25;
+        }
+        Vec3::new(s[0], s[1], s[2])
+    };
+
+    let mut checked_vehicles = 0usize;
+    for (idx, rec) in catalog.records.iter().enumerate() {
+        let cab_prefix = rec.cab_cl_name.trim();
+        if cab_prefix.is_empty() {
+            continue;
+        }
+        let cab_node_name = format!("{cab_prefix}Cab");
+        let Some(cab_root) = graph.find_by_name(&cab_node_name) else {
+            continue;
+        };
+        let (Some(p0_arr), Some(p2_arr)) = (rec.point(0), rec.point(2)) else {
+            continue;
+        };
+        let info = inspect_retail_cylinder_cabin(&graph, cab_root);
+        let wm =
+            build_retail_cabin_window_map(&graph, cab_root, info.cab_radius, &assets, Some(&vfs))
+                .unwrap_or_else(|| panic!("missing window map for {cab_node_name}"));
+
+        // Approximate retail eye after `av_sink` using wheel rest height.
+        let rest_z = rec.wheel_mounts_424[0][2] - rec.wheel_radius;
+        let h = rec.cg_offset_396[2] - rest_z;
+        let drop = if h <= 1.5 {
+            0.0
+        } else if h >= 3.0 {
+            1.0
+        } else {
+            (h - 1.5) * (2.0 / 3.0)
+        };
+        let eye = Vec3::new(
+            rec.cg_offset_396[0],
+            rec.cg_offset_396[1],
+            rec.cg_offset_396[2] - drop,
+        );
+        let p0 = Vec3::new(p0_arr[0], p0_arr[1], p0_arr[2]);
+        let p2 = Vec3::new(p2_arr[0], p2_arr[1], p2_arr[2]);
+        let nl = sanitize_neck_angle_deg(rec.gauge_params_2056[15], true);
+        let nr = sanitize_neck_angle_deg(rec.gauge_params_2056[21], false);
+        let cat0 = catalog.category_of(idx as i32) == Some(0);
+        let passenger = cat0 && !cabin_has_truck_donor(&catalog, cab_prefix);
+        let shell = CabinMirrorShell::Cylinder {
+            radius: info.cab_radius,
+        };
+        let pit_l = remapped_retail_mirror_pitch(p0, eye, rec.bbox_size[0], nl, true, passenger);
+        let q_l_raw = resolve_modern_side_mirror_quad(
+            p0,
+            eye,
+            rec.bbox_size[0],
+            nl,
+            true,
+            passenger,
+            1080,
+            shell,
+            None,
+            None,
+            None,
+        )
+        .expect("raw left mirror quad");
+        let q_r_raw = resolve_modern_side_mirror_quad(
+            p2,
+            eye,
+            rec.bbox_size[0],
+            nr,
+            false,
+            passenger,
+            1080,
+            shell,
+            None,
+            pit_l,
+            None,
+        )
+        .expect("raw right mirror quad");
+        let q_l = resolve_modern_side_mirror_quad(
+            p0,
+            eye,
+            rec.bbox_size[0],
+            nl,
+            true,
+            passenger,
+            1080,
+            shell,
+            None,
+            None,
+            Some(&wm),
+        )
+        .expect("left mirror quad");
+        let q_r = resolve_modern_side_mirror_quad(
+            p2,
+            eye,
+            rec.bbox_size[0],
+            nr,
+            false,
+            passenger,
+            1080,
+            shell,
+            None,
+            pit_l,
+            Some(&wm),
+        )
+        .expect("right mirror quad");
+
+        // Already-clear mirrors must remain untouched; blocked ones must clear to >=85%.
+        for (side_name, q_raw, q, is_left) in
+            [("L", q_l_raw, q_l, true), ("R", q_r_raw, q_r, false)]
+        {
+            let c_raw = center_of(q_raw.glass_corners);
+            let y_raw = c_raw.x.atan2(c_raw.y).to_degrees();
+            let p_raw = c_raw.z.atan2(c_raw.x.hypot(c_raw.y)).to_degrees();
+            let c = center_of(q.glass_corners);
+            let y_deg = c.x.atan2(c.y).to_degrees();
+            let p_deg = c.z.atan2(c.x.hypot(c.y)).to_degrees();
+            let d = physical_side_mirror_distance(rec.bbox_size[0], is_left, passenger);
+            let (hw_deg, hh_deg) = side_mirror_angular_half_extents_deg(
+                y_raw.to_radians(),
+                d,
+                is_left,
+                passenger,
+                None,
+            );
+            let vis_raw = wm.box_visibility(y_raw, p_raw, hw_deg, hh_deg);
+            let vis = wm.box_visibility(y_deg, p_deg, hw_deg, hh_deg);
+            if vis_raw >= 0.90 {
+                assert!(
+                    (y_deg - y_raw).abs() < 1e-3 && (p_deg - p_raw).abs() < 1e-3,
+                    "{} ({cab_node_name}) {side_name} already clear ({:.0}%) must not shift",
+                    rec.tech_name,
+                    vis_raw * 100.0
+                );
+            }
+            assert!(
+                vis >= 0.85,
+                "{} ({cab_node_name}) {side_name} mirror must clear A-pillar/frame (raw yaw={y_raw:.1}, pitch={p_raw:.1}, vis={:.0}% -> yaw={y_deg:.1}, pitch={p_deg:.1}, vis={:.0}%)",
+                rec.tech_name,
+                vis_raw * 100.0,
+                vis * 100.0
+            );
+        }
+        checked_vehicles += 1;
+    }
+    assert!(
+        checked_vehicles >= 28,
+        "expected >= 28 retail vehicles with cabins, checked {checked_vehicles}"
+    );
+}
+
 fn build_synthetic_test_cabin_glb() -> Vec<u8> {
     // Minimal valid GLB v2 in glTF Y-up space with:
     // - `CabBody`: opaque dark-slate dashboard box in front of driver (+Y in Z-up -> -Z in glTF)

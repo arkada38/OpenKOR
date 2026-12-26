@@ -48,11 +48,15 @@ use fx::{
 
 pub(super) mod fx;
 pub(super) mod passes;
-use passes::{MirrorPassCtx, MirrorSubviewSpec, RenderFrameCtx};
 #[cfg(test)]
 pub(super) use passes::{
-    aabb_intersects_clip_frustum, build_retail_3d_side_mirror_quad, side_mirror_rtt_size,
+    CabinMirrorShell, aabb_intersects_clip_frustum, build_retail_3d_side_mirror_quad,
+    build_retail_cabin_window_map, cabin_has_truck_donor, inspect_retail_cylinder_cabin,
+    physical_side_mirror_distance, remap_retail_mirror_ray, remapped_retail_mirror_pitch,
+    resolve_modern_side_mirror_quad, sanitize_neck_angle_deg, side_mirror_angular_half_extents_deg,
+    side_mirror_rtt_size,
 };
+use passes::{MirrorPassCtx, MirrorSubviewSpec, RenderFrameCtx};
 
 enum RenderPassMode<'a> {
     Live {
@@ -1535,6 +1539,7 @@ impl LiveWorldRenderer {
         let res = self
             .assets
             .reload_materials_and_pbr(engine, vfs, "materials.ini");
+        self.retail_cylinder_cache.clear();
         self.material_overrides_loaded = true;
         if self.classic_mode {
             self.cabin_3d.unload_all(engine);

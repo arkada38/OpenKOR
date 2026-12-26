@@ -1,0 +1,8 @@
+## ADDED Requirements
+
+### Requirement: Optional `[MIRROR_L]` and `[MIRROR_R]` Overrides in `CubeMapCabinManifest`
+`CubeMapCabinManifest` (`COMMON/cabs/<Prefix>/cabin_cube.ini`, keeping `schema_version = 1` backward-compatible) SHALL parse optional `[MIRROR_L]` and `[MIRROR_R]` sections (`enabled`, `yaw_deg` `+right`/`-left`, `pitch_deg` `+up`/`-down`, `width`/`height` in meters at `1.0 m` reference distance, `tilt_deg` positive = inward toe-in) via `openkor-formats::ini`, clamping finite floats, defaulting `enabled = true`, and exposing active overrides read-only on `CubeMapCabinBank`.
+
+#### Scenario: Manifest parses optional mirror sections, preserves backward compatibility, and rejects invalid floats safely
+- **WHEN** `CubeMapCabinManifest::parse` parses (1) an existing `schema_version = 1` `cabin_cube.ini` with no mirror sections (or an empty `[MIRROR_L]` section containing none of the 6 keys), (2) a manifest with `[MIRROR_L]` (`yaw_deg`, `pitch_deg`, `width`, `height`, `tilt_deg`, omitting `enabled`) and `[MIRROR_R]` (`enabled = 0`), and (3) a manifest with out-of-range or non-numeric optional float keys
+- **THEN** (1) returns `mirror_left = None` and `mirror_right = None` with zero error, (2) returns exact clamped `CubeMapMirrorOverride` values with `enabled = true` for left and `enabled = false` for right while `CubeMapCabinBank::active_mirror_override` exposes them read-only and updates them on `Ctrl+F5` / auto-reload, and (3) clamps out-of-range finite floats (`yaw_deg` `[-170, 170]`, `pitch_deg` `[-60, 60]`, `width` `[0.04, 0.60]`, `height` `[0.04, 0.80]`, `tilt_deg` `[-60, 60]`) and safely ignores non-finite/malformed keys without failing cabin load

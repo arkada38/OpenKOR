@@ -157,13 +157,449 @@ impl CubeMapFace {
     }
 }
 
-/// Parsed optional `COMMON/cabs/<Prefix>/cabin_cube.ini` (`[CUBEMAP]` section).
+/// Compact 1°-resolution angular transparency map (`240 × 70 = 16,800` cells) covering
+/// `yaw ∈ [-120°, +120°)` (`-` = left, `+` = right) and `pitch ∈ [-35°, +35°)` (`-` = down,
+/// `+` = up).
+///
+/// Built once per cabin on load (from retail `CABINES.B3D`/`CABINES.RES` cylinder cutout tiles
+/// or `CubeMapCabinBank` face PNGs) so Modern 3D side mirrors automatically clear A-pillars and
+/// door/roof frames (`Peterbilt`, `International`, `Mack`, `Bus`, `Gazelle`, sloped cars) while
+/// leaving already-clear mirrors (`Zil`, `Kamaz`, `Scania`, `Volvo`, `Storm`) untouched.
+#[derive(Debug, Clone)]
+pub struct CabinWindowMap {
+    /// Row-major `[pitch_bin * YAW_BINS + yaw_bin]`: `true` = transparent glass (`alpha < 128`).
+    clear: Vec<bool>,
+}
+
+impl CabinWindowMap {
+    pub const YAW_MIN_DEG: i32 = -120;
+    pub const YAW_BINS: usize = 240;
+    pub const PITCH_MIN_DEG: i32 = -35;
+    pub const PITCH_BINS: usize = 70;
+
+    /// Creates an all-opaque map (used by CubeMap face sampling, which paints transparent texels).
+    #[must_use]
+    pub fn new_opaque() -> Self {
+        Self {
+            clear: vec![false; Self::PITCH_BINS * Self::YAW_BINS],
+        }
+    }
+
+    /// Creates an all-clear map (used by retail cylinder rasterization, where open windows have no
+    /// mesh triangles and opaque/cutout shell triangles punch out solid regions).
+    #[must_use]
+    pub fn new_clear() -> Self {
+        Self {
+            clear: vec![true; Self::PITCH_BINS * Self::YAW_BINS],
+        }
+    }
+
+    /// Marks every cell outside `[min_yaw..max_yaw] × [min_pitch..max_pitch]` opaque so mirrors
+    /// never wander past a retail cylinder shell's angular span.
+    pub fn clip_to_bounds(&mut self, min_yaw: f32, max_yaw: f32, min_pitch: f32, max_pitch: f32) {
+        for pb in 0..Self::PITCH_BINS {
+            let p = (Self::PITCH_MIN_DEG + pb as i32) as f32 + 0.5;
+            let p_in = p >= min_pitch && p <= max_pitch;
+            for yb in 0..Self::YAW_BINS {
+                let y = (Self::YAW_MIN_DEG + yb as i32) as f32 + 0.5;
+                if !(p_in && y >= min_yaw && y <= max_yaw) {
+                    self.clear[Self::idx(yb, pb)] = false;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if at least 16 angular cells are transparent glass and at least 16 are
+    /// opaque cabin structure (so an empty or unrasterized map never masquerades as valid).
+    #[must_use]
+    pub fn has_windows(&self) -> bool {
+        let clear_n = self.clear.iter().filter(|&&c| c).take(16).count();
+        let opaque_n = self.clear.iter().filter(|&&c| !c).take(16).count();
+        clear_n >= 16 && opaque_n >= 16
+    }
+
+    #[inline]
+    fn idx(yaw_bin: usize, pitch_bin: usize) -> usize {
+        pitch_bin * Self::YAW_BINS + yaw_bin
+    }
+
+    #[inline]
+    pub fn set_clear(&mut self, yaw_bin: usize, pitch_bin: usize, is_clear: bool) {
+        if yaw_bin < Self::YAW_BINS && pitch_bin < Self::PITCH_BINS {
+            self.clear[Self::idx(yaw_bin, pitch_bin)] = is_clear;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_clear_bin(&self, yaw_bin: usize, pitch_bin: usize) -> bool {
+        if yaw_bin < Self::YAW_BINS && pitch_bin < Self::PITCH_BINS {
+            self.clear[Self::idx(yaw_bin, pitch_bin)]
+        } else {
+            false
+        }
+    }
+
+    /// Builds a [`CabinWindowMap`] from loaded CubeMap face alpha masks (`true` = transparent).
+    #[must_use]
+    pub fn from_cubemap_masks(faces: &[(CubeMapFace, u32, u32, &[bool])]) -> Option<Self> {
+        if faces.is_empty() {
+            return None;
+        }
+        let mut map = Self::new_opaque();
+        for pb in 0..Self::PITCH_BINS {
+            let p_rad = ((Self::PITCH_MIN_DEG + pb as i32) as f32 + 0.5).to_radians();
+            let (sp, cp) = p_rad.sin_cos();
+            for yb in 0..Self::YAW_BINS {
+                let y_rad = ((Self::YAW_MIN_DEG + yb as i32) as f32 + 0.5).to_radians();
+                let (sy, cy) = y_rad.sin_cos();
+                let x = cp * sy;
+                let y = cp * cy;
+                let z = sp;
+                let ax = x.abs();
+                let ay = y.abs();
+                let az = z.abs();
+                let (hit_face, u, v) = if ay >= ax && ay >= az {
+                    if y >= 0.0 {
+                        (CubeMapFace::Front, 0.5 * (1.0 + x / y), 0.5 * (1.0 - z / y))
+                    } else {
+                        let my = -y;
+                        (
+                            CubeMapFace::Back,
+                            0.5 * (1.0 - x / my),
+                            0.5 * (1.0 - z / my),
+                        )
+                    }
+                } else if ax >= az {
+                    if x >= 0.0 {
+                        (CubeMapFace::Right, 0.5 * (1.0 - y / x), 0.5 * (1.0 - z / x))
+                    } else {
+                        let mx = -x;
+                        (
+                            CubeMapFace::Left,
+                            0.5 * (1.0 + y / mx),
+                            0.5 * (1.0 - z / mx),
+                        )
+                    }
+                } else if z >= 0.0 {
+                    (CubeMapFace::Top, 0.5 * (1.0 + x / z), 0.5 * (1.0 + y / z))
+                } else {
+                    let mz = -z;
+                    (
+                        CubeMapFace::Bottom,
+                        0.5 * (1.0 + x / mz),
+                        0.5 * (1.0 - y / mz),
+                    )
+                };
+                if let Some(&(_, w, h, mask)) = faces.iter().find(|(f, _, _, _)| *f == hit_face)
+                    && w > 0
+                    && h > 0
+                {
+                    let px = ((u.clamp(0.0, 1.0) * (w as f32)).floor() as u32).min(w - 1) as usize;
+                    let py = ((v.clamp(0.0, 1.0) * (h as f32)).floor() as u32).min(h - 1) as usize;
+                    if mask.get(py * (w as usize) + px).copied().unwrap_or(false) {
+                        map.set_clear(yb, pb, true);
+                    }
+                }
+            }
+        }
+        map.has_windows().then_some(map)
+    }
+
+    /// Rasterizes one cylinder-shell triangle (`p0..p2` in cab-local meters, `uv0..uv2` texture UVs)
+    /// onto the 1° `(yaw, pitch)` transparency grid. Pass `transparent_mask = None` for fully
+    /// opaque materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_cylinder_triangle(
+        &mut self,
+        p0: [f32; 3],
+        uv0: [f32; 2],
+        p1: [f32; 3],
+        uv1: [f32; 2],
+        p2: [f32; 3],
+        uv2: [f32; 2],
+        tex_w: u32,
+        tex_h: u32,
+        transparent_mask: Option<&[bool]>,
+    ) {
+        let to_yp = |p: [f32; 3]| -> Option<(f32, f32)> {
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                return None;
+            }
+            let horiz = p[0].hypot(p[1]);
+            if horiz < 1e-4 {
+                return None;
+            }
+            Some((
+                p[0].atan2(p[1]).to_degrees(),
+                p[2].atan2(horiz).to_degrees(),
+            ))
+        };
+        let (Some((y0, z0)), Some((y1, z1)), Some((y2, z2))) = (to_yp(p0), to_yp(p1), to_yp(p2))
+        else {
+            return;
+        };
+        let min_y = y0.min(y1).min(y2);
+        let max_y = y0.max(y1).max(y2);
+        if max_y - min_y > 120.0 {
+            return;
+        }
+        let min_p = z0.min(z1).min(z2);
+        let max_p = z0.max(z1).max(z2);
+        let denom = (z1 - z2) * (y0 - y2) + (y2 - y1) * (z0 - z2);
+        if denom.abs() < 1e-6 {
+            return;
+        }
+        let inv_denom = 1.0 / denom;
+
+        let yb0 = ((min_y.floor() as i32) - Self::YAW_MIN_DEG).max(0) as usize;
+        let yb1 = ((max_y.ceil() as i32) - Self::YAW_MIN_DEG).min(Self::YAW_BINS as i32 - 1);
+        let pb0 = ((min_p.floor() as i32) - Self::PITCH_MIN_DEG).max(0) as usize;
+        let pb1 = ((max_p.ceil() as i32) - Self::PITCH_MIN_DEG).min(Self::PITCH_BINS as i32 - 1);
+        if yb1 < yb0 as i32 || pb1 < pb0 as i32 {
+            return;
+        }
+        let yb1 = yb1 as usize;
+        let pb1 = pb1 as usize;
+
+        for pb in pb0..=pb1 {
+            let py = (Self::PITCH_MIN_DEG + pb as i32) as f32 + 0.5;
+            for yb in yb0..=yb1 {
+                let px = (Self::YAW_MIN_DEG + yb as i32) as f32 + 0.5;
+                let w0 = ((z1 - z2) * (px - y2) + (y2 - y1) * (py - z2)) * inv_denom;
+                let w1 = ((z2 - z0) * (px - y2) + (y0 - y2) * (py - z2)) * inv_denom;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-3 || w1 < -1e-3 || w2 < -1e-3 {
+                    continue;
+                }
+                let is_clear = if let Some(mask) = transparent_mask
+                    && tex_w > 0
+                    && tex_h > 0
+                {
+                    let raw_u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
+                    let raw_v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
+                    let u = if (-0.02..=1.02).contains(&raw_u) {
+                        raw_u.clamp(0.0, 1.0)
+                    } else {
+                        raw_u.rem_euclid(1.0)
+                    };
+                    let v = if (-0.02..=1.02).contains(&raw_v) {
+                        raw_v.clamp(0.0, 1.0)
+                    } else {
+                        raw_v.rem_euclid(1.0)
+                    };
+                    let tx = ((u * (tex_w as f32)).floor() as u32).min(tex_w - 1) as usize;
+                    let ty = ((v * (tex_h as f32)).floor() as u32).min(tex_h - 1) as usize;
+                    mask.get(ty * (tex_w as usize) + tx)
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !is_clear {
+                    self.set_clear(yb, pb, false);
+                }
+            }
+        }
+    }
+
+    /// Fraction (`0.0..=1.0`) of angular cells inside `[yaw_deg ± hw_deg] × [pitch_deg ± hh_deg]`
+    /// that are transparent glass. Out-of-grid cells count as opaque; non-finite inputs return `0.0`.
+    #[must_use]
+    pub fn box_visibility(&self, yaw_deg: f32, pitch_deg: f32, hw_deg: f32, hh_deg: f32) -> f32 {
+        if !(yaw_deg.is_finite()
+            && pitch_deg.is_finite()
+            && hw_deg.is_finite()
+            && hh_deg.is_finite())
+        {
+            return 0.0;
+        }
+        let hw = hw_deg.max(0.5);
+        let hh = hh_deg.max(0.5);
+        let raw_yb0 =
+            ((f64::from(yaw_deg) - f64::from(hw)).floor() as i64) - i64::from(Self::YAW_MIN_DEG);
+        let raw_yb1 = (((f64::from(yaw_deg) + f64::from(hw)).ceil() as i64)
+            - 1
+            - i64::from(Self::YAW_MIN_DEG))
+        .max(raw_yb0);
+        let raw_pb0 = ((f64::from(pitch_deg) - f64::from(hh)).floor() as i64)
+            - i64::from(Self::PITCH_MIN_DEG);
+        let raw_pb1 = (((f64::from(pitch_deg) + f64::from(hh)).ceil() as i64)
+            - 1
+            - i64::from(Self::PITCH_MIN_DEG))
+        .max(raw_pb0);
+        let total_n = (raw_yb1 - raw_yb0 + 1).saturating_mul(raw_pb1 - raw_pb0 + 1);
+        if total_n <= 0 {
+            return 0.0;
+        }
+        let yb0 = raw_yb0.max(0);
+        let yb1 = raw_yb1.min(Self::YAW_BINS as i64 - 1);
+        let pb0 = raw_pb0.max(0);
+        let pb1 = raw_pb1.min(Self::PITCH_BINS as i64 - 1);
+        if yb1 < yb0 || pb1 < pb0 {
+            return 0.0;
+        }
+        let mut clear_n = 0u64;
+        for pb in (pb0 as usize)..=(pb1 as usize) {
+            for yb in (yb0 as usize)..=(yb1 as usize) {
+                if self.clear[Self::idx(yb, pb)] {
+                    clear_n += 1;
+                }
+            }
+        }
+        (clear_n as f64 / total_n as f64) as f32
+    }
+
+    /// Nudges an occluded mirror `(yaw_deg, pitch_deg)` minimally outward past the A-pillar and
+    /// into the transparent side-window glass. Leaves already-clear mirrors (`vis >= 0.90`)
+    /// untouched; prefers horizontal A-pillar exit (`1.0×` cost) over vertical shifts (`2.5×` cost)
+    /// so sloped A-pillars (`Oka`, `Van`, `Fiat`, `Marera`) slide outward instead of jumping high.
+    #[must_use]
+    pub fn fit_mirror_in_window(
+        &self,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        hw_deg: f32,
+        hh_deg: f32,
+        is_left: bool,
+    ) -> (f32, f32) {
+        if !(yaw_deg.is_finite()
+            && pitch_deg.is_finite()
+            && hw_deg.is_finite()
+            && hh_deg.is_finite())
+        {
+            return (yaw_deg, pitch_deg);
+        }
+        let v0 = self.box_visibility(yaw_deg, pitch_deg, hw_deg, hh_deg);
+        if v0 >= 0.90 {
+            return (yaw_deg, pitch_deg);
+        }
+        let step_sign = if is_left { -1.0_f32 } else { 1.0_f32 };
+        let hw = hw_deg.max(0.5);
+        let hh = hh_deg.max(0.5);
+        let mut best_clear: Option<(f32, f32, f32)> = None; // (cost, yc, pc)
+        let mut best_partial: Option<(f32, f32, f32, f32)> = None; // (vis, cost, yc, pc)
+
+        for dy in 0..=28_u32 {
+            let yc = yaw_deg + step_sign * (dy as f32);
+            let raw_yb0 =
+                ((f64::from(yc) - f64::from(hw)).floor() as i64) - i64::from(Self::YAW_MIN_DEG);
+            let raw_yb1 = (((f64::from(yc) + f64::from(hw)).ceil() as i64)
+                - 1
+                - i64::from(Self::YAW_MIN_DEG))
+            .max(raw_yb0);
+            let yb0 = raw_yb0.max(0);
+            let yb1 = raw_yb1.min(Self::YAW_BINS as i64 - 1);
+            if yb1 < yb0 {
+                continue;
+            }
+            let cols = (raw_yb1 - raw_yb0 + 1) as f32;
+            let mut row_clear = [false; Self::PITCH_BINS];
+            for (pb, rc) in row_clear.iter_mut().enumerate() {
+                let mut c = 0u32;
+                for yb in (yb0 as usize)..=(yb1 as usize) {
+                    if self.clear[Self::idx(yb, pb)] {
+                        c += 1;
+                    }
+                }
+                *rc = (c as f32) / cols >= 0.85;
+            }
+            let mut pb = 0usize;
+            while pb < Self::PITCH_BINS {
+                if !row_clear[pb] {
+                    pb += 1;
+                    continue;
+                }
+                let start = pb;
+                while pb < Self::PITCH_BINS && row_clear[pb] {
+                    pb += 1;
+                }
+                let end = pb; // exclusive
+                let p_bot = (Self::PITCH_MIN_DEG + start as i32) as f32;
+                let p_top = (Self::PITCH_MIN_DEG + end as i32) as f32;
+                let span_h = p_top - p_bot;
+                if span_h < 2.0 {
+                    continue;
+                }
+                let margin = 0.5_f32;
+                let pc = if span_h >= 2.0 * (hh + margin) {
+                    pitch_deg.clamp(p_bot + hh + margin, p_top - hh - margin)
+                } else {
+                    0.5 * (p_bot + p_top)
+                };
+                let dp = (pc - pitch_deg).abs();
+                if dp > 14.0 {
+                    continue;
+                }
+                let vis = self.box_visibility(yc, pc, hw, hh);
+                let cost = (dy as f32) + dp * 2.5;
+                if vis >= 0.92 {
+                    if best_clear.is_none_or(|(bc, _, _)| cost < bc) {
+                        best_clear = Some((cost, yc, pc));
+                    }
+                } else if vis > v0 + 0.05
+                    && best_partial.is_none_or(|(bv, bc, _, _)| {
+                        vis > bv + 0.02 || (vis >= bv - 0.02 && cost < bc)
+                    })
+                {
+                    best_partial = Some((vis, cost, yc, pc));
+                }
+            }
+        }
+        if let Some((_, yc, pc)) = best_clear {
+            (yc, pc)
+        } else if let Some((_, _, yc, pc)) = best_partial {
+            (yc, pc)
+        } else {
+            (yaw_deg, pitch_deg)
+        }
+    }
+}
+
+/// Optional per-side mirror placement override parsed from `[MIRROR_L]` / `[MIRROR_R]` in
+/// `COMMON/cabs/<Prefix>/cabin_cube.ini` (backward-compatible with `schema_version = 1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubeMapMirrorOverride {
+    /// Whether this side mirror renders (`false` skips both Pass 1.5 RTT and Pass 5.25b).
+    /// Defaults to `true` when omitted.
+    pub enabled: bool,
+    /// Horizontal direction in degrees (`+` = right, `-` = left, `0` = forward `+Y`; clamped `-170..=170`).
+    pub yaw_deg: Option<f32>,
+    /// Vertical elevation in degrees (`+` = up, `-` = down; clamped `-60..=60`).
+    pub pitch_deg: Option<f32>,
+    /// Optional mirror glass width in meters at `1.0 m` reference distance (clamped `0.04..=0.60`),
+    /// scaled onto the CubeMap shell (`width * shell_dist`).
+    pub width: Option<f32>,
+    /// Optional mirror glass height in meters at `1.0 m` reference distance (clamped `0.04..=0.80`),
+    /// scaled onto the CubeMap shell (`height * shell_dist`).
+    pub height: Option<f32>,
+    /// Optional horizontal mirror-plane toe-in in degrees (positive = angled inward toward the
+    /// driver on both sides; clamped `-60..=60`).
+    pub tilt_deg: Option<f32>,
+}
+
+impl Default for CubeMapMirrorOverride {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            yaw_deg: None,
+            pitch_deg: None,
+            width: None,
+            height: None,
+            tilt_deg: None,
+        }
+    }
+}
+
+/// Parsed optional `COMMON/cabs/<Prefix>/cabin_cube.ini` (`[CUBEMAP]` + optional `[MIRROR_L]`/`[MIRROR_R]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeMapCabinManifest {
     pub schema_version: u32,
     pub allow_360: bool,
     pub backlight_gain: f32,
     pub roughness: f32,
+    pub mirror_left: Option<CubeMapMirrorOverride>,
+    pub mirror_right: Option<CubeMapMirrorOverride>,
 }
 
 impl Default for CubeMapCabinManifest {
@@ -173,12 +609,15 @@ impl Default for CubeMapCabinManifest {
             allow_360: false,
             backlight_gain: 1.4,
             roughness: 0.82,
+            mirror_left: None,
+            mirror_right: None,
         }
     }
 }
 
 impl CubeMapCabinManifest {
-    /// Parses `[CUBEMAP]` keys from `cabin_cube.ini`, rejecting unknown `schema_version` values.
+    /// Parses `[CUBEMAP]` and optional `[MIRROR_L]` / `[MIRROR_R]` sections from `cabin_cube.ini`,
+    /// rejecting unknown `schema_version` values.
     pub fn parse(text: &str) -> Result<Self, String> {
         let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
         let doc = IniDocument::parse(stripped.as_bytes());
@@ -210,8 +649,48 @@ impl CubeMapCabinManifest {
         {
             out.roughness = val.clamp(0.04, 1.0);
         }
+        out.mirror_left = parse_mirror_override_section(&doc, "MIRROR_L");
+        out.mirror_right = parse_mirror_override_section(&doc, "MIRROR_R");
         Ok(out)
     }
+}
+
+fn parse_mirror_override_section(
+    doc: &IniDocument,
+    section: &str,
+) -> Option<CubeMapMirrorOverride> {
+    let mut ov = CubeMapMirrorOverride::default();
+    let mut any_valid = false;
+    if let Some(raw_en) = doc.get_utf8(section, "enabled") {
+        ov.enabled = parse_ini_bool(&raw_en);
+        any_valid = true;
+    }
+    let parse_clamped = |key: &str, lo: f32, hi: f32| -> Option<f32> {
+        let raw = doc.get_utf8(section, key)?;
+        let val = raw.trim().parse::<f32>().ok()?;
+        val.is_finite().then_some(val.clamp(lo, hi))
+    };
+    if let Some(v) = parse_clamped("yaw_deg", -170.0, 170.0) {
+        ov.yaw_deg = Some(v);
+        any_valid = true;
+    }
+    if let Some(v) = parse_clamped("pitch_deg", -60.0, 60.0) {
+        ov.pitch_deg = Some(v);
+        any_valid = true;
+    }
+    if let Some(v) = parse_clamped("width", 0.04, 0.60) {
+        ov.width = Some(v);
+        any_valid = true;
+    }
+    if let Some(v) = parse_clamped("height", 0.04, 0.80) {
+        ov.height = Some(v);
+        any_valid = true;
+    }
+    if let Some(v) = parse_clamped("tilt_deg", -60.0, 60.0) {
+        ov.tilt_deg = Some(v);
+        any_valid = true;
+    }
+    any_valid.then_some(ov)
 }
 
 fn parse_ini_bool(raw: &str) -> bool {
@@ -271,6 +750,8 @@ struct LoadedCubeMapCabin {
     cache_key: String,
     manifest: CubeMapCabinManifest,
     faces: Vec<UploadedCubeFace>,
+    /// Precomputed 1° angular transparency map built from face PNG alpha channels on load.
+    window_map: Option<CabinWindowMap>,
     /// Deterministic map of every watched VFS path (`cabin_cube.ini` + 6 faces + PBR sidecars)
     /// to `Some((size, mtime_nanos))` when present or `None` when absent.
     tracked_files: BTreeMap<String, Option<(u64, i128)>>,
@@ -322,6 +803,23 @@ impl CubeMapCabinBank {
     #[must_use]
     pub fn active_manifest(&self) -> Option<&CubeMapCabinManifest> {
         self.active.as_ref().map(|c| &c.manifest)
+    }
+
+    /// Returns the active cabin's optional `[MIRROR_L]` / `[MIRROR_R]` override, if any.
+    #[must_use]
+    pub fn active_mirror_override(&self, is_left: bool) -> Option<CubeMapMirrorOverride> {
+        let m = &self.active.as_ref()?.manifest;
+        if is_left {
+            m.mirror_left
+        } else {
+            m.mirror_right
+        }
+    }
+
+    /// Returns the active CubeMap cabin's cached 1° angular window transparency map, if any.
+    #[must_use]
+    pub fn active_window_map(&self) -> Option<&CabinWindowMap> {
+        self.active.as_ref()?.window_map.as_ref()
     }
 
     /// Returns `true` only when `allow_360 = true` AND `back.png` is actually loaded.
@@ -624,6 +1122,7 @@ fn load_cubemap_cabin_from_vfs(
     let tracked_files = collect_tracked_metadata(vfs, prefix);
     let max_dim = engine.adapter_info().max_texture_dimension_2d.max(64);
     let mut uploaded: Vec<UploadedCubeFace> = Vec::new();
+    let mut face_masks: Vec<(CubeMapFace, u32, u32, Vec<bool>)> = Vec::new();
 
     for face in CubeMapFace::ALL {
         let stem = face.stem();
@@ -632,7 +1131,12 @@ fn load_cubemap_cabin_from_vfs(
             continue;
         }
         match upload_cube_face(engine, vfs, &base, face, max_dim) {
-            Ok(f) => uploaded.push(f),
+            Ok((f, mask_opt)) => {
+                if let Some((mw, mh, mask)) = mask_opt {
+                    face_masks.push((face, mw, mh, mask));
+                }
+                uploaded.push(f);
+            }
             Err(err) => {
                 for mut done in uploaded {
                     done.destroy(engine);
@@ -646,14 +1150,23 @@ fn load_cubemap_cabin_from_vfs(
         return Ok(None);
     }
 
+    let mask_refs: Vec<(CubeMapFace, u32, u32, &[bool])> = face_masks
+        .iter()
+        .map(|(f, w, h, m)| (*f, *w, *h, m.as_slice()))
+        .collect();
+    let window_map = CabinWindowMap::from_cubemap_masks(&mask_refs);
+
     Ok(Some(LoadedCubeMapCabin {
         prefix: prefix.to_owned(),
         cache_key: cache_key.to_owned(),
         manifest,
         faces: uploaded,
+        window_map,
         tracked_files,
     }))
 }
+
+type FaceCutoutMask = (u32, u32, Vec<bool>);
 
 fn upload_cube_face(
     engine: &mut RenderEngine,
@@ -661,7 +1174,7 @@ fn upload_cube_face(
     base: &str,
     face: CubeMapFace,
     max_dim: u32,
-) -> Result<UploadedCubeFace, String> {
+) -> Result<(UploadedCubeFace, Option<FaceCutoutMask>), String> {
     let stem = face.stem();
     let albedo_path = format!("{base}/{stem}.png");
     let raw = vfs
@@ -671,6 +1184,15 @@ fn upload_cube_face(
     let (w, h, mut rgba) =
         clamp_rgba8_to_max_dim(decoded.width, decoded.height, decoded.rgba, max_dim, true);
     let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 250);
+    let cutout_mask = has_alpha.then(|| {
+        let mask: Vec<bool> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3] < 128)
+            .collect();
+        (w, h, mask)
+    });
     let albedo = if has_alpha {
         dilate_opaque_rgb(w, h, &mut rgba, 4);
         let mip_storage = build_alpha_weighted_mip_chain(w, h, &rgba);
@@ -754,14 +1276,17 @@ fn upload_cube_face(
         }
     }
 
-    Ok(UploadedCubeFace {
-        face,
-        albedo,
-        width: w,
-        height: h,
-        has_alpha,
-        pbr_maps,
-    })
+    Ok((
+        UploadedCubeFace {
+            face,
+            albedo,
+            width: w,
+            height: h,
+            has_alpha,
+            pbr_maps,
+        },
+        cutout_mask,
+    ))
 }
 
 fn destroy_face_textures(engine: &mut RenderEngine, albedo: TextureId, pbr: &mut PbrTextureMaps) {
@@ -1289,6 +1814,10 @@ mod tests {
         let mut bank = CubeMapCabinBank::new();
         assert!(bank.ensure_loaded_for_prefix(&mut engine, &vfs, "Zil"));
         assert_eq!(bank.active_face_count(), 4);
+        assert!(
+            bank.active_window_map().is_some(),
+            "CubeMap front face top cutout must populate active_window_map"
+        );
         // 4 albedos + front_normal + front_emissive = 6 GPU textures (absent bottom/back allocate 0).
         assert_eq!(bank.active_texture_count(), 6);
         // allow_360=true in ini must stay false while back.png is absent!
@@ -1381,15 +1910,42 @@ mod tests {
         assert!(bank.has_changed_on_disk(&vfs));
         assert!(bank.reload_active(&mut engine, &vfs));
         assert_eq!(bank.active_face_count(), 5);
+        assert!(bank.active_window_map().is_some());
         assert_eq!(bank.active_texture_count(), 7);
         assert!(bank.allows_360());
         assert!(!bank.has_changed_on_disk(&vfs));
+
+        // Hot reload: updating cabin_cube.ini with [MIRROR_L]/[MIRROR_R] updates active_mirror_override!
+        assert_eq!(bank.active_mirror_override(true), None);
+        assert_eq!(bank.active_mirror_override(false), None);
+        vfs.write_with_mtime(
+            "COMMON/cabs/Zil/cabin_cube.ini",
+            b"[CUBEMAP]\nschema_version = 1\nallow_360 = 1\n\n[MIRROR_L]\nyaw_deg = -49.5\npitch_deg = -7.0\nwidth = 0.11\nheight = 0.26\ntilt_deg = 15.0\n\n[MIRROR_R]\nenabled = 0\n",
+            2_500,
+        );
+        assert!(bank.has_changed_on_disk(&vfs));
+        assert!(bank.reload_active(&mut engine, &vfs));
+        let ml = bank
+            .active_mirror_override(true)
+            .expect("left mirror override after reload");
+        assert!(ml.enabled);
+        assert_eq!(ml.yaw_deg, Some(-49.5));
+        assert_eq!(ml.pitch_deg, Some(-7.0));
+        assert_eq!(ml.width, Some(0.11));
+        assert_eq!(ml.height, Some(0.26));
+        assert_eq!(ml.tilt_deg, Some(15.0));
+        let mr = bank
+            .active_mirror_override(false)
+            .expect("right mirror override after reload");
+        assert!(!mr.enabled);
+        assert_eq!(mr.yaw_deg, None);
 
         // Mid-write corrupt PNG during hot reload must retain prior active cabin atomically!
         vfs.write_with_mtime("COMMON/cabs/Zil/front.png", b"NOT_A_PNG", 3_000);
         assert!(bank.has_changed_on_disk(&vfs));
         assert!(bank.reload_active(&mut engine, &vfs));
         assert_eq!(bank.active_face_count(), 5);
+        assert!(bank.active_window_map().is_some());
         assert_eq!(bank.active_texture_count(), 7);
 
         // Zero mtime_nanos (Android APK asset) must be a safe no-op for has_changed_on_disk.
@@ -1414,5 +1970,204 @@ mod tests {
         assert!(!bank.ensure_loaded_for_prefix(&mut engine, &vfs, "Bad"));
         assert!(!bank.has_active_cabin());
         assert_eq!(bank.active_texture_count(), 0);
+    }
+
+    #[test]
+    fn manifest_parses_optional_mirror_overrides_and_clamps_safely() {
+        // 1. Backward compatibility: no mirror sections or empty [MIRROR_L] yields None.
+        let vanilla =
+            CubeMapCabinManifest::parse("[CUBEMAP]\nschema_version = 1\n\n[MIRROR_L]\n").unwrap();
+        assert_eq!(vanilla.mirror_left, None);
+        assert_eq!(vanilla.mirror_right, None);
+
+        // 2. Valid overrides default enabled = true when omitted, clamp out-of-range finite floats,
+        //    and safely ignore malformed/non-finite floats.
+        let parsed = CubeMapCabinManifest::parse(
+            "[CUBEMAP]\nschema_version = 1\n\
+             [MIRROR_L]\nyaw_deg = -250.0\npitch_deg = 95.0\nwidth = 0.01\nheight = 5.0\ntilt_deg = -90.0\n\
+             [MIRROR_R]\nenabled = false\nyaw_deg = NaN\npitch_deg = inf\nwidth = nope\nheight = 0.22\n",
+        )
+        .unwrap();
+        let ml = parsed.mirror_left.expect("mirror_left");
+        assert!(ml.enabled);
+        assert_eq!(ml.yaw_deg, Some(-170.0));
+        assert_eq!(ml.pitch_deg, Some(60.0));
+        assert_eq!(ml.width, Some(0.04));
+        assert_eq!(ml.height, Some(0.80));
+        assert_eq!(ml.tilt_deg, Some(-60.0));
+
+        let mr = parsed.mirror_right.expect("mirror_right");
+        assert!(!mr.enabled);
+        assert_eq!(mr.yaw_deg, None);
+        assert_eq!(mr.pitch_deg, None);
+        assert_eq!(mr.width, None);
+        assert_eq!(mr.height, Some(0.22));
+        assert_eq!(mr.tilt_deg, None);
+
+        // 3. Section containing solely malformed floats yields None rather than a bogus override.
+        let only_bad = CubeMapCabinManifest::parse(
+            "[CUBEMAP]\nschema_version = 1\n[MIRROR_L]\nyaw_deg = abc\nwidth = NaN\n",
+        )
+        .unwrap();
+        assert_eq!(only_bad.mirror_left, None);
+    }
+
+    #[test]
+    fn cabin_window_map_clears_a_pillars_and_leaves_clear_mirrors_untouched() {
+        let mut map = CabinWindowMap::new_opaque();
+        // Right side window at yaw [+72..+100], pitch [-12..+8] (right A-pillar blocks +66..+71).
+        for pb in 0..CabinWindowMap::PITCH_BINS {
+            let p = CabinWindowMap::PITCH_MIN_DEG + pb as i32;
+            for yb in 0..CabinWindowMap::YAW_BINS {
+                let y = CabinWindowMap::YAW_MIN_DEG + yb as i32;
+                // Sloped A-pillar at bottom (+72 at pitch <= 0, +68 at pitch > 5).
+                let pillar_edge = if p <= 0 { 72 } else { 70 };
+                if (pillar_edge..=100).contains(&y) && (-12..=8).contains(&p) {
+                    map.set_clear(yb, pb, true);
+                }
+            }
+        }
+        assert!(map.has_windows());
+        // Already-clear mirror at (+82, -3) stays untouched.
+        assert_eq!(
+            map.fit_mirror_in_window(82.0, -3.0, 2.0, 3.5, false),
+            (82.0, -3.0)
+        );
+
+        // Peterbilt-style mirror behind right A-pillar at (+69, -3) must shift minimally outward
+        // horizontally (preferring +5..6 deg outward over jumping +10 deg upward!).
+        let (yr, pr) = map.fit_mirror_in_window(69.0, -3.0, 2.0, 3.5, false);
+        assert!(
+            (74.0..=76.0).contains(&yr),
+            "expected minimal outward shift past +72 pillar (got yaw={yr})"
+        );
+        assert!(
+            (pr - (-3.0)).abs() <= 1.0,
+            "horizontal exit must keep natural mirror height instead of jumping up (got pitch={pr})"
+        );
+        assert!(map.box_visibility(yr, pr, 2.0, 3.5) >= 0.92);
+
+        // Mirror sitting above the top roof edge (+82, +9) clamps vertically down into the window
+        // (window bins [-12..=8] span [-12.0, +9.0), so `9.0 - 3.5 - 0.5 = 5.0`).
+        let (yr2, pr2) = map.fit_mirror_in_window(82.0, 9.0, 2.0, 3.5, false);
+        assert_eq!(yr2, 82.0);
+        assert!(
+            (2.0..=5.5).contains(&pr2),
+            "expected vertical clamp into window (got {pr2})"
+        );
+        assert!(map.box_visibility(yr2, pr2, 2.0, 3.5) >= 0.92);
+    }
+
+    #[test]
+    fn cabin_window_map_cubemap_faces_cylinder_raster_and_border_bounds() {
+        // 1. `from_cubemap_masks`: Front (+Y), Left (-X), Right (+X) sign conventions.
+        let mut front = vec![false; 8 * 8];
+        let mut left = vec![false; 8 * 8];
+        let mut right = vec![false; 8 * 8];
+        // Front: top-right quadrant clear (yaw > 0, pitch > 0).
+        for y in 0..4 {
+            for x in 4..8 {
+                front[y * 8 + x] = true;
+            }
+        }
+        // Left: full face clear (yaw around -90 deg).
+        left.fill(true);
+        // Right: upper half clear (yaw around +90 deg, pitch > 0).
+        for y in 0..4 {
+            for x in 0..8 {
+                right[y * 8 + x] = true;
+            }
+        }
+        let cm_map = CabinWindowMap::from_cubemap_masks(&[
+            (CubeMapFace::Front, 8, 8, &front),
+            (CubeMapFace::Left, 8, 8, &left),
+            (CubeMapFace::Right, 8, 8, &right),
+        ])
+        .expect("cubemap window map");
+        assert!(cm_map.box_visibility(20.0, 15.0, 4.0, 4.0) > 0.95);
+        assert!(cm_map.box_visibility(-20.0, 15.0, 4.0, 4.0) < 0.05);
+        assert!(cm_map.box_visibility(-80.0, 0.0, 5.0, 5.0) > 0.95);
+        assert!(cm_map.box_visibility(80.0, 15.0, 5.0, 5.0) > 0.95);
+        assert!(cm_map.box_visibility(80.0, -15.0, 5.0, 5.0) < 0.05);
+
+        // 2. Border clamping & non-finite guards: hanging past +120 deg must NOT inflate visibility.
+        let border_vis = cm_map.box_visibility(122.0, 15.0, 4.0, 4.0);
+        assert!(
+            border_vis < 0.35,
+            "off-grid mirror must count off-grid columns as opaque (got {border_vis})"
+        );
+        assert_eq!(cm_map.box_visibility(f32::NAN, 0.0, 2.0, 2.0), 0.0);
+        assert_eq!(cm_map.box_visibility(0.0, f32::INFINITY, 2.0, 2.0), 0.0);
+        assert_eq!(
+            cm_map.fit_mirror_in_window(f32::NAN, 0.0, 2.0, 2.0, true).1,
+            0.0
+        );
+
+        // 3. `rasterize_cylinder_triangle` + `clip_to_bounds`: opaque vs alpha-cutout triangles.
+        let pt = |yaw_deg: f32, pitch_deg: f32| -> [f32; 3] {
+            let y = yaw_deg.to_radians();
+            let p = pitch_deg.to_radians();
+            [p.cos() * y.sin(), p.cos() * y.cos(), p.sin()]
+        };
+        let mut cyl = CabinWindowMap::new_clear();
+        // Opaque pillar covering yaw [60..70], pitch [-20..20].
+        cyl.rasterize_cylinder_triangle(
+            pt(60.0, -20.0),
+            [0.0, 1.0],
+            pt(70.0, -20.0),
+            [1.0, 1.0],
+            pt(70.0, 20.0),
+            [1.0, 0.0],
+            0,
+            0,
+            None,
+        );
+        cyl.rasterize_cylinder_triangle(
+            pt(60.0, -20.0),
+            [0.0, 1.0],
+            pt(70.0, 20.0),
+            [1.0, 0.0],
+            pt(60.0, 20.0),
+            [0.0, 0.0],
+            0,
+            0,
+            None,
+        );
+        // Cutout window tile covering yaw [70..100], pitch [-20..20]: top half (v < 0.5) clear, bottom opaque.
+        let mut cutout = vec![false; 4 * 4];
+        for y in 0..2 {
+            for x in 0..4 {
+                cutout[y * 4 + x] = true;
+            }
+        }
+        cyl.rasterize_cylinder_triangle(
+            pt(70.0, -20.0),
+            [0.0, 1.0],
+            pt(100.0, -20.0),
+            [1.0, 1.0],
+            pt(100.0, 20.0),
+            [1.0, 0.0],
+            4,
+            4,
+            Some(&cutout),
+        );
+        cyl.rasterize_cylinder_triangle(
+            pt(70.0, -20.0),
+            [0.0, 1.0],
+            pt(100.0, 20.0),
+            [1.0, 0.0],
+            pt(70.0, 20.0),
+            [0.0, 0.0],
+            4,
+            4,
+            Some(&cutout),
+        );
+        cyl.clip_to_bounds(60.0, 100.0, -20.0, 20.0);
+        assert!(cyl.has_windows());
+        assert!(cyl.box_visibility(65.0, 5.0, 2.0, 4.0) < 0.05);
+        assert!(cyl.box_visibility(85.0, 10.0, 4.0, 4.0) > 0.95);
+        assert!(cyl.box_visibility(85.0, -10.0, 4.0, 4.0) < 0.05);
+        // Outside clipped bounds must be opaque.
+        assert_eq!(cyl.box_visibility(110.0, 10.0, 2.0, 2.0), 0.0);
     }
 }

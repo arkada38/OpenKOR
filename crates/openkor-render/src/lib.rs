@@ -31,8 +31,8 @@ pub use cabin_3d::{
     normalize_wiper_sweep, swizzle_gltf_metallic_roughness,
 };
 pub use cubemap_cabin::{
-    CUBEMAP_CABIN_SCHEMA_VERSION, CubeMapCabinBank, CubeMapCabinFrameState, CubeMapCabinManifest,
-    CubeMapFace,
+    CUBEMAP_CABIN_SCHEMA_VERSION, CabinWindowMap, CubeMapCabinBank, CubeMapCabinFrameState,
+    CubeMapCabinManifest, CubeMapFace, CubeMapMirrorOverride,
 };
 pub use engine::{MAX_PROFILED_PASSES, PassTimingSample, RenderEngine};
 pub use env_probe::{

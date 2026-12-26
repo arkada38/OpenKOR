@@ -72,6 +72,11 @@ pub(in crate::live_game) struct CachedRetailCylinderInfo {
     /// forward DFS order (`*Rule`, needles, `RadarDetector`, dashboard lamps), used as painter's
     /// order fallback when all cylinder meshes are frustum-culled (`first_cyl == None`).
     pub front_mesh_nodes: BTreeSet<NodeId>,
+    /// Lazily built 1° angular window transparency map from retail `CABINES.B3D`/`CABINES.RES`
+    /// cutout tiles (built at most once per cabin).
+    pub window_map: Option<openkor_render::CabinWindowMap>,
+    /// Marks whether `window_map` has already been probed for this cached cabin.
+    pub window_map_built: bool,
 }
 
 /// Shared headlight + dusk/night cabin backlight intensity (`0.0..=1.0`, `DEV-047`/`DEV-050`).
@@ -328,7 +333,220 @@ pub(in crate::live_game) fn inspect_retail_cylinder_cabin(
         curved_glass,
         cylinder_mesh_nodes,
         front_mesh_nodes,
+        window_map: None,
+        window_map_built: false,
     }
+}
+
+/// Builds a 1° angular window transparency map (`CabinWindowMap`) once for a retail `*Cab` root
+/// by rasterizing its direct cylinder-shell `VertexGroup` triangles against decoded cutout masks
+/// from `SceneAssetBank` (strictly read-only over `&SceneGraph`).
+#[must_use]
+pub(in crate::live_game) fn build_retail_cabin_window_map(
+    graph: &SceneGraph,
+    cab_root: NodeId,
+    cab_radius: f32,
+    assets: &openkor_render::SceneAssetBank,
+    vfs: Option<&dyn Vfs>,
+) -> Option<openkor_render::CabinWindowMap> {
+    if !(cab_radius.is_finite() && cab_radius > 0.25) {
+        return None;
+    }
+    type CutoutMask = (u32, u32, Vec<bool>);
+    let min_r = cab_radius * 0.75;
+    let mut map = openkor_render::CabinWindowMap::new_clear();
+    let mut cyl_min_yaw = f32::INFINITY;
+    let mut cyl_max_yaw = f32::NEG_INFINITY;
+    let mut cyl_min_pitch = f32::INFINITY;
+    let mut cyl_max_pitch = f32::NEG_INFINITY;
+    let mut mask_cache: BTreeMap<(ClusterId, usize), Option<CutoutMask>> = BTreeMap::new();
+
+    // Find every direct cylinder-shell VertexGroup under `cab_root` (never crossing `Instance`).
+    let mut stack = vec![cab_root];
+    let mut visited = BTreeSet::new();
+    let mut cyl_vgs: Vec<NodeId> = Vec::new();
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = graph.node(nid) else {
+            continue;
+        };
+        match &node.kind {
+            SceneNodeKind::VertexGroup1 { vertices, .. }
+            | SceneNodeKind::VertexGroup2 { vertices, .. } => {
+                let vg_max_r = vertices
+                    .iter()
+                    .filter(|v| v.pos[0].is_finite() && v.pos[1].is_finite())
+                    .map(|v| v.pos[0].hypot(v.pos[1]))
+                    .fold(0.0_f32, f32::max);
+                if vg_max_r >= min_r {
+                    cyl_vgs.push(nid);
+                }
+            }
+            SceneNodeKind::Instance { .. } => continue,
+            _ => {}
+        }
+        for slot in node.slots.iter().rev() {
+            for &child in slot.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+
+    for vg_id in cyl_vgs {
+        let Some(vg_node) = graph.node(vg_id) else {
+            continue;
+        };
+        let (SceneNodeKind::VertexGroup1 { vertices, .. }
+        | SceneNodeKind::VertexGroup2 { vertices, .. }) = &vg_node.kind
+        else {
+            continue;
+        };
+        let mut mstack = vec![vg_id];
+        let mut mvisited = BTreeSet::new();
+        while let Some(mnid) = mstack.pop() {
+            if !mvisited.insert(mnid) {
+                continue;
+            }
+            let Some(mnode) = graph.node(mnid) else {
+                continue;
+            };
+            if mnid != vg_id
+                && matches!(
+                    mnode.kind,
+                    SceneNodeKind::Instance { .. }
+                        | SceneNodeKind::VertexGroup1 { .. }
+                        | SceneNodeKind::VertexGroup2 { .. }
+                )
+            {
+                continue;
+            }
+            if let SceneNodeKind::Mesh {
+                mat_idx: mesh_mat_idx,
+                faces,
+                ..
+            } = &mnode.kind
+            {
+                let cluster = mnode.cluster;
+                let mut raster_tri = |mat_raw: i32,
+                                      p0: [f32; 3],
+                                      uv0: [f32; 2],
+                                      p1: [f32; 3],
+                                      uv1: [f32; 2],
+                                      p2: [f32; 3],
+                                      uv2: [f32; 2]| {
+                    if p0[0].hypot(p0[1]) < min_r
+                        || p1[0].hypot(p1[1]) < min_r
+                        || p2[0].hypot(p2[1]) < min_r
+                    {
+                        return;
+                    }
+                    for p in [p0, p1, p2] {
+                        let horiz = p[0].hypot(p[1]);
+                        if horiz > 1e-4 && p[2].is_finite() {
+                            let y_deg = p[0].atan2(p[1]).to_degrees();
+                            let p_deg = p[2].atan2(horiz).to_degrees();
+                            cyl_min_yaw = cyl_min_yaw.min(y_deg);
+                            cyl_max_yaw = cyl_max_yaw.max(y_deg);
+                            cyl_min_pitch = cyl_min_pitch.min(p_deg);
+                            cyl_max_pitch = cyl_max_pitch.max(p_deg);
+                        }
+                    }
+                    let eff_mat = if mat_raw >= 0 { mat_raw } else { *mesh_mat_idx };
+                    let mask_opt = if let Ok(midx) = usize::try_from(eff_mat) {
+                        mask_cache
+                            .entry((cluster, midx))
+                            .or_insert_with(|| {
+                                let spec = &graph.cluster(cluster)?.materials.get(midx)?.spec;
+                                assets.decode_material_cutout_mask(cluster, spec, vfs)
+                            })
+                            .as_ref()
+                    } else {
+                        None
+                    };
+                    if let Some((tw, th, mask)) = mask_opt {
+                        map.rasterize_cylinder_triangle(
+                            p0,
+                            uv0,
+                            p1,
+                            uv1,
+                            p2,
+                            uv2,
+                            *tw,
+                            *th,
+                            Some(mask.as_slice()),
+                        );
+                    } else {
+                        map.rasterize_cylinder_triangle(p0, uv0, p1, uv1, p2, uv2, 0, 0, None);
+                    }
+                };
+                match faces {
+                    openkor_formats::b3d::B3dMeshFaces::Polygons(polys) => {
+                        for poly in polys {
+                            if poly.vertices.len() < 3 {
+                                continue;
+                            }
+                            let is_strip = (poly.flags & 128) != 0;
+                            let tri_count = poly.vertices.len() - 2;
+                            for i in 0..tri_count {
+                                let (a, b, c) = if is_strip {
+                                    if (i & 1) == 0 {
+                                        (i, i + 1, i + 2)
+                                    } else {
+                                        (i + 1, i, i + 2)
+                                    }
+                                } else {
+                                    (0, i + 1, i + 2)
+                                };
+                                let (fv0, fv1, fv2) =
+                                    (&poly.vertices[a], &poly.vertices[b], &poly.vertices[c]);
+                                let (Some(v0), Some(v1), Some(v2)) = (
+                                    vertices.get(fv0.index as usize),
+                                    vertices.get(fv1.index as usize),
+                                    vertices.get(fv2.index as usize),
+                                ) else {
+                                    continue;
+                                };
+                                let uv0 = fv0.uvs.first().copied().unwrap_or(v0.uv);
+                                let uv1 = fv1.uvs.first().copied().unwrap_or(v1.uv);
+                                let uv2 = fv2.uvs.first().copied().unwrap_or(v2.uv);
+                                raster_tri(poly.aux_idx, v0.pos, uv0, v1.pos, uv1, v2.pos, uv2);
+                            }
+                        }
+                    }
+                    openkor_formats::b3d::B3dMeshFaces::Triangles(tris) => {
+                        for tri in tris {
+                            let (Ok(i0), Ok(i1), Ok(i2)) = (
+                                usize::try_from(tri.indices[0]),
+                                usize::try_from(tri.indices[1]),
+                                usize::try_from(tri.indices[2]),
+                            ) else {
+                                continue;
+                            };
+                            let (Some(v0), Some(v1), Some(v2)) =
+                                (vertices.get(i0), vertices.get(i1), vertices.get(i2))
+                            else {
+                                continue;
+                            };
+                            raster_tri(*mesh_mat_idx, v0.pos, v0.uv, v1.pos, v1.uv, v2.pos, v2.uv);
+                        }
+                    }
+                }
+            }
+            for slot in mnode.slots.iter().rev() {
+                for &child in slot.iter().rev() {
+                    mstack.push(child);
+                }
+            }
+        }
+    }
+
+    if !(cyl_min_yaw < cyl_max_yaw && cyl_min_pitch < cyl_max_pitch) {
+        return None;
+    }
+    map.clip_to_bounds(cyl_min_yaw, cyl_max_yaw, cyl_min_pitch, cyl_max_pitch);
+    map.has_windows().then_some(map)
 }
 
 /// `ForwardHemi` lighting inputs shared by `.glb` and retail `CABINES.B3D` cabins.
@@ -533,12 +751,18 @@ pub(super) struct PlayerCabSnapshot {
 
 pub(super) struct PlayerMirrorGeom {
     passenger: bool,
+    /// `true` for passenger cars; `false` for trucks and `category == 0` vehicles sharing a
+    /// truck donor cabin (e.g. `BUS` -> `Mercedes`, `GAZELLE` -> `Gazel`/`SOBOL`).
+    side_mirror_passenger: bool,
+    bbox_width_m: f32,
     p0: Vec3,
     p2: Vec3,
     delta: Vec3,
     cam_origin: Vec3,
     player_visual_world: Mat3x4,
     outward_x: f32,
+    neck_left_deg: f32,
+    neck_right_deg: f32,
 }
 
 /// Per-mirror viewport & camera geometry passed into `LiveWorldRenderer::render_mirror_subview`.
@@ -3228,6 +3452,8 @@ impl LiveWorldRenderer {
                     .and_then(|tidx| host.world.core.catalog.types.get(tidx))?;
                 let passenger = pv_car.cab.is_some()
                     && host.world.core.catalog.types.category_of(pv_car.car_type) == Some(0);
+                let side_mirror_passenger = passenger
+                    && !cabin_has_truck_donor(&host.world.core.catalog.types, &rec.cab_cl_name);
                 let p0 = rec
                     .point(0)
                     .map_or(Vec3::ZERO, |p| Vec3::new(p[0], p[1], p[2]));
@@ -3239,14 +3465,20 @@ impl LiveWorldRenderer {
                 let player_visual_world = player_interp_world
                     .unwrap_or_else(|| pbody.item.mat692.mul_mat(&pbody.item.mat500));
                 let outward_x = side_mirror_outward_offset(passenger, rec.bbox_size[0]);
+                let neck_left_deg = sanitize_neck_angle_deg(rec.gauge_params_2056[15], true);
+                let neck_right_deg = sanitize_neck_angle_deg(rec.gauge_params_2056[21], false);
                 Some(PlayerMirrorGeom {
                     passenger,
+                    side_mirror_passenger,
+                    bbox_width_m: rec.bbox_size[0],
                     p0,
                     p2,
                     delta,
                     cam_origin,
                     player_visual_world,
                     outward_x,
+                    neck_left_deg,
+                    neck_right_deg,
                 })
             })
         } else {
@@ -3254,9 +3486,61 @@ impl LiveWorldRenderer {
         }
     }
 
+    /// Returns the active non-`.glb` cabin shell (`Cylinder` or `Cube`) used to depth-lock
+    /// Modern 3D side mirrors against head-sway parallax, lazily populating `retail_cylinder_cache`
+    /// read-only from `graph` once per cabin so Pass 1.5 frame 0 matches Pass 5.25b and Pass 5.5
+    /// identically. Only decodes/rasterizes the retail 1° `CabinWindowMap` when
+    /// `need_retail_window_map` is `true` (skipped when a `.glb` cabin owns both mirrors or a
+    /// CubeMap cabin already provides its own `active_window_map()`).
+    fn active_cabin_mirror_shell(
+        &mut self,
+        graph: &SceneGraph,
+        cab_root: NodeId,
+        vfs: Option<&dyn Vfs>,
+        need_retail_window_map: bool,
+    ) -> CabinMirrorShell {
+        let info = self
+            .retail_cylinder_cache
+            .entry(cab_root)
+            .or_insert_with(|| inspect_retail_cylinder_cabin(graph, cab_root));
+        if need_retail_window_map && !info.window_map_built {
+            info.window_map =
+                build_retail_cabin_window_map(graph, cab_root, info.cab_radius, &self.assets, vfs);
+            info.window_map_built = true;
+        }
+        let cab_radius = info.cab_radius;
+        if !self.classic_mode && self.cubemap_cabin.has_active_cabin() {
+            CabinMirrorShell::Cube {
+                half_extent: cab_radius.max(0.5),
+            }
+        } else {
+            CabinMirrorShell::Cylinder {
+                radius: if cab_radius > 0.25 { cab_radius } else { 1.75 },
+            }
+        }
+    }
+
+    /// Returns the active cabin's 1° window transparency map (CubeMap PNG alpha when a CubeMap
+    /// cabin is active, falling back to the cached retail `CABINES.B3D` cutout map).
+    fn active_cabin_window_map(
+        &self,
+        cab_root: NodeId,
+        use_cubemap: bool,
+    ) -> Option<&openkor_render::CabinWindowMap> {
+        let retail_wm = self
+            .retail_cylinder_cache
+            .get(&cab_root)
+            .and_then(|info| info.window_map.as_ref());
+        if use_cubemap {
+            self.cubemap_cabin.active_window_map().or(retail_wm)
+        } else {
+            retail_wm
+        }
+    }
+
     /// Pass 1.5 (Deviation DEV-047): Frustum-culled offscreen `ForwardHemi` 3D RTT side-mirror
     /// passes executed strictly BEFORE main scene/prepass passes so the main MSAA pass never splits
-    /// and both `.glb` `MirrorGlassL`/`MirrorGlassR` and fixed-meter 3D retail mirror quads sample
+    /// and both `.glb` `MirrorGlassL`/`MirrorGlassR` and shell-locked 3D retail mirror quads sample
     /// live perspective-correct reflections.
     pub(super) fn render_side_mirror_rtt_passes(
         &mut self,
@@ -3295,29 +3579,83 @@ impl LiveWorldRenderer {
             cab.cam_origin.y,
             cab.cam_origin.z,
         ]);
+        let use_cubemap = !self.classic_mode && self.cubemap_cabin.has_active_cabin();
+        let need_non_glb_mirror = glb_l_bounds.is_none() || glb_r_bounds.is_none();
+        let mirror_shell = need_non_glb_mirror.then(|| {
+            let need_retail_wm = !(use_cubemap && self.cubemap_cabin.active_window_map().is_some());
+            self.active_cabin_mirror_shell(
+                &host.env.scene.graph,
+                cab.cab_root,
+                Some(ctx.vfs),
+                need_retail_wm,
+            )
+        });
+        let left_remapped_pitch = if glb_r_bounds.is_none() {
+            remapped_retail_mirror_pitch(
+                pm.p0,
+                pm.cam_origin,
+                pm.bbox_width_m,
+                pm.neck_left_deg,
+                true,
+                pm.side_mirror_passenger,
+            )
+        } else {
+            None
+        };
         let is_android = cfg!(target_os = "android");
         let mut total_batches = 0usize;
         let mut rendered = [false, false];
 
         let sides = [
-            (0usize, SideMirrorSlot::Left, true, pm.p0, glb_l_bounds),
-            (1usize, SideMirrorSlot::Right, false, pm.p2, glb_r_bounds),
+            (
+                0usize,
+                SideMirrorSlot::Left,
+                true,
+                pm.p0,
+                pm.neck_left_deg,
+                glb_l_bounds,
+            ),
+            (
+                1usize,
+                SideMirrorSlot::Right,
+                false,
+                pm.p2,
+                pm.neck_right_deg,
+                glb_r_bounds,
+            ),
         ];
-        for (slot_idx, slot, is_left, off, glb_bounds) in sides {
+        for (slot_idx, slot, is_left, off, neck_deg, glb_bounds) in sides {
             let side_sign = if is_left { -1.0_f32 } else { 1.0_f32 };
             let mounted_off = Vec3::new(off.x + side_sign * pm.outward_x, off.y, off.z);
-            let cab_anchor = mounted_off - pm.cam_origin;
             let (aabb_min, aabb_max, phys_w, phys_h) = if let Some((bmin, bmax)) = glb_bounds {
                 let pw = (bmax[0] - bmin[0]).hypot(bmax[1] - bmin[1]).max(0.05);
                 let ph = (bmax[2] - bmin[2]).max(0.05);
                 (bmin, bmax, pw, ph)
             } else {
-                let q = build_retail_3d_side_mirror_quad(
-                    cab_anchor,
+                let Some(shell) = mirror_shell else {
+                    continue;
+                };
+                let cm_ov = if use_cubemap {
+                    self.cubemap_cabin.active_mirror_override(is_left)
+                } else {
+                    None
+                };
+                let window_map = self.active_cabin_window_map(cab.cab_root, use_cubemap);
+                let Some(q) = resolve_modern_side_mirror_quad(
+                    off,
+                    pm.cam_origin,
+                    pm.bbox_width_m,
+                    neck_deg,
                     is_left,
-                    pm.passenger,
+                    pm.side_mirror_passenger,
                     ctx.native_h,
-                );
+                    shell,
+                    cm_ov,
+                    if is_left { None } else { left_remapped_pitch },
+                    window_map,
+                ) else {
+                    continue;
+                };
                 (q.aabb.0, q.aabb.1, q.glass_w, q.glass_h)
             };
             if !aabb_intersects_clip_frustum(
@@ -3347,7 +3685,7 @@ impl LiveWorldRenderer {
                         height: rtt_h,
                     },
                     unclipped_glass: None,
-                    unclipped_fov_w: (phys_h / phys_w.max(0.05)).clamp(0.25, 4.0),
+                    unclipped_fov_w: (phys_h / phys_w.max(1e-4)).clamp(0.25, 4.0),
                     hide_player: false,
                     use_forward_hemi: true,
                 },
@@ -3407,6 +3745,20 @@ impl LiveWorldRenderer {
 
         if !self.classic_mode {
             let (has_glb_l, has_glb_r) = self.cabin_3d.active_mirror_glass_flags();
+            let need_non_glb_mirror =
+                (!has_glb_l && side_mirror_rendered[0]) || (!has_glb_r && side_mirror_rendered[1]);
+            if !need_non_glb_mirror {
+                return Ok(0);
+            }
+            let use_cubemap = self.cubemap_cabin.has_active_cabin();
+            let need_retail_wm = !(use_cubemap && self.cubemap_cabin.active_window_map().is_some());
+            let mirror_shell = self.active_cabin_mirror_shell(
+                &host.env.scene.graph,
+                cab.cab_root,
+                Some(ctx.vfs),
+                need_retail_wm,
+            );
+            let window_map = self.active_cabin_window_map(cab.cab_root, use_cubemap);
             let px_vp = PixelViewport {
                 x: 0,
                 y: 0,
@@ -3422,25 +3774,58 @@ impl LiveWorldRenderer {
                 height: ctx.h as f32,
             };
             let sides = [
-                (0usize, SideMirrorSlot::Left, true, pm.p0, has_glb_l),
-                (1usize, SideMirrorSlot::Right, false, pm.p2, has_glb_r),
+                (
+                    0usize,
+                    SideMirrorSlot::Left,
+                    true,
+                    pm.p0,
+                    pm.neck_left_deg,
+                    has_glb_l,
+                ),
+                (
+                    1usize,
+                    SideMirrorSlot::Right,
+                    false,
+                    pm.p2,
+                    pm.neck_right_deg,
+                    has_glb_r,
+                ),
             ];
-            for (slot_idx, slot, is_left, off, covered_by_glb) in sides {
+            let left_remapped_pitch = remapped_retail_mirror_pitch(
+                pm.p0,
+                pm.cam_origin,
+                pm.bbox_width_m,
+                pm.neck_left_deg,
+                true,
+                pm.side_mirror_passenger,
+            );
+            for (slot_idx, slot, is_left, off, neck_deg, covered_by_glb) in sides {
                 if covered_by_glb || !side_mirror_rendered[slot_idx] {
                     continue;
                 }
                 let Some(rtt_tex) = engine.side_mirror_texture_id(slot) else {
                     continue;
                 };
-                let side_sign = if is_left { -1.0_f32 } else { 1.0_f32 };
-                let mounted_off = Vec3::new(off.x + side_sign * pm.outward_x, off.y, off.z);
-                let cab_anchor = mounted_off - pm.cam_origin;
-                let quad = build_retail_3d_side_mirror_quad(
-                    cab_anchor,
+                let cm_ov = if use_cubemap {
+                    self.cubemap_cabin.active_mirror_override(is_left)
+                } else {
+                    None
+                };
+                let Some(quad) = resolve_modern_side_mirror_quad(
+                    off,
+                    pm.cam_origin,
+                    pm.bbox_width_m,
+                    neck_deg,
                     is_left,
-                    pm.passenger,
+                    pm.side_mirror_passenger,
                     ctx.native_h,
-                );
+                    mirror_shell,
+                    cm_ov,
+                    if is_left { None } else { left_remapped_pitch },
+                    window_map,
+                ) else {
+                    continue;
+                };
 
                 // 1. 3D fixed-meter RTT glass quad (`z_enable = false, z_write_enable = false` so
                 //    Pass 5.5 retail `CABINES.B3D` A-pillars/doors still occlude it cleanly).
@@ -3487,7 +3872,8 @@ impl LiveWorldRenderer {
                     && let Some((bezel_tex, _, _)) =
                         ur.get_or_upload_mask_srgb(engine, UiPackId::Esc16, quad.bezel_asset)
                 {
-                    let bezel_verts = quad_corners_to_vertices(quad.bezel_corners);
+                    let bezel_verts =
+                        quad_corners_to_vertices_u_max(quad.bezel_corners, quad.bezel_u_max);
                     let mut bezel_st = Draw3DState {
                         alpha_blend_enable: true,
                         src_blend: BlendFactor::SrcAlpha,
@@ -5549,12 +5935,376 @@ pub(in crate::live_game) struct SideMirrorQuad3d {
     pub aabb: ([f32; 3], [f32; 3]),
     pub glass_w: f32,
     pub glass_h: f32,
+    /// Right-edge UV cutoff (`< 1.0` for `m16\mirrlh.msk` to crop retail's `x = 168` garbage line).
+    pub bezel_u_max: f32,
     pub bezel_asset: &'static str,
 }
 
+/// Cabin shell surface used to depth-lock Modern 3D side mirrors against head-sway parallax.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::live_game) enum CabinMirrorShell {
+    /// Retail `CABINES.B3D` cylinder of horizontal radius `radius` (`>= 0.25 m`).
+    Cylinder { radius: f32 },
+    /// Native `CubeMapCabinBank` cube of half-extent `half_extent` (`>= 0.5 m`).
+    Cube { half_extent: f32 },
+}
+
+/// Validates per-vehicle `Drivers_neck_Angles` (`[15]` left, `[21]` right) with signed range
+/// guards so zero, wrong-sign, or corrupt mod values fall back cleanly to retail defaults.
+#[must_use]
+pub(in crate::live_game) fn sanitize_neck_angle_deg(raw: f32, is_left: bool) -> f32 {
+    if is_left {
+        if raw.is_finite() && (10.0..=120.0).contains(&raw) {
+            raw
+        } else {
+            60.0
+        }
+    } else if raw.is_finite() && (-120.0..=-10.0).contains(&raw) {
+        raw
+    } else {
+        -65.0
+    }
+}
+
+/// Remaps a retail `tvCameraPosition{1|3} - cam_origin` sight ray from retail `90°` full-screen
+/// 2D overlay projection (with `50 / 768` top-bar vertical bias) into retail `4:3` cab FOV
+/// (`tanX = 0.8`, `tanY = 0.6`) at the vehicle's per-side `Drivers_neck_Angles` turn angle.
+#[must_use]
+pub(in crate::live_game) fn remap_retail_mirror_ray(eye_to_mirror: Vec3, neck_deg: f32) -> Vec3 {
+    const BASE_TAN_X: f32 = 0.8;
+    const BASE_TAN_Y: f32 = 0.6;
+    const TOP_BAR_BIAS: f32 = 50.0 / 718.0;
+    const TOP_BAR_SCALE: f32 = 768.0 / 718.0;
+
+    let ang = neck_deg.to_radians();
+    let (s, c) = ang.sin_cos();
+    let lk_x = eye_to_mirror.x * c + eye_to_mirror.y * s;
+    let lk_y = -eye_to_mirror.x * s + eye_to_mirror.y * c;
+    let lk_z = eye_to_mirror.z;
+    if !lk_y.is_finite() || lk_y <= 0.1 {
+        return eye_to_mirror;
+    }
+    let nx = lk_x * BASE_TAN_X;
+    let nz = (TOP_BAR_BIAS * lk_y + TOP_BAR_SCALE * lk_z) * BASE_TAN_Y;
+    Vec3::new(nx * c - lk_y * s, nx * s + lk_y * c, nz)
+}
+
+/// Returns `true` if `cab_cl_name` is shared by any truck (`category == 1` or `2`) in `types`,
+/// so `category == 0` vehicles built on truck donor cabins (`BUS` -> `Mercedes`,
+/// `GAZELLE`/`GAZELLE_1C` -> `Gazel`/`SOBOL`) use full-size truck side mirrors.
+#[must_use]
+pub(in crate::live_game) fn cabin_has_truck_donor(
+    types: &openkor_world::catalog::CarTypeCatalog,
+    cab_cl_name: &str,
+) -> bool {
+    let target = cab_cl_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    types.records.iter().enumerate().any(|(idx, other)| {
+        i32::try_from(idx)
+            .ok()
+            .and_then(|id| types.category_of(id))
+            .is_some_and(|cat| cat == 1 || cat == 2)
+            && other.cab_cl_name.trim().eq_ignore_ascii_case(target)
+    })
+}
+
+/// Computes the effective physical distance (meters) from the driver's eye to an identical left
+/// or right side mirror so both mirrors occupy the same natural fraction (~50%) of their
+/// respective `CABINES.B3D` side windows.
+///
+/// Pre-rendered truck cabins (`Zil`, `Kamaz`, `Scania`, `Volvo`, `Renault`, `Freightliner`,
+/// `Kenworth`, `Mercedes`) have a `2.6–2.95×` perspective ratio between the near left window
+/// (`39–43°`) and far right window (`13.4–14.9°`), while narrow vans (`Gazel`/`Sobol`) sit near
+/// `1.8×`. Scaling right-mirror distance smoothly with cab width (`bbox_width_m`) keeps left and
+/// right mirrors physically identical (`0.18 × 0.44 m` trucks / `0.16 × 0.11 m` cars) while
+/// matching the cabin's baked perspective (`~2.5–2.85×` on wide trucks, `~1.8×` on vans/cars).
+#[must_use]
+pub(in crate::live_game) fn physical_side_mirror_distance(
+    bbox_width_m: f32,
+    is_left: bool,
+    passenger: bool,
+) -> f32 {
+    if passenger {
+        if is_left { 0.85 } else { 1.55 }
+    } else if is_left {
+        1.20
+    } else {
+        let w = if bbox_width_m.is_finite() && bbox_width_m > 0.5 {
+            bbox_width_m.clamp(1.95, 2.80)
+        } else {
+            2.55
+        };
+        let t = (w - 1.95) / 0.85;
+        2.35 + t * 1.65
+    }
+}
+
+/// Computes the Modern-mode cab-FOV remapped sight ray for a retail vehicle side mirror mount.
+#[must_use]
+fn remapped_retail_mirror_ray(
+    raw_vehicle_point: Vec3,
+    cam_origin: Vec3,
+    bbox_width_m: f32,
+    neck_deg: f32,
+    is_left: bool,
+    passenger: bool,
+) -> Vec3 {
+    let side_sign = if is_left { -1.0_f32 } else { 1.0_f32 };
+    let modern_outward_x =
+        side_mirror_outward_offset(passenger, bbox_width_m) + if passenger { 0.06 } else { 0.0 };
+    let mounted_off = Vec3::new(
+        raw_vehicle_point.x + side_sign * modern_outward_x,
+        raw_vehicle_point.y,
+        raw_vehicle_point.z,
+    );
+    remap_retail_mirror_ray(mounted_off - cam_origin, neck_deg)
+}
+
+/// Computes the remapped retail mirror elevation angle (radians) for a vehicle side point,
+/// used to transfer the physical mounting height (`ΔZ = D_L * tan(pitch_L)`) symmetrically to the
+/// right mirror via `pitch_R = atan(tan(pitch_L) * (D_L / D_R))`.
+#[must_use]
+pub(in crate::live_game) fn remapped_retail_mirror_pitch(
+    raw_vehicle_point: Vec3,
+    cam_origin: Vec3,
+    bbox_width_m: f32,
+    neck_deg: f32,
+    is_left: bool,
+    passenger: bool,
+) -> Option<f32> {
+    let remapped = remapped_retail_mirror_ray(
+        raw_vehicle_point,
+        cam_origin,
+        bbox_width_m,
+        neck_deg,
+        is_left,
+        passenger,
+    );
+    if !remapped.x.is_finite()
+        || !remapped.y.is_finite()
+        || !remapped.z.is_finite()
+        || (remapped.length() as f32) < 1e-4
+    {
+        return None;
+    }
+    Some(remapped.z.atan2(remapped.x.hypot(remapped.y)))
+}
+
+/// Computes the bezel-inclusive `(half_width_deg, half_height_deg)` angular footprint used for
+/// `CabinWindowMap` visibility and A-pillar clearance queries.
+#[must_use]
+pub(in crate::live_game) fn side_mirror_angular_half_extents_deg(
+    yaw_rad: f32,
+    phys_dist: f32,
+    is_left: bool,
+    passenger: bool,
+    cubemap_override: Option<openkor_render::CubeMapMirrorOverride>,
+) -> (f32, f32) {
+    let (base_w, base_h, left_tilt_deg) = default_side_mirror_dims(passenger);
+    let default_tilt_deg = if is_left {
+        left_tilt_deg
+    } else if passenger {
+        30.0_f32
+    } else {
+        36.0_f32
+    };
+    let tilt_deg = cubemap_override
+        .and_then(|ov| ov.tilt_deg)
+        .unwrap_or(default_tilt_deg);
+    let raw_plane_yaw = if is_left {
+        -tilt_deg.to_radians()
+    } else {
+        tilt_deg.to_radians()
+    };
+    let cos_inc = super::wrap_angle_pi(raw_plane_yaw - yaw_rad)
+        .clamp(-75.0_f32.to_radians(), 75.0_f32.to_radians())
+        .cos();
+    let ref_w = cubemap_override
+        .and_then(|ov| ov.width)
+        .unwrap_or(base_w / phys_dist);
+    let ref_h = cubemap_override
+        .and_then(|ov| ov.height)
+        .unwrap_or(base_h / phys_dist);
+    let hw_deg = (0.5 * ref_w * 1.12 * cos_inc).atan().to_degrees();
+    let hh_deg = (0.5 * ref_h * 1.12).atan().to_degrees();
+    (hw_deg, hh_deg)
+}
+
+/// Resolves the Modern non-`.glb` 3D side-mirror quad shared identically by Pass 1.5 frustum
+/// culling and Pass 5.25b rendering (Deviation DEV-047 / DEV-051): applies retail `90° -> cab 4:3`
+/// ray alignment, symmetric equal-height right-mirror elevation (`atan(tan(pitch_L) * D_L / D_R)`),
+/// optional CubeMap `[MIRROR_L]`/`[MIRROR_R]` overrides, cabin-shell depth locking (`Cylinder` or
+/// `Cube`), and physical-distance angular scaling (`shell_dist / phys_dist`) so identical
+/// left/right mirrors match the cabin's perspective with zero drift during cabin sway.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(in crate::live_game) fn resolve_modern_side_mirror_quad(
+    raw_vehicle_point: Vec3,
+    cam_origin: Vec3,
+    bbox_width_m: f32,
+    neck_deg: f32,
+    is_left: bool,
+    passenger: bool,
+    native_h: u32,
+    shell: CabinMirrorShell,
+    cubemap_override: Option<openkor_render::CubeMapMirrorOverride>,
+    paired_left_pitch_rad: Option<f32>,
+    window_map: Option<&openkor_render::CabinWindowMap>,
+) -> Option<SideMirrorQuad3d> {
+    if let Some(ov) = cubemap_override
+        && !ov.enabled
+    {
+        return None;
+    }
+    let remapped_ray = remapped_retail_mirror_ray(
+        raw_vehicle_point,
+        cam_origin,
+        bbox_width_m,
+        neck_deg,
+        is_left,
+        passenger,
+    );
+    let phys_dist = physical_side_mirror_distance(bbox_width_m, is_left, passenger);
+    let (base_w, base_h, left_tilt_deg) = default_side_mirror_dims(passenger);
+    let default_tilt_deg = if is_left {
+        left_tilt_deg
+    } else if passenger {
+        30.0_f32
+    } else {
+        36.0_f32
+    };
+    let tilt_deg = cubemap_override
+        .and_then(|ov| ov.tilt_deg)
+        .unwrap_or(default_tilt_deg);
+
+    // Equal-height mounting geometry: left and right mirrors sit at the same vertical height
+    // `ΔZ = D_L * tan(pitch_L)` relative to the driver's eye, so across cab width `D_R` the far
+    // right mirror's elevation angle is `atan(tan(pitch_L) * (D_L / D_R))`.
+    let derived_right_pitch = if !is_left {
+        paired_left_pitch_rad.map(|pit_l| {
+            let d_l = physical_side_mirror_distance(bbox_width_m, true, passenger);
+            (pit_l.tan() * (d_l / phys_dist)).atan()
+        })
+    } else {
+        None
+    };
+
+    let has_manual_dir =
+        cubemap_override.is_some_and(|ov| ov.yaw_deg.is_some() || ov.pitch_deg.is_some());
+    let mut dir = if let Some(ov) = cubemap_override
+        && has_manual_dir
+    {
+        let valid_ray = remapped_ray.x.is_finite()
+            && remapped_ray.y.is_finite()
+            && remapped_ray.z.is_finite()
+            && (remapped_ray.length() as f32) >= 1e-4;
+        let (base_yaw, base_pitch) = if valid_ray {
+            (
+                remapped_ray.x.atan2(remapped_ray.y),
+                derived_right_pitch
+                    .unwrap_or_else(|| remapped_ray.z.atan2(remapped_ray.x.hypot(remapped_ray.y))),
+            )
+        } else if ov.yaw_deg.is_some() && ov.pitch_deg.is_some() {
+            (0.0, 0.0)
+        } else {
+            return None;
+        };
+        let yaw = ov.yaw_deg.map_or(base_yaw, f32::to_radians);
+        let pitch = ov.pitch_deg.map_or(base_pitch, f32::to_radians);
+        Vec3::new(
+            pitch.cos() * yaw.sin(),
+            pitch.cos() * yaw.cos(),
+            pitch.sin(),
+        )
+    } else {
+        if !remapped_ray.x.is_finite()
+            || !remapped_ray.y.is_finite()
+            || !remapped_ray.z.is_finite()
+            || (remapped_ray.length() as f32) < 1e-4
+        {
+            return None;
+        }
+        if let Some(pitch) = derived_right_pitch {
+            let yaw = remapped_ray.x.atan2(remapped_ray.y);
+            Vec3::new(
+                pitch.cos() * yaw.sin(),
+                pitch.cos() * yaw.cos(),
+                pitch.sin(),
+            )
+        } else {
+            remapped_ray.normalized()
+        }
+    };
+
+    // Automatic alpha-mask A-pillar / window-frame clearance (skipped when the author supplied
+    // explicit `[MIRROR_L]`/`[MIRROR_R]` `yaw_deg` or `pitch_deg` in `cabin_cube.ini`).
+    if !has_manual_dir && let Some(wm) = window_map {
+        let yaw_rad = dir.x.atan2(dir.y);
+        let pitch_rad = dir.z.atan2(dir.x.hypot(dir.y));
+        let (hw_deg, hh_deg) = side_mirror_angular_half_extents_deg(
+            yaw_rad,
+            phys_dist,
+            is_left,
+            passenger,
+            cubemap_override,
+        );
+        let (fit_yaw_deg, fit_pitch_deg) = wm.fit_mirror_in_window(
+            yaw_rad.to_degrees(),
+            pitch_rad.to_degrees(),
+            hw_deg,
+            hh_deg,
+            is_left,
+        );
+        let fy = fit_yaw_deg.to_radians();
+        let fp = fit_pitch_deg.to_radians();
+        dir = Vec3::new(fp.cos() * fy.sin(), fp.cos() * fy.cos(), fp.sin());
+    }
+
+    let shell_anchor = match shell {
+        CabinMirrorShell::Cylinder { radius } => {
+            let r = radius.max(0.25);
+            let horiz = dir.x.hypot(dir.y).max(0.01);
+            dir * (r / horiz)
+        }
+        CabinMirrorShell::Cube { half_extent } => {
+            let h = half_extent.max(0.5);
+            let max_comp = dir.x.abs().max(dir.y.abs()).max(dir.z.abs()).max(0.01);
+            dir * (h / max_comp)
+        }
+    };
+    let shell_dist = (shell_anchor.length() as f32).max(0.1);
+    let angular_scale = shell_dist / phys_dist;
+    let glass_w = cubemap_override
+        .and_then(|ov| ov.width)
+        .map_or(base_w * angular_scale, |w| w * shell_dist);
+    let glass_h = cubemap_override
+        .and_then(|ov| ov.height)
+        .map_or(base_h * angular_scale, |h| h * shell_dist);
+    Some(build_3d_side_mirror_quad_sized(
+        shell_anchor,
+        glass_w,
+        glass_h,
+        tilt_deg,
+        is_left,
+        native_h,
+    ))
+}
+
+#[must_use]
+const fn default_side_mirror_dims(passenger: bool) -> (f32, f32, f32) {
+    if passenger {
+        (0.16_f32, 0.11_f32, 16.0_f32)
+    } else {
+        (0.18_f32, 0.44_f32, 18.0_f32)
+    }
+}
+
 /// Builds a perspective-correct fixed-meter 3D side-mirror quad and asymmetric `.msk` bezel
-/// anchored at cab-local `cab_anchor` (`mounted_off - cam_origin`). Never applies screen-space
-/// `look_t` scaling so rotating the camera produces natural 3D foreshortening (Deviation DEV-047).
+/// anchored at cab-local `cab_anchor`. Never applies screen-space `look_t` scaling so rotating
+/// the camera produces natural 3D foreshortening (Deviation DEV-047).
+#[cfg(test)]
 #[must_use]
 pub(in crate::live_game) fn build_retail_3d_side_mirror_quad(
     cab_anchor: Vec3,
@@ -5562,38 +6312,84 @@ pub(in crate::live_game) fn build_retail_3d_side_mirror_quad(
     passenger: bool,
     native_h: u32,
 ) -> SideMirrorQuad3d {
-    let (glass_w, glass_h, tilt_deg) = if passenger {
-        (0.16_f32, 0.11_f32, 16.0_f32)
-    } else {
-        (0.18_f32, 0.44_f32, 18.0_f32)
-    };
+    let (glass_w, glass_h, tilt_deg) = default_side_mirror_dims(passenger);
+    build_3d_side_mirror_quad_sized(cab_anchor, glass_w, glass_h, tilt_deg, is_left, native_h)
+}
+
+#[must_use]
+fn build_3d_side_mirror_quad_sized(
+    cab_anchor: Vec3,
+    glass_w: f32,
+    glass_h: f32,
+    tilt_deg: f32,
+    is_left: bool,
+    native_h: u32,
+) -> SideMirrorQuad3d {
+    const MAX_INCIDENCE_RAD: f32 = 75.0_f32.to_radians();
     let tilt = tilt_deg.to_radians();
-    let right = Vec3::new(
-        tilt.cos(),
-        if is_left { tilt.sin() } else { -tilt.sin() },
-        0.0,
-    );
+    let raw_plane_yaw = if is_left { -tilt } else { tilt };
+    let plane_yaw = if cab_anchor.x.hypot(cab_anchor.y) > 1e-4 {
+        let anchor_yaw = cab_anchor.x.atan2(cab_anchor.y);
+        let delta = super::wrap_angle_pi(raw_plane_yaw - anchor_yaw)
+            .clamp(-MAX_INCIDENCE_RAD, MAX_INCIDENCE_RAD);
+        anchor_yaw + delta
+    } else {
+        raw_plane_yaw
+    };
+    let right = Vec3::new(plane_yaw.cos(), -plane_yaw.sin(), 0.0);
     let up = Vec3::new(0.0, 0.0, 1.0);
 
     let hi_res = native_h >= 900;
-    let (fw, fh, ins_x, ins_y, gw, gh, bezel_asset) = match (is_left, hi_res) {
+    // Retail `m16\mirrlh.msk` (`169×419`) has a 1-px vertical crop-artifact line baked into its
+    // rightmost column `x = 168` separated by 3 transparent columns (`165..=167`). Crop `fw_crop`
+    // to `166.0` (`u_max = 166 / 169`) so texel alignment stays 1:1 and bilinear filtering stays
+    // 2 texels clear of column `168`.
+    let (fw_crop, fh, ins_x, ins_y, gw, gh, bezel_u_max, bezel_asset) = match (is_left, hi_res) {
         (true, true) => (
-            169.0_f32,
+            166.0_f32,
             419.0,
             14.0,
             19.0,
             126.0,
             379.0,
+            166.0_f32 / 169.0_f32,
             "m16\\mirrlh.msk",
         ),
-        (true, false) => (108.0_f32, 268.0, 9.0, 12.0, 81.0, 243.0, "m16\\mirrll.msk"),
-        (false, true) => (81.0_f32, 202.0, 14.0, 9.0, 60.0, 182.0, "m16\\mirrrh.msk"),
-        (false, false) => (50.0_f32, 126.0, 8.0, 6.0, 38.0, 114.0, "m16\\mirrrl.msk"),
+        (true, false) => (
+            108.0_f32,
+            268.0,
+            9.0,
+            12.0,
+            81.0,
+            243.0,
+            1.0_f32,
+            "m16\\mirrll.msk",
+        ),
+        (false, true) => (
+            81.0_f32,
+            202.0,
+            14.0,
+            9.0,
+            60.0,
+            182.0,
+            1.0_f32,
+            "m16\\mirrrh.msk",
+        ),
+        (false, false) => (
+            50.0_f32,
+            126.0,
+            8.0,
+            6.0,
+            38.0,
+            114.0,
+            1.0_f32,
+            "m16\\mirrrl.msk",
+        ),
     };
     let hw = glass_w * 0.5;
     let hh = glass_h * 0.5;
     let left_pad = glass_w * (ins_x / gw);
-    let right_pad = glass_w * ((fw - ins_x - gw) / gw);
+    let right_pad = glass_w * ((fw_crop - ins_x - gw) / gw);
     let top_pad = glass_h * (ins_y / gh);
     let bottom_pad = glass_h * ((fh - ins_y - gh) / gh);
 
@@ -5629,6 +6425,7 @@ pub(in crate::live_game) fn build_retail_3d_side_mirror_quad(
         aabb: (bmin, bmax),
         glass_w,
         glass_h,
+        bezel_u_max,
         bezel_asset,
     }
 }
@@ -5637,6 +6434,11 @@ pub(in crate::live_game) fn build_retail_3d_side_mirror_quad(
 /// UVs (`u = 0..1` left-to-right, `v = 0..1` top-to-bottom).
 #[must_use]
 fn quad_corners_to_vertices(corners: [[f32; 3]; 4]) -> [Vertex3D; 6] {
+    quad_corners_to_vertices_u_max(corners, 1.0)
+}
+
+#[must_use]
+fn quad_corners_to_vertices_u_max(corners: [[f32; 3]; 4], u_max: f32) -> [Vertex3D; 6] {
     let mk = |pos: [f32; 3], uv: [f32; 2]| Vertex3D {
         pos,
         normal: [0.0, -1.0, 0.0],
@@ -5645,9 +6447,9 @@ fn quad_corners_to_vertices(corners: [[f32; 3]; 4]) -> [Vertex3D; 6] {
         uv1: uv,
     };
     let tl = mk(corners[0], [0.0, 0.0]);
-    let tr = mk(corners[1], [1.0, 0.0]);
+    let tr = mk(corners[1], [u_max, 0.0]);
     let bl = mk(corners[2], [0.0, 1.0]);
-    let br = mk(corners[3], [1.0, 1.0]);
+    let br = mk(corners[3], [u_max, 1.0]);
     [tl, tr, bl, tr, br, bl]
 }
 

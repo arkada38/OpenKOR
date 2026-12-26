@@ -795,6 +795,92 @@ impl SceneAssetBank {
             .and_then(|p| p.mask_dims.get(mask_idx).copied().flatten())
     }
 
+    /// Decodes a compact `(width, height, transparent_mask)` (`true` = `alpha < 128`) for a
+    /// resolved cluster [`openkor_formats::scene_res::MaterialSpec`] (checking loose `{stem}.png`
+    /// overrides when `allow_loose_albedo` is enabled, otherwise `TEXTUREFILES[spec.tex_idx]`
+    /// with the material's `color_key`). Returns `None` for fully opaque materials without
+    /// color-key or alpha channels so callers skip work.
+    #[must_use]
+    pub fn decode_material_cutout_mask(
+        &self,
+        cluster: ClusterId,
+        spec: &openkor_formats::scene_res::MaterialSpec,
+        vfs: Option<&dyn Vfs>,
+    ) -> Option<(u32, u32, Vec<bool>)> {
+        let pack = self.clusters.get(&cluster)?;
+        if (spec.flags & 1) == 0 || spec.tex_idx < 0 {
+            return None;
+        }
+        let tex_idx = spec.tex_idx as usize;
+        let entry = pack.res.texture_files.get(tex_idx)?;
+        if entry.bumpcoord || is_dynamic_windscreen_texture(&entry.name) {
+            return None;
+        }
+        if self.allow_loose_albedo
+            && let Some(fs) = vfs
+        {
+            let stem = sidecar_texture_stem(&entry.name);
+            if !stem.is_empty() {
+                for path in Self::loose_png_candidates(&pack.base_dir, format!("{stem}.png"))
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Ok(bytes) = fs.read(&path)
+                        && let Ok(img) = decode_png_rgba8(&bytes)
+                    {
+                        let has_transparent =
+                            img.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 128);
+                        return has_transparent.then(|| {
+                            let mask: Vec<bool> = img
+                                .rgba
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|px| px[3] < 128)
+                                .collect();
+                            (img.width, img.height, mask)
+                        });
+                    }
+                }
+            }
+        }
+        let ckey = ((spec.flags & 2) != 0).then(|| {
+            self.palette_for_cluster(cluster)
+                .rgb565_at((spec.color & 255) as u8)
+        });
+        let txr = match pack.res.decode_texture_payload(&pack.pack_bytes, tex_idx) {
+            Ok(Some(img)) => img,
+            Ok(None) => {
+                let fs = vfs?;
+                let path = join_asset_path(&pack.base_dir, &entry.name);
+                let bytes = fs.read(&path).ok()?;
+                parse_txr(&bytes, entry.bumpcoord).ok()?
+            }
+            Err(_) => return None,
+        };
+        if ckey.is_none() && !txr.format.has_alpha_channel() {
+            return None;
+        }
+        let effective_ckey = if txr.format.has_alpha_channel() {
+            None
+        } else {
+            ckey
+        };
+        let mip0 = txr.mips.first()?;
+        let rgba = txr.to_rgba8_mip(0, effective_ckey, false).ok()?;
+        let (w, h) = (mip0.width, mip0.height);
+        let has_transparent = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 128);
+        has_transparent.then(|| {
+            let mask: Vec<bool> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[3] < 128)
+                .collect();
+            (w, h, mask)
+        })
+    }
+
     /// Lazily decodes and uploads `TEXTUREFILES[tex_idx]` for `(cluster, tex_idx, color_key)`.
     pub fn get_or_upload_texture(
         &mut self,
