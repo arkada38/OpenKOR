@@ -6,7 +6,6 @@ use crate::object_ids::{
 };
 use crate::{arr3, lt_or_unordered, v3};
 use openkor_math::{Mat3x4, Vec3};
-use openkor_physics::collision_solver::CollisionSolverMode;
 use std::collections::BTreeMap;
 
 use super::types::{
@@ -45,35 +44,12 @@ pub struct MoverFleet {
     dirty_vehicle_vel: Vec<MoverId>,
     /// Deferred vcall 37 (`Car_SetSpin` -> `CabFleet::set_velocity`) targets updated by `set_spin`/`set_world_spin`.
     dirty_vehicle_spin: Vec<MoverId>,
-    /// Active collision solver backend (`Classic` retail parity by default; `Modern` DEV-049 opt-in).
-    // Deviation DEV-049: runtime-selectable modern convex-hull collision solver mode.
-    collision_solver: CollisionSolverMode,
 }
 
 impl MoverFleet {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Returns the active collision solver mode (`Classic` by default).
-    #[must_use]
-    pub const fn collision_solver(&self) -> CollisionSolverMode {
-        self.collision_solver
-    }
-
-    /// Sets the active collision solver mode (`Classic` or `Modern`).
-    pub fn set_collision_solver(&mut self, mode: CollisionSolverMode) {
-        self.collision_solver = mode;
-    }
-
-    /// Marks every active mover's lazy `Modern` convex hull cache dirty (e.g. after `.pl1` load).
-    pub fn invalidate_all_modern_hulls(&mut self) {
-        for slot in self.slots.values_mut() {
-            if let Some(body) = slot.body.as_mut() {
-                body.invalidate_modern_hull();
-            }
-        }
     }
 
     #[must_use]

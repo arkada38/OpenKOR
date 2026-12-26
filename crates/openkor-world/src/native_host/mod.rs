@@ -17,7 +17,6 @@ mod env;
 mod events;
 mod host_impls;
 mod load_session;
-mod modern_collision;
 mod types;
 mod world_host;
 

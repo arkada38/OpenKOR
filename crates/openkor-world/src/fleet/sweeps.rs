@@ -13,7 +13,6 @@ use crate::scenery::scenery_car_res_key;
 use crate::world_math::line_project;
 use crate::{arr3, ge_or_unordered, lt_or_unordered, v3};
 use openkor_math::{Mat3x4, Vec3};
-use openkor_physics::collision_solver::CollisionSolverMode;
 
 use super::registry::MoverFleet;
 use super::types::{
@@ -305,7 +304,6 @@ impl MoverFleet {
         const PB_EPS_DD: f64 = f64::from_bits(0x3e11_2e0b_e826_d695); // 1e-9
         const PB_ONE_F64: f64 = 1.0;
 
-        let is_modern = self.collision_solver() == CollisionSolverMode::Modern;
         let Some((
             room,
             wm,
@@ -315,9 +313,6 @@ impl MoverFleet {
             sweep_nrm,
             sweep_axis,
             sweep_two,
-            body_kind,
-            contact_mode_3588,
-            body_vel,
         )) = self.get(id).map(|b| {
             (
                 b.item.room,
@@ -328,9 +323,6 @@ impl MoverFleet {
                 b.sweep_plane_normal_5164,
                 b.sweep_face_axis_5176,
                 b.sweep_plane_two_sided_5188,
-                b.kind,
-                b.contact_mode_3588,
-                b.item.vel,
             )
         })
         else {
@@ -449,36 +441,8 @@ impl MoverFleet {
             let Some(wq) = query_hit else {
                 continue;
             };
-            let pt_idx = one_based_i - 1;
-            if is_modern {
-                // Deviation DEV-049: dynamic mover-mover collisions are resolved in Phase B via
-                // beveled convex hull SAT, so ignore dynamic hits in static point sweeps.
-                if wq.hit_mover.is_some() {
-                    continue;
-                }
-                // Suppress grazing upward road-seam snags on upright wheeled vehicles ONLY when
-                // iterating `first_pts` (`contact_mode_3588 == 0`, so `first_vals[pt_idx]` is valid)
-                // and the chassis is upright (`wm.m[8] > 0.7`, preserving flipped-truck roof hits).
-                if (flags & 512) == 0
-                    && body_kind == MoverKind::VehicleBody
-                    && contact_mode_3588 == 0
-                    && wm.m[8] > 0.7
-                    && wq.normal.z > 0.7
-                {
-                    let is_underbody_pt = self
-                        .get(id)
-                        .and_then(|mb| mb.first_vals.get(pt_idx).copied())
-                        .unwrap_or(0)
-                        != 0;
-                    let closing_speed = -(f64::from(body_vel[0]) * f64::from(wq.normal.x)
-                        + f64::from(body_vel[1]) * f64::from(wq.normal.y)
-                        + f64::from(body_vel[2]) * f64::from(wq.normal.z));
-                    if is_underbody_pt && closing_speed < 1.5 {
-                        continue;
-                    }
-                }
-            }
             hits += 1;
+            let pt_idx = one_based_i - 1;
             if let Some(mb) = self.get_mut(id)
                 && pt_idx < 20
             {
@@ -1337,13 +1301,7 @@ impl MoverFleet {
     ) -> Option<(u32, SceneQueryHit)> {
         let mut cs = ContactSet::new();
         let ground = self.sweep_points(id, m, &mut cs, flags, host);
-        // Deviation DEV-049: in Modern mode, body-to-body collisions are solved jointly
-        // in Phase B with beveled convex hulls instead of legacy concave `body_neighbour_contacts`.
-        let nb = if self.collision_solver() == CollisionSolverMode::Modern {
-            0
-        } else {
-            self.body_neighbour_contacts(id, m, &mut cs, host)
-        };
+        let nb = self.body_neighbour_contacts(id, m, &mut cs, host);
         let other = self.item_point_contacts(id, m, &mut cs, host);
         if ground == 0 && nb == 0 && other == 0 {
             return None;

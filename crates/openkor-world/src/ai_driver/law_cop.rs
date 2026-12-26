@@ -231,27 +231,29 @@ pub fn car_hits_and_frame<H: AiDriverHost>(
     ai.set_player_matrix_in_room(room_id, pl, &w.m, ai_host);
 }
 
-/// Pre-body-step portion of `Cop_Step`: runs `ai_car_frame`, speed-trap radar,
-/// warnings, shooting, ambush trigger, and lane selection, returning `Some(fr)`
-/// when the cop vehicle body should step this frame.
-pub fn cop_step_pre_body<H: AiDriverHost>(
+/// Steps a police cruiser (kind `5` chasing, kind `6` stopping): speed radar/fines,
+/// warnings, shooting, ambush trigger, lane selection, body step, and hit-law sync
+/// (`Cop_Step`, `src/truck/effects.cpp:11825`).
+pub fn cop_step<H: AiDriverHost>(
     core: &mut TruckCore,
     ai: &mut AiWorld,
     cop_vehicle: AiVehicleId,
     ai_host: &mut dyn AiHost,
     driver_host: &mut H,
-) -> Option<u32> {
+) -> i32 {
     let mut fr = 0u32;
     if !ai_car_frame(core, ai, cop_vehicle, &mut fr, ai_host, driver_host) {
-        return None;
+        return 0;
     }
     let (Some(cop_info), Some(player_veh)) = (
         driver_host.vehicle_info(core, cop_vehicle),
         driver_host.player_vehicle_id(core),
     ) else {
-        return None;
+        return 0;
     };
-    let player_info = driver_host.vehicle_info(core, player_veh)?;
+    let Some(player_info) = driver_host.vehicle_info(core, player_veh) else {
+        return 0;
+    };
 
     let kind = cop_info.cop_kind_21880;
     if let Some(pc) = player_info.cab.and_then(|c| core.cabs.get_mut(c)) {
@@ -263,7 +265,9 @@ pub fn cop_step_pre_body<H: AiDriverHost>(
     let cop_pos = [sm.m[9], sm.m[10], sm.m[11]];
     let player_pos = [pm.m[9], pm.m[10], pm.m[11]];
 
-    let cop_pl = cop_info.player?;
+    let Some(cop_pl) = cop_info.player else {
+        return 0;
+    };
     let cop_flags = ai.player_flags(cop_pl);
     let work_order = driver_host.vehicle_working_order(core, cop_vehicle);
 
@@ -414,22 +418,6 @@ pub fn cop_step_pre_body<H: AiDriverHost>(
         c.ai_driver.brake_mask_16488 = out.brake_flags_16488;
     }
 
-    Some(fr)
-}
-
-/// Steps a police cruiser (kind `5` chasing, kind `6` stopping): speed radar/fines,
-/// warnings, shooting, ambush trigger, lane selection, body step, and hit-law sync
-/// (`Cop_Step`, `src/truck/effects.cpp:11825`).
-pub fn cop_step<H: AiDriverHost>(
-    core: &mut TruckCore,
-    ai: &mut AiWorld,
-    cop_vehicle: AiVehicleId,
-    ai_host: &mut dyn AiHost,
-    driver_host: &mut H,
-) -> i32 {
-    let Some(fr) = cop_step_pre_body(core, ai, cop_vehicle, ai_host, driver_host) else {
-        return 0;
-    };
     driver_host.on_log_frame("cop_body_step_enter");
     if driver_host.step_vehicle_body(core, ai, cop_vehicle) {
         core.ai_drivers.pending_lamp_shadow_car = TruckCarId::try_from(cop_vehicle).ok();

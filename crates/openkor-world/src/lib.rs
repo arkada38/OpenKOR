@@ -37,8 +37,6 @@ pub mod vehicle;
 pub mod weather;
 pub mod world_math;
 
-pub use openkor_physics::collision_solver::CollisionSolverMode;
-
 use openkor_math::Vec3;
 
 #[inline]

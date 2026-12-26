@@ -1418,14 +1418,6 @@ impl NativeSceneAdapter {
                 let r = self.cast_with_terrain(rid, QueryFlags(0), &mut q);
                 (r != 0).then(|| self.unpack_hit(&q, r, false))
             }
-            // Deviation DEV-049: static-only segment query ignoring dynamic movers.
-            SceneQueryKind::StaticSegment => {
-                let rid = room_id?;
-                q.radius = 0.0;
-                q.ignore_owner_tag = None;
-                let r = self.cast_with_terrain(rid, QueryFlags(0), &mut q);
-                ((r & 1) != 0).then(|| self.unpack_hit(&q, r, true))
-            }
         }
     }
 

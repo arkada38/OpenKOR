@@ -494,7 +494,6 @@ impl LiveGameSession {
                         frames: Vec::new(),
                     });
                 }
-                self.sync_effective_collision_mode();
                 if let PendingWorldLoadKind::Multiplayer(cfg) = &job.kind {
                     self.ui.mp_mode = if cfg.is_host { 1 } else { 2 };
                     self.mp.endgame_elapsed_ms = 0.0;
@@ -785,7 +784,6 @@ impl LiveGameSession {
     ) {
         self.playing_replay = None;
         self.recording_replay = None;
-        self.sync_effective_collision_mode();
         if self.world_loaded && !self.host.env.world_loaded {
             self.world_loaded = false;
             self.ui.dev_menu.on_world_unloaded();

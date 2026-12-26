@@ -13,7 +13,6 @@ use crate::{arr3, ge_or_unordered, gt_or_unordered, le_or_unordered, v3};
 use openkor_ai::host::AiHost;
 use openkor_ai::world::AiWorld;
 use openkor_math::{Mat3x4, Vec3, safe_sqrt};
-use openkor_physics::collision_solver::CollisionSolverMode;
 use openkor_physics::vehicle_physics::MAX_WHEELS;
 use openkor_physics::vehicle_state::{
     CarHitDebrisInput, CarHitEventsInput, CarHitPlanInput, FollowLeaderInput,
@@ -1615,20 +1614,7 @@ impl VehicleFleet {
         }
         self.record_pending_effect(id);
 
-        let saved_modern_pending = if fleet.collision_solver() == CollisionSolverMode::Modern {
-            self.get(id).map_or(0, |v| v.give_way.pending_20600)
-        } else {
-            0
-        };
         let _ = self.car_give_way(id, fleet, ai, ai_host, host);
-        // Deviation DEV-049: in Modern mode, Phase B's `car_hit` already evaluated `car_give_way`
-        // for body-to-body hits; preserve its `pending_20600` verdict for `car_hits_and_frame`.
-        if saved_modern_pending != 0
-            && let Some(v) = self.get_mut(id)
-            && v.give_way.pending_20600 == 0
-        {
-            v.give_way.pending_20600 = saved_modern_pending;
-        }
 
         let now = host.game_time() as f32;
         if let Some(v) = self.get_mut(id)

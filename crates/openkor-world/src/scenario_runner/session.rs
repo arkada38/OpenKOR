@@ -7,7 +7,6 @@ use openkor_oracle::rec::{RecEvent, ReplaySession};
 use openkor_oracle::scenario::ScnScript;
 use openkor_vfs::Vfs;
 
-use crate::CollisionSolverMode;
 use crate::native_host::NativeWorldHost;
 
 use super::menu_shell::{HeadlessMenuShell, MenuAction, MenuScreen};
@@ -20,9 +19,6 @@ pub struct HeadlessSessionConfig {
     pub save_roundtrip_exit: bool,
     pub load_roundtrip: Option<String>,
     pub emit_dump: bool,
-    /// Collision physics solver backend (`Classic` by default for 100% Oracle v2 parity).
-    // Deviation DEV-049: opt-in Modern collision solver mode for headless scenario testing.
-    pub collision_solver: CollisionSolverMode,
 }
 
 pub struct HeadlessSession {
@@ -49,13 +45,8 @@ impl HeadlessSession {
         scenario: Option<ScenarioRunner>,
         config: HeadlessSessionConfig,
     ) -> Self {
-        let mut host = NativeWorldHost::new(vfs);
-        host.world
-            .core
-            .fleet
-            .set_collision_solver(config.collision_solver);
         Self {
-            host,
+            host: NativeWorldHost::new(vfs),
             menu: HeadlessMenuShell::default(),
             replay,
             scenario,

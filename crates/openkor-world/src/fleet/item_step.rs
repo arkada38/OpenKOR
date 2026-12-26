@@ -10,10 +10,6 @@ use crate::moving_items::{
 use crate::object_ids::check_point_xy_out_of_box;
 use crate::{arr3, v3};
 use openkor_math::{Mat3x4, Vec3};
-use openkor_physics::collision_solver::{
-    CollisionSolverMode, StaticWallContactInput, VEHICLE_WALL_FRICTION, VEHICLE_WALL_RESTITUTION,
-    solve_static_wall_contact,
-};
 
 use super::registry::MoverFleet;
 use super::types::{AXIS_UP, HIT_WAKE_BIAS, HIT_WAKE_SCALE, MoverKind, raw_world_to_local_spin};
@@ -427,7 +423,6 @@ impl MoverFleet {
         host: &mut H,
         on_hit: &mut dyn FnMut(&mut Self, MoverId, Vec3, Vec3, &mut H),
     ) {
-        let is_modern = self.collision_solver() == CollisionSolverMode::Modern;
         let now = host.game_time() as f32;
         let (pose, has_moving_104, below_lowest, q912_snapshot, prev_step_room, m1888_pos) = {
             let Some(b) = self.get_mut(id) else {
@@ -468,14 +463,8 @@ impl MoverFleet {
             b.item.last_contact_904 = now;
             b.item.knocked_1692 = false;
 
-            // Deviation DEV-049: in Modern mode, continue integrating from previous substep
-            // contact pose `mat1888` (= prior `mat1792`) instead of restarting from `mat548`.
-            let continue_from_prior = b.item.on_rail_1676
-                || (is_modern
-                    && (b.item.hist_idx_1432 > 0
-                        || b.item.step_dt_1452 < b.item.flight_dt_1448 - 1e-6));
             let pose = moving_item_step_pose(
-                continue_from_prior,
+                b.item.on_rail_1676,
                 k,
                 b.item.step_dt_1452,
                 b.item.frame_move_3148,
@@ -688,65 +677,6 @@ impl MoverFleet {
             return;
         }
 
-        // Deviation DEV-049: in Modern mode, resolve vertical/angled static wall contacts
-        // (`normal.z <= 0.7`) via `solve_static_wall_contact` with anti-catapult Z-arm clamp
-        // and low sliding friction, and bypass legacy `moving_item_step_history_unwind`.
-        if is_modern && f64::from(q912_snapshot.normal.z) <= STEP_RAIL_MIN_NORMAL_Z {
-            let wall_inp = self.get_mut(id).map(|b| {
-                b.item.step_flags_3464 |= 16;
-                let wall_mass = if b.item.mass_3268 > 1.0 && b.item.mass_3268.is_finite() {
-                    b.item.mass_3268
-                } else {
-                    b.item.mass.max(50.0)
-                };
-                let pick_i = |c: f32, own: f32| {
-                    if c > 1.0 && c.is_finite() {
-                        c
-                    } else {
-                        own.max(10.0)
-                    }
-                };
-                StaticWallContactInput {
-                    pose: b.item.mat3172,
-                    vel: b.item.vel,
-                    local_spin: b.item.local_spin,
-                    mass: wall_mass,
-                    inertia_local: [
-                        pick_i(b.item.inertia_3288[0], b.item.inertia_v404[0]),
-                        pick_i(b.item.inertia_3288[1], b.item.inertia_v404[1]),
-                        pick_i(b.item.inertia_3288[2], b.item.inertia_v404[2]),
-                    ],
-                    is_wheeled_vehicle: matches!(
-                        b.kind,
-                        super::types::MoverKind::VehicleBody | super::types::MoverKind::ParkedCar
-                    ),
-                    contact_point: arr3(q912_snapshot.point),
-                    contact_normal: arr3(q912_snapshot.normal),
-                    restitution: VEHICLE_WALL_RESTITUTION,
-                    friction: VEHICLE_WALL_FRICTION,
-                }
-            });
-            if let Some(inp) = wall_inp {
-                let out = solve_static_wall_contact(&inp);
-                self.set_velocity(id, out.new_vel, "ModernStaticWall", host);
-                self.set_spin(id, out.new_local_spin, "ModernStaticWall", host);
-                if let Some(b) = self.get_mut(id) {
-                    // Tiny clearance nudge along wall normal prevents re-hitting the same
-                    // static plane at `k = 0` on the continuation substep.
-                    let n = q912_snapshot.normal;
-                    let n_len = n.length();
-                    if n_len > 1e-4 {
-                        let inv = 0.004 / n_len;
-                        b.item.mat1792.m[9] += (f64::from(n.x) * inv) as f32;
-                        b.item.mat1792.m[10] += (f64::from(n.y) * inv) as f32;
-                        b.item.mat1792.m[11] += (f64::from(n.z) * inv) as f32;
-                        b.item.mat1840 = b.item.mat1792.inverse();
-                    }
-                }
-            }
-            return;
-        }
-
         // Contact gate: fixed-point impulse vs point bounce + history unwind.
         let gate = {
             let Some(b) = self.get_mut(id) else {
@@ -781,10 +711,6 @@ impl MoverFleet {
             arr3(q912_snapshot.normal),
             host,
         );
-
-        if is_modern {
-            return;
-        }
 
         let unwind = {
             let Some(b) = self.get(id) else {
@@ -974,7 +900,6 @@ impl MoverFleet {
 
     /// Mirrors `Item_StepFrame` (vcall 26, `moving_items.cpp:1146`).
     pub fn step_frame<H: SceneHost>(&mut self, id: MoverId, t: f32, host: &mut H) {
-        let is_modern = self.collision_solver() == CollisionSolverMode::Modern;
         let Some(b) = self.get_mut(id) else {
             return;
         };
@@ -986,12 +911,7 @@ impl MoverFleet {
         ));
         let ang = (f64::from(b.item.spin_len_1444) * f64::from(t)) as f32;
         let rot = Mat3x4::look_at(Vec3::ZERO, v3(b.item.frame_spin_3160), ang);
-        // Deviation DEV-049: in Modern mode, advance continuation substeps from `mat1792`
-        // rather than rolling back to pre-frame `mat548` on every vertical wall contact.
-        let base = if b.item.on_rail_1676
-            || (is_modern
-                && (b.item.hist_idx_1432 > 0 || b.item.step_dt_1452 < b.item.flight_dt_1448 - 1e-6))
-        {
+        let base = if b.item.on_rail_1676 {
             b.item.mat1792
         } else {
             b.item.mat548

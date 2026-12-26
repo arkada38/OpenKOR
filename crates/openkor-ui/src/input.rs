@@ -9,8 +9,8 @@ use crate::hud::{
     ContextPanelSnapshot, HudSnapshot, MapMode, TopHudConfig, top_dash_bar_layout_ex,
 };
 use crate::openkor_settings::{
-    CollisionPhysicsMode, GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings,
-    ReflectionQuality, ShadowQuality,
+    GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, ReflectionQuality,
+    ShadowQuality,
 };
 use openkor_vfs::Vfs;
 
@@ -388,12 +388,6 @@ impl UiOptions {
         }
     }
 
-    /// Builds a [`UiAction::SetOpenKorCollisionSolver`] reflecting the active `[PHYSICS]` mode.
-    #[must_use]
-    pub fn collision_solver_action(&self) -> UiAction {
-        UiAction::SetOpenKorCollisionSolver(self.openkor.collision_solver)
-    }
-
     /// Builds a [`UiAction::SetPresentationPacing`] reflecting the active `openkor` display settings.
     #[must_use]
     pub fn pacing_action(&self) -> UiAction {
@@ -729,8 +723,6 @@ pub enum UiAction {
         look_to_apex: bool,
         cab_inertia_pct: u32,
     },
-    /// Update OpenKOR collision physics solver mode (`openkor.ini` `[PHYSICS]`, Deviation DEV-049).
-    SetOpenKorCollisionSolver(CollisionPhysicsMode),
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),
     /// Hot-reload `materials.ini` layers, PBR sidecar maps, and active 3D `.glb` cabin via `Vfs` without restarting (`Ctrl+F5` / `dev_menu` Tab 5, Deviation DEV-045 / DEV-047).

@@ -973,7 +973,6 @@ impl NativeWorldHost {
         }
         self.finish_copter_screen_start();
         self.setup_world_decals_rng();
-        self.world.core.fleet.invalidate_all_modern_hulls();
         self.env.world_loaded = true;
         Ok(())
     }
@@ -1136,17 +1135,9 @@ impl NativeWorldHost {
         if self.env.mp_sync.is_some() {
             self.advance_guest_pose_tracks(now_ms);
         }
-        // Deviation DEV-049: in Modern mode, run phased Phase A -> Phase B (joint convex-hull SAT
-        // + PGS + Split Impulse) -> Phase C stepping; Classic mode runs the untouched retail loop.
-        if self.world.core.fleet.collision_solver()
-            == openkor_physics::collision_solver::CollisionSolverMode::Modern
-        {
-            self.step_modern_physics_frame();
-        } else {
-            self.step_active_vehicles();
-            self.drain_pending_tree_knocks();
-            self.step_free_movers();
-        }
+        self.step_active_vehicles();
+        self.drain_pending_tree_knocks();
+        self.step_free_movers();
 
         // 4. Priority 99: `PlayerView::player_frame` + post-return `Light_Set -> Game_PlayerMessage`
         //    (`truck_entity_shells.cpp:762-783`, `helicopter.cpp:4795,4951`) + trigger-`4095` streaming.

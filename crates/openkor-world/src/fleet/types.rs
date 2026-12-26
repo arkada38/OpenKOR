@@ -7,7 +7,6 @@ use crate::scenery::{
     car_part_select_step, part_release_step, slot_construct_step,
 };
 use openkor_math::{Mat3x4, Vec3};
-use openkor_physics::collision_solver::{ColliderShape, ConvexHull, VEHICLE_CORNER_BEVEL_XY};
 use std::collections::BTreeMap;
 
 /// Retail initial distance sentinel in `MovingItem::arr3532` (`1e7f`, `0x4B189680`).
@@ -395,11 +394,6 @@ pub struct MovingBodyState {
     pub attached_body: Option<MoverId>,
     pub damage_slots: Vec<DamageSlot>,
     pub scenery: SceneryBodyExtra,
-    /// Lazily cached beveled convex hull in CG (`mat500`) space for `Modern` collision mode.
-    // Deviation DEV-049: lazy cached beveled convex hull for SAT narrowphase.
-    pub cached_hull: Option<ConvexHull>,
-    /// Set whenever `planes`, `box_bounds`, or model geometry changes; rebuilt lazily in `Modern` mode.
-    pub hull_dirty: bool,
 }
 
 impl Default for MovingBodyState {
@@ -439,8 +433,6 @@ impl Default for MovingBodyState {
             attached_body: None,
             damage_slots: Vec::new(),
             scenery: SceneryBodyExtra::default(),
-            cached_hull: None,
-            hull_dirty: true,
         }
     }
 }
@@ -531,128 +523,6 @@ impl MovingBodyState {
         self.item.radius_3280 = self.item.scale_f400;
         self.item.radius_3284 = self.item.scale_f400;
         self.item.inertia_3288 = self.item.inertia_v404;
-    }
-
-    /// Marks the lazy `Modern` convex hull cache dirty so it rebuilds on next collision query.
-    // Deviation DEV-049: lazy beveled convex hull cache invalidation.
-    #[inline]
-    pub fn invalidate_modern_hull(&mut self) {
-        self.cached_hull = None;
-        self.hull_dirty = true;
-    }
-
-    /// Returns `true` when this mover should use a spherical collider in `Modern` mode
-    /// (`body_type_392 == 1` or `move_mode == 2`, whose hull planes/points may be empty).
-    #[must_use]
-    #[inline]
-    pub const fn uses_modern_sphere_collider(&self) -> bool {
-        self.item.body_type_392 == 1 || self.move_mode == 2
-    }
-
-    /// Ensures [`Self::cached_hull`] is up to date for `Modern` SAT narrowphase.
-    ///
-    /// Decodes retail `box_bounds` order `[minX, maxX, maxY, minY, maxZ, minZ]` (indices 2/3
-    /// and 4/5 swapped), validates finite non-sentinel extents, and builds a watertight
-    /// beveled [`ConvexHull`] in CG (`mat500`) space.
-    // Deviation DEV-049: lazy beveled convex hull construction from CG-space retail planes/bounds.
-    pub fn ensure_modern_hull(&mut self) {
-        if self.uses_modern_sphere_collider() {
-            self.hull_dirty = false;
-            return;
-        }
-        if !self.hull_dirty && self.cached_hull.is_some() {
-            return;
-        }
-        let b = self.box_bounds;
-        // Retail `Body_UpdatePlanes` writes `[minX, maxX, maxY, minY, maxZ, minZ]`.
-        let mut norm_bounds = [b[0], b[1], b[3], b[2], b[5], b[4]];
-        let valid_pair = |lo: f32, hi: f32| {
-            lo.is_finite() && hi.is_finite() && hi > lo + 0.05 && hi - lo < 100.0
-        };
-        if !(valid_pair(norm_bounds[0], norm_bounds[1])
-            && valid_pair(norm_bounds[2], norm_bounds[3])
-            && valid_pair(norm_bounds[4], norm_bounds[5]))
-        {
-            let mut min_v = [f32::INFINITY; 3];
-            let mut max_v = [f32::NEG_INFINITY; 3];
-            let mut count = 0usize;
-            for pt in self.first_pts.iter().chain(self.active_pts.iter()) {
-                if pt.iter().all(|c| c.is_finite()) {
-                    for k in 0..3 {
-                        min_v[k] = min_v[k].min(pt[k]);
-                        max_v[k] = max_v[k].max(pt[k]);
-                    }
-                    count += 1;
-                }
-            }
-            if count >= 2
-                && valid_pair(min_v[0], max_v[0])
-                && valid_pair(min_v[1], max_v[1])
-                && valid_pair(min_v[2], max_v[2])
-            {
-                norm_bounds = [min_v[0], max_v[0], min_v[1], max_v[1], min_v[2], max_v[2]];
-            } else {
-                let r = self.item.radius_3272.clamp(0.4, 10.0);
-                norm_bounds = [-r, r, -r, r, -r, r];
-            }
-        }
-        let planes: Vec<([f32; 3], f32)> = self.planes.iter().map(|p| (p.normal, p.d)).collect();
-        let bevel_xy = match self.kind {
-            MoverKind::VehicleBody | MoverKind::ParkedCar => VEHICLE_CORNER_BEVEL_XY,
-            _ => 0.0,
-        };
-        self.cached_hull = Some(ConvexHull::from_planes_and_bounds(
-            &planes,
-            norm_bounds,
-            bevel_xy,
-        ));
-        self.hull_dirty = false;
-    }
-
-    /// Returns the borrowed [`ColliderShape`] for `Modern` narrowphase.
-    /// Call [`Self::ensure_modern_hull`] before reading.
-    #[must_use]
-    pub fn modern_collider(&self) -> ColliderShape<'_> {
-        if self.uses_modern_sphere_collider() {
-            return ColliderShape::Sphere {
-                center: Vec3::new(
-                    self.item.center_3436[0],
-                    self.item.center_3436[1],
-                    self.item.center_3436[2],
-                ),
-                radius: self.item.radius_3272.max(0.25),
-            };
-        }
-        if let Some(hull) = self.cached_hull.as_ref() {
-            ColliderShape::Convex(hull)
-        } else {
-            ColliderShape::Sphere {
-                center: Vec3::new(
-                    self.item.center_3436[0],
-                    self.item.center_3436[1],
-                    self.item.center_3436[2],
-                ),
-                radius: self.item.radius_3272.max(0.25),
-            }
-        }
-    }
-
-    /// Returns the world-space bounding center offset (in CG-local coords) and radius for broadphase.
-    #[must_use]
-    pub fn modern_bounding_sphere_local(&self) -> (Vec3, f32) {
-        if !self.uses_modern_sphere_collider()
-            && let Some(hull) = self.cached_hull.as_ref()
-        {
-            return (hull.center, hull.bounding_radius.max(0.25));
-        }
-        (
-            Vec3::new(
-                self.item.center_3436[0],
-                self.item.center_3436[1],
-                self.item.center_3436[2],
-            ),
-            self.item.radius_3272.max(0.25),
-        )
     }
 }
 
