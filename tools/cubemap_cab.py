@@ -1232,6 +1232,559 @@ def extract_console_switch_emissive(
     return em
 
 
+# ---------------------------------------------------------------------------
+# Seamless Lower Cabin Floor Sealing & Opaque `bottom.png` Synthesis
+# ---------------------------------------------------------------------------
+
+
+def _smooth_1d_rgb(profile: np.ndarray, radius: int = 4) -> np.ndarray:
+    """Applies a gentle 1D box smooth along axis 0 of an `(N, 3)` float32 RGB profile."""
+    n = profile.shape[0]
+    if n < 3 or radius <= 0:
+        return profile.copy()
+    pad = np.pad(profile, ((radius, radius), (0, 0)), mode="edge")
+    csum = np.cumsum(np.vstack([np.zeros((1, 3), dtype=np.float32), pad]), axis=0)
+    win = 2 * radius + 1
+    return (csum[win:] - csum[:-win]) / float(win)
+
+
+def extract_floor_edge_profile_from_pano(
+    pano_rgba: np.ndarray,
+    layout: rct.CabinLayout,
+    n_bins: int = 360,
+) -> np.ndarray:
+    """Extracts a horizontally smoothed `(n_bins, 3)` float32 RGB profile along the lowest opaque
+    band of cylindrical `pano_rgba` spanning `[layout.theta_min, layout.theta_max]`."""
+    ph, pw = pano_rgba.shape[:2]
+    band_h = max(4, int(round(ph * 0.03)))
+    band = pano_rgba[ph - band_h : ph, :, :]
+    rgb = band[:, :, :3].astype(np.float32)
+    alpha = (band[:, :, 3] >= 180).astype(np.float32)
+    w_sum = np.sum(alpha, axis=0)
+    col_rgb = np.where(
+        w_sum[:, None] > 0.5,
+        np.sum(rgb * alpha[:, :, None], axis=0) / np.maximum(w_sum[:, None], 1.0),
+        np.array([28.0, 29.0, 32.0], dtype=np.float32),
+    )
+    src_x = np.linspace(0.0, float(pw - 1), n_bins, dtype=np.float32)
+    out = np.stack([np.interp(src_x, np.arange(pw, dtype=np.float32), col_rgb[:, c]) for c in range(3)], axis=-1)
+    # Cap bright metallic console buttons at the cylinder corners so they never streak onto the footwell
+    luma = 0.299 * out[:, 0] + 0.587 * out[:, 1] + 0.114 * out[:, 2]
+    cap_scale = np.minimum(1.0, 44.0 / np.maximum(luma, 1e-4))
+    out = out * cap_scale[:, None]
+    return _smooth_1d_rgb(out.astype(np.float32), radius=8)
+
+
+def extract_floor_edge_profile_from_faces(
+    faces: Dict[str, np.ndarray],
+    layout: rct.CabinLayout,
+    n_bins: int = 360,
+) -> np.ndarray:
+    """Extracts a horizontally smoothed `(n_bins, 3)` float32 RGB profile just above `layout.z_min`
+    from existing packed CubeMap faces (`front`, `left`, `right`, `back`)."""
+    acc = np.zeros((n_bins, 3), dtype=np.float64)
+    cnt = np.zeros(n_bins, dtype=np.float64)
+    span_t = max(layout.theta_max - layout.theta_min, 1e-4)
+    z_lo = layout.z_min + 0.012 * layout.cab_radius
+    z_hi = layout.z_min + 0.065 * layout.cab_radius
+
+    for face_name in ("front", "left", "right", "back"):
+        rgba = faces.get(face_name)
+        if rgba is None:
+            continue
+        fh, fw = rgba.shape[:2]
+        dx, dy, dz = face_pixel_rays(face_name, fw, fh)
+        theta, z, valid = ray_to_cylinder_tz(dx, dy, dz, layout.cab_radius)
+        mask = (
+            valid
+            & (z >= z_lo)
+            & (z <= z_hi)
+            & (theta >= layout.theta_min)
+            & (theta <= layout.theta_max)
+            & (rgba[:, :, 3] >= 220)
+        )
+        if not np.any(mask):
+            continue
+        bins = np.clip(
+            np.floor((theta[mask] - layout.theta_min) / span_t * n_bins).astype(np.int32),
+            0,
+            n_bins - 1,
+        )
+        pix = rgba[mask, :3].astype(np.float64)
+        for c in range(3):
+            np.add.at(acc[:, c], bins, pix[:, c])
+        np.add.at(cnt, bins, 1.0)
+
+    valid_bins = cnt > 0.5
+    if not np.any(valid_bins):
+        return np.full((n_bins, 3), [28.0, 29.0, 32.0], dtype=np.float32)
+
+    out = np.zeros((n_bins, 3), dtype=np.float32)
+    idx_valid = np.where(valid_bins)[0].astype(np.float32)
+    idx_all = np.arange(n_bins, dtype=np.float32)
+    for c in range(3):
+        vals = (acc[valid_bins, c] / cnt[valid_bins]).astype(np.float32)
+        out[:, c] = np.interp(idx_all, idx_valid, vals)
+    # Cap bright metallic console buttons at the cylinder corners so they never streak onto the footwell
+    luma = 0.299 * out[:, 0] + 0.587 * out[:, 1] + 0.114 * out[:, 2]
+    cap_scale = np.minimum(1.0, 44.0 / np.maximum(luma, 1e-4))
+    out = out * cap_scale[:, None]
+    return _smooth_1d_rgb(out, radius=8)
+
+
+def apply_seamless_floor_seal(
+    rgba: np.ndarray,
+    face: str,
+    layout: rct.CabinLayout,
+    edge_profile: np.ndarray,
+    target_shadow: Tuple[float, float, float] = (15.0, 16.0, 19.0),
+    feather_z_frac: float = 0.022,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Seals transparent pixels below `layout.z_min` on `face` using a pure 3D-ray-direction
+    shadow falloff from `edge_profile(theta)` into grounded matte `target_shadow`.
+
+    Because the fill color depends strictly on `(dx, dy, dz)`, adjacent faces (`left|front`,
+    `front|right`, `front|bottom`, `left|bottom`, `right|bottom`) match bit-identically along
+    every shared edge while leaving all window cutouts above `layout.z_min` completely untouched.
+
+    Returns `(sealed_rgba, sealed_mask_bool)`.
+    """
+    fh, fw = rgba.shape[:2]
+    dx, dy, dz = face_pixel_rays(face, fw, fh)
+    theta, z, valid = ray_to_cylinder_tz(dx, dy, dz, layout.cab_radius)
+    feather_z = feather_z_frac * layout.cab_radius
+
+    if face == "bottom":
+        below_mask = np.ones((fh, fw), dtype=bool)
+    elif face == "top":
+        return rgba.copy(), np.zeros((fh, fw), dtype=bool)
+    else:
+        below_mask = (
+            valid
+            & (z < layout.z_min + feather_z)
+            & (theta >= layout.theta_min - 1e-3)
+            & (theta <= layout.theta_max + 1e-3)
+        )
+
+    seal_mask = below_mask & (rgba[:, :, 3] < 252)
+    if not np.any(seal_mask):
+        return rgba.copy(), seal_mask
+
+    n_bins = edge_profile.shape[0]
+    span_t = max(layout.theta_max - layout.theta_min, 1e-4)
+    shadow_vec = np.array(target_shadow, dtype=np.float32)
+
+    th_s = theta[seal_mask]
+    z_s = z[seal_mask]
+    val_s = valid[seal_mask]
+
+    # Sample smoothed bottom-edge color along theta, fading outside [theta_min, theta_max] into shadow
+    pos_b = np.clip((th_s - layout.theta_min) / span_t * (n_bins - 1), 0.0, float(n_bins - 1))
+    b0 = np.floor(pos_b).astype(np.int32)
+    b1 = np.minimum(b0 + 1, n_bins - 1)
+    bf = (pos_b - b0)[:, None]
+    edge_rgb = edge_profile[b0] * (1.0 - bf) + edge_profile[b1] * bf
+
+    over_t = np.maximum(0.0, np.maximum(layout.theta_min - th_s, th_s - layout.theta_max))
+    side_fade = np.clip(over_t / math.radians(14.0), 0.0, 1.0)[:, None]
+    edge_rgb = edge_rgb * (1.0 - side_fade) + shadow_vec[None, :] * side_fade
+
+    # Smooth exponential darkening below z_min (0 at z_min -> grounded matte footwell floor)
+    drop = np.where(val_s, np.maximum(0.0, (layout.z_min - z_s) / max(layout.cab_radius, 0.1)), 10.0)
+    vert_fade = (1.0 - np.exp(-drop * 3.8))[:, None]
+    seal_rgb = edge_rgb * (1.0 - vert_fade) + shadow_vec[None, :] * vert_fade
+
+    # Porter-Duff Over: keep existing semi-transparent border pixels cleanly on top of the floor seal
+    out = rgba.copy()
+    existing_rgb = out[seal_mask, :3].astype(np.float32)
+    existing_a = (out[seal_mask, 3].astype(np.float32) / 255.0)[:, None]
+    comp_rgb = existing_rgb * existing_a + seal_rgb * (1.0 - existing_a)
+    out[seal_mask, :3] = np.clip(np.rint(comp_rgb), 0, 255).astype(np.uint8)
+    out[seal_mask, 3] = 255
+    return out, seal_mask
+
+
+# ---------------------------------------------------------------------------
+# StormCab Bottom-Right Pneumatic Air-Brake Pressure Gauge (`AIR`) Synthesizer
+# ---------------------------------------------------------------------------
+
+# Normalized 4 auxiliary dial inner-well ellipses on StormCab `front.png` (measured from
+# 2048x2048 HD & retail cluster strictly inside the metallic bezel rings).
+STORM_TL_DIAL_NORM = (799.5 / 2048.0, 1510.5 / 2048.0, 39.5 / 2048.0, 38.5 / 2048.0)  # Coolant Temp (C..H)
+STORM_BL_DIAL_NORM = (757.0 / 2048.0, 1679.5 / 2048.0, 51.0 / 2048.0, 55.5 / 2048.0)  # Oil Pressure (L..H)
+STORM_TR_DIAL_NORM = (1234.5 / 2048.0, 1511.5 / 2048.0, 40.5 / 2048.0, 39.5 / 2048.0)  # LIVE Fuel (E..F, no needle!)
+STORM_BR_DIAL_CX_NORM = 1274.5 / 2048.0
+STORM_BR_DIAL_CY_NORM = 1679.5 / 2048.0
+STORM_BR_DIAL_RX_NORM = 54.5 / 2048.0
+STORM_BR_DIAL_RY_NORM = 56.5 / 2048.0
+STORM_BR_DIAL_NORM = (
+    STORM_BR_DIAL_CX_NORM,
+    STORM_BR_DIAL_CY_NORM,
+    STORM_BR_DIAL_RX_NORM,
+    STORM_BR_DIAL_RY_NORM,
+)
+
+
+def _calibrate_storm_emissive_palette(
+    front_emissive: Optional[np.ndarray],
+) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
+    """Samples Storm's actual warm-amber instrument backlight tint from `front_emissive`
+    (defaulting to `[192, 172, 122]`) and returns `(white_em, red_em, needle_em)`."""
+    white_em_f = np.array([192.0, 172.0, 122.0], dtype=np.float32)
+    red_em_f = np.array([210.0, 52.0, 44.0], dtype=np.float32)
+    needle_em_f = np.array([175.0, 46.0, 42.0], dtype=np.float32)
+    if front_emissive is not None:
+        fh, fw = front_emissive.shape[:2]
+        cy0 = max(0, int(round(fh * 0.68)))
+        cy1 = min(fh, int(round(fh * 0.86)))
+        cx0 = max(0, int(round(fw * 0.36)))
+        cx1 = min(fw, int(round(fw * 0.60)))
+        cluster_em = front_emissive[cy0:cy1, cx0:cx1].astype(np.float32)
+        tick_mask = (cluster_em[:, :, 0] > 75.0) & (cluster_em[:, :, 1] > cluster_em[:, :, 0] * 0.55)
+        if int(np.sum(tick_mask)) >= 40:
+            p90 = np.percentile(cluster_em[tick_mask], 90, axis=0)
+            white_em_f = np.clip(p90, 95.0, 225.0)
+            b_scale = float(np.clip(white_em_f[0] / 192.0, 0.55, 1.15))
+            red_em_f = np.clip(red_em_f * b_scale, 80.0, 240.0)
+            needle_em_f = np.clip(needle_em_f * b_scale, 70.0, 215.0)
+    return (
+        tuple(int(round(v)) for v in white_em_f),
+        tuple(int(round(v)) for v in red_em_f),
+        tuple(int(round(v)) for v in needle_em_f),
+    )
+
+
+def _draw_storm_small_dial_canvas(
+    kind: str,
+    white_em: Tuple[int, int, int],
+    red_em: Tuple[int, int, int],
+    needle_em: Tuple[int, int, int],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Synthesizes a 512x512 4x-SSAA Storm-native auxiliary dial `(alb_f32, em_f32)` for
+    `kind in ("temp", "oil", "fuel", "air")`, covering `[-1.15..+1.15]` normalized dial coords."""
+    ss = 512
+    half_span = 1.15
+    c = ss * 0.5
+    s_unit = (ss * 0.5) / half_span
+
+    yy_s, xx_s = np.mgrid[0:ss, 0:ss].astype(np.float32)
+    rr_s = np.hypot((xx_s - c) / s_unit, (yy_s - c) / s_unit)
+    face_luma = np.clip(14.5 - 5.5 * np.clip((rr_s - 0.55) / 0.38, 0.0, 1.0), 7.5, 16.0)
+    alb_arr = np.zeros((ss, ss, 4), dtype=np.uint8)
+    alb_arr[:, :, 0] = np.clip(np.rint(face_luma * 0.97), 0, 255).astype(np.uint8)
+    alb_arr[:, :, 1] = np.clip(np.rint(face_luma * 0.99), 0, 255).astype(np.uint8)
+    alb_arr[:, :, 2] = np.clip(np.rint(face_luma * 1.03), 0, 255).astype(np.uint8)
+    alb_arr[:, :, 3] = 255
+    alb_img = Image.fromarray(alb_arr, mode="RGBA")
+    em_img = Image.new("RGB", (ss, ss), (0, 0, 0))
+    d_alb = ImageDraw.Draw(alb_img)
+    d_em = ImageDraw.Draw(em_img)
+
+    white_alb = (224, 228, 234, 255)
+    soft_white_alb = (196, 202, 210, 255)
+    red_alb = (218, 38, 34, 255)
+    needle_alb = (216, 30, 26, 255)
+
+    piv_x = c
+    piv_y = c + (0.64 if kind in ("temp", "fuel") else 0.62) * s_unit
+    r_arc_out = (1.02 if kind in ("temp", "fuel") else 1.00) * s_unit
+    r_arc_in = r_arc_out - 0.15 * s_unit
+
+    def pt_at(ang_deg: float, rad_px: float) -> Tuple[float, float]:
+        r_rad = math.radians(ang_deg)
+        return (piv_x + math.sin(r_rad) * rad_px, piv_y - math.cos(r_rad) * rad_px)
+
+    def draw_arc_band(a0_deg: float, a1_deg: float, rad_px: float, width_px: float, col_a, col_e) -> None:
+        steps = 28
+        pts = [pt_at(a0_deg + (a1_deg - a0_deg) * (i / steps), rad_px) for i in range(steps + 1)]
+        w_i = max(2, int(round(width_px)))
+        d_alb.line(pts, fill=col_a, width=w_i, joint="curve")
+        d_em.line(pts, fill=col_e, width=w_i, joint="curve")
+
+    def draw_static_storm_needle(ang_deg: float) -> None:
+        rad = math.radians(ang_deg)
+        nx_n, ny_n = math.sin(rad), -math.cos(rad)
+        px_n, py_n = -ny_n, nx_n
+        tip_r = r_arc_out - 0.03 * s_unit
+        base_r = -0.07 * s_unit
+        w_tip = 0.022 * s_unit
+        w_base = 0.044 * s_unit
+        poly = [
+            (piv_x + nx_n * tip_r + px_n * w_tip, piv_y + ny_n * tip_r + py_n * w_tip),
+            (piv_x + nx_n * tip_r - px_n * w_tip, piv_y + ny_n * tip_r - py_n * w_tip),
+            (piv_x + nx_n * base_r - px_n * w_base, piv_y + ny_n * base_r - py_n * w_base),
+            (piv_x + nx_n * base_r + px_n * w_base, piv_y + ny_n * base_r + py_n * w_base),
+        ]
+        sh = 0.018 * s_unit
+        d_alb.polygon([(x + sh, y + sh) for (x, y) in poly], fill=(6, 6, 8, 255))
+        d_alb.polygon(poly, fill=needle_alb)
+        d_em.polygon(poly, fill=needle_em)
+
+    # Shared Storm outer top arc + inward ticks
+    if kind == "temp":
+        a_min, a_max, n_ticks = -42.0, 42.0, 11
+        red_check = lambda idx: idx >= 8
+        draw_arc_band(a_min, 16.8, r_arc_out, 0.038 * s_unit, white_alb, white_em)
+        draw_arc_band(16.8, a_max, r_arc_out, 0.038 * s_unit, red_alb, red_em)
+        lbl_l, lbl_r = "C", "H"
+    elif kind == "oil":
+        a_min, a_max, n_ticks = -42.0, 42.0, 11
+        red_check = lambda idx: idx <= 2
+        draw_arc_band(a_min, -21.0, r_arc_out, 0.036 * s_unit, red_alb, red_em)
+        draw_arc_band(-21.0, a_max, r_arc_out, 0.036 * s_unit, white_alb, white_em)
+        lbl_l, lbl_r = "L", "H"
+    elif kind == "fuel":
+        # Aligned with live B3D StormFuelArrowSpace sweep (0%=-50.5°, 50%=-10.5°, 100%=+29.5°)
+        a_min, a_max, n_ticks = -44.0, 38.0, 9
+        red_check = lambda idx: idx <= 1
+        draw_arc_band(a_min, -28.0, r_arc_out, 0.038 * s_unit, red_alb, red_em)
+        draw_arc_band(-28.0, a_max, r_arc_out, 0.038 * s_unit, white_alb, white_em)
+        lbl_l, lbl_r = "E", "F"
+    else:  # "air"
+        a_min, a_max, n_ticks = -42.0, 42.0, 11
+        red_check = lambda idx: idx <= 3
+        draw_arc_band(a_min, -16.8, r_arc_out, 0.036 * s_unit, red_alb, red_em)
+        draw_arc_band(-16.8, a_max, r_arc_out, 0.036 * s_unit, white_alb, white_em)
+        lbl_l, lbl_r = "0", "10"
+
+    for i in range(n_ticks):
+        ang = a_min + (a_max - a_min) * (i / (n_ticks - 1))
+        is_maj = (i % 2 == 0)
+        is_red = red_check(i)
+        c_a = red_alb if is_red else white_alb
+        c_e = red_em if is_red else white_em
+        r0 = r_arc_in - (0.045 * s_unit if is_maj else 0.0)
+        p0, p1 = pt_at(ang, r0), pt_at(ang, r_arc_out)
+        lw = max(2, int(round((0.038 if is_maj else 0.024) * s_unit)))
+        d_alb.line((p0, p1), fill=c_a, width=lw)
+        d_em.line((p0, p1), fill=c_e, width=lw)
+
+    f_end = load_cyrillic_font(int(round((0.205 if kind in ("temp", "fuel") else 0.185) * s_unit)))
+    lx0, ly0 = pt_at(a_min - 10.5, r_arc_in - 0.02 * s_unit)
+    lx1, ly1 = pt_at(a_max + 10.5, r_arc_in - 0.02 * s_unit)
+    _draw_centered_text(d_alb, lx0, ly0, lbl_l, f_end, white_alb)
+    _draw_centered_text(d_em, lx0, ly0, lbl_l, f_end, white_em)
+    _draw_centered_text(d_alb, lx1, ly1, lbl_r, f_end, red_alb if kind == "temp" else white_alb)
+    _draw_centered_text(d_em, lx1, ly1, lbl_r, f_end, red_em if kind == "temp" else white_em)
+
+    # Crisp centered automotive pictogram for each dial
+    if kind == "temp":
+        _draw_temp_icon(d_alb, d_em, c + 0.02 * s_unit, c + 0.14 * s_unit, 0.25 * s_unit)
+        draw_static_storm_needle(-18.5)
+    elif kind == "oil":
+        # Crisp automotive oil can with spout & droplet
+        ocx, ocy = c - 0.04 * s_unit, c + 0.08 * s_unit
+        sc = 0.26 * s_unit
+        lw = max(3, int(round(0.036 * s_unit)))
+        body = [
+            (ocx - 0.90 * sc, ocy - 0.25 * sc),
+            (ocx + 0.35 * sc, ocy - 0.25 * sc),
+            (ocx + 0.95 * sc, ocy - 0.55 * sc),
+            (ocx + 1.15 * sc, ocy - 0.42 * sc),
+            (ocx + 0.42 * sc, ocy + 0.35 * sc),
+            (ocx - 0.85 * sc, ocy + 0.35 * sc),
+        ]
+        for dr_t, col_t in ((d_alb, white_alb), (d_em, white_em)):
+            dr_t.polygon(body, outline=col_t, width=lw)
+            # Handle loop on left
+            dr_t.line(
+                [(ocx - 0.88 * sc, ocy - 0.12 * sc), (ocx - 1.25 * sc, ocy - 0.22 * sc), (ocx - 1.15 * sc, ocy + 0.15 * sc), (ocx - 0.85 * sc, ocy + 0.12 * sc)],
+                fill=col_t,
+                width=lw,
+                joint="curve",
+            )
+            # Top cap + stem
+            dr_t.line([(ocx - 0.28 * sc, ocy - 0.25 * sc), (ocx - 0.28 * sc, ocy - 0.52 * sc)], fill=col_t, width=lw)
+            dr_t.line([(ocx - 0.58 * sc, ocy - 0.52 * sc), (ocx + 0.02 * sc, ocy - 0.52 * sc)], fill=col_t, width=lw)
+            # Oil droplet falling from spout tip
+            dx_d, dy_d = ocx + 1.28 * sc, ocy - 0.14 * sc
+            dr_t.polygon(
+                [(dx_d, dy_d - 0.20 * sc), (dx_d + 0.13 * sc, dy_d + 0.06 * sc), (dx_d, dy_d + 0.18 * sc), (dx_d - 0.13 * sc, dy_d + 0.06 * sc)],
+                fill=col_t,
+            )
+        draw_static_storm_needle(26.8)
+    elif kind == "fuel":
+        # Crisp solid fuel pump icon matching Storm's clean modern aesthetic (ZERO painted needle!)
+        fcx, fcy = c, c + 0.16 * s_unit
+        fs = 0.26 * s_unit
+        lw = max(3, int(round(0.036 * s_unit)))
+        for dr_t, col_t in ((d_alb, white_alb), (d_em, white_em)):
+            # Pump cabinet body (filled lower + outlined screen cutout)
+            dr_t.rounded_rectangle(
+                (fcx - 0.72 * fs, fcy - 0.95 * fs, fcx + 0.42 * fs, fcy + 0.85 * fs),
+                radius=max(2, int(round(0.14 * fs))),
+                fill=col_t,
+            )
+            # Dark pump display window inside upper half
+            dr_t.rounded_rectangle(
+                (fcx - 0.52 * fs, fcy - 0.72 * fs, fcx + 0.22 * fs, fcy - 0.18 * fs),
+                radius=max(1, int(round(0.08 * fs))),
+                fill=(12, 13, 15, 255) if dr_t is d_alb else (0, 0, 0),
+            )
+            # Base plinth
+            dr_t.rectangle((fcx - 0.88 * fs, fcy + 0.80 * fs, fcx + 0.58 * fs, fcy + 1.00 * fs), fill=col_t)
+            # Hose & nozzle on right side
+            dr_t.line(
+                [
+                    (fcx + 0.42 * fs, fcy - 0.20 * fs),
+                    (fcx + 0.76 * fs, fcy - 0.08 * fs),
+                    (fcx + 0.84 * fs, fcy + 0.52 * fs),
+                    (fcx + 0.96 * fs, fcy + 0.42 * fs),
+                    (fcx + 0.86 * fs, fcy - 0.56 * fs),
+                    (fcx + 0.60 * fs, fcy - 0.82 * fs),
+                ],
+                fill=col_t,
+                width=lw,
+                joint="curve",
+            )
+    else:  # "air"
+        ico_cx = c - 0.02 * s_unit
+        ico_cy = c + 0.06 * s_unit
+        shoe_r = 0.275 * s_unit
+        shoe_w = max(3, int(round(0.038 * s_unit)))
+        for start_a, end_a in ((142.0, 218.0), (-38.0, 38.0)):
+            pts_shoe = [
+                (
+                    ico_cx + math.cos(math.radians(start_a + (end_a - start_a) * (k / 16.0))) * shoe_r,
+                    ico_cy + math.sin(math.radians(start_a + (end_a - start_a) * (k / 16.0))) * shoe_r,
+                )
+                for k in range(17)
+            ]
+            d_alb.line(pts_shoe, fill=white_alb, width=shoe_w, joint="curve")
+            d_em.line(pts_shoe, fill=white_em, width=shoe_w, joint="curve")
+        f_air = load_cyrillic_font(int(round(0.21 * s_unit)))
+        f_bar = load_cyrillic_font(int(round(0.115 * s_unit)))
+        _draw_centered_text(d_alb, ico_cx, ico_cy - 0.025 * s_unit, "AIR", f_air, white_alb)
+        _draw_centered_text(d_em, ico_cx, ico_cy - 0.025 * s_unit, "AIR", f_air, white_em)
+        _draw_centered_text(d_alb, ico_cx, ico_cy + 0.16 * s_unit, "BAR", f_bar, soft_white_alb)
+        _draw_centered_text(d_em, ico_cx, ico_cy + 0.16 * s_unit, "BAR", f_bar, white_em)
+        draw_static_storm_needle(26.8)
+
+    return np.asarray(alb_img, dtype=np.float32), np.asarray(em_img, dtype=np.float32)
+
+
+def _composite_storm_dial_well(
+    out_rgba: np.ndarray,
+    out_rough: Optional[np.ndarray],
+    out_em: Optional[np.ndarray],
+    alb_ss: np.ndarray,
+    em_ss: np.ndarray,
+    norm_rect: Tuple[float, float, float, float],
+) -> None:
+    """Composites one 512x512 4x-SSAA dial canvas into `out_rgba`/`out_rough`/`out_em` strictly
+    inside the metallic outer bezel ring via 2x2 SSAA."""
+    fh, fw = out_rgba.shape[:2]
+    cx = norm_rect[0] * fw
+    cy = norm_rect[1] * fh
+    rx = norm_rect[2] * fw
+    ry = norm_rect[3] * fh
+
+    ss = alb_ss.shape[0]
+    half_span = 1.15
+    c = ss * 0.5
+    s_unit = (ss * 0.5) / half_span
+
+    bx0 = max(0, int(math.floor(cx - rx * 1.05)))
+    bx1 = min(fw, int(math.ceil(cx + rx * 1.05)) + 1)
+    by0 = max(0, int(math.floor(cy - ry * 1.05)))
+    by1 = min(fh, int(math.ceil(cy + ry * 1.05)) + 1)
+    if bx1 <= bx0 or by1 <= by0:
+        return
+
+    dh, dw = by1 - by0, bx1 - bx0
+    acc_alb = np.zeros((dh, dw, 3), dtype=np.float32)
+    acc_em = np.zeros((dh, dw, 3), dtype=np.float32)
+    acc_w = np.zeros((dh, dw), dtype=np.float32)
+
+    xs_base = np.arange(bx0, bx1, dtype=np.float32)
+    ys_base = np.arange(by0, by1, dtype=np.float32)
+    for sub_y in (0.25, 0.75):
+        for sub_x in (0.25, 0.75):
+            gx, gy = np.meshgrid(xs_base + sub_x, ys_base + sub_y)
+            ux = (gx - cx) / max(rx, 1.0)
+            uy = (gy - cy) / max(ry, 1.0)
+            rr = np.hypot(ux, uy)
+            m = np.clip((0.95 - rr) / 0.07, 0.0, 1.0)
+            inside = m > 1e-4
+            if not np.any(inside):
+                continue
+            sx = np.clip(c + ux[inside] * s_unit, 0.0, ss - 1.001)
+            sy = np.clip(c + uy[inside] * s_unit, 0.0, ss - 1.001)
+            s_alb = rct._bilinear_sample(alb_ss[:, :, :3], sx, sy)
+            s_em = rct._bilinear_sample(em_ss, sx, sy)
+            mi = m[inside]
+            acc_alb[inside] += s_alb * mi[:, None]
+            acc_em[inside] += s_em * mi[:, None]
+            acc_w[inside] += mi
+
+    cov = acc_w > 1e-4
+    if not np.any(cov):
+        return
+    blend = np.clip(acc_w[cov] / 4.0, 0.0, 1.0)
+    w_alb = acc_alb[cov] / acc_w[cov, None]
+    w_em = acc_em[cov] / acc_w[cov, None]
+
+    dst_alb = out_rgba[by0:by1, bx0:bx1].astype(np.float32)
+    dst_alb[cov, :3] = dst_alb[cov, :3] * (1.0 - blend[:, None]) + w_alb * blend[:, None]
+    out_rgba[by0:by1, bx0:bx1] = np.clip(np.rint(dst_alb), 0, 255).astype(np.uint8)
+
+    if out_rough is not None:
+        dst_r = out_rough[by0:by1, bx0:bx1].astype(np.float32)
+        dst_r[cov] = dst_r[cov] * (1.0 - blend) + 174.0 * blend
+        out_rough[by0:by1, bx0:bx1] = np.clip(np.rint(dst_r), 0, 255).astype(np.uint8)
+
+    if out_em is not None:
+        dst_e = out_em[by0:by1, bx0:bx1].astype(np.float32)
+        dst_e[cov] = dst_e[cov] * (1.0 - blend[:, None]) + w_em * blend[:, None]
+        out_em[by0:by1, bx0:bx1] = np.clip(np.rint(dst_e), 0, 255).astype(np.uint8)
+
+
+def render_storm_aux_gauges_onto_front(
+    front_rgba: np.ndarray,
+    front_rough: Optional[np.ndarray] = None,
+    front_emissive: Optional[np.ndarray] = None,
+    dials: Sequence[str] = ("temp", "oil", "fuel", "air"),
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Synthesizes crisp 4x-SSAA Storm-native auxiliary dials strictly inside their real HD
+    metallic outer bezels (`temp` C..H, `oil` L..H, live needle-free `fuel` E..F, and `air`
+    0..10 bar replacing retail's duplicate fuel gauge) with calibrated warm-amber emissive."""
+    white_em, red_em, needle_em = _calibrate_storm_emissive_palette(front_emissive)
+    out_rgba = front_rgba.copy()
+    out_rough = front_rough.copy() if front_rough is not None else None
+    out_em = front_emissive.copy() if front_emissive is not None else None
+
+    rect_by_kind = {
+        "temp": STORM_TL_DIAL_NORM,
+        "oil": STORM_BL_DIAL_NORM,
+        "fuel": STORM_TR_DIAL_NORM,
+        "air": STORM_BR_DIAL_NORM,
+    }
+    for kind in dials:
+        rect = rect_by_kind.get(kind)
+        if rect is None:
+            continue
+        alb_ss, em_ss = _draw_storm_small_dial_canvas(kind, white_em, red_em, needle_em)
+        _composite_storm_dial_well(out_rgba, out_rough, out_em, alb_ss, em_ss, rect)
+
+    return out_rgba, out_rough, out_em
+
+
+def render_storm_air_gauge_onto_front(
+    front_rgba: np.ndarray,
+    front_rough: Optional[np.ndarray] = None,
+    front_emissive: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Replaces all 4 StormCab auxiliary dials (`temp`, `oil`, live needle-free `fuel`, and
+    bottom-right `air` replacing retail's duplicate fuel gauge) with crisp 4x-SSAA Storm-native
+    scales and calibrated warm-amber night emissive."""
+    return render_storm_aux_gauges_onto_front(
+        front_rgba,
+        front_rough,
+        front_emissive,
+        dials=("temp", "oil", "fuel", "air"),
+    )
+
+
 def build_seam_audit_sheet(
     faces: Dict[str, np.ndarray],
     front_emissive: Optional[np.ndarray],
@@ -1425,12 +1978,19 @@ def cmd_pack(args: argparse.Namespace) -> int:
     packed_faces: Dict[str, np.ndarray] = {}
     front_emissive_img: Optional[np.ndarray] = None
     use_vector_zil = args.vector_gauges and layout.prefix.lower() == "zil"
+    seal_floor = not bool(getattr(args, "no_seal_floor", False))
+    floor_profile = extract_floor_edge_profile_from_pano(pano, layout) if seal_floor else None
+    use_storm_air = (
+        layout.prefix.lower() == "storm" and not bool(getattr(args, "keep_retail_storm_fuel", False))
+    )
 
     for face in CUBEMAP_FACES:
         res = res_by_face[face]
         rgba, _cov = sample_pano_to_cubemap_face(pano, layout, face, res)
         if custom_views:
             rgba = blend_pinhole_views_into_face(rgba, custom_views, face)
+        if seal_floor and floor_profile is not None and face in ("front", "left", "right", "bottom"):
+            rgba, _sealed = apply_seamless_floor_seal(rgba, face, layout, floor_profile)
         opaque_frac = float(np.mean(rgba[:, :, 3] > 16))
         if face != "front" and opaque_frac < 0.005:
             # Omit empty faces (e.g., back.png on open-backed cabins without a rear view) to save VRAM!
@@ -1475,6 +2035,16 @@ def cmd_pack(args: argparse.Namespace) -> int:
             gen_em = extract_console_switch_emissive(rgba, (0.20, 0.58, 0.85, 0.95))
             if int(np.max(gen_em)) > 20:
                 emissive_u8 = gen_em
+            if use_storm_air:
+                em_in = emissive_u8 if emissive_u8 is not None else np.zeros((res, res, 3), dtype=np.uint8)
+                rgba, rough_out, em_out = render_storm_air_gauge_onto_front(rgba, rough_u8, em_in)
+                if rough_out is not None:
+                    rough_u8 = rough_out
+                if em_out is not None and int(np.max(em_out)) > 20:
+                    emissive_u8 = em_out
+                normal_u8, _ = build_face_normal_and_roughness(rgba)
+                print("[cubemap_cab] Replaced StormCab bottom-right duplicate fuel gauge with 4x-SSAA AIR gauge")
+            if emissive_u8 is not None:
                 front_emissive_img = emissive_u8
 
         Image.fromarray(rgba, mode="RGBA").save(cab_out / f"{face}.png")
@@ -1801,6 +2371,119 @@ def cmd_needle_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_patch_mod(args: argparse.Namespace) -> int:
+    """In-place patches existing packed CubeMap cabin packs under `<mod-dir>/COMMON/cabs/<Prefix>/`:
+    (1) seals transparent lower floor crescents on `front`/`left`/`right` and synthesizes an opaque
+    seamless `bottom.png` (+ `_normal`/`_roughness`) without altering existing opaque art or windows;
+    (2) replaces `Storm`'s duplicate bottom-right fuel gauge with the 4x-SSAA `AIR` brake pressure
+    gauge on `front.png`, `front_roughness.png`, and `front_emissive.png`."""
+    game_dir = Path(args.game_dir)
+    mod_dir = Path(args.mod_dir)
+    cabs_dir = mod_dir / "COMMON" / "cabs"
+    if not cabs_dir.is_dir():
+        raise FileNotFoundError(f"Missing COMMON/cabs directory in {mod_dir}")
+
+    _, roots = b3d.parse_b3d((game_dir / "COMMON" / "CABINES.B3D").read_bytes())
+    all_cabs = rct._list_all_cab_names(roots)
+    target_cabs = all_cabs if args.all else [args.cabin]
+    seal_floor = not bool(args.no_seal_floor)
+    patch_storm_air = not bool(args.no_storm_air_gauge)
+    cap_res = int(args.cap_res)
+
+    patched_count = 0
+    for cab in target_cabs:
+        pfx = cab[:-3] if cab.lower().endswith("cab") else cab
+        # Case-insensitive lookup for COMMON/cabs/<Prefix>
+        cab_dir = next((p for p in cabs_dir.iterdir() if p.is_dir() and p.name.lower() == pfx.lower()), None)
+        if cab_dir is None or not (cab_dir / "front.png").is_file():
+            continue
+
+        layout = rct.extract_cabin_layout(game_dir, cab)
+        loaded_faces: Dict[str, np.ndarray] = {}
+        for fn in ("front", "left", "right", "back", "bottom"):
+            fp = cab_dir / f"{fn}.png"
+            if fp.is_file():
+                loaded_faces[fn] = np.asarray(Image.open(fp).convert("RGBA"), dtype=np.uint8)
+
+        changes: List[str] = []
+
+        if seal_floor:
+            profile = extract_floor_edge_profile_from_faces(loaded_faces, layout)
+            for fn in ("front", "left", "right", "back"):
+                if fn not in loaded_faces:
+                    continue
+                rgba = loaded_faces[fn]
+                sealed_rgba, sealed_mask = apply_seamless_floor_seal(rgba, fn, layout, profile)
+                if np.any(sealed_mask):
+                    # Preserve existing opaque RGB dilation around upper windows only
+                    if bool(np.any(sealed_rgba[:, :, 3] < 250)):
+                        rgb_src = sealed_rgba.copy()
+                        rgb_src[:, :, 3] = np.where(sealed_rgba[:, :, 3] >= 220, 255, 0).astype(np.uint8)
+                        dil = rct.dilate_transparent_rgb(rgb_src, passes=8)
+                        sealed_rgba[:, :, :3] = dil[:, :, :3]
+                    loaded_faces[fn] = sealed_rgba
+                    Image.fromarray(sealed_rgba, mode="RGBA").save(cab_dir / f"{fn}.png")
+
+                    # Update normal/roughness sidecars ONLY in newly sealed pixels so existing HD maps stay untouched
+                    norm_p = cab_dir / f"{fn}_normal.png"
+                    if norm_p.is_file():
+                        norm_arr = np.asarray(Image.open(norm_p).convert("RGB"), dtype=np.uint8).copy()
+                        if norm_arr.shape[:2] == sealed_mask.shape:
+                            norm_arr[sealed_mask] = [128, 128, 255]
+                            Image.fromarray(norm_arr, mode="RGB").save(norm_p)
+                    rgh_p = cab_dir / f"{fn}_roughness.png"
+                    if rgh_p.is_file():
+                        rgh_arr = np.asarray(Image.open(rgh_p).convert("L"), dtype=np.uint8).copy()
+                        if rgh_arr.shape[:2] == sealed_mask.shape:
+                            rgh_arr[sealed_mask] = 224
+                            Image.fromarray(rgh_arr, mode="L").save(rgh_p)
+                    changes.append(f"{fn}(floor:{np.mean(sealed_mask)*100:.1f}%)")
+
+            # Synthesize or seal opaque bottom.png
+            if "bottom" in loaded_faces:
+                bot_in = loaded_faces["bottom"]
+            else:
+                bot_in = np.zeros((cap_res, cap_res, 4), dtype=np.uint8)
+            bot_sealed, bot_mask = apply_seamless_floor_seal(bot_in, "bottom", layout, profile)
+            if np.any(bot_mask) or "bottom" not in loaded_faces:
+                Image.fromarray(bot_sealed, mode="RGBA").save(cab_dir / "bottom.png")
+                bn, br = build_face_normal_and_roughness(bot_sealed)
+                Image.fromarray(bn, mode="RGB").save(cab_dir / "bottom_normal.png")
+                Image.fromarray(br, mode="L").save(cab_dir / "bottom_roughness.png")
+                changes.append("bottom(opaque)")
+
+        if patch_storm_air and layout.prefix.lower() == "storm" and "front" in loaded_faces:
+            front_rgba = loaded_faces["front"]
+            rgh_p = cab_dir / "front_roughness.png"
+            em_p = cab_dir / "front_emissive.png"
+            front_rgh = np.asarray(Image.open(rgh_p).convert("L"), dtype=np.uint8) if rgh_p.is_file() else None
+            front_em = np.asarray(Image.open(em_p).convert("RGB"), dtype=np.uint8) if em_p.is_file() else None
+            if front_rgh is not None and front_rgh.shape[:2] != front_rgba.shape[:2]:
+                front_rgh = np.asarray(
+                    Image.fromarray(front_rgh, mode="L").resize((front_rgba.shape[1], front_rgba.shape[0]), Image.Resampling.BILINEAR),
+                    dtype=np.uint8,
+                )
+            if front_em is not None and front_em.shape[:2] != front_rgba.shape[:2]:
+                front_em = np.asarray(
+                    Image.fromarray(front_em, mode="RGB").resize((front_rgba.shape[1], front_rgba.shape[0]), Image.Resampling.BILINEAR),
+                    dtype=np.uint8,
+                )
+            new_front, new_rgh, new_em = render_storm_air_gauge_onto_front(front_rgba, front_rgh, front_em)
+            Image.fromarray(new_front, mode="RGBA").save(cab_dir / "front.png")
+            if new_rgh is not None:
+                Image.fromarray(new_rgh, mode="L").save(rgh_p)
+            if new_em is not None:
+                Image.fromarray(new_em, mode="RGB").save(em_p)
+            changes.append("Storm-AIR-gauge")
+
+        if changes:
+            patched_count += 1
+            print(f"[patch-mod] {cab_dir.name}: {', '.join(changes)}")
+
+    print(f"[patch-mod] Patched {patched_count} cabin pack(s) under {cabs_dir}")
+    return 0
+
+
 def run_self_test() -> int:
     """Verifies pinhole ray-cylinder round-trip, ±45° heterogeneous-res edge matching,
     OpenGL +Y normal polarity, and vector ZIL dial B3D-center alignment (< 0.5 px)."""
@@ -1945,6 +2628,58 @@ def run_self_test() -> int:
     assert "reno" in parsed_tech and parsed_tech["reno"][0][0] == "RENAULT"
     assert abs(math.degrees(parsed_tech["reno"][0][1][4]) - 170.0) < 1e-3
 
+    # 7. Verify seamless floor sealing:
+    #    (a) transparent pixels below z_min become 100% opaque on front & bottom with <= 2.0 edge diff
+    #    (b) upper window transparent pixels above z_min remain 100% transparent (untouched)
+    shallow_layout = rct.CabinLayout(
+        cabin_name="StormCab",
+        prefix="Storm",
+        cab_radius=1.75,
+        theta_min=math.radians(-115.7),
+        theta_max=math.radians(115.7),
+        z_min=-1.40,
+        z_max=1.40,
+        triangles=[],
+        tiles={},
+        non_cyl_uv_boxes={},
+        gauge_centers_tz=[],
+    )
+    sh_pano = np.full((128, 256, 4), [44, 46, 52, 255], dtype=np.uint8)
+    sh_pano[16:64, 96:160, 3] = 0  # windshield window cutout above z_min
+    sh_profile = extract_floor_edge_profile_from_pano(sh_pano, shallow_layout)
+    sh_front, _ = sample_pano_to_cubemap_face(sh_pano, shallow_layout, "front", 128)
+    sh_bot, _ = sample_pano_to_cubemap_face(sh_pano, shallow_layout, "bottom", 64)
+    assert int(sh_front[127, 64, 3]) == 0, "unsealed shallow front bottom center must start transparent"
+    sh_front_s, sh_f_mask = apply_seamless_floor_seal(sh_front, "front", shallow_layout, sh_profile)
+    sh_bot_s, _ = apply_seamless_floor_seal(sh_bot, "bottom", shallow_layout, sh_profile)
+    assert np.any(sh_f_mask) and int(np.min(sh_front_s[118:, :, 3])) == 255, "front floor arc must seal opaque"
+    assert int(np.min(sh_bot_s[:, :, 3])) == 255, "bottom face must seal 100% opaque"
+    assert int(sh_front_s[48, 64, 3]) == 0, "upper windshield window cutout must remain untouched"
+    xs_fb = np.linspace(0, 127, 64)
+    fb_edge = np.stack([np.interp(xs_fb, np.arange(128), sh_front_s[-1, :, c]) for c in range(3)], axis=-1)
+    diff_fb = np.max(np.abs(fb_edge - sh_bot_s[0, :, :3].astype(np.float32)))
+    assert diff_fb <= 2.0, f"front|bottom floor seam mismatch: max_diff={diff_fb}"
+
+    # 8. Verify StormCab bottom-right AIR pneumatic gauge synthesis (strictly bounded, crisp red/white, emissive clean)
+    st_front = np.full((512, 512, 4), [20, 22, 25, 255], dtype=np.uint8)
+    st_rgh = np.full((512, 512), 215, dtype=np.uint8)
+    st_em = np.full((512, 512, 3), [0, 0, 0], dtype=np.uint8)
+    # Plant a fake bright-green old fuel icon at the bottom-right dial center and verify it gets cleared!
+    cx_st = int(round(STORM_BR_DIAL_CX_NORM * 512))
+    cy_st = int(round(STORM_BR_DIAL_CY_NORM * 512))
+    st_em[cy_st - 4 : cy_st + 4, cx_st - 4 : cx_st + 4] = [0, 255, 0]
+    st_f2, st_r2, st_e2 = render_storm_air_gauge_onto_front(st_front, st_rgh, st_em)
+    assert st_r2 is not None and st_e2 is not None
+    # Verify upper half & live top-right fuel region remain completely untouched
+    assert np.array_equal(st_f2[:350, :, :], st_front[:350, :, :]), "Storm AIR gauge bled outside dial!"
+    # Verify dial interior contains both crisp white ticks/label and red low-pressure/needle pixels
+    dial_patch = st_f2[cy_st - 14 : cy_st + 14, cx_st - 14 : cx_st + 14, :3]
+    assert int(np.max(dial_patch[:, :, 0])) >= 180, "Storm AIR gauge missing crisp bright red/white marks"
+    assert int(np.max(st_e2[cy_st - 14 : cy_st + 14, cx_st - 14 : cx_st + 14, 0])) >= 160, "Storm AIR emissive too dim"
+    # Verify old pure-green fuel icon artifact was replaced (no pure green pixel G>200 with R<50)
+    em_patch = st_e2[cy_st - 6 : cy_st + 6, cx_st - 6 : cx_st + 6]
+    assert not np.any((em_patch[:, :, 1] > 200) & (em_patch[:, :, 0] < 50)), "old green emissive artifact survived!"
+
     # Verify audit sheet writes cleanly to a temp file
     with tempfile.TemporaryDirectory() as td:
         audit_p = Path(td) / "audit.png"
@@ -1978,9 +2713,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pack.add_argument("--vector-gauges", action="store_true", help="Synthesize 4x-SSAA vector ZIL gauges locked to B3D centers.")
     p_pack.add_argument("--smooth-alpha", action="store_true", help="Apply SDF-like smooth cutout alpha to supplied panorama.")
     p_pack.add_argument("--allow-360", action="store_true", help="Enable allow_360 = true in cabin_cube.ini when back.png is present.")
+    p_pack.add_argument("--no-seal-floor", action="store_true", help="Disable automatic lower skirt & opaque bottom.png floor sealing.")
+    p_pack.add_argument("--keep-retail-storm-fuel", action="store_true", help="Keep retail duplicate bottom-right fuel gauge on StormCab instead of AIR gauge.")
     p_pack.add_argument("--backlight-gain", type=float, default=1.4, help="[CUBEMAP] backlight_gain (default 1.4).")
     p_pack.add_argument("--roughness", type=float, default=0.82, help="[CUBEMAP] default roughness (default 0.82).")
     p_pack.add_argument("--audit-sheet", default=None, help="Optional output PNG path for ±45° seam & dial audit sheet.")
+
+    p_pm = sub.add_parser(
+        "patch-mod",
+        help="Patch existing COMMON/cabs/<Prefix>/ packs in-place (seal bottom floor skirt/bottom.png + Storm AIR gauge).",
+    )
+    p_pm.add_argument("--game-dir", required=True, help="Retail game directory containing COMMON/CABINES.{B3D,RES}.")
+    p_pm.add_argument("--mod-dir", required=True, help="Existing mod root directory containing COMMON/cabs/<Prefix>/.")
+    p_pm.add_argument("--cabin", default="StormCab", help="Single retail cabin root name (ignored when --all is set).")
+    p_pm.add_argument("--all", action="store_true", help="Patch every present cabin pack under COMMON/cabs/.")
+    p_pm.add_argument("--cap-res", type=int, default=512, help="Synthesized bottom.png resolution when absent (default 512).")
+    p_pm.add_argument("--no-seal-floor", action="store_true", help="Skip bottom skirt and bottom.png floor sealing.")
+    p_pm.add_argument("--no-storm-air-gauge", action="store_true", help="Skip StormCab bottom-right AIR gauge replacement.")
 
     p_na = sub.add_parser(
         "needle-audit",
@@ -2004,6 +2753,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_pack(args)
     if args.cmd == "needle-audit":
         return cmd_needle_audit(args)
+    if args.cmd == "patch-mod":
+        return cmd_patch_mod(args)
     parser.print_help()
     return 1
 

@@ -11956,6 +11956,11 @@ fn retail_cylinder_cabin_remaster_all_28_cabins_emissive_custom_and_oracle_parit
             info.cab_radius
         );
         assert!(
+            info.cyl_z_min < -1.0 && info.cyl_z_min > -3.5,
+            "{name}: invalid cyl_z_min {}",
+            info.cyl_z_min
+        );
+        assert!(
             info.safe_walls_rad.is_some(),
             "{name}: failed to measure retail cylinder walls"
         );

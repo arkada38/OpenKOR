@@ -713,6 +713,181 @@ pub struct CubeMapCabinFrameState {
     pub backlight_intensity: f32,
 }
 
+/// Angular subdivision count for the procedural lower cabin floor skirt & bottom cap.
+const FLOOR_SKIRT_SEGS: usize = 32;
+/// Vertex count for the stack-allocated lower cabin floor skirt mesh (`3` rings + center cap).
+pub const CABIN_FLOOR_SKIRT_VERT_COUNT: usize = FLOOR_SKIRT_SEGS * 3 + 1;
+/// Index count for the stack-allocated lower cabin floor skirt mesh (`2` bands + cap fan).
+pub const CABIN_FLOOR_SKIRT_INDEX_COUNT: usize = FLOOR_SKIRT_SEGS * 15;
+
+/// Per-frame render inputs for [`render_cabin_floor_skirt`].
+#[derive(Debug, Clone)]
+pub struct CabinFloorSkirtFrameState {
+    pub view_matrix: [f32; 16],
+    pub proj_matrix: [f32; 16],
+    pub viewport: PixelViewport,
+    pub logical_viewport: LogicalViewport,
+    /// Measured retail cylinder radius in cab-local meters (`> 0.25`).
+    pub cab_radius: f32,
+    /// Measured lowest retail cylinder vertex `z` in cab-local meters (`< -0.05`).
+    pub cyl_z_min: f32,
+}
+
+/// Builds a stack-allocated 360° dark matte lower cabin skirt and closed floor disk tucked
+/// slightly behind `cyl_z_min` (`+0.025 * r`, strictly inside the opaque bottom dashboard band
+/// across all 28 retail cabins) and extending deep below the floor (`cyl_z_min - 1.40 * r`).
+///
+/// Drawn with `z_enable = false` strictly BEFORE the retail cylinder or CubeMap faces in Modern
+/// mode so wide zoom (`cab_xpyramid` up to `2.0`, `unified_zoom` up to `2.4`), braking pitch, or
+/// downward look never exposes empty road/underbody void beneath shallow cylinders (`Storm`,
+/// `Kamaz`, `Volvo`, `Scania`, `Reno`, `Mack`, `Gazel`) or partial CubeMap packs.
+#[must_use]
+pub fn build_cabin_floor_skirt_mesh(
+    cab_radius: f32,
+    cyl_z_min: f32,
+) -> (
+    [Vertex3D; CABIN_FLOOR_SKIRT_VERT_COUNT],
+    [u32; CABIN_FLOOR_SKIRT_INDEX_COUNT],
+) {
+    let r = if cab_radius.is_finite() && cab_radius > 0.25 {
+        cab_radius
+    } else {
+        1.75
+    };
+    let z_base = if cyl_z_min.is_finite() && cyl_z_min < -0.05 {
+        cyl_z_min
+    } else {
+        -1.40
+    };
+    let z_rings = [z_base + 0.025 * r, z_base - 0.35 * r, z_base - 1.40 * r];
+    let ring_colors: [[u8; 4]; 3] = [[36, 37, 40, 255], [18, 19, 22, 255], [10, 11, 13, 255]];
+
+    let mut verts = [Vertex3D::default(); CABIN_FLOOR_SKIRT_VERT_COUNT];
+    let n_z = 0.25_f32;
+    let n_horiz_inv = 1.0_f32 / (1.0_f32 + n_z * n_z).sqrt();
+    let n_up = n_z * n_horiz_inv;
+
+    for ring in 0..3 {
+        let z = z_rings[ring];
+        let color = ring_colors[ring];
+        for i in 0..FLOOR_SKIRT_SEGS {
+            let theta = (i as f32) * (core::f32::consts::TAU / (FLOOR_SKIRT_SEGS as f32));
+            let (st, ct) = theta.sin_cos();
+            let pos = [r * st, r * ct, z];
+            let normal = [-st * n_horiz_inv, -ct * n_horiz_inv, n_up];
+            verts[ring * FLOOR_SKIRT_SEGS + i] = Vertex3D {
+                pos,
+                normal,
+                color,
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+            };
+        }
+    }
+    let center_idx = FLOOR_SKIRT_SEGS * 3;
+    verts[center_idx] = Vertex3D {
+        pos: [0.0, 0.0, z_rings[2]],
+        normal: [0.0, 0.0, 1.0],
+        color: ring_colors[2],
+        uv0: [0.0, 0.0],
+        uv1: [0.0, 0.0],
+    };
+
+    let mut indices = [0u32; CABIN_FLOOR_SKIRT_INDEX_COUNT];
+    let mut out = 0usize;
+    for band in 0..2 {
+        let r0 = (band * FLOOR_SKIRT_SEGS) as u32;
+        let r1 = ((band + 1) * FLOOR_SKIRT_SEGS) as u32;
+        for i in 0..FLOOR_SKIRT_SEGS {
+            let ni = ((i + 1) % FLOOR_SKIRT_SEGS) as u32;
+            let a = r0 + (i as u32);
+            let b = r0 + ni;
+            let c = r1 + (i as u32);
+            let d = r1 + ni;
+            indices[out] = a;
+            indices[out + 1] = b;
+            indices[out + 2] = d;
+            indices[out + 3] = a;
+            indices[out + 4] = d;
+            indices[out + 5] = c;
+            out += 6;
+        }
+    }
+    let bot_ring = (2 * FLOOR_SKIRT_SEGS) as u32;
+    let c_idx = center_idx as u32;
+    for i in 0..FLOOR_SKIRT_SEGS {
+        let ni = ((i + 1) % FLOOR_SKIRT_SEGS) as u32;
+        indices[out] = bot_ring + (i as u32);
+        indices[out + 1] = bot_ring + ni;
+        indices[out + 2] = c_idx;
+        out += 3;
+    }
+    (verts, indices)
+}
+
+/// Renders the procedural lower cabin floor skirt & bottom cap inside an already-open
+/// `ForwardHemi` view (`CabMsaa` or `SceneHDR`) using a single untextured opaque draw call.
+pub fn render_cabin_floor_skirt(
+    engine: &mut RenderEngine,
+    state: &CabinFloorSkirtFrameState,
+) -> Result<usize, RenderError> {
+    if !(state.cab_radius.is_finite()
+        && state.cab_radius > 0.25
+        && state.cyl_z_min.is_finite()
+        && state.cyl_z_min < -0.05)
+    {
+        return Ok(0);
+    }
+    let (verts, indices) = build_cabin_floor_skirt_mesh(state.cab_radius, state.cyl_z_min);
+    let mut sem = SemanticMaterial::from_class(SurfaceClass::Default, SurfaceFlags::NONE);
+    sem.roughness = 0.90;
+    sem.metallic = 0.0;
+    sem.clearcoat = 0.0;
+    sem.emissive_gain = 0.0;
+
+    let stage0 = StageState {
+        color_op: 1,
+        alpha_op: 1,
+        ..StageState::default_stage(0)
+    };
+    let draw_state = Draw3DState {
+        primitive: PrimitiveType::TriangleList,
+        is_rhw: false,
+        has_normal: true,
+        has_diffuse: true,
+        world_matrix: StageState::identity_matrix(),
+        view_matrix: state.view_matrix,
+        proj_matrix: state.proj_matrix,
+        pixel_viewport: state.viewport,
+        logical_viewport: state.logical_viewport,
+        material: MaterialDesc {
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0, 0.0],
+        },
+        semantic_material: sem,
+        stages: [stage0, StageState::default_stage(1)],
+        pbr_maps: PbrTextureMaps::default(),
+        lighting_enable: true,
+        color_vertex: true,
+        diff_mat_src: 1,
+        amb_mat_src: 1,
+        fog_enable: false,
+        z_enable: false,
+        z_write_enable: false,
+        z_func: CompareFunc::Always,
+        cull_mode: CullMode::None,
+        alpha_blend_enable: false,
+        src_blend: BlendFactor::One,
+        dst_blend: BlendFactor::Zero,
+        alpha_test_enable: false,
+        alpha_to_coverage: false,
+        ..Draw3DState::default()
+    };
+    engine.draw_3d(&draw_state, &verts, Some(&indices))?;
+    Ok(1)
+}
+
 #[derive(Debug)]
 struct UploadedCubeFace {
     face: CubeMapFace,
@@ -2169,5 +2344,110 @@ mod tests {
         assert!(cyl.box_visibility(85.0, -10.0, 4.0, 4.0) < 0.05);
         // Outside clipped bounds must be opaque.
         assert_eq!(cyl.box_visibility(110.0, 10.0, 2.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn cabin_floor_skirt_mesh_and_offscreen_render_covers_lower_void() {
+        let (verts, indices) = build_cabin_floor_skirt_mesh(1.75, -1.40);
+        assert_eq!(verts.len(), CABIN_FLOOR_SKIRT_VERT_COUNT);
+        assert_eq!(indices.len(), CABIN_FLOOR_SKIRT_INDEX_COUNT);
+        assert!(indices.iter().all(|&i| (i as usize) < verts.len()));
+        // Top ring tucks strictly behind the opaque bottom edge of the cylinder (`z_min + 0.025 * r`),
+        // and the floor disk closes deep below `-60 deg`.
+        let z_top = verts[0].pos[2];
+        let z_bot = verts[CABIN_FLOOR_SKIRT_VERT_COUNT - 1].pos[2];
+        assert!((z_top - (-1.40 + 0.025 * 1.75)).abs() < 1e-4);
+        assert!((z_bot - (-1.40 - 1.40 * 1.75)).abs() < 1e-4);
+        for v in &verts {
+            let nlen = (v.normal[0].powi(2) + v.normal[1].powi(2) + v.normal[2].powi(2)).sqrt();
+            assert!(
+                (nlen - 1.0).abs() < 1e-4,
+                "skirt normal must be unit length"
+            );
+            assert_eq!(v.color[3], 255, "skirt must be fully opaque");
+        }
+
+        // Real offscreen GPU render test: camera looking downward at -90 deg (below Storm's -38.66 deg
+        // cylinder bottom) over a bright magenta clear must be fully covered by the dark floor skirt.
+        let _gpu_guard = crate::LIB_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (w, h) = (32u32, 32u32);
+        let mut engine = match RenderEngine::new_offscreen(RenderConfig {
+            width: w,
+            height: h,
+            msaa_samples: 1,
+            ..RenderConfig::default()
+        }) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let invalid = CabinFloorSkirtFrameState {
+            view_matrix: StageState::identity_matrix(),
+            proj_matrix: StageState::identity_matrix(),
+            viewport: PixelViewport::full(w, h),
+            logical_viewport: LogicalViewport::new(0.0, 0.0, w as f32, h as f32),
+            cab_radius: 0.0,
+            cyl_z_min: 0.0,
+        };
+        assert_eq!(render_cabin_floor_skirt(&mut engine, &invalid).unwrap(), 0);
+
+        // Camera at origin looking straight down (-Z in cab-local Z-up coords):
+        // world_to_view: x_v = x, y_v = y, z_v = -z (looking along -Z).
+        let look_down_view: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, -1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0, //
+        ];
+        let proj: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.01, 1.0, //
+            0.0, 0.0, -0.05, 0.0, //
+        ];
+        engine.clear(ClearFlags::COLOR_AND_DEPTH, [1.0, 0.0, 1.0, 1.0], 1.0, None);
+        engine.begin_forward_hemi_view(&ForwardHemiViewDesc {
+            sky_ambient: [0.6, 0.6, 0.6, 1.0],
+            ground_ambient: [0.3, 0.3, 0.3, 1.0],
+            hemi_up: [0.0, 0.0, 1.0],
+            directional_lights: &[],
+            local_lights: &[],
+        });
+        let drawn = render_cabin_floor_skirt(
+            &mut engine,
+            &CabinFloorSkirtFrameState {
+                view_matrix: look_down_view,
+                proj_matrix: proj,
+                viewport: PixelViewport::full(w, h),
+                logical_viewport: LogicalViewport::new(0.0, 0.0, w as f32, h as f32),
+                cab_radius: 1.75,
+                cyl_z_min: -1.40,
+            },
+        )
+        .expect("render cabin floor skirt");
+        assert_eq!(drawn, 1);
+        engine.end_forward_hemi_view();
+        engine.resolve_hdr_to_ldr();
+        engine.present().expect("present");
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        engine
+            .readback(
+                ReadbackSource::Scene,
+                None,
+                &mut px,
+                w,
+                h,
+                (w * 4) as usize,
+                ReadbackFormat::Rgba8,
+            )
+            .expect("readback");
+        let center_off = ((16 * w + 16) * 4) as usize;
+        // Center pixel looking straight down must be dark charcoal floor, NOT bright magenta clear!
+        assert!(
+            px[center_off] < 60 && px[center_off + 2] < 60,
+            "floor skirt failed to cover bottom void: got RGBA={:?}",
+            &px[center_off..center_off + 4]
+        );
     }
 }

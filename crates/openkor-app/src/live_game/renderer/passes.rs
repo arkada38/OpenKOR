@@ -57,6 +57,9 @@ use super::{
 pub(in crate::live_game) struct CachedRetailCylinderInfo {
     /// Horizontal cylinder radius measured strictly over direct `VertexGroup` descendants of `cab_root`.
     pub cab_radius: f32,
+    /// Lowest vertical coordinate `z` across cylinder-shell vertices (`hypot(x, y) >= cab_radius * 0.75`),
+    /// or `0.0` when no cylinder vertices were found.
+    pub cyl_z_min: f32,
     /// Measured `(left_wall_rad, right_wall_rad)` cylinder angular coverage minus a `3°` safety margin.
     pub safe_walls_rad: Option<(f32, f32)>,
     /// `{prefix}GlassSpace` transform node overridden before visibility/compile so degenerate
@@ -232,12 +235,14 @@ pub(in crate::live_game) fn inspect_retail_cylinder_cabin(
         }
     }
 
+    let mut cyl_z_min = f32::INFINITY;
     let safe_walls_rad = if cab_radius > 0.25 {
         let min_r = cab_radius * 0.75;
         let mut max_left = 0.0_f32;
         let mut max_right = 0.0_f32;
         for p in &cyl_positions {
             if p[0].hypot(p[1]) >= min_r {
+                cyl_z_min = cyl_z_min.min(p[2]);
                 let left_ang = (-p[0]).atan2(p[1]);
                 let right_ang = p[0].atan2(p[1]);
                 if left_ang > max_left {
@@ -259,6 +264,11 @@ pub(in crate::live_game) fn inspect_retail_cylinder_cabin(
         }
     } else {
         None
+    };
+    let cyl_z_min = if cyl_z_min.is_finite() {
+        cyl_z_min
+    } else {
+        0.0
     };
 
     let mut glass_space_node = None;
@@ -327,6 +337,7 @@ pub(in crate::live_game) fn inspect_retail_cylinder_cabin(
 
     CachedRetailCylinderInfo {
         cab_radius,
+        cyl_z_min,
         safe_walls_rad,
         glass_space_node,
         glass_mesh_node,
@@ -4250,6 +4261,36 @@ impl LiveWorldRenderer {
                 directional_lights: &cab_dirs,
                 local_lights: &cab_locals,
             });
+            let cab_root_view = PortalViewState::from_camera(&cab_cam);
+            let cab_dev_vp = cab_root_view
+                .to_device_viewport(&cab_root_view, [0, 0, ctx.w as i32, ctx.h as i32]);
+            let (cab_view_4x4, _) = build_d3d_camera_matrices(
+                &cab_root_view.cam_view_mat,
+                &cab_root_view.proj_mat,
+                cab_root_view.near_z,
+                None,
+            );
+            let cab_px_vp = PixelViewport {
+                x: cab_dev_vp.rect[0],
+                y: cab_dev_vp.rect[1],
+                width: cab_dev_vp.rect[2],
+                height: cab_dev_vp.rect[3],
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let cab_logical_vp = LogicalViewport::new(0.0, 0.0, ctx.w as f32, ctx.h as f32);
+            let floor_skirt_state = self
+                .retail_cylinder_cache
+                .get(&cab.cab_root)
+                .filter(|info| info.cab_radius > 0.25 && info.cyl_z_min < -0.05)
+                .map(|info| openkor_render::CabinFloorSkirtFrameState {
+                    view_matrix: cab_view_4x4,
+                    proj_matrix: cab_dev_vp.proj_4x4,
+                    viewport: cab_px_vp,
+                    logical_viewport: cab_logical_vp,
+                    cab_radius: info.cab_radius,
+                    cyl_z_min: info.cyl_z_min,
+                });
             if use_cubemap && let Some(info) = self.retail_cylinder_cache.get(&cab.cab_root) {
                 // Deviation DEV-051: suppress only the retail cylinder shell (`cylinder_mesh_nodes`)
                 // and sandwich CubeMap faces strictly between back nodes (hood/wipers/curved glass)
@@ -4298,27 +4339,11 @@ impl LiveWorldRenderer {
                     batches: front_batches,
                     sprites_2d,
                 };
-                let cab_root_view = PortalViewState::from_camera(&cab_cam);
-                let cab_dev_vp = cab_root_view
-                    .to_device_viewport(&cab_root_view, [0, 0, ctx.w as i32, ctx.h as i32]);
-                let (cab_view_4x4, _) = build_d3d_camera_matrices(
-                    &cab_root_view.cam_view_mat,
-                    &cab_root_view.proj_mat,
-                    cab_root_view.near_z,
-                    None,
-                );
                 let cube_state = CubeMapCabinFrameState {
                     view_matrix: cab_view_4x4,
                     proj_matrix: cab_dev_vp.proj_4x4,
-                    viewport: PixelViewport {
-                        x: cab_dev_vp.rect[0],
-                        y: cab_dev_vp.rect[1],
-                        width: cab_dev_vp.rect[2],
-                        height: cab_dev_vp.rect[3],
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    },
-                    logical_viewport: LogicalViewport::new(0.0, 0.0, ctx.w as f32, ctx.h as f32),
+                    viewport: cab_px_vp,
+                    logical_viewport: cab_logical_vp,
                     half_extent: info.cab_radius.max(0.5),
                     backlight_intensity: backlight,
                 };
@@ -4337,6 +4362,9 @@ impl LiveWorldRenderer {
                                 Some(ctx.vfs),
                             )?
                             .batches_submitted;
+                    }
+                    if let Some(ref skirt) = floor_skirt_state {
+                        total += openkor_render::render_cabin_floor_skirt(engine, skirt)?;
                     }
                     total += self.cubemap_cabin.render(engine, &cube_state)?;
                     if !front_frame.batches.is_empty() || !front_frame.sprites_2d.is_empty() {
@@ -4359,17 +4387,28 @@ impl LiveWorldRenderer {
                 engine.end_forward_hemi_view();
                 res?
             } else {
-                let res = self.submitter.submit_compiled_frame(
-                    engine,
-                    &mut self.assets,
-                    graph,
-                    &vis,
-                    &compiled,
-                    &cab_params,
-                    Some(ctx.vfs),
-                );
+                let mut run_retail_seq = || -> Result<usize, RenderError> {
+                    let mut total = 0usize;
+                    if let Some(ref skirt) = floor_skirt_state {
+                        total += openkor_render::render_cabin_floor_skirt(engine, skirt)?;
+                    }
+                    total += self
+                        .submitter
+                        .submit_compiled_frame(
+                            engine,
+                            &mut self.assets,
+                            graph,
+                            &vis,
+                            &compiled,
+                            &cab_params,
+                            Some(ctx.vfs),
+                        )?
+                        .batches_submitted;
+                    Ok(total)
+                };
+                let res = run_retail_seq();
                 engine.end_forward_hemi_view();
-                res?.batches_submitted
+                res?
             }
         } else {
             self.submitter

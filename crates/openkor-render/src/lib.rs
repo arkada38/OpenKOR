@@ -31,8 +31,10 @@ pub use cabin_3d::{
     normalize_wiper_sweep, swizzle_gltf_metallic_roughness,
 };
 pub use cubemap_cabin::{
-    CUBEMAP_CABIN_SCHEMA_VERSION, CabinWindowMap, CubeMapCabinBank, CubeMapCabinFrameState,
-    CubeMapCabinManifest, CubeMapFace, CubeMapMirrorOverride,
+    CABIN_FLOOR_SKIRT_INDEX_COUNT, CABIN_FLOOR_SKIRT_VERT_COUNT, CUBEMAP_CABIN_SCHEMA_VERSION,
+    CabinFloorSkirtFrameState, CabinWindowMap, CubeMapCabinBank, CubeMapCabinFrameState,
+    CubeMapCabinManifest, CubeMapFace, CubeMapMirrorOverride, build_cabin_floor_skirt_mesh,
+    render_cabin_floor_skirt,
 };
 pub use engine::{MAX_PROFILED_PASSES, PassTimingSample, RenderEngine};
 pub use env_probe::{
