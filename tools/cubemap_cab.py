@@ -16,6 +16,8 @@ Usage:
   uv run --offline tools/cubemap_cab.py pack --game-dir /path/to/game --cabin ZilCab --out-dir /path/to/mod
   uv run --offline tools/cubemap_cab.py pack --game-dir /path/to/game --cabin ZilCab \\
       --panorama /path/to/hd_pano.png --vector-gauges --out-dir /path/to/mod --audit-sheet /path/to/audit.png
+  uv run --offline tools/cubemap_cab.py needle-audit --game-dir /path/to/game --cabin RenoCab \\
+      --front-png /path/to/mod/COMMON/cabs/Reno/front.png --out /path/to/Reno_needles.png
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import struct
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -1502,6 +1505,302 @@ def cmd_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Exact B3D + vehicle.tech 3D Needle Sweep Audit (0% / 50% / 100%)
+# ---------------------------------------------------------------------------
+
+VEHICLE_TECH_RECORD_SIZE = 2416
+
+
+@dataclass(frozen=True)
+class B3dNeedleSweep:
+    role: str  # "speed", "tacho", "fuel"
+    pivot_px: Tuple[float, float]
+    length_px: float
+    sweep_deg: float
+    # Mapping fraction (0.0, 0.25, 0.5, 0.75, 1.0) -> (tip_px, ang_deg_from_12_cw)
+    samples: Dict[float, Tuple[Tuple[float, float], float]]
+
+
+def _rot_y_mat3x4(angle_rad: float) -> Tuple[float, ...]:
+    """Row-vector `+Y` rotation matching `openkor_math::Mat3x4::rotation_y`."""
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    return (c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0)
+
+
+def _mul_mat3x4(a: Sequence[float], b: Sequence[float]) -> Tuple[float, ...]:
+    """Row-vector affine product `p * (a * b)` matching `openkor_math::Mat3x4::mul_mat`."""
+    out = [0.0] * 12
+    for r in range(3):
+        for c in range(3):
+            out[r * 3 + c] = (
+                a[r * 3 + 0] * b[0 * 3 + c]
+                + a[r * 3 + 1] * b[1 * 3 + c]
+                + a[r * 3 + 2] * b[2 * 3 + c]
+            )
+    for c in range(3):
+        out[9 + c] = a[9] * b[0 * 3 + c] + a[10] * b[1 * 3 + c] + a[11] * b[2 * 3 + c] + b[9 + c]
+    return tuple(out)
+
+
+def _xform_pt_mat3x4(p: Tuple[float, float, float], m: Sequence[float]) -> Tuple[float, float, float]:
+    x, y, z = p
+    return (
+        x * m[0] + y * m[3] + z * m[6] + m[9],
+        x * m[1] + y * m[4] + z * m[7] + m[10],
+        x * m[2] + y * m[5] + z * m[8] + m[11],
+    )
+
+
+def _decode_cstr_cp1251(buf: bytes) -> str:
+    nul = buf.find(b"\x00")
+    if nul >= 0:
+        buf = buf[:nul]
+    return buf.decode("cp1251", errors="replace").strip()
+
+
+def parse_vehicle_tech_gauge_params(
+    data: bytes,
+) -> Dict[str, List[Tuple[str, Tuple[float, float, float, float, float]]]]:
+    """Parses binary `vehicle.tech` (`CarTypeRecord`, 2416 bytes/record, matching
+    `crates/openkor-world/src/catalog.rs`) and maps lowercase cabin prefix -> list of
+    `(section_name, (speed_max_mps, speed_rad, rpm_max_rps, rpm_rad, fuel_rad))`."""
+    if len(data) < 4:
+        raise ValueError("vehicle.tech truncated before name_len")
+    (name_len,) = struct.unpack_from("<i", data, 0)
+    if name_len < 0:
+        raise ValueError(f"vehicle.tech invalid name_len={name_len}")
+    hdr_off = 4 + name_len
+    table_off = hdr_off + 40
+    if len(data) < table_off:
+        raise ValueError("vehicle.tech truncated before CarType table")
+    (rec_size,) = struct.unpack_from("<i", data, hdr_off + 4)
+    if rec_size != VEHICLE_TECH_RECORD_SIZE:
+        raise ValueError(f"vehicle.tech unexpected record size {rec_size} != {VEHICLE_TECH_RECORD_SIZE}")
+    groups = struct.unpack_from("<8i", data, hdr_off + 8)
+    max_slots = (len(data) - table_off) // rec_size
+    active = max(0, min(int(groups[0]), max_slots))
+
+    out: Dict[str, List[Tuple[str, Tuple[float, float, float, float, float]]]] = {}
+    for i in range(active):
+        off = table_off + i * rec_size
+        rec = data[off : off + rec_size]
+        gp = struct.unpack_from("<5f", rec, 2056)
+        sec = _decode_cstr_cp1251(rec[2242:2272])
+        cab = _decode_cstr_cp1251(rec[2322:2342])
+        name = _decode_cstr_cp1251(rec[2302:2322])
+        key = (cab or name).lower()
+        if key:
+            out.setdefault(key, []).append((sec, (float(gp[0]), float(gp[1]), float(gp[2]), float(gp[3]), float(gp[4]))))
+    return out
+
+
+def _index_b3d_world_refs(roots: Sequence[b3d.B3dNode]) -> Dict[str, List[b3d.B3dNode]]:
+    by_space: Dict[str, List[b3d.B3dNode]] = {}
+
+    def walk(ns: Sequence[b3d.B3dNode]) -> None:
+        for n in ns:
+            wr = n.data.get("world_ref")
+            if wr:
+                by_space.setdefault(str(wr).lower(), []).append(n)
+            for sl in n.slots:
+                walk(sl)
+
+    walk(roots)
+    return by_space
+
+
+def _collect_b3d_vertices(node: b3d.B3dNode) -> List[Tuple[float, float, float]]:
+    out: List[Tuple[float, float, float]] = []
+    if "vertices" in node.data:
+        for v in node.data["vertices"]:
+            out.append(v.pos if hasattr(v, "pos") else (float(v[0]), float(v[1]), float(v[2])))
+    for sl in node.slots:
+        for ch in sl:
+            out.extend(_collect_b3d_vertices(ch))
+    return out
+
+
+def compute_b3d_needle_sweeps(
+    roots: Sequence[b3d.B3dNode],
+    by_space: Dict[str, List[b3d.B3dNode]],
+    prefix: str,
+    gp: Tuple[float, float, float, float, float],
+    front_res: int = 2048,
+) -> List[B3dNeedleSweep]:
+    """Projects exact 3D B3D needle mesh tips at `0%..100%` onto `front.png` (`front_res × front_res`)
+    matching `LiveWorldRenderer` (`Mat3x4::rotation_y(angle) * rest_mat`)."""
+    sweeps: List[B3dNeedleSweep] = []
+    for role, suffix, max_rad in (
+        ("speed", "SpeedSpace", gp[1]),
+        ("tacho", "TachoSpace", gp[3]),
+        ("fuel", "FuelArrowSpace", gp[4]),
+    ):
+        sp_name = f"{prefix}{suffix}"
+        sp_node = rct._find_node(roots, sp_name)
+        entries = by_space.get(sp_name.lower(), [])
+        if sp_node is None or "mat" not in sp_node.data or not entries:
+            continue
+        rest_m = tuple(float(v) for v in sp_node.data["mat"][:12])
+        lverts: List[Tuple[float, float, float]] = []
+        for e in entries:
+            lverts.extend(_collect_b3d_vertices(e))
+        if not lverts:
+            continue
+        tip_local = max(lverts, key=lambda p: p[0] * p[0] + p[2] * p[2])
+        piv = project_point_to_face((rest_m[9], rest_m[10], rest_m[11]), "front", front_res, front_res)
+        if piv is None:
+            continue
+        samples: Dict[float, Tuple[Tuple[float, float], float]] = {}
+        lens: List[float] = []
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            m = _mul_mat3x4(_rot_y_mat3x4(max_rad * frac), rest_m)
+            tp = project_point_to_face(_xform_pt_mat3x4(tip_local, m), "front", front_res, front_res)
+            if tp is None:
+                continue
+            dx, dy = tp[0] - piv[0], tp[1] - piv[1]
+            lens.append(math.hypot(dx, dy))
+            ang_from_12 = math.degrees(math.atan2(dx, -dy))
+            samples[frac] = (tp, ang_from_12)
+        if not samples:
+            continue
+        sweeps.append(
+            B3dNeedleSweep(
+                role=role,
+                pivot_px=piv,
+                length_px=float(np.mean(lens)),
+                sweep_deg=math.degrees(max_rad),
+                samples=samples,
+            )
+        )
+    return sweeps
+
+
+def _auto_cluster_box_for_sweeps(
+    sweeps: Sequence[B3dNeedleSweep], fw: int, fh: int
+) -> Tuple[int, int, int, int]:
+    if not sweeps:
+        return (int(fw * 0.22), int(fh * 0.60), int(fw * 0.78), int(fh * 0.92))
+    xs = [s.pivot_px[0] for s in sweeps]
+    ys = [s.pivot_px[1] for s in sweeps]
+    pad_x = max(280.0 * (fw / 2048.0), max((s.length_px for s in sweeps), default=100.0) * 1.8)
+    pad_y = max(220.0 * (fh / 2048.0), max((s.length_px for s in sweeps), default=100.0) * 1.6)
+    x0 = max(0, int(math.floor(min(xs) - pad_x)))
+    x1 = min(fw, int(math.ceil(max(xs) + pad_x)))
+    y0 = max(0, int(math.floor(min(ys) - pad_y)))
+    y1 = min(fh, int(math.ceil(max(ys) + pad_y)))
+    return (x0, y0, x1, y1)
+
+
+def render_needle_audit_sheet(
+    retail_front_rgba: np.ndarray,
+    hd_front_rgba: Optional[np.ndarray],
+    sweeps: Sequence[B3dNeedleSweep],
+    title: str,
+    out_path: Path,
+) -> None:
+    """Renders GREEN (0%), YELLOW (50%), RED (100%) live 3D B3D needle rays over the retail
+    dashboard (top) and optional remastered `front.png` (bottom) for instant tick/cutoff verification."""
+    fh, fw = retail_front_rgba.shape[:2]
+    box = _auto_cluster_box_for_sweeps(sweeps, fw, fh)
+    x0, y0, x1, y1 = box
+    cw, ch = x1 - x0, y1 - y0
+    rows = [retail_front_rgba]
+    labels = [f"{title} RETAIL | GREEN=0%  YELLOW=50%  RED=100%"]
+    if hd_front_rgba is not None:
+        hd_img = Image.fromarray(hd_front_rgba, mode="RGBA")
+        if hd_img.size != (fw, fh):
+            hd_img = hd_img.resize((fw, fh), Image.Resampling.LANCZOS)
+        rows.append(np.asarray(hd_img, dtype=np.uint8))
+        labels.append(f"{title} REMASTER HD | GREEN=0%  YELLOW=50%  RED=100%")
+
+    canvas = Image.new("RGB", (cw, ch * len(rows)), (24, 28, 36))
+    font = load_cyrillic_font(max(18, int(round(22 * (fw / 2048.0)))))
+    for idx, arr in enumerate(rows):
+        crop = Image.fromarray(arr, mode="RGBA").crop(box)
+        bg = Image.new("RGBA", (cw, ch), (110, 155, 215, 255))
+        bg.alpha_composite(crop)
+        dr = ImageDraw.Draw(bg)
+        for sw in sweeps:
+            px0, py0 = sw.pivot_px[0] - x0, sw.pivot_px[1] - y0
+            for frac, col in ((0.0, (0, 255, 0, 255)), (0.5, (255, 255, 0, 255)), (1.0, (255, 40, 40, 255))):
+                if frac not in sw.samples:
+                    continue
+                tp, _ = sw.samples[frac]
+                tx, ty = tp[0] - x0, tp[1] - y0
+                ex = px0 + (tx - px0) * 1.22
+                ey = py0 + (ty - py0) * 1.22
+                dr.line((px0, py0, ex, ey), fill=col, width=3)
+            dr.ellipse((px0 - 6, py0 - 6, px0 + 6, py0 + 6), outline=(0, 255, 255, 255), width=2)
+        canvas.paste(bg.convert("RGB"), (0, idx * ch))
+        ImageDraw.Draw(canvas).text((12, idx * ch + 8), labels[idx], fill=(255, 255, 0), font=font)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path)
+
+
+def cmd_needle_audit(args: argparse.Namespace) -> int:
+    game_dir = Path(args.game_dir)
+    tech_path = game_dir / "vehicle.tech"
+    if not tech_path.is_file():
+        raise FileNotFoundError(f"Missing vehicle.tech in {game_dir}")
+    prefix_params = parse_vehicle_tech_gauge_params(tech_path.read_bytes())
+    _, roots = b3d.parse_b3d((game_dir / "COMMON" / "CABINES.B3D").read_bytes())
+    by_space = _index_b3d_world_refs(roots)
+
+    cabs = rct._list_all_cab_names(roots) if args.all else [args.cabin]
+    front_res = int(args.front_res)
+
+    for cab in cabs:
+        pfx = cab[:-3] if cab.lower().endswith("cab") else cab
+        entries = prefix_params.get(pfx.lower())
+        if not entries:
+            print(f"[needle-audit] WARN: no vehicle.tech entry for prefix '{pfx}'")
+            continue
+        # Prefer the primary truck/car entry over BUS when both share a cabin prefix (e.g. Mercedes).
+        sname, gp = next(((s, g_p) for s, g_p in entries if s.lower() != "bus"), entries[0])
+        sweeps = compute_b3d_needle_sweeps(roots, by_space, pfx, gp, front_res=front_res)
+        print(
+            f"[needle-audit] {cab} ({sname}): "
+            f"spd={gp[0]*3.6:.0f}kmh/{math.degrees(gp[1]):.0f}° "
+            f"tac={math.degrees(gp[3]):.0f}° fuel={math.degrees(gp[4]):.0f}°"
+        )
+        for sw in sweeps:
+            a0 = sw.samples[0.0][1] if 0.0 in sw.samples else float("nan")
+            a50 = sw.samples[0.5][1] if 0.5 in sw.samples else float("nan")
+            a100 = sw.samples[1.0][1] if 1.0 in sw.samples else float("nan")
+            print(
+                f"  {sw.role:5s} piv=({sw.pivot_px[0]:7.2f},{sw.pivot_px[1]:7.2f}) "
+                f"len={sw.length_px:5.1f}px sweep={sw.sweep_deg:+6.1f}° "
+                f"ang12=[0%:{a0:+6.1f}°, 50%:{a50:+6.1f}°, 100%:{a100:+6.1f}°]"
+            )
+
+        out_file: Optional[Path] = None
+        if args.out and not args.all:
+            out_file = Path(args.out)
+        elif args.out_dir:
+            out_file = Path(args.out_dir) / f"{cab}_needles.png"
+
+        if out_file is not None:
+            layout = rct.extract_cabin_layout(game_dir, cab)
+            pano_1x, _, _ = rct.stitch_panorama(layout, scale=1)
+            pano_2x = rct._enhance_rgb_4x(pano_1x, scale=2, add_grain=False, smooth_alpha=True)
+            retail_front, _ = sample_pano_to_cubemap_face(pano_2x, layout, "front", front_res)
+
+            hd_front: Optional[np.ndarray] = None
+            if args.front_png and not args.all:
+                hd_front = np.asarray(Image.open(args.front_png).convert("RGBA"), dtype=np.uint8)
+            elif args.mod_dir:
+                cand = Path(args.mod_dir) / "COMMON" / "cabs" / pfx / "front.png"
+                if cand.is_file():
+                    hd_front = np.asarray(Image.open(cand).convert("RGBA"), dtype=np.uint8)
+
+            render_needle_audit_sheet(retail_front, hd_front, sweeps, f"{cab} ({sname})", out_file)
+            print(f"  saved -> {out_file}")
+    return 0
+
+
 def run_self_test() -> int:
     """Verifies pinhole ray-cylinder round-trip, ±45° heterogeneous-res edge matching,
     OpenGL +Y normal polarity, and vector ZIL dial B3D-center alignment (< 0.5 px)."""
@@ -1621,6 +1920,31 @@ def run_self_test() -> int:
     mid_back = blended_back[64, 64]
     assert mid_back[0] >= 175 and mid_back[1] >= 85 and mid_back[3] == 255, f"rear RGB darkened: {mid_back}"
 
+    # 6. Verify row-vector Mat3x4 needle rotation & binary vehicle.tech gauge_params parser
+    #    (+90° around +Y maps local +Z (12:00) -> +X (3:00 clockwise when looking along +Y))
+    ry90 = _rot_y_mat3x4(math.radians(90.0))
+    ident_t = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.1, 1.5, -0.4)
+    m_comb = _mul_mat3x4(ry90, ident_t)
+    tip_90 = _xform_pt_mat3x4((0.0, 0.0, 0.2), m_comb)
+    assert abs(tip_90[0] - 0.3) < 1e-5 and abs(tip_90[1] - 1.5) < 1e-5 and abs(tip_90[2] - (-0.4)) < 1e-5, (
+        f"Mat3x4 rotation_y polarity wrong: got {tip_90}"
+    )
+
+    synth_name = b".\\truck2.tch\x00"
+    synth_rec = bytearray(VEHICLE_TECH_RECORD_SIZE)
+    struct.pack_into("<5f", synth_rec, 2056, 35.0, math.radians(270.0), 43.3, math.radians(245.0), math.radians(170.0))
+    synth_rec[2242 : 2242 + 7] = b"RENAULT"
+    synth_rec[2322 : 2322 + 4] = b"Reno"
+    synth_tech = (
+        struct.pack("<i", len(synth_name))
+        + synth_name
+        + struct.pack("<2i8i", 0, VEHICLE_TECH_RECORD_SIZE, 1, 0, 0, 0, 0, 0, 0, 0)
+        + bytes(synth_rec)
+    )
+    parsed_tech = parse_vehicle_tech_gauge_params(synth_tech)
+    assert "reno" in parsed_tech and parsed_tech["reno"][0][0] == "RENAULT"
+    assert abs(math.degrees(parsed_tech["reno"][0][1][4]) - 170.0) < 1e-3
+
     # Verify audit sheet writes cleanly to a temp file
     with tempfile.TemporaryDirectory() as td:
         audit_p = Path(td) / "audit.png"
@@ -1658,6 +1982,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pack.add_argument("--roughness", type=float, default=0.82, help="[CUBEMAP] default roughness (default 0.82).")
     p_pack.add_argument("--audit-sheet", default=None, help="Optional output PNG path for ±45° seam & dial audit sheet.")
 
+    p_na = sub.add_parser(
+        "needle-audit",
+        help="Project exact 0%%/50%%/100%% live 3D B3D needle rays from vehicle.tech + CABINES.B3D onto front.png.",
+    )
+    p_na.add_argument("--game-dir", required=True, help="Retail game directory containing vehicle.tech & COMMON/CABINES.{B3D,RES}.")
+    p_na.add_argument("--cabin", default="ZilCab", help="Retail cabin root name (ignored when --all is set).")
+    p_na.add_argument("--all", action="store_true", help="Audit all 28 cabins in COMMON/CABINES.B3D.")
+    p_na.add_argument("--front-png", default=None, help="Optional remastered front.png to compare below retail (single --cabin).")
+    p_na.add_argument("--mod-dir", default=None, help="Optional mod root directory containing COMMON/cabs/<Prefix>/front.png.")
+    p_na.add_argument("--out", default=None, help="Output PNG path for single --cabin audit image.")
+    p_na.add_argument("--out-dir", default=None, help="Output directory for <CabName>_needles.png audit images.")
+    p_na.add_argument("--front-res", type=int, default=2048, help="Front face pixel resolution for ray projection (default 2048).")
+
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
@@ -1665,6 +2002,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_extract(args)
     if args.cmd == "pack":
         return cmd_pack(args)
+    if args.cmd == "needle-audit":
+        return cmd_needle_audit(args)
     parser.print_help()
     return 1
 
