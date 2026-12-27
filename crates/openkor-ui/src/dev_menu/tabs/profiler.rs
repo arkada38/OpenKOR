@@ -19,7 +19,10 @@ pub(crate) fn classify_bottleneck(
         return ("VSync / Cap", UiColor::rgba(95, 165, 235, 245));
     }
     if vsync_enabled && let Some(gpu) = prof.gpu_wall_ms {
-        let present_wait = (prof.phases.present_ms - prof.phases.upload_encode_ms).max(0.0);
+        let present_wait = prof
+            .phases
+            .swap_acquire_ms
+            .max((prof.phases.present_ms - prof.phases.upload_encode_ms).max(0.0));
         if present_wait > 2.5 && prof.cpu_active_ms.max(gpu) < prof.frame_total_ms * 0.75 {
             return ("VSync / Cap", UiColor::rgba(95, 165, 235, 245));
         }
@@ -212,8 +215,8 @@ impl DevMenuState {
                 ph.sim_ms, ph.render_cpu_ms, ph.upload_encode_ms
             );
             let l2 = format!(
-                "Pres:{:.2} Wait:{:.2} UI:{:.2}",
-                ph.present_ms, ph.pacer_wait_ms, ph.ui_cpu_ms
+                "Pres:{:.1} Acq:{:.1} Wt:{:.1} UI:{:.1}",
+                ph.present_ms, ph.swap_acquire_ms, ph.pacer_wait_ms, ph.ui_cpu_ms
             );
             dl.text_clipped(
                 UiFontId::Mono8x16,

@@ -53,6 +53,7 @@ fn sample_frame_profile(with_gpu: bool) -> FrameProfileSnapshot {
             ui_cpu_ms: 0.1,
             upload_encode_ms: 0.4,
             present_ms: 9.8,
+            swap_acquire_ms: 8.6,
             pacer_wait_ms: 0.1,
         },
         history_frame_ms: vec![12.5, 13.0, 14.2, 16.9, 13.3, 12.8],
@@ -554,17 +555,24 @@ fn tab6_profiler_renders_with_and_without_gpu_timestamps_and_dispatches_actions(
 fn profiler_bottleneck_classifier_distinguishes_vsync_gpu_cpu_balanced_and_no_gpu() {
     use super::tabs::profiler::classify_bottleneck;
 
-    // 1. Hardware VSync-capped frame (idle 75% of 16.7 ms frame inside present_ms) -> VSync / Cap.
+    // 1. Hardware VSync-capped frame (using explicit swap_acquire_ms and fallback present_ms) -> VSync / Cap.
     let mut vsync_prof = sample_frame_profile(true);
     vsync_prof.frame_total_ms = 16.7;
     vsync_prof.cpu_active_ms = 3.0;
     vsync_prof.gpu_wall_ms = Some(4.0);
     vsync_prof.phases.present_ms = 13.0;
+    vsync_prof.phases.swap_acquire_ms = 12.2;
     vsync_prof.phases.upload_encode_ms = 0.3;
     vsync_prof.phases.pacer_wait_ms = 0.0;
     assert_eq!(classify_bottleneck(&vsync_prof, true).0, "VSync / Cap");
     // Same timings with VSync OFF should classify GPU-bound rather than VSync / Cap.
     assert_eq!(classify_bottleneck(&vsync_prof, false).0, "GPU-bound");
+    // Fallback when swap_acquire_ms == 0.0 (offscreen) or tiny nonzero (DX12/Vulkan drivers
+    // where VSync blocks in `queue.present()` rather than `acquire_surface_frame()`).
+    vsync_prof.phases.swap_acquire_ms = 0.0;
+    assert_eq!(classify_bottleneck(&vsync_prof, true).0, "VSync / Cap");
+    vsync_prof.phases.swap_acquire_ms = 0.02;
+    assert_eq!(classify_bottleneck(&vsync_prof, true).0, "VSync / Cap");
 
     // 2. Uncapped GPU-bound frame.
     let gpu_prof = sample_frame_profile(true);

@@ -1,0 +1,20 @@
+# Tasks
+
+## 1. Swapchain Present Optimization & Acquire Timing (`openkor-render`)
+
+- [x] 1.1 Add `select_present_mode(vsync, supported_modes)` preferring `PresentMode::Mailbox` when `!vsync` and supported (`AutoNoVsync` fallback, `AutoVsync` when `vsync`), store `supports_mailbox` on `ActiveSurface`, wire both `select_surface_config()` and `set_vsync()`, and add unit tests covering all combinations — verify with `cargo test -p openkor-render --lib`.
+- [x] 1.2 Expand `identity_blit_ub` to 6 static slots (adding `linearize_srgb = false | true` present-blit offsets), reset `last_present_acquire_ms = 0.0` at the top of `present()`, fuse `openkor-present-pass` via a shared `encode_present_blit_pass` helper into `flush_internal_with_present(discard, Option<(&wgpu::SurfaceTexture, TextureFormat)>)` (handling `pending_ops.is_empty()` cleanly without mutating `staging`/`profiler`/`last_flush_stats`, single `queue.submit` per windowed frame, pre-caching `present_pipeline` before acquire, calling `queue.present(frame)` in `present()` strictly before any `Suboptimal` reconfigure, and preserving `Timeout`/`Occluded`/error flush safety), reuse `encode_present_blit_pass` in splash `present_blit_frame`, and record `last_present_acquire_ms()` — verify with `cargo test -p openkor-render`.
+
+## 2. Dry-Frame SSR Fast Path & Wet-Frame Shader Optimization (`openkor-render`)
+
+- [x] 2.1 Add `effective_ssr_frame_active()`, `effective_prepass_frame_active()`, and `finish_prepass_frame_without_ssr()` on `RenderEngine` (keeping `desktop_ssr_active()` / `desktop_prepass_active()` target allocation and low-level `begin_prepass()`/`execute_ssr_pass()` gates intact, gating Pass-5 `REFLECTION_FLAG_SSR_ACTIVE` on `effective_ssr_frame_active()`, and clearing `ssr.ssr_history_valid = false` inside `set_surface_wetness()` whenever `wetness <= 0.001`), and add an offscreen GPU test verifying dry ↔ wet ↔ dry ↔ wet (including AO-off no-prepass dry frames verifying `ssr_history_valid` reset) and dry `Normals`/`SSRConfidence` transitions without target reallocation — verify with `cargo test -p openkor-render --test gpu_offscreen`.
+- [x] 2.2 Optimize `crates/openkor-render/shaders/ssr_composite.wgsl` (`if (b_weights[k] > 0.0)` bilateral tap skip) and `crates/openkor-render/shaders/ssr.wgsl` (`normal_rough`-first early out, `refl_w < 0.004` pre-cubemap early out, hoisted Hi-Z dims, tuned adaptive step budget/Hi-Z promotion, 3-step rough-asphalt binary refinement, and `24`/`32` High/Ultra step caps in `execute_ssr_pass`) — verify all existing SSR golden and offscreen tests pass via `cargo test -p openkor-render`.
+
+## 3. Swapchain Acquire Telemetry & Dry-Frame Unbroken-MSAA Routing (`openkor-ui` + `openkor-app`)
+
+- [x] 3.1 Add `swap_acquire_ms: f32` to `FramePhaseBreakdown` in `openkor-ui`, format Tab 6 phase-box line 2 as `"Pres:{:.1} Acq:{:.1} Wt:{:.1} UI:{:.1}"`, prefer `swap_acquire_ms` in `classify_bottleneck` when `> 0.0`, and update `dev_menu` unit tests — verify with `cargo test -p openkor-ui`.
+- [x] 3.2 Read `engine.map_or(0.0, RenderEngine::last_present_acquire_ms)` inside `FrameProfiler::commit_frame` (`SwapAcquire` nested child scope inside `Present` with zero-spill Perfetto invariant), route `LiveWorldRenderer::render` via `effective_prepass_frame_active()`, `effective_ssr_frame_active()`, and `finish_prepass_frame_without_ssr()`, update `phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance` (applying `DevSetWeatherIntensity` to both `live` and `headless` before testing rainy High/Ultra SSR) to cover both dry unbroken-MSAA and rainy SSR paths, and add a `FrameProfiler` unit test for nested `SwapAcquire` — verify with `cargo test -p openkor-app`.
+
+## 4. Workspace Verification Gates
+
+- [x] 4.1 Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `uv run python tools/rust_audit.py && uv run python tools/rust_audit.py --self-test`, `cargo test --workspace` (including retail-backed tests when `OPENKOR_GAME_DIR` is available), and `cargo build --release -p openkor-app --bin openkor --bin openkor-headless`.

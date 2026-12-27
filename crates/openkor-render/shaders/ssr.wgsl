@@ -68,9 +68,14 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let full_dims_i = vec2<i32>(max(i32(u.ssr_params.x), 1), max(i32(u.ssr_params.y), 1));
     let full_coord = min(px * div, full_dims_i - vec2<i32>(1));
 
-    let depth = textureLoad(t_depth_1x, full_coord, 0);
+    // Test compact 32-bit `normal_rough` first so non-road pixels (~70-85% of screen) skip
+    // `Depth32Float` loads altogether.
     let nr = textureLoad(t_normal_rough, full_coord, 0);
-    if (depth <= 0.0 || nr.w <= 0.0 || nr.z > SSR_MAX_ROUGHNESS) {
+    if (nr.w <= 0.0 || nr.z > SSR_MAX_ROUGHNESS) {
+        return vec4<f32>(0.0);
+    }
+    let depth = textureLoad(t_depth_1x, full_coord, 0);
+    if (depth <= 0.0) {
         return vec4<f32>(0.0);
     }
 
@@ -139,6 +144,12 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         refl_w = refl_w * fog_factor;
     }
 
+    let debug_view = u.ssr_flags.z;
+    // Completely invisible wet contribution: skip cubemap fetch and raymarch altogether.
+    if (debug_view != 8u && refl_w < 0.004) {
+        return vec4<f32>(0.0);
+    }
+
     let env_mip_max = u.cam_world_pos.w;
     let refl_cube = vec3<f32>(r_vec.x, r_vec.z, r_vec.y);
     let env_lod = clamp(nr.z * env_mip_max, 0.0, env_mip_max);
@@ -149,10 +160,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dir_vs = select(vec3<f32>(0.0, 0.0, 1.0), dir_vs_raw / dir_vs_len, dir_vs_len > 1e-5);
 
     // Early-out before raymarching when fogged reflection weight is negligible (outside
-    // SSRConfidence debug view) or when the reflection ray points back toward the camera
-    // (`dir_fade == 0.0`).
-    let debug_view = u.ssr_flags.z;
-    if ((debug_view != 8u && refl_w < 0.012) || dir_vs.z <= -0.74) {
+    // SSRConfidence debug view), on distant horizon slivers (> 85 m), or when the reflection ray
+    // points back toward the camera (`dir_fade == 0.0`).
+    if ((debug_view != 8u && (refl_w < 0.012 || cam_dist > 85.0)) || dir_vs.z <= -0.74) {
         return vec4<f32>(max(env_col * refl_w, vec3<f32>(0.0)), 0.0);
     }
 
@@ -164,19 +174,26 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let base_max_steps = clamp(u.ssr_flags.y & 0xFFFFu, 16u, 64u);
     let is_ultra = div <= 1;
-    // Outside standing puddles on rough damp asphalt (`puddle_mask < 0.05 && nr.z > 0.22`),
-    // reflections are heavily blurred/temporally smoothed so fewer steps suffice.
-    let max_steps = select(base_max_steps, min(base_max_steps, 20u), puddle_mask < 0.05 && nr.z > 0.22);
-    var step_size = select(0.16, 0.14, is_ultra);
-    let step_growth = select(1.11, 1.08, is_ultra);
+    // Scale step budget down on rough non-puddle damp asphalt and distant roads (> 45 m).
+    var max_steps = select(base_max_steps, min(base_max_steps, 14u), puddle_mask < 0.05 && nr.z > 0.22);
+    if (cam_dist > 45.0) {
+        max_steps = min(max_steps, 14u);
+    }
+    let refine_steps = select(4u, 3u, puddle_mask < 0.05 && nr.z > 0.18);
+    var step_size = select(0.22, 0.15, is_ultra);
+    let step_growth = select(1.14, 1.10, is_ultra);
     let jitter = bayer4x4(px);
     var t = max(step_size * jitter, 0.04);
     var prev_t = 0.0;
     let max_dist = select(64.0, 76.0, is_ultra);
 
+    // Hoist Hi-Z texture dimensions outside the inner raymarch loop.
+    let hiz0_max = max(vec2<i32>(textureDimensions(t_depth_hiz_0, 0)) - vec2<i32>(1), vec2<i32>(0));
+    let hiz1_max = max(vec2<i32>(textureDimensions(t_depth_hiz_1, 0)) - vec2<i32>(1), vec2<i32>(0));
+
     let max_hiz_mip: i32 = 1;
     var mip: i32 = -1;
-    var fine_steps_left: u32 = 2u;
+    var fine_steps_left: u32 = 1u;
     var prev_xy = full_coord;
     var prev_stride = 1.0;
 
@@ -209,20 +226,10 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         if (mip < 0) {
             sampled_z = textureLoad(t_depth_1x, s_xy, 0);
         } else if (mip == 0) {
-            let mip_dims = vec2<i32>(textureDimensions(t_depth_hiz_0, 0));
-            let hiz_xy = clamp(
-                s_xy >> vec2<u32>(1u),
-                vec2<i32>(0),
-                max(mip_dims - vec2<i32>(1), vec2<i32>(0)),
-            );
+            let hiz_xy = clamp(s_xy >> vec2<u32>(1u), vec2<i32>(0), hiz0_max);
             sampled_z = textureLoad(t_depth_hiz_0, hiz_xy, 0).r;
         } else {
-            let mip_dims = vec2<i32>(textureDimensions(t_depth_hiz_1, 0));
-            let hiz_xy = clamp(
-                s_xy >> vec2<u32>(2u),
-                vec2<i32>(0),
-                max(mip_dims - vec2<i32>(1), vec2<i32>(0)),
-            );
+            let hiz_xy = clamp(s_xy >> vec2<u32>(2u), vec2<i32>(0), hiz1_max);
             sampled_z = textureLoad(t_depth_hiz_1, hiz_xy, 0).r;
         }
 
@@ -242,12 +249,13 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let step_span = max(t - prev_t, step_size);
             let thickness = max(0.45 + 0.07 * t, step_span * 1.65);
             if (depth_diff > 0.0 && depth_diff < thickness) {
-                // 4-step binary refinement between `prev_t` and `t` using clip-space interpolation.
+                // Binary refinement between `prev_t` and `t` using clip-space interpolation
+                // (4 steps on standing puddles, 3 steps on rough non-puddle damp asphalt).
                 var lo_t = prev_t;
                 var hi_t = t;
                 var best_uv = s_uv;
                 var best_t = t;
-                for (var b = 0u; b < 4u; b = b + 1u) {
+                for (var b = 0u; b < refine_steps; b = b + 1u) {
                     let mid_t = 0.5 * (lo_t + hi_t);
                     let mid_clip = clip_0 + clip_d * mid_t;
                     if (mid_clip.w > 1e-4) {
@@ -308,7 +316,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             if (mip < 0) {
                 if (fine_steps_left > 0u) {
                     fine_steps_left = fine_steps_left - 1u;
-                } else if (t > 1.0 && max_hiz_mip >= 0 && px_per_unit_step <= 2.0) {
+                } else if (t > 0.6 && max_hiz_mip >= 0 && px_per_unit_step <= 3.0) {
                     mip = 0;
                 }
             } else if (mip < max_hiz_mip && px_per_unit_step <= 4.0) {
@@ -324,7 +332,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let edge_fade = smoothstep(0.02, 0.12, edge_dist);
         let dir_fade = smoothstep(-0.75, -0.25, dir_vs.z);
         let dist_fade = 1.0 - smoothstep(max_dist * 0.72, max_dist, hit_t);
-        confidence = clamp(edge_fade * dir_fade * dist_fade, 0.0, 1.0);
+        let cam_fade = select(1.0 - smoothstep(65.0, 85.0, cam_dist), 1.0, debug_view == 8u);
+        confidence = clamp(edge_fade * dir_fade * dist_fade * cam_fade, 0.0, 1.0);
         let raw_hit = textureSampleLevel(t_scene_hdr, s_linear, hit_uv, 0.0).rgb;
         let is_finite = all(raw_hit == raw_hit);
         ssr_hit_rgb = select(env_col, clamp(raw_hit, vec3<f32>(0.0), vec3<f32>(16.0)), is_finite);

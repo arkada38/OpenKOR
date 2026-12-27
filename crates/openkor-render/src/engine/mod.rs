@@ -14,9 +14,10 @@ use crate::shaders::{
     DEFAULT_BLOOM_INTENSITY, FRAME_UNIFORMS_SIZE, GTAO_UNIFORMS_SIZE, GlassRefractMode,
     MATERIAL_UNIFORMS_SIZE, PackedFrameUniforms, PackedMaterialUniforms,
     RESOLVE_POST_UNIFORMS_SIZE, SHADOW_PASS_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE,
-    SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE, pack_blit_uniforms_env_mip_downsample,
-    pack_blit_uniforms_hdr_passthrough, pack_blit_uniforms_mode, pack_resolve_post_uniforms,
-    pack_shadow_uniforms, pack_spot_shadow_uniforms,
+    SPOT_SHADOW_UNIFORMS_SIZE, SSR_UNIFORMS_SIZE, pack_blit_uniforms,
+    pack_blit_uniforms_env_mip_downsample, pack_blit_uniforms_hdr_passthrough,
+    pack_blit_uniforms_mode, pack_resolve_post_uniforms, pack_shadow_uniforms,
+    pack_spot_shadow_uniforms,
 };
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
@@ -41,7 +42,8 @@ pub use profiler::{
 
 use init::{
     acquire_surface_frame, align_up_u64, create_instance, create_r8_atlas,
-    instance_desc_for_display, request_adapter_and_device, select_surface_config,
+    instance_desc_for_display, request_adapter_and_device, select_present_mode,
+    select_surface_config,
 };
 use pipeline::FramePipeline;
 use profiler::PassProfiler;
@@ -74,6 +76,7 @@ fn scaled_hdr_dims(scene_w: u32, scene_h: u32, render_scale: f32, max_dim: u32) 
 struct ActiveSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    supports_mailbox: bool,
     paused: bool,
 }
 
@@ -735,6 +738,9 @@ pub struct RenderEngine {
     identity_hdr_blit_offset: u32,
     identity_env_mip_blit_offset: u32,
     identity_linear_resolve_blit_offset: u32,
+    identity_present_blit_offset: u32,
+    identity_present_srgb_blit_offset: u32,
+    last_present_acquire_ms: f32,
     msaa_color_valid: bool,
     depth_valid: bool,
     depth_1x_valid: bool,
@@ -831,7 +837,7 @@ impl RenderEngine {
         let clamped_h = config
             .height
             .clamp(1, adapter_info.max_texture_dimension_2d);
-        let surf_cfg =
+        let (surf_cfg, supports_mailbox) =
             select_surface_config(&surface, &adapter, clamped_w, clamped_h, config.vsync)?;
         if !paused {
             surface.configure(&device, &surf_cfg);
@@ -839,6 +845,7 @@ impl RenderEngine {
         let active = ActiveSurface {
             surface,
             config: surf_cfg,
+            supports_mailbox,
             paused,
         };
         Self::init_common(
@@ -1062,9 +1069,11 @@ impl RenderEngine {
         let identity_hdr_blit_offset = (small_uniform_stride_words * 4) as u32;
         let identity_env_mip_blit_offset = identity_hdr_blit_offset * 2;
         let identity_linear_resolve_blit_offset = identity_hdr_blit_offset * 3;
+        let identity_present_blit_offset = identity_hdr_blit_offset * 4;
+        let identity_present_srgb_blit_offset = identity_hdr_blit_offset * 5;
         let identity_blit_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-identity-blit-ub"),
-            size: u64::from(identity_hdr_blit_offset) * 4,
+            size: u64::from(identity_hdr_blit_offset) * 6,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1101,6 +1110,18 @@ impl RenderEngine {
             &identity_blit_ub,
             u64::from(identity_linear_resolve_blit_offset),
             bytemuck::cast_slice(&id_linear_resolve_words),
+        );
+        let id_present_words = pack_blit_uniforms([0.0, 0.0, 1.0, 1.0], true, false);
+        queue.write_buffer(
+            &identity_blit_ub,
+            u64::from(identity_present_blit_offset),
+            bytemuck::cast_slice(&id_present_words),
+        );
+        let id_present_srgb_words = pack_blit_uniforms([0.0, 0.0, 1.0, 1.0], true, true);
+        queue.write_buffer(
+            &identity_blit_ub,
+            u64::from(identity_present_srgb_blit_offset),
+            bytemuck::cast_slice(&id_present_srgb_words),
         );
         let identity_blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openkor-identity-blit-bg"),
@@ -1303,6 +1324,9 @@ impl RenderEngine {
             identity_hdr_blit_offset,
             identity_env_mip_blit_offset,
             identity_linear_resolve_blit_offset,
+            identity_present_blit_offset,
+            identity_present_srgb_blit_offset,
+            last_present_acquire_ms: 0.0,
             msaa_color_valid: true,
             depth_valid: true,
             depth_1x_valid: false,
@@ -1654,6 +1678,45 @@ impl RenderEngine {
         self.effective_ssr_active() || self.effective_ao_active()
     }
 
+    /// Per-frame Desktop SSR execution predicate: skips the Pass 6–8 `PostSsr1x`/`CabMsaa` split
+    /// on dry frames (`wetness <= 0.001` outside `Normals`/`SSRConfidence`) without freeing SSR
+    /// render targets, keeping dry driving on one unbroken MSAA `ScenePass`.
+    #[inline]
+    #[must_use]
+    pub const fn effective_ssr_frame_active(&self) -> bool {
+        self.effective_ssr_active()
+            && (self.surface_wetness > 0.001
+                || matches!(
+                    self.render_debug_view,
+                    RenderDebugView::Normals | RenderDebugView::SSRConfidence
+                ))
+    }
+
+    /// Per-frame Desktop Prepass execution predicate (`effective_ssr_frame || effective_ao`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_prepass_frame_active(&self) -> bool {
+        self.effective_ssr_frame_active() || self.effective_ao_active()
+    }
+
+    /// Clears prepass/AO readiness and invalidates SSR temporal history on dry frames without
+    /// closing the unbroken MSAA `ScenePass` or enqueuing `PendingOp::ExecuteSsr`.
+    pub fn finish_prepass_frame_without_ssr(&mut self) {
+        self.prepass_ready_this_frame = false;
+        self.ao_ready_this_frame = false;
+        if let Some(ssr) = self.targets.ssr.as_mut() {
+            ssr.ssr_history_valid = false;
+        }
+    }
+
+    /// Returns the measured swapchain `acquire_surface_frame()` blocking duration in milliseconds
+    /// from the most recent [`Self::present`] call (`0.0` in offscreen/paused mode).
+    #[inline]
+    #[must_use]
+    pub const fn last_present_acquire_ms(&self) -> f32 {
+        self.last_present_acquire_ms
+    }
+
     /// Effective HDR Bloom execution predicate honoring transient `DevRenderPassBypass`.
     #[inline]
     #[must_use]
@@ -1689,6 +1752,16 @@ impl RenderEngine {
     #[must_use]
     pub fn has_ssr_targets(&self) -> bool {
         self.targets.ssr.is_some()
+    }
+
+    /// Returns `true` when Desktop SSR temporal ping-pong history is currently valid.
+    #[inline]
+    #[must_use]
+    pub fn ssr_history_valid(&self) -> bool {
+        self.targets
+            .ssr
+            .as_ref()
+            .is_some_and(|s| s.ssr_history_valid)
     }
 
     /// Returns `true` when lazy HDR Bloom pyramid targets are currently allocated.
@@ -2220,6 +2293,11 @@ impl RenderEngine {
         } else {
             0.0
         };
+        if self.surface_wetness <= 0.001
+            && let Some(ssr) = self.targets.ssr.as_mut()
+        {
+            ssr.ssr_history_valid = false;
+        }
     }
 
     /// Pre-compiles core 3D scene PSOs (`Opaque`, `Cutout` / MSAA `alpha_to_coverage`,
@@ -2455,11 +2533,12 @@ impl RenderEngine {
         }
         self.vsync = vsync;
         if let Some(s) = self.surface.as_mut() {
-            s.config.present_mode = if vsync {
-                wgpu::PresentMode::AutoVsync
+            let modes = if s.supports_mailbox {
+                &[wgpu::PresentMode::Mailbox][..]
             } else {
-                wgpu::PresentMode::AutoNoVsync
+                &[][..]
             };
+            s.config.present_mode = select_present_mode(vsync, modes);
             if !s.paused {
                 s.surface.configure(&self.device, &s.config);
             }
@@ -2497,7 +2576,7 @@ impl RenderEngine {
             height
         }
         .clamp(1, max_dim);
-        let cfg = select_surface_config(&surface, &self.adapter, surf_w, surf_h, false)?;
+        let (cfg, _) = select_surface_config(&surface, &self.adapter, surf_w, surf_h, false)?;
         surface.configure(&self.device, &cfg);
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -2619,7 +2698,7 @@ impl RenderEngine {
             };
             acquired
         };
-        self.present_blit_frame(frame, surf_format, true);
+        self.present_splash_frame(frame, surf_format);
         if suboptimal && let Some(active) = self.splash.as_ref() {
             active.surface.configure(&self.device, &active.config);
         }
@@ -2736,13 +2815,15 @@ impl RenderEngine {
         let paused = width == 0 || height == 0;
         let w = width.clamp(1, max_dim);
         let h = height.clamp(1, max_dim);
-        let cfg = select_surface_config(&surface, &self.adapter, w, h, self.vsync)?;
+        let (cfg, supports_mailbox) =
+            select_surface_config(&surface, &self.adapter, w, h, self.vsync)?;
         if !paused {
             surface.configure(&self.device, &cfg);
         }
         self.surface = Some(ActiveSurface {
             surface,
             config: cfg,
+            supports_mailbox,
             paused,
         });
         if !paused {

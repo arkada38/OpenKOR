@@ -2623,8 +2623,8 @@ impl LiveWorldRenderer {
                     (classic_lights, None, Vec::new(), Vec::new())
                 };
 
-            let prepass_active = engine.effective_prepass_active();
-            let ssr_active = engine.effective_ssr_active();
+            let prepass_active = engine.effective_prepass_frame_active();
+            let ssr_active = engine.effective_ssr_frame_active();
             let emit_ctx = WorldEmitterCamera {
                 camera: &main_cam,
                 camera_world_pos: cam_pos,
@@ -2924,21 +2924,22 @@ impl LiveWorldRenderer {
                         &compiled_vehicles,
                     )?;
 
-                    // Pass 6: Clears `prepass_ready_this_frame` and `ao_ready_this_frame` in all
-                    // prepass modes; when `ssr_active`, also runs Pass 6 Hi-Z + SSR raymarch +
-                    // bilateral composite (fused into Pass 7 `PostSsr1x`). When `!ssr_active`
-                    // (standalone Desktop GTAO), returns early without closing the MSAA `ScenePass`
-                    // so Pass 7 transparents, mirrors, and 3D cab stay in one unbroken MSAA pass
-                    // with zero `cab_1x` allocation (Deviation DEV-041).
-                    engine.execute_ssr_pass();
-
+                    // Pass 6: When `ssr_active` (wet frame or Normals/SSRConfidence debug view),
+                    // run Pass 6 Hi-Z + SSR raymarch + fused bilateral composite and open Pass 7
+                    // `PostSsr1x`. When `!ssr_active` (dry frame with AO on, or standalone Desktop
+                    // GTAO), clear prepass/AO readiness without closing the unbroken MSAA
+                    // `ScenePass` so Pass 7 transparents, mirrors, and 3D cab stay single-pass
+                    // without `PostSsr1x` or `CabMsaa`/`cab_1x` composite overhead (DEV-041).
                     if ssr_active {
+                        engine.execute_ssr_pass();
                         // Pass 7: PostSsr1x (1x scene_hdr + 1x scene_depth_1x / scene_depth).
                         // BlendedZWriters + Argb4444 terrain foliage ALWAYS run here (both 1x and 4x
                         // MSAA) strictly after SSR so wet-road normals behind bushes/fences/people
                         // never bleed puddle reflections onto them.
                         engine.begin_post_ssr_scene_pass();
                         post_ssr_open = true;
+                    } else {
+                        engine.finish_prepass_frame_without_ssr();
                     }
 
                     if let Some(terrain_clu) = terrain_active_cluster

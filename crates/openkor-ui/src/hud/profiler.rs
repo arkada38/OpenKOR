@@ -81,6 +81,8 @@ pub struct FramePhaseBreakdown {
     pub ui_cpu_ms: f32,
     pub upload_encode_ms: f32,
     pub present_ms: f32,
+    /// Measured swapchain `acquire_surface_frame()` blocking duration in milliseconds.
+    pub swap_acquire_ms: f32,
     pub pacer_wait_ms: f32,
 }
 

@@ -9319,3 +9319,129 @@ fn dev_pass_bypass_preserves_targets_and_resource_stats_accumulate_multi_flush()
         "{bypass_labels:?}"
     );
 }
+
+#[test]
+fn dry_wet_ssr_frame_predicates_preserve_targets_and_reset_history_without_prepass() {
+    if cfg!(target_os = "android") {
+        return;
+    }
+    let Ok(mut engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 128,
+        height: 128,
+        msaa_samples: 4,
+        ..RenderConfig::default()
+    }) else {
+        return;
+    };
+    engine.set_reflection_quality(ReflectionQuality::High);
+    engine.set_ao_enabled(false);
+    engine.set_surface_wetness(0.0, 0.0, 0.0);
+
+    let vram_initial = engine.estimated_target_vram_bytes();
+    assert!(engine.desktop_ssr_active());
+    assert!(engine.has_ssr_targets());
+    // Dry + AO off + debug Off -> both per-frame predicates are false while targets stay allocated.
+    assert!(!engine.effective_ssr_frame_active());
+    assert!(!engine.effective_prepass_frame_active());
+
+    let id_mat = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let tri = [
+        Vertex3D {
+            pos: [-0.8, -0.8, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [220, 220, 220, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.8, -0.8, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [220, 220, 220, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.0, 0.8, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [220, 220, 220, 255],
+            ..Default::default()
+        },
+    ];
+    let st = Draw3DState {
+        has_normal: true,
+        lighting_enable: false,
+        z_enable: true,
+        z_write_enable: true,
+        z_func: CompareFunc::LessEqual,
+        cull_mode: CullMode::None,
+        primitive: PrimitiveType::TriangleList,
+        world_matrix: id_mat,
+        view_matrix: id_mat,
+        proj_matrix: id_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        ..Default::default()
+    };
+
+    // Frame 1: wet (`wetness = 0.9`) -> SSR runs and marks temporal history valid.
+    engine.set_surface_wetness(0.9, 0.9, 1.0);
+    assert!(engine.effective_ssr_frame_active());
+    assert!(engine.effective_prepass_frame_active());
+    assert!(engine.begin_prepass());
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.1, 0.2, 1.0], 1.0, None);
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.execute_ssr_pass();
+    engine.present().unwrap();
+    assert!(engine.ssr_history_valid());
+    assert_eq!(engine.last_present_acquire_ms(), 0.0);
+    assert_eq!(engine.estimated_target_vram_bytes(), vram_initial);
+
+    // Frame 2: dry (`wetness = 0.0`, AO off) -> takes single-pass TBDR without Prepass or SSR,
+    // yet `set_surface_wetness(0.0, ..)` clears `ssr_history_valid` automatically.
+    engine.set_surface_wetness(0.0, 0.0, 2.0);
+    assert!(!engine.effective_ssr_frame_active());
+    assert!(!engine.effective_prepass_frame_active());
+    assert!(
+        !engine.ssr_history_valid(),
+        "wet -> dry transition must reset ssr_history_valid even when AO is off and Prepass/SSR do not run"
+    );
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.1, 0.2, 1.0], 1.0, None);
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.present().unwrap();
+    assert!(engine.has_ssr_targets());
+    assert_eq!(engine.estimated_target_vram_bytes(), vram_initial);
+
+    // Frame 3: dry with AO enabled -> Prepass runs, SSR stays skipped, `finish_prepass_frame_without_ssr`
+    // clears prepass/AO readiness without closing the MSAA ScenePass.
+    engine.set_ao_enabled(true);
+    assert!(engine.effective_prepass_frame_active());
+    assert!(!engine.effective_ssr_frame_active());
+    assert!(engine.begin_prepass());
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR, [0.1, 0.1, 0.2, 1.0], 1.0, None);
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.finish_prepass_frame_without_ssr();
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.present().unwrap();
+    let dry_ao_labels: Vec<&str> = engine
+        .completed_frame_timings()
+        .iter()
+        .map(|p| p.label.as_str())
+        .collect();
+    assert!(dry_ao_labels.contains(&"Prepass") && dry_ao_labels.contains(&"GTAO"));
+    assert!(!dry_ao_labels.contains(&"SSR") && !dry_ao_labels.contains(&"PostSsr1x"));
+
+    // Frame 4: dry `Normals` and `SSRConfidence` debug views re-activate `effective_ssr_frame_active()`.
+    engine.set_ao_enabled(false);
+    engine.set_render_debug_view(RenderDebugView::Normals);
+    assert!(engine.effective_ssr_frame_active());
+    assert!(engine.effective_prepass_frame_active());
+    engine.set_render_debug_view(RenderDebugView::SSRConfidence);
+    assert!(engine.effective_ssr_frame_active());
+    engine.set_render_debug_view(RenderDebugView::Off);
+    assert!(!engine.effective_ssr_frame_active());
+    assert!(engine.has_ssr_targets());
+}

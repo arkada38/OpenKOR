@@ -26,7 +26,7 @@ use crate::types::{
     SideMirrorSlot, StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
-use super::init::{acquire_surface_frame, align_up_u64};
+use super::init::acquire_surface_frame;
 use super::profiler::{
     BLOOM_PASS_LABEL, CAB_3D_PASS_LABEL, DEPTH_RESOLVE_PASS_LABEL, ENV_PROBE_PASS_LABEL,
     FXAA_PASS_LABEL, GTAO_PASS_LABEL, POST_SSR_1X_PASS_LABEL, PREPASS_PASS_LABEL,
@@ -701,7 +701,7 @@ impl RenderEngine {
             let valid = ssr.ssr_history_valid && !camera_cut;
             ssr.ssr_curr_index ^= 1;
             ssr.ssr_history_valid = true;
-            let steps = if ssr.scale_divisor <= 1 { 36 } else { 28 };
+            let steps = if ssr.scale_divisor <= 1 { 32 } else { 24 };
             (ssr.ssr_curr_index, valid, steps)
         } else {
             ssr.ssr_history_valid = false;
@@ -1808,7 +1808,7 @@ impl RenderEngine {
             let mut refl_flags = self.reflection_quality.shader_flags();
             let ssr_active_for_draw = !in_post_ssr_1x
                 && !in_cab_msaa
-                && self.effective_ssr_active()
+                && self.effective_ssr_frame_active()
                 && self.prepass_ready_this_frame
                 && lighting_pack.lighting_mode != 2
                 && !is_sky
@@ -2874,7 +2874,24 @@ impl RenderEngine {
     }
 
     pub(super) fn flush_internal(&mut self, discard_transient_end: bool) {
+        self.flush_internal_with_present(discard_transient_end, None);
+    }
+
+    fn flush_internal_with_present(
+        &mut self,
+        discard_transient_end: bool,
+        present_target: Option<(&wgpu::SurfaceTexture, wgpu::TextureFormat)>,
+    ) {
         if self.pending_ops.is_empty() {
+            if let Some((frame, surf_format)) = present_target {
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("openkor-present-enc"),
+                        });
+                self.encode_present_blit_pass(&mut encoder, frame, surf_format, false);
+                self.queue.submit(core::iter::once(encoder.finish()));
+            }
             return;
         }
 
@@ -4171,6 +4188,9 @@ impl RenderEngine {
         }
 
         self.profiler.resolve_before_submit(&mut encoder);
+        if let Some((frame, surf_format)) = present_target {
+            self.encode_present_blit_pass(&mut encoder, frame, surf_format, false);
+        }
         self.queue.submit(core::iter::once(encoder.finish()));
         self.profiler.after_submit(&self.device);
         self.staging.clear();
@@ -4251,6 +4271,7 @@ impl RenderEngine {
     /// In offscreen mode (or while surface is suspended/paused), flushes pending GPU work and
     /// returns `Ok(())`.
     pub fn present(&mut self) -> Result<(), RenderError> {
+        self.last_present_acquire_ms = 0.0;
         self.active_lighting_view = None;
         self.active_shadow_pass = None;
         self.active_env_probe_face = None;
@@ -4259,7 +4280,52 @@ impl RenderEngine {
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
         self.auto_resolve_hdr_if_dirty(true);
-        self.flush_internal(true);
+
+        let active_surf_format = self
+            .surface
+            .as_ref()
+            .filter(|s| !s.paused)
+            .map(|s| s.config.format);
+
+        // Pre-cache present PSO before acquiring a swapchain drawable so PSO compilation never
+        // holds a live drawable.
+        if let Some(surf_format) = active_surf_format {
+            let _ = self
+                .pipeline
+                .ensure_present_pipeline(&self.device, surf_format);
+        }
+
+        let acquired = if let Some(surf_format) = active_surf_format {
+            let acq_start = std::time::Instant::now();
+            let res = {
+                let active = self.surface.as_ref().expect("active surface checked");
+                acquire_surface_frame(&self.device, &active.surface, &active.config)
+            };
+            self.last_present_acquire_ms = acq_start.elapsed().as_secs_f64() as f32 * 1000.0;
+            Some((surf_format, res))
+        } else {
+            None
+        };
+
+        let present_outcome = match acquired {
+            Some((surf_format, Ok(Some((frame, suboptimal))))) => {
+                self.flush_internal_with_present(true, Some((&frame, surf_format)));
+                Ok(Some((frame, suboptimal)))
+            }
+            Some((_, Ok(None))) => {
+                self.flush_internal_with_present(true, None);
+                Ok(None)
+            }
+            Some((_, Err(err))) => {
+                self.flush_internal_with_present(true, None);
+                Err(err)
+            }
+            None => {
+                self.flush_internal_with_present(true, None);
+                Ok(None)
+            }
+        };
+
         self.profiler.mark_frame_complete();
         self.last_frame_stats = self.frame_accum_stats;
         self.last_frame_flush_count = self.frame_flush_count;
@@ -4274,21 +4340,10 @@ impl RenderEngine {
         self.primary_view_proj_latched = false;
         self.frame_index = self.frame_index.wrapping_add(1);
 
-        let (surf_format, frame, suboptimal) = {
-            let Some(active) = self.surface.as_ref() else {
-                return Ok(());
-            };
-            if active.paused {
-                return Ok(());
-            }
-            let Some((frame, suboptimal)) =
-                acquire_surface_frame(&self.device, &active.surface, &active.config)?
-            else {
-                return Ok(());
-            };
-            (active.config.format, frame, suboptimal)
+        let Some((frame, suboptimal)) = present_outcome? else {
+            return Ok(());
         };
-        self.present_blit_frame(frame, surf_format, false);
+        self.queue.present(frame);
         if suboptimal && let Some(active) = self.surface.as_ref() {
             active.surface.configure(&self.device, &active.config);
         }
@@ -4299,24 +4354,19 @@ impl RenderEngine {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    pub(super) fn present_blit_frame(
-        &mut self,
-        frame: wgpu::SurfaceTexture,
+    fn encode_present_blit_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::SurfaceTexture,
         surf_format: wgpu::TextureFormat,
         is_splash: bool,
     ) {
         let linearize_srgb = surf_format.has_srgb_suffix();
-        let _ = self
-            .pipeline
-            .ensure_present_pipeline(&self.device, surf_format);
-
-        let uniform_words = pack_blit_uniforms([0.0, 0.0, 1.0, 1.0], true, linearize_srgb);
-        let u_bytes = bytemuck::cast_slice(&uniform_words);
-        let padded_bytes = align_up_u64(u_bytes.len() as u64, 256) as usize;
-        self.ensure_blit_ub(padded_bytes);
-        let (ub, _, ub_bg) = self.buffers.blit_ub.as_ref().expect("blit_ub allocated");
-        self.queue.write_buffer(ub, 0, u_bytes);
-
+        let ub_offset = if linearize_srgb {
+            self.identity_present_srgb_blit_offset
+        } else {
+            self.identity_present_blit_offset
+        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -4332,39 +4382,44 @@ impl RenderEngine {
             &self.targets.scene_ldr_blit_bg
         };
 
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(if is_splash {
+                "openkor-splash-pass"
+            } else {
+                "openkor-present-pass"
+            }),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.identity_blit_bg, &[ub_offset]);
+        pass.set_bind_group(1, src_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    pub(super) fn present_splash_frame(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        surf_format: wgpu::TextureFormat,
+    ) {
+        let _ = self
+            .pipeline
+            .ensure_present_pipeline(&self.device, surf_format);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(if is_splash {
-                    "openkor-splash-enc"
-                } else {
-                    "openkor-present-enc"
-                }),
+                label: Some("openkor-splash-enc"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if is_splash {
-                    "openkor-splash-pass"
-                } else {
-                    "openkor-present-pass"
-                }),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, ub_bg, &[0]);
-            pass.set_bind_group(1, src_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.encode_present_blit_pass(&mut encoder, &frame, surf_format, true);
         self.queue.submit(core::iter::once(encoder.finish()));
         self.queue.present(frame);
     }

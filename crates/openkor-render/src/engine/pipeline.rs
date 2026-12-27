@@ -2082,9 +2082,9 @@ impl FramePipeline {
         };
 
         // Helper for non-blended Pass 5 world draws: when Desktop Prepass is active, `cull = 0, 1`
-        // ALWAYS render with `z_write_enable = false` in Pass 5 + Prepass PSO (skipping dead
-        // `z_write_enable = true` duplicates), while mirrors (`cull = 2`) only render in Pass 5
-        // (or `PostSsr1x` when SSR is active) with `z_write_enable = true`.
+        // render with `z_write_enable = false` in Pass 5 + Prepass PSO; when `desktop_ssr_active &&
+        // !gtao_enabled`, dry frames skip Prepass entirely and run with `z_write_enable = true` in
+        // `scene_keys`, so warm both variants to prevent frame-1 dry-startup hitches.
         let push_world_opaque = |scene_keys: &mut Vec<ScenePipelineKey>,
                                  prepass_keys: &mut Vec<PrepassPipelineKey>,
                                  k: ScenePipelineKey| {
@@ -2093,17 +2093,17 @@ impl FramePipeline {
                 z_ro.z_write_enable = false;
                 push_scene(scene_keys, z_ro);
                 push_prepass(prepass_keys, PrepassPipelineKey::from_scene_key(k));
+                if desktop_ssr_active && !gtao_enabled {
+                    push_scene(scene_keys, k);
+                }
             } else {
                 push_scene(scene_keys, k);
             }
         };
 
-        // 1. Opaque & cutout world / vehicle / terrain / unlit meshes (`cull = 0, 1`, plus mirror `cull = 2` when !SSR).
-        let world_culls: &[u8] = if desktop_ssr_active {
-            &[0, 1]
-        } else {
-            &[0, 1, 2]
-        };
+        // 1. Opaque & cutout world / vehicle / terrain / unlit meshes (`cull = 0, 1`, plus mirror
+        //    `cull = 2` which runs in MSAA ScenePass on dry frames even when `desktop_ssr_active`).
+        let world_culls: &[u8] = &[0, 1, 2];
         for &cull in world_culls {
             push_world_opaque(
                 &mut scene_keys,
@@ -2244,15 +2244,14 @@ impl FramePipeline {
         }
 
         // 3. Road / shadow decals (`IS_DECAL` depth bias, alpha-blended & additive) + soft translucents.
-        //    When `desktop_ssr_active`, soft translucents/decals run in `PostSsr1x` (`1x`), while
-        //    Pass 5b `PreSsrEmissive` still draws additive/alpha-blended emissive markers in MSAA.
+        //    Always warm in `scene_keys` (used on dry frames and Pass 5b `PreSsrEmissive`), and
+        //    also in `probe_1x_keys` when `desktop_ssr_active` (used in wet `PostSsr1x`).
         let push_translucent = |scene_keys: &mut Vec<ScenePipelineKey>,
                                 probe_1x_keys: &mut Vec<ScenePipelineKey>,
                                 k: ScenePipelineKey| {
+            push_scene(scene_keys, k);
             if desktop_ssr_active {
                 push_scene(probe_1x_keys, k);
-            } else {
-                push_scene(scene_keys, k);
             }
         };
         for cull in [0u8, 1u8] {
@@ -2310,10 +2309,6 @@ impl FramePipeline {
                     false,
                 );
                 push_translucent(&mut scene_keys, &mut probe_1x_keys, k);
-                if desktop_ssr_active {
-                    // Pass 5b `PreSsrEmissive` marker/lamp glows draw in MSAA before SSR.
-                    push_scene(&mut scene_keys, k);
-                }
             }
             // Lit translucent glass / windscreen & Z-writing blended facades (`SolidHighAlpha` / `$$People`).
             for z_write in [false, true] {

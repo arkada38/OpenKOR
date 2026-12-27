@@ -66,12 +66,16 @@ fn sample_ssr_bilateral(full_xy: vec2<i32>, center_rough: f32) -> vec4<f32> {
     var sum = vec4<f32>(0.0);
     var w_sum = 0.0;
     for (var k = 0u; k < 4u; k = k + 1u) {
+        let bw = b_weights[k];
+        if (bw <= 0.0) {
+            continue;
+        }
         let th = clamp(h0 + offsets[k], vec2<i32>(0), ssr_max);
         let tf = clamp(th * div_i, vec2<i32>(0), full_max);
         let tap_nr = textureLoad(t_normal_rough, tf, 0);
         if (tap_nr.w > 0.0 && tap_nr.z <= SSR_MAX_ROUGHNESS) {
             let rough_w = exp(-abs(tap_nr.z - center_rough) * 10.0);
-            let w = b_weights[k] * rough_w;
+            let w = bw * rough_w;
             sum = sum + textureLoad(t_ssr_curr, th, 0) * w;
             w_sum = w_sum + w;
         }

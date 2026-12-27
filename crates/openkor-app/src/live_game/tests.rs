@@ -8505,7 +8505,48 @@ fn phase5_desktop_prepass_ssr_timings_debug_views_and_oracle_invariance() {
     )
     .expect("headless session");
 
-    // 1. High (Half-Res 640x360 SSR) across Off, Normals, SSRConfidence debug views with cab + mirrors.
+    // 0. Dry High frame (`wetness = 0.0`, `debug = Off`): stays in unbroken MSAA ScenePass
+    //    without SSR/PostSsr1x/Cab3D while retaining allocated SSR targets and Oracle invariance.
+    live.step_one_fixed_frame();
+    headless.step_one_fixed_frame();
+    let batches_dry = live
+        .render(&mut engine, 1.0)
+        .expect("Phase 5.2 Desktop High dry unbroken-MSAA render");
+    assert!(batches_dry > 0);
+    let _ = engine.present();
+    live.renderer.sync_pass_timings(&engine);
+    assert!(engine.desktop_ssr_active());
+    assert!(engine.has_ssr_targets());
+    assert!(!engine.effective_ssr_frame_active());
+    let dry_labels: Vec<&str> = live
+        .renderer
+        .last_pass_timings
+        .iter()
+        .map(|p| p.label.as_str())
+        .collect();
+    assert!(
+        !dry_labels
+            .iter()
+            .any(|l| matches!(*l, "SSR" | "PostSsr1x" | "Cab3D")),
+        "dry High frame must stay in unbroken MSAA ScenePass without SSR/PostSsr1x/Cab3D: {dry_labels:?}"
+    );
+    assert_eq!(
+        live.host.oracle_frame_snapshot(0, false),
+        headless.host.oracle_frame_snapshot(0, false),
+        "Phase 5.2 dry High unbroken-MSAA frame must remain 100% Oracle bit-exact"
+    );
+
+    // Enable rain identically on both sessions so wet-road SSR executes with Oracle invariance.
+    live.execute_ui_actions(vec![UiAction::DevSetWeatherIntensity {
+        level: 1.0,
+        zone: 0,
+    }]);
+    headless.execute_ui_actions(vec![UiAction::DevSetWeatherIntensity {
+        level: 1.0,
+        zone: 0,
+    }]);
+
+    // 1. Rainy High (Half-Res 640x360 SSR) across Off, Normals, SSRConfidence debug views with cab + mirrors.
     for (step, dbg_view) in [
         openkor_ui::RenderDebugView::Off,
         openkor_ui::RenderDebugView::Normals,
@@ -9513,8 +9554,11 @@ fn phase7_1_hidpi_auto_scale_pass_fusion_and_oracle_parity() {
 
     live.host.world.core.player_view.camera_mode_1400 = 0;
     headless.host.world.core.player_view.camera_mode_1400 = 0;
-    live.step_one_fixed_frame();
-    headless.step_one_fixed_frame();
+    // Tick 0 initializes `queue_tick -> 1`; Tick 1 runs weather and populates `last_weather`.
+    for _ in 0..2 {
+        live.step_one_fixed_frame();
+        headless.step_one_fixed_frame();
+    }
     let batches_cab = live
         .render(&mut engine, 1.0)
         .expect("Phase 7.1 rainy cab render");
@@ -9525,7 +9569,12 @@ fn phase7_1_hidpi_auto_scale_pass_fusion_and_oracle_parity() {
     if !cfg!(target_os = "android") {
         assert!(
             engine.last_flush_stats().fused_composite_passes > 0,
-            "rainy Desktop SSR cab frame must fuse SSR/Cab composite passes into PostSsr1x"
+            "rainy Desktop SSR cab frame must fuse SSR/Cab composite passes into PostSsr1x (wetness={}, ssr_frame_active={}, flush_stats={:?}, frame_stats={:?}, timings={:?})",
+            live.renderer.surface_wetness.wetness,
+            engine.effective_ssr_frame_active(),
+            engine.last_flush_stats(),
+            engine.last_frame_resource_stats().frame_pass_stats,
+            engine.last_pass_timings(),
         );
     }
     assert_eq!(
@@ -13069,6 +13118,7 @@ fn live_session_profiler_hud_frontend_trace_export_and_ab_render_overrides() {
     live.profiler.commit_frame_raw(
         now,
         Duration::from_micros(300),
+        0.15,
         now,
         Duration::ZERO,
         false,

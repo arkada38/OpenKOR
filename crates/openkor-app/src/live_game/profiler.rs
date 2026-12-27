@@ -349,6 +349,7 @@ impl FrameProfiler {
             .map(RenderEngine::completed_frame_timings)
             .unwrap_or(&[]);
         let gpu_frame = engine.and_then(RenderEngine::completed_gpu_frame);
+        let swap_acquire_ms = engine.map_or(0.0, RenderEngine::last_present_acquire_ms);
         let res_stats = engine
             .map(|e| map_resource_stats(&e.last_frame_resource_stats()))
             .unwrap_or_default();
@@ -356,6 +357,7 @@ impl FrameProfiler {
         self.commit_frame_raw(
             present_start,
             present_dur,
+            swap_acquire_ms,
             pacer_start,
             pacer_dur,
             gpu_enabled,
@@ -370,6 +372,7 @@ impl FrameProfiler {
         &mut self,
         present_start: Instant,
         present_dur: Duration,
+        swap_acquire_ms: f32,
         pacer_start: Instant,
         pacer_dur: Duration,
         gpu_timestamps_enabled: bool,
@@ -391,11 +394,25 @@ impl FrameProfiler {
             present_start,
             present_dur,
         );
+        let present_ms = present_dur.as_secs_f64() as f32 * 1000.0;
+        let clamped_acquire_ms = if swap_acquire_ms.is_finite() && swap_acquire_ms > 0.0 {
+            swap_acquire_ms.min(present_ms)
+        } else {
+            0.0
+        };
+        if clamped_acquire_ms > 0.0 {
+            self.record_scope(
+                ProfileTrackId::Main,
+                1,
+                "SwapAcquire",
+                present_start,
+                Duration::from_secs_f64(f64::from(clamped_acquire_ms) * 1.0e-3),
+            );
+        }
         if !pacer_dur.is_zero() {
             self.record_scope(ProfileTrackId::Main, 0, "PacerWait", pacer_start, pacer_dur);
         }
 
-        let present_ms = present_dur.as_secs_f64() as f32 * 1000.0;
         let pacer_wait_ms = pacer_dur.as_secs_f64() as f32 * 1000.0;
         let encode_ms: f32 = completed_timings
             .iter()
@@ -419,6 +436,7 @@ impl FrameProfiler {
 
         self.cur_phases.upload_encode_ms = encode_ms;
         self.cur_phases.present_ms = present_ms;
+        self.cur_phases.swap_acquire_ms = clamped_acquire_ms;
         self.cur_phases.pacer_wait_ms = pacer_wait_ms;
         self.cur_phases.frame_total_ms = wall_total_ms;
 
@@ -849,6 +867,7 @@ mod tests {
         prof.commit_frame_raw(
             t0,
             Duration::from_micros(400),
+            0.0,
             t0,
             Duration::from_micros(100),
             true,
@@ -870,6 +889,7 @@ mod tests {
         prof.commit_frame_raw(
             Instant::now(),
             Duration::from_micros(900),
+            0.0,
             Instant::now(),
             Duration::ZERO,
             true,
@@ -918,6 +938,7 @@ mod tests {
         prof.commit_frame_raw(
             t0,
             Duration::from_micros(200),
+            0.0,
             t0,
             Duration::ZERO,
             false,
@@ -1038,6 +1059,7 @@ mod tests {
         prof.commit_frame_raw(
             t0 + Duration::from_micros(2600),
             Duration::from_micros(400),
+            0.25,
             t0 + Duration::from_micros(3000),
             Duration::ZERO,
             true,
@@ -1047,6 +1069,17 @@ mod tests {
         );
 
         let snap = prof.snapshot().expect("snapshot");
+        assert!(
+            (snap.phases.swap_acquire_ms - 0.25).abs() < 1e-3,
+            "swap_acquire_ms should be recorded, got {}",
+            snap.phases.swap_acquire_ms
+        );
+        assert!(
+            snap.scopes
+                .iter()
+                .any(|s| s.name == "SwapAcquire" && s.depth == 1),
+            "SwapAcquire child scope must be nested inside Present"
+        );
         let tail_of = |name: &str| {
             snap.passes
                 .iter()

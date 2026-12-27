@@ -183,13 +183,32 @@ pub(super) fn request_adapter_and_device(
     }
 }
 
+/// Chooses the swapchain [`wgpu::PresentMode`] for the requested VSync setting and surface
+/// capabilities: `AutoVsync` when `vsync` is true, `Mailbox` when uncapped and supported by the
+/// surface (tear-free, zero VBlank stall on Vulkan/DX12/Wayland), else `AutoNoVsync`.
+#[must_use]
+pub(super) fn select_present_mode(
+    vsync: bool,
+    supported_modes: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    if vsync {
+        wgpu::PresentMode::AutoVsync
+    } else if supported_modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    }
+}
+
+/// Chooses the swapchain surface configuration for `surface` and `adapter`, returning
+/// `(config, supports_mailbox)`.
 pub(super) fn select_surface_config(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
     width: u32,
     height: u32,
     vsync: bool,
-) -> Result<wgpu::SurfaceConfiguration, RenderError> {
+) -> Result<(wgpu::SurfaceConfiguration, bool), RenderError> {
     let caps = surface.get_capabilities(adapter);
     if caps.formats.is_empty() {
         return Err(RenderError::UnsupportedSurface);
@@ -208,22 +227,22 @@ pub(super) fn select_surface_config(
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Auto)
     };
-    let present_mode = if vsync {
-        wgpu::PresentMode::AutoVsync
-    } else {
-        wgpu::PresentMode::AutoNoVsync
-    };
-    Ok(wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        width: width.max(1),
-        height: height.max(1),
-        present_mode,
-        desired_maximum_frame_latency: 2,
-        alpha_mode,
-        view_formats: vec![],
-        color_space: wgpu::SurfaceColorSpace::Auto,
-    })
+    let supports_mailbox = caps.present_modes.contains(&wgpu::PresentMode::Mailbox);
+    let present_mode = select_present_mode(vsync, &caps.present_modes);
+    Ok((
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        },
+        supports_mailbox,
+    ))
 }
 
 pub(super) struct HdrTargets {
@@ -760,4 +779,42 @@ pub(super) fn acquire_surface_frame(
         }
     }
     unreachable!("second iteration always returns")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_present_mode;
+
+    #[test]
+    fn select_present_mode_prefers_mailbox_when_uncapped_and_supported() {
+        use wgpu::PresentMode;
+
+        // VSync on always uses AutoVsync even when Mailbox is available.
+        assert_eq!(
+            select_present_mode(true, &[PresentMode::Fifo, PresentMode::Mailbox]),
+            PresentMode::AutoVsync
+        );
+        assert_eq!(
+            select_present_mode(true, &[PresentMode::Fifo, PresentMode::Immediate]),
+            PresentMode::AutoVsync
+        );
+        // Uncapped prefers Mailbox when advertised by the surface (Vulkan/DX12/Wayland).
+        assert_eq!(
+            select_present_mode(
+                false,
+                &[
+                    PresentMode::Fifo,
+                    PresentMode::Immediate,
+                    PresentMode::Mailbox
+                ]
+            ),
+            PresentMode::Mailbox
+        );
+        // Uncapped falls back to AutoNoVsync when Mailbox is unavailable (e.g. macOS Metal).
+        assert_eq!(
+            select_present_mode(false, &[PresentMode::Fifo, PresentMode::Immediate]),
+            PresentMode::AutoNoVsync
+        );
+        assert_eq!(select_present_mode(false, &[]), PresentMode::AutoNoVsync);
+    }
 }
