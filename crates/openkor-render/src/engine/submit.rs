@@ -11,10 +11,10 @@ use crate::shaders::{
     POST_FLAG_AO_ACTIVE, POST_FLAG_ATMOS_FOG, POST_FLAG_BLOOM_ACTIVE, PackedFrameUniforms,
     PackedMaterialUniforms, REFLECTION_FLAG_SSR_ACTIVE, SsrUniformParams, VERTEX_2D_WORDS,
     VERTEX_3D_WORDS, pack_blit_uniforms, pack_clear_uniforms, pack_cluster_cull_uniforms,
-    pack_gtao_uniforms, pack_overlay_uniforms, pack_shadow_pass_uniforms, pack_shadow_uniforms,
-    pack_spot_shadow_uniforms, pack_ssr_uniforms, pack_ui_2d_uniforms, push_gpu_light,
-    push_object_instance, push_overlay_vertices, push_vertex_2d, push_vertex_3d,
-    reverse_z_proj_matrix,
+    pack_gtao_uniforms, pack_overlay_uniforms, pack_resolve_post_uniforms_with_debug,
+    pack_shadow_pass_uniforms, pack_shadow_uniforms, pack_spot_shadow_uniforms, pack_ssr_uniforms,
+    pack_ui_2d_uniforms, push_gpu_light, push_object_instance, push_overlay_vertices,
+    push_vertex_2d, push_vertex_3d, reverse_z_proj_matrix,
 };
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::SpotShadowUniforms;
@@ -22,8 +22,8 @@ use crate::types::{
     ClearFlags, ClusteredViewDesc, CullMode, Draw2DBatchDesc, Draw3DState, FilterMode,
     ForwardHemiViewDesc, InstanceTransform, MAX_SHADER_LIGHTS, OverlayVertex, PBR_MAP_EMISSIVE,
     PBR_MAP_METALLIC, PBR_MAP_NORMAL, PBR_MAP_ROUGHNESS, PassStoreStats, PixelFormat,
-    PrimitiveType, Quad2DSource, RenderDebugView, RenderError, ScissorRect, ShadowDrawDesc,
-    SideMirrorSlot, StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
+    PrimitiveType, Quad2DSource, RenderDebugTiles, RenderDebugView, RenderError, ScissorRect,
+    ShadowDrawDesc, SideMirrorSlot, StaticBufferId, TexAddress, TextureId, Vertex2D, Vertex3D,
 };
 
 use super::init::acquire_surface_frame;
@@ -109,16 +109,33 @@ impl RenderEngine {
         self.active_lighting_view.is_none() || is_sky
     }
 
-    /// Sets the active transient `F11` diagnostic visualization mode (`Off`, `LightClusterHeatmap`,
-    /// or `LinearDepth`).
+    /// Sets a single transient `F11` diagnostic visualization mode (fullscreen when non-`Off`).
     pub fn set_render_debug_view(&mut self, view: RenderDebugView) {
-        self.render_debug_view = view;
+        self.render_debug_tiles = RenderDebugTiles::from_single(view);
     }
 
-    /// Returns the active transient `F11` diagnostic visualization mode.
+    /// Returns the primary active transient `F11` diagnostic visualization mode (`Off` when empty).
     #[must_use]
     pub const fn render_debug_view(&self) -> RenderDebugView {
-        self.render_debug_view
+        self.render_debug_tiles.primary_view()
+    }
+
+    /// Sets up to `4` simultaneous transient `F11` diagnostic visualization modes via bitmask
+    /// (`1` = fullscreen, `2` = `2×1` split, `3..=4` = `2×2` grid).
+    pub fn set_render_debug_mask(&mut self, mask: u32) {
+        self.render_debug_tiles = RenderDebugTiles::from_mask(mask);
+    }
+
+    /// Returns the canonical sanitized `u32` bitmask of active diagnostic visualization modes.
+    #[must_use]
+    pub const fn render_debug_mask(&self) -> u32 {
+        self.render_debug_tiles.mask
+    }
+
+    /// Returns the decoded [`RenderDebugTiles`] layout for active diagnostic modes.
+    #[must_use]
+    pub const fn render_debug_tiles(&self) -> RenderDebugTiles {
+        self.render_debug_tiles
     }
 
     /// Begins a Clustered Forward+ lighting view (main world camera or rear-view mirror), staging
@@ -683,16 +700,16 @@ impl RenderEngine {
             + self.curr_cam_fwd[2] * self.prev_cam_fwd[2];
         let camera_cut = !self.has_prev_camera_pose || dist_sq > (15.0 * 15.0) || fwd_dot < 0.7;
 
-        let needs_ssr_ray = matches!(
-            self.render_debug_view,
-            RenderDebugView::Off | RenderDebugView::ShadowAtlas | RenderDebugView::SSRConfidence
-        );
+        let needs_ssr_ray = self.render_debug_tiles.any_normal_ssr_tile()
+            || self
+                .render_debug_tiles
+                .contains(RenderDebugView::SSRConfidence);
         let run_raymarch = self.surface_wetness > 0.001 && needs_ssr_ray;
         let run_composite = run_raymarch
-            || matches!(
-                self.render_debug_view,
-                RenderDebugView::Normals | RenderDebugView::SSRConfidence
-            );
+            || self.render_debug_tiles.contains(RenderDebugView::Normals)
+            || self
+                .render_debug_tiles
+                .contains(RenderDebugView::SSRConfidence);
 
         let Some(ssr) = self.targets.ssr.as_mut() else {
             return;
@@ -708,6 +725,12 @@ impl RenderEngine {
             (ssr.ssr_curr_index, false, 0)
         };
         if run_raymarch || run_composite {
+            let ssr_debug_tiles = [
+                self.render_debug_tiles.count,
+                self.render_debug_tiles.packed_views(),
+                u32::from(self.dev_pass_bypass.ssr_only),
+                0,
+            ];
             let packed = pack_ssr_uniforms(&SsrUniformParams {
                 view: self.curr_view,
                 proj_rev: self.curr_proj_rev,
@@ -724,10 +747,11 @@ impl RenderEngine {
                 ssr_height: ssr.ssr_height,
                 scale_divisor: ssr.scale_divisor,
                 max_steps,
-                debug_view: self.render_debug_view,
+                debug_view: self.render_debug_tiles.primary_view(),
                 frame_index: self.frame_index,
                 fog_params: self.curr_ssr_fog_params,
                 atmospheric_fog: self.atmospheric_fog_enabled,
+                debug_tiles: ssr_debug_tiles,
             });
             self.queue
                 .write_buffer(&self.ssr_ub, 0, bytemuck::cast_slice(&packed));
@@ -1267,7 +1291,12 @@ impl RenderEngine {
         ) {
             self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
             self.ensure_active_render_phase_staged();
-            let uniform_offset = self.push_clear_uniform(linear_color, z);
+            let post_color = if self.magenta_clear_mode && flags.color {
+                [1.0, 0.0, 1.0, 1.0]
+            } else {
+                linear_color
+            };
+            let uniform_offset = self.push_clear_uniform(post_color, z);
             self.pending_ops.push(PendingOp::ClearPostSsr1x {
                 flags,
                 scissor: clamped,
@@ -1301,18 +1330,24 @@ impl RenderEngine {
             self.ao_ready_this_frame = false;
         }
 
+        let main_color = if self.magenta_clear_mode && flags.color {
+            [1.0, 0.0, 1.0, 1.0]
+        } else {
+            linear_color
+        };
+
         // Route full-frame depth-only clears through the in-pass `clear_depth_pipeline` quad so
         // mid-frame clears (sky -> world, world -> 3D cab) stay inside one render pass instead of
         // splitting TBDR passes with `LoadOp::Load` (color) + `LoadOp::Clear` (depth).
         if is_full && flags.color {
             self.pending_ops.push(PendingOp::ClearFull {
                 flags,
-                color: linear_color,
+                color: main_color,
                 depth: z,
             });
         } else {
             self.maybe_flush_for_staging(self.small_uniform_stride_words * 4);
-            let uniform_offset = self.push_clear_uniform(linear_color, z);
+            let uniform_offset = self.push_clear_uniform(main_color, z);
             self.pending_ops.push(PendingOp::ClearSubRect {
                 flags,
                 scissor: clamped,
@@ -1358,7 +1393,13 @@ impl RenderEngine {
     /// Clears single-sample `scene_ldr` (`Rgba8Unorm`) directly to `color` without touching
     /// `scene_hdr` or `scene_depth`, routing subsequent 2D draws onto `scene_ldr`.
     pub fn clear_ldr(&mut self, color: [f32; 4]) {
-        self.pending_ops.push(PendingOp::ClearLdr { color });
+        let eff_color = if self.magenta_clear_mode {
+            [1.0, 0.0, 1.0, 1.0]
+        } else {
+            color
+        };
+        self.pending_ops
+            .push(PendingOp::ClearLdr { color: eff_color });
         self.hdr_dirty = false;
     }
 
@@ -1703,11 +1744,12 @@ impl RenderEngine {
         );
 
         // 1. FrameUniforms (@group(0) @binding(0)), deduplicated across consecutive draws.
-        let eff_debug_view = if in_aux_1x {
-            RenderDebugView::Off
+        let eff_debug_tiles = if in_aux_1x {
+            RenderDebugTiles::default()
         } else {
-            self.render_debug_view
+            self.render_debug_tiles
         };
+        let eff_debug_view = eff_debug_tiles.primary_view();
         let (mut lighting_pack, copy_per_draw_lights) = if state.is_rhw || is_sky {
             (FrameLightingPack::classic(eff_debug_view), !state.is_rhw)
         } else {
@@ -1738,6 +1780,7 @@ impl RenderEngine {
                                 reflection_flags: 0,
                                 post_flags: 0,
                                 inv_hdr_size: [0.0, 0.0],
+                                debug_tiles: [0, 0, 0, 0],
                             },
                             false,
                         )
@@ -1763,6 +1806,7 @@ impl RenderEngine {
                                 reflection_flags: 0,
                                 post_flags: 0,
                                 inv_hdr_size: [0.0, 0.0],
+                                debug_tiles: [0, 0, 0, 0],
                             },
                             false,
                         )
@@ -1791,6 +1835,7 @@ impl RenderEngine {
                         reflection_flags: 0,
                         post_flags: 0,
                         inv_hdr_size: [0.0, 0.0],
+                        debug_tiles: [0, 0, 0, 0],
                     },
                     false,
                 ),
@@ -1804,6 +1849,12 @@ impl RenderEngine {
             lighting_pack.inv_hdr_size = [
                 1.0 / (self.targets.hdr_width.max(1) as f32),
                 1.0 / (self.targets.hdr_height.max(1) as f32),
+            ];
+            lighting_pack.debug_tiles = [
+                eff_debug_tiles.count,
+                eff_debug_tiles.packed_views(),
+                u32::from(self.dev_pass_bypass.ssr_only),
+                0,
             ];
             let mut refl_flags = self.reflection_quality.shader_flags();
             let ssr_active_for_draw = !in_post_ssr_1x
@@ -1839,7 +1890,7 @@ impl RenderEngine {
             if ao_active_for_draw {
                 lighting_pack.post_flags |= POST_FLAG_AO_ACTIVE;
             }
-            if self.effective_bloom_active() {
+            if self.effective_bloom_emissive_gain_active() {
                 lighting_pack.post_flags |= POST_FLAG_BLOOM_ACTIVE;
             }
         }
@@ -1926,7 +1977,7 @@ impl RenderEngine {
             base_pipeline_key.alpha_to_coverage,
             final_pbr_mask,
         );
-        let debug_view_on = !in_aux_1x && !matches!(self.render_debug_view, RenderDebugView::Off);
+        let debug_view_on = !in_aux_1x && !self.render_debug_tiles.is_empty();
         let shading_mode: u8 = if !lighting_on {
             0
         } else {
@@ -3206,6 +3257,11 @@ impl RenderEngine {
                                 | PendingOp::CullClusteredView { .. }
                         )
                     {
+                        if let PendingOp::ClearPostSsr1x { flags, .. } = &ops[idx]
+                            && flags.color
+                        {
+                            stats.color_clears += 1;
+                        }
                         idx += 1;
                     }
                     let end = idx;
@@ -3430,6 +3486,7 @@ impl RenderEngine {
                                 b: f64::from(color[2]),
                                 a: f64::from(color[3]),
                             });
+                            stats.color_clears += 1;
                             idx += 1;
                             (load, false, idx)
                         }
@@ -3467,6 +3524,7 @@ impl RenderEngine {
                     } = &ops[idx]
                     {
                         let cl = if flags.color {
+                            stats.color_clears += 1;
                             wgpu::LoadOp::Clear(wgpu::Color {
                                 r: f64::from(color[0]),
                                 g: f64::from(color[1]),
@@ -3496,6 +3554,11 @@ impl RenderEngine {
                                 | PendingOp::CullClusteredView { .. }
                         )
                     {
+                        if let PendingOp::ClearSubRect { flags, .. } = &ops[idx]
+                            && flags.color
+                        {
+                            stats.color_clears += 1;
+                        }
                         idx += 1;
                     }
                     // Promote leading full-frame depth-only ClearSubRects on any pass to hardware LoadOp::Clear.
@@ -4113,7 +4176,9 @@ impl RenderEngine {
                     end,
                     ..
                 } => {
-                    if self.render_debug_view == RenderDebugView::ShadowAtlas
+                    if self
+                        .render_debug_tiles
+                        .contains(RenderDebugView::ShadowAtlas)
                         && self.spot_shadow_targets.active.is_some()
                     {
                         self.pipeline
@@ -4122,7 +4187,10 @@ impl RenderEngine {
                     let starts_with_resolve =
                         start < end && matches!(ops[start], PendingOp::ResolveHdrToLdr { .. });
                     if starts_with_resolve {
-                        if self.bloom_enabled && self.render_debug_view == RenderDebugView::Off {
+                        if self.bloom_enabled
+                            && self.render_debug_tiles.is_empty()
+                            && !self.magenta_clear_mode
+                        {
                             self.sync_bloom_targets();
                         }
                         let run_bloom =
@@ -4130,6 +4198,22 @@ impl RenderEngine {
                         if run_bloom {
                             self.pipeline.ensure_bloom_pipelines(&self.device);
                             self.encode_bloom_passes(&mut encoder);
+                        }
+                        let overexposure_active = self
+                            .render_debug_tiles
+                            .contains(RenderDebugView::Overexposure);
+                        if overexposure_active {
+                            let words = pack_resolve_post_uniforms_with_debug(
+                                0.0,
+                                false,
+                                self.render_debug_tiles.count,
+                                self.render_debug_tiles.packed_views(),
+                            );
+                            self.queue.write_buffer(
+                                &self.resolve_post_ub,
+                                u64::from(self.resolve_post_ub_stride) * 4,
+                                bytemuck::cast_slice(&words),
+                            );
                         }
                         if self.effective_fxaa_active() {
                             self.ensure_fxaa_target();
@@ -6680,7 +6764,12 @@ impl RenderEngine {
                         self.targets.scene_width,
                         self.targets.scene_height,
                     );
-                    let ub_offset = if run_bloom {
+                    let ub_offset = if self
+                        .render_debug_tiles
+                        .contains(RenderDebugView::Overexposure)
+                    {
+                        self.resolve_post_ub_stride * 4
+                    } else if run_bloom {
                         self.resolve_post_ub_stride
                     } else {
                         0
@@ -6690,25 +6779,32 @@ impl RenderEngine {
                     pass.set_bind_group(1, &self.resolve_post_tex_bg, &[]);
                     pass.draw(0..3, 0..1);
                     if *discard_hdr
-                        && self.render_debug_view == RenderDebugView::ShadowAtlas
+                        && let Some(tile_idx) = self
+                            .render_debug_tiles
+                            .tile_index_of(RenderDebugView::ShadowAtlas)
                         && let Some(atlas) = &self.spot_shadow_targets.active
                     {
                         let sw = self.targets.scene_width;
                         let sh = self.targets.scene_height;
-                        let pad = 12u32.min(sw / 8).min(sh / 8);
-                        let max_w = sw.saturating_sub(pad.saturating_mul(2)).max(1);
-                        let max_h = sh.saturating_sub(pad.saturating_mul(2)).max(1);
-                        let cols = atlas.layout.grid_cols.max(1);
-                        let rows = atlas.layout.grid_rows.max(1);
-                        let target_w = ((sw * 38) / 100).max(128).min(max_w);
-                        let mut pw = target_w;
-                        let mut ph = (pw * rows / cols).max(1);
-                        if ph > max_h {
-                            ph = max_h;
-                            pw = (ph * cols / rows).max(1).min(max_w);
-                        }
-                        let px = sw.saturating_sub(pw.saturating_add(pad));
-                        let py = sh.saturating_sub(ph.saturating_add(pad));
+                        let (px, py, pw, ph) = if self.render_debug_tiles.count <= 1 {
+                            let pad = 12u32.min(sw / 8).min(sh / 8);
+                            let max_w = sw.saturating_sub(pad.saturating_mul(2)).max(1);
+                            let max_h = sh.saturating_sub(pad.saturating_mul(2)).max(1);
+                            let cols = atlas.layout.grid_cols.max(1);
+                            let rows = atlas.layout.grid_rows.max(1);
+                            let target_w = ((sw * 38) / 100).max(128).min(max_w);
+                            let mut w = target_w;
+                            let mut h = (w * rows / cols).max(1);
+                            if h > max_h {
+                                h = max_h;
+                                w = (h * cols / rows).max(1).min(max_w);
+                            }
+                            let x = sw.saturating_sub(w.saturating_add(pad));
+                            let y = sh.saturating_sub(h.saturating_add(pad));
+                            (x, y, w, h)
+                        } else {
+                            self.render_debug_tiles.tile_pixel_rect(tile_idx, sw, sh)
+                        };
                         pass.set_viewport(px as f32, py as f32, pw as f32, ph as f32, 0.0, 1.0);
                         pass.set_scissor_rect(px, py, pw, ph);
                         pass.set_pipeline(

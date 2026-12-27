@@ -20,6 +20,7 @@ struct SsrUniforms {
     ssr_params: vec4<f32>,
     ssr_flags: vec4<u32>,
     fog_params: vec4<f32>,
+    debug_tiles: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsrUniforms;
@@ -101,11 +102,19 @@ fn ssr_confidence_heatmap(conf: f32) -> vec3<f32> {
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let full_max = vec2<i32>(max(i32(u.ssr_params.x) - 1, 0), max(i32(u.ssr_params.y) - 1, 0));
     let full_xy = clamp(vec2<i32>(pos.xy), vec2<i32>(0), full_max);
-    let debug_view = u.ssr_flags.z;
+    let full_uv = (vec2<f32>(full_xy) + vec2<f32>(0.5)) / max(u.ssr_params.xy, vec2<f32>(1.0));
+    let debug_view = resolve_debug_tile_view(u.debug_tiles, u.ssr_flags.z, full_uv);
 
     // Pass-5 debug views (LightClusterHeatmap, LinearDepth, ShadowCascades, PuddleMask, Roughness,
     // AmbientOcclusion): discard to avoid unnecessary Rgba16Float ROP read-modify-write bandwidth.
-    if (debug_view != 0u && debug_view != 4u && debug_view != 7u && debug_view != 8u) {
+    // Overexposure (`10u`) and empty 4th tile (`0u`) preserve full wet-road SSR compositing.
+    if (
+        debug_view != 0u
+            && debug_view != 4u
+            && debug_view != 7u
+            && debug_view != 8u
+            && debug_view != 10u
+    ) {
         discard;
     }
 

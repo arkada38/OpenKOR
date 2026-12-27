@@ -6,8 +6,8 @@ use crate::pixels::srgb_rgba_to_linear;
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::SpotShadowUniforms;
 use crate::types::{
-    BlendFactor, Draw3DState, LightDesc, LightType, OverlayVertex, RenderDebugView, Vertex2D,
-    Vertex3D,
+    BlendFactor, ClusterLightStats, Draw3DState, LightDesc, LightType, OverlayVertex,
+    RenderDebugView, Vertex2D, Vertex3D,
 };
 
 /// Word count (`u32`) of [`Vertex3D`] (`9 * 4 = 36` bytes).
@@ -22,8 +22,8 @@ pub const VERTEX_2D_STRIDE: u64 = (VERTEX_2D_WORDS * 4) as u64;
 pub const OVERLAY_VERTEX_WORDS: usize = 5;
 pub const OVERLAY_VERTEX_STRIDE: u64 = (OVERLAY_VERTEX_WORDS * 4) as u64;
 
-/// Word count (`u32`) of WGSL `FrameUniforms` (`156 * 4 = 624` bytes, 16-byte aligned).
-pub const FRAME_UNIFORMS_WORDS: usize = 156;
+/// Word count (`u32`) of WGSL `FrameUniforms` (`160 * 4 = 640` bytes, 16-byte aligned).
+pub const FRAME_UNIFORMS_WORDS: usize = 160;
 pub const FRAME_UNIFORMS_SIZE: u64 = (FRAME_UNIFORMS_WORDS * 4) as u64;
 
 /// Word count (`u32`) of WGSL `ClusterCullUniforms` (`28 * 4 = 112` bytes, 16-byte aligned).
@@ -85,8 +85,8 @@ pub const SPOT_SHADOW_UNIFORMS_SIZE: u64 = (SPOT_SHADOW_UNIFORMS_WORDS * 4) as u
 pub const SHADOW_PASS_UNIFORMS_WORDS: usize = 20;
 pub const SHADOW_PASS_UNIFORMS_SIZE: u64 = (SHADOW_PASS_UNIFORMS_WORDS * 4) as u64;
 
-/// Word count (`u32`) of WGSL `SsrUniforms` (`100 * 4 = 400` bytes <= `512` B, 16-byte aligned).
-pub const SSR_UNIFORMS_WORDS: usize = 100;
+/// Word count (`u32`) of WGSL `SsrUniforms` (`104 * 4 = 416` bytes <= `512` B, 16-byte aligned).
+pub const SSR_UNIFORMS_WORDS: usize = 104;
 pub const SSR_UNIFORMS_SIZE: u64 = (SSR_UNIFORMS_WORDS * 4) as u64;
 
 /// Word count (`u32`) of WGSL `GtaoUniforms` (`56 * 4 = 224` bytes <= `256` B, 16-byte aligned).
@@ -114,6 +114,7 @@ const COMMON_COLOR_WGSL: &str = include_str!("../shaders/common_color.wgsl");
 const COMMON_COTANGENT_WGSL: &str = include_str!("../shaders/common_cotangent.wgsl");
 const COMMON_LIGHTS_WGSL: &str = include_str!("../shaders/common_lights.wgsl");
 const COMMON_FRAME_WGSL: &str = include_str!("../shaders/common_frame.wgsl");
+const COMMON_DEBUG_TILES_WGSL: &str = include_str!("../shaders/common_debug_tiles.wgsl");
 const COMMON_WET_WGSL: &str = include_str!("../shaders/common_wet.wgsl");
 const LIGHT_CULL_SRC_WGSL: &str = include_str!("../shaders/light_cull.wgsl");
 const SCENE_3D_SRC_WGSL: &str = include_str!("../shaders/scene_3d.wgsl");
@@ -158,6 +159,7 @@ pub fn scene_3d_wgsl() -> String {
         COMMON_COTANGENT_WGSL,
         COMMON_LIGHTS_WGSL,
         COMMON_FRAME_WGSL,
+        COMMON_DEBUG_TILES_WGSL,
         COMMON_WET_WGSL,
         SCENE_3D_SRC_WGSL,
     ])
@@ -193,16 +195,20 @@ pub const fn depth_hiz_mip_wgsl() -> &'static str {
     DEPTH_HIZ_MIP_SRC_WGSL
 }
 
-/// Composed Desktop Screen-Space Reflections raymarch shader (`common_wet` + `ssr`).
+/// Composed Desktop Screen-Space Reflections raymarch shader (`common_debug_tiles` + `common_wet` + `ssr`).
 #[must_use]
 pub fn ssr_wgsl() -> String {
-    compose_wgsl(&[COMMON_WET_WGSL, SSR_SRC_WGSL])
+    compose_wgsl(&[COMMON_DEBUG_TILES_WGSL, COMMON_WET_WGSL, SSR_SRC_WGSL])
 }
 
-/// Composed Pass 6b SSR bilateral composite & `Normals`/`SSRConfidence` debug shader (`common_wet` + `ssr_composite`).
+/// Composed Pass 6b SSR bilateral composite & `Normals`/`SSRConfidence` debug shader (`common_debug_tiles` + `common_wet` + `ssr_composite`).
 #[must_use]
 pub fn ssr_composite_wgsl() -> String {
-    compose_wgsl(&[COMMON_WET_WGSL, SSR_COMPOSITE_SRC_WGSL])
+    compose_wgsl(&[
+        COMMON_DEBUG_TILES_WGSL,
+        COMMON_WET_WGSL,
+        SSR_COMPOSITE_SRC_WGSL,
+    ])
 }
 
 /// Composed Desktop half-res GTAO shader (`common_wet` + `gtao`).
@@ -229,10 +235,14 @@ pub const fn bloom_upsample_wgsl() -> &'static str {
     BLOOM_UPSAMPLE_SRC_WGSL
 }
 
-/// Composed Pass 9 HDR+Bloom tonemap resolve shader (`common_color` + `resolve_post`).
+/// Composed Pass 9 HDR+Bloom tonemap resolve shader (`common_color` + `common_debug_tiles` + `resolve_post`).
 #[must_use]
 pub fn resolve_post_wgsl() -> String {
-    compose_wgsl(&[COMMON_COLOR_WGSL, RESOLVE_POST_SRC_WGSL])
+    compose_wgsl(&[
+        COMMON_COLOR_WGSL,
+        COMMON_DEBUG_TILES_WGSL,
+        RESOLVE_POST_SRC_WGSL,
+    ])
 }
 
 /// 3D-only FXAA 3.11 fallback shader (`fxaa.wgsl`).
@@ -557,9 +567,11 @@ pub struct SsrUniformParams {
     /// When `true`, mirrors per-pixel atmospheric height/horizon fog in `ssr.wgsl` (packed into
     /// bit 16 of `ssr_flags.y` while low 16 bits carry `max_steps`).
     pub atmospheric_fog: bool,
+    /// Multi-view debug tile descriptor `[tile_count, packed_views, flags (bit 0 = ssr_only), 0]`.
+    pub debug_tiles: [u32; 4],
 }
 
-/// Packs [`SsrUniformParams`] into `100` `u32` words (`400` bytes), inverting `proj_rev` and
+/// Packs [`SsrUniformParams`] into `104` `u32` words (`416` bytes), inverting `proj_rev` and
 /// `proj_rev * view` in `f64` for exact world-position reconstruction at `±5000 m`.
 #[must_use]
 pub fn pack_ssr_uniforms(p: &SsrUniformParams) -> [u32; SSR_UNIFORMS_WORDS] {
@@ -635,6 +647,7 @@ pub fn pack_ssr_uniforms(p: &SsrUniformParams) -> [u32; SSR_UNIFORMS_WORDS] {
         ],
     );
     push_f4(&mut words, &mut cur, p.fog_params);
+    push_u4(&mut words, &mut cur, p.debug_tiles);
     debug_assert_eq!(cur, SSR_UNIFORMS_WORDS);
     words
 }
@@ -691,6 +704,8 @@ pub struct FrameLightingPack {
     pub post_flags: u32,
     /// Reciprocal HDR render-target dimensions `[1.0 / hdr_w, 1.0 / hdr_h]` packed into `hud_xform_{x,y}.w`.
     pub inv_hdr_size: [f32; 2],
+    /// Multi-view debug tile descriptor `[tile_count, packed_views, flags (bit 0 = ssr_only), 0]`.
+    pub debug_tiles: [u32; 4],
 }
 
 impl FrameLightingPack {
@@ -714,11 +729,12 @@ impl FrameLightingPack {
             reflection_flags: 0,
             post_flags: 0,
             inv_hdr_size: [1.0, 1.0],
+            debug_tiles: [0, 0, 0, 0],
         }
     }
 }
 
-/// Packed `@group(0) @binding(0)` `FrameUniforms` (`624` bytes, deduplicated across draws).
+/// Packed `@group(0) @binding(0)` `FrameUniforms` (`640` bytes, deduplicated across draws).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedFrameUniforms {
     pub words: [u32; FRAME_UNIFORMS_WORDS],
@@ -891,9 +907,219 @@ impl PackedFrameUniforms {
         // 152..156: cluster_meta
         push_u4(&mut words, &mut cur, lighting.cluster_meta);
 
+        // 156..160: debug_tiles (tile_count, packed_views, flags (bit0=ssr_only), pad)
+        let debug_tiles = if lighting.debug_tiles[0] == 0
+            && !matches!(lighting.debug_view, RenderDebugView::Off)
+        {
+            [1, lighting.debug_view as u32, lighting.debug_tiles[2], 0]
+        } else {
+            lighting.debug_tiles
+        };
+        push_u4(&mut words, &mut cur, debug_tiles);
+
         debug_assert_eq!(cur, FRAME_UNIFORMS_WORDS);
         (Self { words }, view_proj)
     }
+}
+
+/// Maximum local lights stored per frustum cluster (must match `CLUSTER_MAX_LIGHTS` in `light_cull.wgsl`).
+pub const CLUSTER_MAX_LIGHTS: u32 = 63;
+
+/// Deterministic zero-readback CPU analytical mirror of `light_cull.wgsl` (`16×8×24`, `63`/cluster).
+///
+/// Uses the exact same frustum-cluster AABB and apex-safe spot-cone vs bounding-sphere test as the
+/// compute shader, iterating over lights first with view-space Z-slice clamping so typical frames
+/// (`30..128` local lights) evaluate in `< 50 µs` on CPU with zero GPU readback stalls.
+#[must_use]
+pub fn compute_cluster_light_stats(
+    view: &[f32; 16],
+    proj: &[f32; 16],
+    clip_remap: [f32; 4],
+    near_z: f32,
+    far_z: f32,
+    local_lights: &[LightDesc],
+) -> ClusterLightStats {
+    let mut stats = ClusterLightStats {
+        light_cluster_hits: vec![0u32; local_lights.len()],
+        ..ClusterLightStats::default()
+    };
+    if local_lights.is_empty() {
+        return stats;
+    }
+
+    let (z_near, z_far, z_scale, z_bias, log_ratio) = compute_cluster_z_params(near_z, far_z);
+    let inv_cz = 1.0 / (CLUSTER_DIM_Z as f32);
+
+    // Fold clip_remap identical to `pack_cluster_cull_uniforms`.
+    let eff_p00 = proj[0] * clip_remap[0];
+    let eff_p11 = proj[5] * clip_remap[1];
+    let eff_p20 = proj[8] * clip_remap[0] + clip_remap[2];
+    let eff_p21 = proj[9] * clip_remap[1] + clip_remap[3];
+    let p00 = if eff_p00.abs() > 1e-6 { eff_p00 } else { 1.0 };
+    let p11 = if eff_p11.abs() > 1e-6 { eff_p11 } else { 1.0 };
+
+    // Precompute per-column/row ray slopes and per-Z-slice bounds once (48 + 24 + 16 entries).
+    let mut col_rx = [(0.0_f32, 0.0_f32); CLUSTER_DIM_X as usize];
+    for (gx, slot) in col_rx.iter_mut().enumerate() {
+        let ndc_x_0 = (gx as f32 / CLUSTER_DIM_X as f32) * 2.0 - 1.0;
+        let ndc_x_1 = ((gx + 1) as f32 / CLUSTER_DIM_X as f32) * 2.0 - 1.0;
+        let rx_a = (ndc_x_0 - eff_p20) / p00;
+        let rx_b = (ndc_x_1 - eff_p20) / p00;
+        *slot = (rx_a.min(rx_b), rx_a.max(rx_b));
+    }
+    let mut row_ry = [(0.0_f32, 0.0_f32); CLUSTER_DIM_Y as usize];
+    for (gy, slot) in row_ry.iter_mut().enumerate() {
+        let ndc_y_top = 1.0 - (gy as f32 / CLUSTER_DIM_Y as f32) * 2.0;
+        let ndc_y_bot = 1.0 - ((gy + 1) as f32 / CLUSTER_DIM_Y as f32) * 2.0;
+        let ry_a = (ndc_y_bot - eff_p21) / p11;
+        let ry_b = (ndc_y_top - eff_p21) / p11;
+        *slot = (ry_a.min(ry_b), ry_a.max(ry_b));
+    }
+    let mut z_slices = [(0.0_f32, 0.0_f32); CLUSTER_DIM_Z as usize];
+    for (gz, slot) in z_slices.iter_mut().enumerate() {
+        let z_min = z_near * ((gz as f32) * inv_cz * log_ratio).exp();
+        let z_max = z_near * (((gz + 1) as f32) * inv_cz * log_ratio).exp();
+        *slot = (z_min, z_max);
+    }
+
+    let mut cluster_counts = vec![0u32; CLUSTER_COUNT as usize];
+
+    for (li, l) in local_lights.iter().enumerate() {
+        let range = l.range;
+        if !(range.is_finite() && range > 0.0) {
+            continue;
+        }
+        // Transform light position into view space (column-major 4×4 `view`).
+        let lx =
+            view[0] * l.position[0] + view[4] * l.position[1] + view[8] * l.position[2] + view[12];
+        let ly =
+            view[1] * l.position[0] + view[5] * l.position[1] + view[9] * l.position[2] + view[13];
+        let lz =
+            view[2] * l.position[0] + view[6] * l.position[1] + view[10] * l.position[2] + view[14];
+
+        let z_lo = lz - range;
+        let z_hi = lz + range;
+        if z_hi < z_near || z_lo > z_far {
+            continue;
+        }
+        let gz_start = if z_lo <= z_near {
+            0usize
+        } else {
+            ((z_lo.ln() * z_scale + z_bias).floor() as i32).clamp(0, (CLUSTER_DIM_Z - 1) as i32)
+                as usize
+        };
+        let gz_end = if z_hi >= z_far {
+            (CLUSTER_DIM_Z - 1) as usize
+        } else {
+            ((z_hi.ln() * z_scale + z_bias).floor() as i32).clamp(0, (CLUSTER_DIM_Z - 1) as i32)
+                as usize
+        };
+
+        let is_spot = matches!(l.kind, LightType::Spot);
+        let cos_phi = if is_spot {
+            let phi = if l.phi.is_finite() {
+                l.phi.clamp(0.0, core::f32::consts::PI)
+            } else {
+                0.0
+            };
+            (phi * 0.5).cos()
+        } else {
+            0.0
+        };
+        let spot_vs = if is_spot && cos_phi > 1e-4 {
+            let sx = view[0] * l.direction[0] + view[4] * l.direction[1] + view[8] * l.direction[2];
+            let sy = view[1] * l.direction[0] + view[5] * l.direction[1] + view[9] * l.direction[2];
+            let sz =
+                view[2] * l.direction[0] + view[6] * l.direction[1] + view[10] * l.direction[2];
+            let slen = openkor_math::safe_sqrt(f64::from(sx * sx + sy * sy + sz * sz)) as f32;
+            if slen > 1e-6 {
+                let sin_phi =
+                    openkor_math::safe_sqrt(f64::from((1.0 - cos_phi * cos_phi).max(0.0))) as f32;
+                Some(([sx / slen, sy / slen, sz / slen], cos_phi, sin_phi))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let range_sq = range * range;
+        let mut hits = 0u32;
+
+        for (gz, &(z_min, z_max)) in z_slices.iter().enumerate().take(gz_end + 1).skip(gz_start) {
+            let cz = lz.clamp(z_min, z_max);
+            let dz = lz - cz;
+            let dz_sq = dz * dz;
+            if dz_sq > range_sq {
+                continue;
+            }
+            let z_center = 0.5 * (z_min + z_max);
+            let z_half = 0.5 * (z_max - z_min);
+
+            for (gy, &(min_ry, max_ry)) in row_ry.iter().enumerate() {
+                let ay_min = (min_ry * z_min).min(min_ry * z_max);
+                let ay_max = (max_ry * z_min).max(max_ry * z_max);
+                let cy = ly.clamp(ay_min, ay_max);
+                let dy = ly - cy;
+                let dyz_sq = dz_sq + dy * dy;
+                if dyz_sq > range_sq {
+                    continue;
+                }
+                let y_center = 0.5 * (ay_min + ay_max);
+                let y_half = 0.5 * (ay_max - ay_min);
+                let row_base = (gz * (CLUSTER_DIM_Y as usize) + gy) * (CLUSTER_DIM_X as usize);
+
+                for (gx, &(min_rx, max_rx)) in col_rx.iter().enumerate() {
+                    let ax_min = (min_rx * z_min).min(min_rx * z_max);
+                    let ax_max = (max_rx * z_min).max(max_rx * z_max);
+                    let cx = lx.clamp(ax_min, ax_max);
+                    let dx = lx - cx;
+                    if dyz_sq + dx * dx > range_sq {
+                        continue;
+                    }
+
+                    if let Some((s_dir, c_phi, s_phi)) = spot_vs {
+                        let x_center = 0.5 * (ax_min + ax_max);
+                        let x_half = 0.5 * (ax_max - ax_min);
+                        let c_radius = openkor_math::safe_sqrt(f64::from(
+                            x_half * x_half + y_half * y_half + z_half * z_half,
+                        )) as f32;
+                        let vx = x_center - lx;
+                        let vy = y_center - ly;
+                        let vz = z_center - lz;
+                        let v1 = vx * s_dir[0] + vy * s_dir[1] + vz * s_dir[2];
+                        if v1 < -c_radius || v1 > range + c_radius {
+                            continue;
+                        }
+                        let v_sq = vx * vx + vy * vy + vz * vz;
+                        let perp =
+                            openkor_math::safe_sqrt(f64::from((v_sq - v1 * v1).max(0.0))) as f32;
+                        let d_closest = c_phi * perp - v1 * s_phi;
+                        if d_closest > c_radius {
+                            continue;
+                        }
+                    }
+
+                    cluster_counts[row_base + gx] += 1;
+                    hits += 1;
+                }
+            }
+        }
+        stats.light_cluster_hits[li] = hits;
+    }
+
+    for &cnt in &cluster_counts {
+        if cnt > 0 {
+            stats.active_clusters += 1;
+            stats.total_assignments += cnt.min(CLUSTER_MAX_LIGHTS);
+            stats.peak_lights_per_cluster = stats.peak_lights_per_cluster.max(cnt);
+            if cnt > CLUSTER_MAX_LIGHTS {
+                stats.overflow_clusters += 1;
+                stats.dropped_assignments += cnt - CLUSTER_MAX_LIGHTS;
+            }
+        }
+    }
+    stats
 }
 
 /// Packs `ClusterCullUniforms` (`112` bytes) for `light_cull.wgsl`, folding `clip_remap`
@@ -1476,14 +1702,26 @@ pub fn pack_resolve_post_uniforms(
     bloom_intensity: f32,
     write_luma_alpha: bool,
 ) -> [u32; RESOLVE_POST_UNIFORMS_WORDS] {
+    pack_resolve_post_uniforms_with_debug(bloom_intensity, write_luma_alpha, 0, 0)
+}
+
+/// Packs `ResolvePostUniforms` (`8` `u32` words = `32` bytes) with optional multi-view debug tile
+/// fields (`flags.y = tile_count`, `flags.z = packed_views`) for `Overexposure` visualization.
+#[must_use]
+pub fn pack_resolve_post_uniforms_with_debug(
+    bloom_intensity: f32,
+    write_luma_alpha: bool,
+    debug_tile_count: u32,
+    debug_packed_views: u32,
+) -> [u32; RESOLVE_POST_UNIFORMS_WORDS] {
     [
         bloom_intensity.max(0.0).to_bits(),
         0,
         0,
         0,
         u32::from(write_luma_alpha),
-        0,
-        0,
+        debug_tile_count,
+        debug_packed_views,
         0,
     ]
 }
@@ -1497,7 +1735,7 @@ mod tests {
         assert_eq!(VERTEX_3D_STRIDE, 36);
         assert_eq!(VERTEX_2D_STRIDE, 28);
         assert_eq!(OVERLAY_VERTEX_STRIDE, 20);
-        assert_eq!(FRAME_UNIFORMS_SIZE, 624);
+        assert_eq!(FRAME_UNIFORMS_SIZE, 640);
         assert_eq!(FRAME_UNIFORMS_SIZE % 16, 0);
         assert_eq!(CULL_UNIFORMS_SIZE, 112);
         assert_eq!(CULL_UNIFORMS_SIZE % 16, 0);
@@ -1594,6 +1832,7 @@ mod tests {
             reflection_flags: 0x0F,
             post_flags: POST_FLAG_AO_ACTIVE,
             inv_hdr_size: [1.0 / 640.0, 1.0 / 480.0],
+            debug_tiles: [0, 0, 0, 0],
         };
         let (frame, _vp) =
             PackedFrameUniforms::from_draw_3d(&st, [1.5, 2.0, -0.5, 0.25], &id, 7, &lighting);
@@ -1789,7 +2028,7 @@ mod tests {
         let ssrc = ssr_composite_wgsl();
         assert!(ssrc.contains("fn sample_ssr_bilateral("));
         assert!(!ssrc.contains("var t_scene_hdr"));
-        assert_eq!(SSR_UNIFORMS_SIZE, 400);
+        assert_eq!(SSR_UNIFORMS_SIZE, 416);
     }
 
     #[test]
@@ -1845,6 +2084,7 @@ mod tests {
             frame_index: 99,
             fog_params: [10.0, 200.0, 0.0, 3.0],
             atmospheric_fog: true,
+            debug_tiles: [1, RenderDebugView::SSRConfidence as u32, 1, 0],
         });
         assert_eq!(f32::from_bits(packed[80]), 5000.0);
         assert_eq!(f32::from_bits(packed[83]), 7.0);
@@ -1855,6 +2095,69 @@ mod tests {
         assert_eq!(packed[93] >> 16, 1);
         assert_eq!(packed[94], RenderDebugView::SSRConfidence as u32);
         assert_eq!(packed[95], 99);
+        assert_eq!(packed[100], 1);
+        assert_eq!(packed[101], RenderDebugView::SSRConfidence as u32);
+        assert_eq!(packed[102], 1);
+    }
+
+    #[test]
+    fn compute_cluster_light_stats_handles_empty_sparse_and_saturated_clusters() {
+        let id = crate::types::StageState::identity_matrix();
+        let mut proj = [0.0_f32; 16];
+        proj[0] = 1.0;
+        proj[5] = 1.0;
+        proj[10] = 2200.0 / (2200.0 - 0.25);
+        proj[11] = 1.0;
+        proj[14] = -proj[10] * 0.25;
+        let remap = [1.0, 1.0, 0.0, 0.0];
+
+        // 1. Empty light slice -> all-zero stats.
+        let empty = compute_cluster_light_stats(&id, &proj, remap, 0.25, 2200.0, &[]);
+        assert_eq!(empty.active_clusters, 0);
+        assert_eq!(empty.total_assignments, 0);
+        assert_eq!(empty.peak_lights_per_cluster, 0);
+        assert_eq!(empty.overflow_clusters, 0);
+        assert_eq!(empty.dropped_assignments, 0);
+        assert!(empty.light_cluster_hits.is_empty());
+
+        // 2. Sparse point + spot lights in view frustum.
+        let pt = LightDesc {
+            kind: LightType::Point,
+            position: [0.0, 0.0, 20.0],
+            range: 8.0,
+            ..LightDesc::default()
+        };
+        let spot = LightDesc {
+            kind: LightType::Spot,
+            position: [0.0, 0.0, 15.0],
+            direction: [0.0, 0.0, 1.0],
+            range: 30.0,
+            phi: 0.8,
+            ..LightDesc::default()
+        };
+        let behind = LightDesc {
+            kind: LightType::Point,
+            position: [0.0, 0.0, -50.0],
+            range: 10.0,
+            ..LightDesc::default()
+        };
+
+        let sparse =
+            compute_cluster_light_stats(&id, &proj, remap, 0.25, 2200.0, &[pt, spot, behind]);
+        assert!(sparse.active_clusters > 0);
+        assert_eq!(sparse.overflow_clusters, 0);
+        assert_eq!(sparse.dropped_assignments, 0);
+        assert!(sparse.light_cluster_hits[0] > 0);
+        assert!(sparse.light_cluster_hits[1] > 0);
+        assert_eq!(sparse.light_cluster_hits[2], 0);
+
+        // 3. 70 overlapping point lights at the same view-space position -> overflow > 0.
+        let crowded = vec![pt; 70];
+        let sat = compute_cluster_light_stats(&id, &proj, remap, 0.25, 2200.0, &crowded);
+        assert!(sat.peak_lights_per_cluster >= 70);
+        assert!(sat.overflow_clusters > 0);
+        assert!(sat.dropped_assignments >= 7 * sat.overflow_clusters);
+        assert!(sat.total_assignments >= CLUSTER_MAX_LIGHTS * sat.overflow_clusters);
     }
 
     #[test]

@@ -18,6 +18,7 @@ struct SsrUniforms {
     ssr_params: vec4<f32>,       // offset 352 (full_w, full_h, ssr_w, ssr_h)
     ssr_flags: vec4<u32>,        // offset 368 (scale_divisor, max_steps, debug_view_id, frame_index)
     fog_params: vec4<f32>,       // offset 384 (fog_start, fog_end, fog_density, fog_mode: 0=off,1=exp,2=exp2,3=linear)
+    debug_tiles: vec4<u32>,      // offset 400 (tile_count, packed_views, flags (bit0=ssr_only), pad)
 };
 
 @group(0) @binding(0) var<uniform> u: SsrUniforms;
@@ -144,7 +145,17 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         refl_w = refl_w * fog_factor;
     }
 
-    let debug_view = u.ssr_flags.z;
+    let debug_view = resolve_debug_tile_view(u.debug_tiles, u.ssr_flags.z, full_uv);
+    let ssr_only = (u.debug_tiles.z & 1u) != 0u;
+    // Skip raymarching on tiles showing Pass-5 debug views or Normals (`1..=3, 5..=7, 9`).
+    if (
+        debug_view != 0u
+            && debug_view != 4u
+            && debug_view != 8u
+            && debug_view != 10u
+    ) {
+        return vec4<f32>(0.0);
+    }
     // Completely invisible wet contribution: skip cubemap fetch and raymarch altogether.
     if (debug_view != 8u && refl_w < 0.004) {
         return vec4<f32>(0.0);
@@ -153,7 +164,11 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let env_mip_max = u.cam_world_pos.w;
     let refl_cube = vec3<f32>(r_vec.x, r_vec.z, r_vec.y);
     let env_lod = clamp(nr.z * env_mip_max, 0.0, env_mip_max);
-    let env_col = max(textureSampleLevel(t_env_cubemap, s_linear, refl_cube, env_lod).rgb, vec3<f32>(0.0));
+    let env_col = select(
+        max(textureSampleLevel(t_env_cubemap, s_linear, refl_cube, env_lod).rgb, vec3<f32>(0.0)),
+        vec3<f32>(0.0),
+        ssr_only,
+    );
 
     let dir_vs_raw = (u.view * vec4<f32>(r_vec, 0.0)).xyz;
     let dir_vs_len = length(dir_vs_raw);

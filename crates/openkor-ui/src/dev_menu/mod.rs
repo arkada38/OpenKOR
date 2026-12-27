@@ -27,6 +27,9 @@ use widgets::{dm_button, dm_resize_grip};
 
 pub const DM_MAX_BOOKMARKS: usize = 24;
 
+/// Maximum simultaneous multi-view render debug tiles (`1` fullscreen, `2` `2×1`, `3..=4` `2×2`).
+pub const MAX_RENDER_DEBUG_TILES: usize = 4;
+
 /// Transient in-shader diagnostic visualization mode toggled from `dev_menu` Tab 5 (`5. Рендер`)
 /// (never persisted to `dev_menu.ini` or `openkor.ini`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -43,10 +46,35 @@ pub enum RenderDebugView {
     Normals = 7,
     SSRConfidence = 8,
     AmbientOcclusion = 9,
+    Overexposure = 10,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> AmbientOcclusion -> Off`.
+    /// All active (non-`Off`) debug views in canonical ascending discriminant order.
+    pub const ALL_ACTIVE: [Self; 10] = [
+        Self::LightClusterHeatmap,
+        Self::LinearDepth,
+        Self::ShadowCascades,
+        Self::ShadowAtlas,
+        Self::PuddleMask,
+        Self::Roughness,
+        Self::Normals,
+        Self::SSRConfidence,
+        Self::AmbientOcclusion,
+        Self::Overexposure,
+    ];
+
+    /// Bitmask value (`1 << (self as u32)`) for active views, or `0` for `Off`.
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            other => 1u32 << (other as u32),
+        }
+    }
+
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> AmbientOcclusion -> Overexposure -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -60,11 +88,12 @@ impl RenderDebugView {
             Self::Roughness => Self::Normals,
             Self::Normals => Self::SSRConfidence,
             Self::SSRConfidence => Self::AmbientOcclusion,
-            Self::AmbientOcclusion => Self::Off,
+            Self::AmbientOcclusion => Self::Overexposure,
+            Self::Overexposure => Self::Off,
         }
     }
 
-    /// Short Russian label for Tab 5 button and status toast.
+    /// Short Russian label for Tab 5 pills and tile headers.
     #[inline]
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -79,7 +108,75 @@ impl RenderDebugView {
             Self::Normals => "Нормали",
             Self::SSRConfidence => "SSR",
             Self::AmbientOcclusion => "AO",
+            Self::Overexposure => "Пересвет",
         }
+    }
+
+    /// Concise Russian color-legend hint shown on persistent on-screen debug tiles.
+    #[inline]
+    #[must_use]
+    pub const fn legend(self) -> &'static str {
+        match self {
+            Self::Off => "",
+            Self::LightClusterHeatmap => "0..62 син-зел-красн, 63+ пурп",
+            Self::LinearDepth => "лог. Z-срезы (близ темн, дал светл)",
+            Self::ShadowCascades => "C0 зел | C1 жёлт | C2 оранж | C3 пурп",
+            Self::ShadowAtlas => "4x4 глубина фар (зел=актив)",
+            Self::PuddleMask => "зелён=мокро | голуб=лужа",
+            Self::Roughness => "0 чёрн (гладк) .. 1 бел (мат)",
+            Self::Normals => "N*0.5+0.5 в мире",
+            Self::SSRConfidence => "син низк .. зел .. жёлт высок",
+            Self::AmbientOcclusion => "GTAO: тёмн щели .. бел открыто",
+            Self::Overexposure => "<1 сер | <2 жёл | <4 ор | <8 кр | >8 фиол",
+        }
+    }
+}
+
+/// Decodes a `u32` debug mask into `(count, views, clean_mask)` capped at `4` views in ascending
+/// canonical order, matching `openkor_render::RenderDebugTiles::from_mask`.
+#[must_use]
+pub const fn render_debug_mask_tiles(
+    raw_mask: u32,
+) -> (usize, [RenderDebugView; MAX_RENDER_DEBUG_TILES], u32) {
+    let mut views = [RenderDebugView::Off; MAX_RENDER_DEBUG_TILES];
+    let mut count = 0usize;
+    let mut clean_mask = 0u32;
+    let mut i = 0usize;
+    while i < RenderDebugView::ALL_ACTIVE.len() {
+        let v = RenderDebugView::ALL_ACTIVE[i];
+        let bit = v.bit();
+        if (raw_mask & bit) != 0 && count < MAX_RENDER_DEBUG_TILES {
+            views[count] = v;
+            clean_mask |= bit;
+            count += 1;
+        }
+        i += 1;
+    }
+    (count, views, clean_mask)
+}
+
+/// Computes the screen-space [`UiRect`] for `tile_idx` (`0..count`) in a `(cw, ch)` canvas.
+#[must_use]
+pub fn render_debug_tile_rect(tile_idx: usize, count: usize, cw: f32, ch: f32) -> UiRect {
+    if count <= 1 {
+        UiRect::new(0.0, 0.0, cw, ch)
+    } else if count == 2 {
+        let hw = (cw * 0.5).floor();
+        if tile_idx == 0 {
+            UiRect::new(0.0, 0.0, hw, ch)
+        } else {
+            UiRect::new(hw, 0.0, cw - hw, ch)
+        }
+    } else {
+        let hw = (cw * 0.5).floor();
+        let hh = (ch * 0.5).floor();
+        let col = tile_idx & 1;
+        let row = (tile_idx >> 1) & 1;
+        let x = if col == 0 { 0.0 } else { hw };
+        let y = if row == 0 { 0.0 } else { hh };
+        let w = if col == 0 { hw } else { cw - hw };
+        let h = if row == 0 { hh } else { ch - hh };
+        UiRect::new(x, y, w, h)
     }
 }
 
@@ -158,6 +255,7 @@ pub struct DevMenuState {
     pub profiler_hud: ProfilerHudMode,
     pub world_traffic: bool,
     pub world_lights: bool,
+    pub world_boxes: bool,
     pub ini_wireframe: bool,
     // Mirrored user display/MSAA fields (authoritative copy lives in `UiOptions::openkor` / `openkor.ini`)
     pub vsync: bool,
@@ -166,8 +264,14 @@ pub struct DevMenuState {
     pub msaa_samples: u32,
     /// Adapter-supported MSAA bitmask (`bit0=1x, bit1=2x, bit2=4x`), synced from `UiOptions`.
     pub supported_msaa_mask: u8,
-    /// Transient in-shader diagnostic visualization mode (never written to INI).
+    /// Primary transient in-shader diagnostic visualization mode (mirrors `render_debug_mask`).
     pub render_debug_view: RenderDebugView,
+    /// Transient bitmask of up to `4` active diagnostic views (never written to INI).
+    pub render_debug_mask: u32,
+    /// Transient 3D CSM cascade bounds wireframe overlay toggle (never persisted).
+    pub world_shadow_frusta: bool,
+    /// Transient selected Light Inspector slot index for 3D volume wireframe (never persisted).
+    pub selected_light_slot: Option<usize>,
     /// Transient `0.5 s` wall-clock auto-reload polling for active 3D `.glb` cabin (never persisted).
     pub cabin_auto_reload: bool,
     /// Transient live A/B render-pass bypass switches (never persisted; reset on world unload).
@@ -242,6 +346,7 @@ impl Default for DevMenuState {
             profiler_hud: ProfilerHudMode::Off,
             world_traffic: false,
             world_lights: false,
+            world_boxes: false,
             ini_wireframe: false,
             vsync: true,
             max_fps: 0,
@@ -249,6 +354,9 @@ impl Default for DevMenuState {
             msaa_samples: 1,
             supported_msaa_mask: 0b111,
             render_debug_view: RenderDebugView::Off,
+            render_debug_mask: 0,
+            world_shadow_frusta: false,
+            selected_light_slot: None,
             cabin_auto_reload: false,
             render_overrides: DevRenderOverrides::default(),
             profiler_frozen: false,
@@ -313,9 +421,29 @@ impl DevMenuState {
         self.sim_paused = false;
         self.reveal_map = false;
         self.render_debug_view = RenderDebugView::Off;
+        self.render_debug_mask = 0;
+        self.world_shadow_frusta = false;
+        self.selected_light_slot = None;
         self.cabin_auto_reload = false;
         self.render_overrides.reset();
         self.profiler_frozen = false;
+    }
+
+    /// Synchronizes `render_debug_mask` and primary `render_debug_view` from a raw bitmask.
+    pub fn set_render_debug_mask(&mut self, raw_mask: u32) {
+        let (count, views, clean_mask) = render_debug_mask_tiles(raw_mask);
+        self.render_debug_mask = clean_mask;
+        self.render_debug_view = if count == 0 {
+            RenderDebugView::Off
+        } else {
+            views[0]
+        };
+    }
+
+    /// Synchronizes both `render_debug_view` and `render_debug_mask` from a single view.
+    pub fn set_render_debug_view(&mut self, view: RenderDebugView) {
+        self.render_debug_view = view;
+        self.render_debug_mask = view.bit();
     }
 
     /// Advances status toast fade & 400 ms editbox caret blink timer.
@@ -383,6 +511,7 @@ impl DevMenuState {
                     }
                     "world_traffic" => self.world_traffic = val != "0",
                     "world_lights" => self.world_lights = val != "0",
+                    "world_boxes" => self.world_boxes = val != "0",
                     "wireframe" => {
                         self.ini_wireframe = val != "0";
                         options.wireframe = self.ini_wireframe;
@@ -438,6 +567,7 @@ impl DevMenuState {
             "world_lights={}\r\n",
             i32::from(self.world_lights)
         ));
+        out.push_str(&format!("world_boxes={}\r\n", i32::from(self.world_boxes)));
         out.push_str(&format!("wireframe={}\r\n", i32::from(options.wireframe)));
         out.push_str("\r\n[BOOKMARKS]\r\n");
         out.push_str(&format!("count={}\r\n", self.bookmarks.len()));
@@ -836,7 +966,7 @@ impl DevMenuState {
                 self.click_tab_teleport(pos, chrome.content, snap, options, vfs, &mut actions);
             }
             DevMenuTab::Render => {
-                self.click_tab_render(pos, chrome.content, options, vfs, &mut actions);
+                self.click_tab_render(pos, chrome.content, snap, options, vfs, &mut actions);
             }
             DevMenuTab::Profiler => {
                 self.click_tab_profiler(pos, chrome.content, options, vfs, &mut actions);
@@ -850,7 +980,7 @@ impl DevMenuState {
 
     /// Emits persistent overlays and, when `self.open == true`, the full 7-tab `dev_menu` window.
     pub fn draw(&self, dl: &mut UiDrawList, snap: &HudSnapshot, options: &UiOptions) {
-        self.draw_persistent_overlays(dl, snap);
+        self.draw_persistent_overlays_with_top_hud(dl, snap, options.top_hud);
         if !self.open {
             return;
         }

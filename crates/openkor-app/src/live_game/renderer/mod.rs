@@ -23,7 +23,8 @@ use openkor_scene::{
     compute_backdrop_strips, compute_conservative_room_caster_sphere, view_sphere_clip,
 };
 use openkor_ui::{
-    DevLightInspectRow, DevRenderOverrides, PassTimingEntry, SideMirrorOverlay, UiRect,
+    DevClusterLightStats, DevLightInspectRow, DevRenderOverrides, PassTimingEntry,
+    SideMirrorOverlay, UiRect,
 };
 use openkor_world::decals::{DecalVertex, SurfaceRecord, build_object_decal};
 use openkor_world::ids::TruckCarId;
@@ -84,6 +85,7 @@ struct VehicleRenderItem {
     is_player: bool,
     is_player_trailer: bool,
     inst_node: Option<NodeId>,
+    physics_world_mat: Mat3x4,
     visual_world_mat: Mat3x4,
     wheel_mats: [Mat3x4; 8],
     wheel_count: usize,
@@ -111,6 +113,17 @@ struct VehicleRenderItem {
     mod_vehicle_id: Option<String>,
     /// Front/rear/left/right damage levels (`0..=2`) for optional `*_dmg1`/`*_dmg2` meshes.
     damage_steps: [i32; 4],
+}
+
+/// Captured per-vehicle physics vs visual OBB record for `F11` `3D-боксы` overlay.
+#[derive(Debug, Clone)]
+pub(in crate::live_game) struct DevVehicleBoxRecord {
+    pub physics_mat: Mat3x4,
+    pub visual_mat: Mat3x4,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub is_player: bool,
+    pub dist_m: f32,
 }
 
 /// Immutable per-frame presentation overrides populated ahead of read-only `SceneGraph` passes.
@@ -317,6 +330,12 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) last_draw_calls: u32,
     pub(in crate::live_game) last_active_lights_count: u32,
     pub(in crate::live_game) last_lights: Vec<DevLightInspectRow>,
+    pub(in crate::live_game) last_cluster_stats: Option<DevClusterLightStats>,
+    pub(in crate::live_game) last_csm_boxes: Vec<[[f32; 3]; 8]>,
+    pub(in crate::live_game) last_vehicle_boxes: Vec<DevVehicleBoxRecord>,
+    pub(in crate::live_game) want_cluster_stats: bool,
+    pub(in crate::live_game) want_light_rows: bool,
+    pub(in crate::live_game) want_vehicle_boxes: bool,
     pub(in crate::live_game) last_pass_timings: Vec<PassTimingEntry>,
     pub(in crate::live_game) dev_render_overrides: DevRenderOverrides,
     pub(in crate::live_game) last_cpu_phase_spans: Vec<(RenderCpuPhase, Instant, Duration)>,
@@ -469,6 +488,12 @@ impl LiveWorldRenderer {
             last_draw_calls: 0,
             last_active_lights_count: 0,
             last_lights: Vec::new(),
+            last_cluster_stats: None,
+            last_csm_boxes: Vec::new(),
+            last_vehicle_boxes: Vec::new(),
+            want_cluster_stats: false,
+            want_light_rows: false,
+            want_vehicle_boxes: false,
             last_pass_timings: Vec::new(),
             dev_render_overrides: DevRenderOverrides::default(),
             last_cpu_phase_spans: Vec::with_capacity(12),
@@ -2464,8 +2489,9 @@ impl LiveWorldRenderer {
 
             let shadows_start = Instant::now();
             if self.dev_render_overrides.disable_shadow_csm {
+                self.last_csm_boxes.clear();
                 engine.set_csm_shadow_uniforms(&CsmShadowUniforms::default());
-            } else {
+            } else if !self.dev_render_overrides.freeze_csm {
                 self.render_csm_shadow_passes(
                     engine,
                     host,
@@ -2536,7 +2562,9 @@ impl LiveWorldRenderer {
                 live_weather.stillness,
             );
             if snapped_for_weather {
-                self.env_probe_cache.invalidate();
+                if !self.dev_render_overrides.freeze_env_probe {
+                    self.env_probe_cache.invalidate();
+                }
                 self.ssr_history_needs_invalidate = true;
             }
             if self.ssr_history_needs_invalidate {
@@ -2548,7 +2576,9 @@ impl LiveWorldRenderer {
                 rain_intensity,
                 frame_time.rem_euclid(3600.0) as f32,
             );
-            if !self.dev_render_overrides.disable_env_probe {
+            if !self.dev_render_overrides.disable_env_probe
+                && !self.dev_render_overrides.freeze_env_probe
+            {
                 let env_start = Instant::now();
                 self.render_env_probe_passes(
                     engine,
@@ -2566,6 +2596,45 @@ impl LiveWorldRenderer {
                 ));
             }
 
+            // Collect read-only vehicle physics vs visual OBBs strictly when `3D-боксы` is on.
+            self.last_vehicle_boxes.clear();
+            if self.want_vehicle_boxes {
+                for item in &vehicle_items {
+                    if item.is_copter {
+                        continue;
+                    }
+                    let phys_pos = Vec3::new(
+                        item.physics_world_mat.m[9],
+                        item.physics_world_mat.m[10],
+                        item.physics_world_mat.m[11],
+                    );
+                    let dist_m = (phys_pos - cam_pos).length() as f32;
+                    if dist_m > 320.0 {
+                        continue;
+                    }
+                    let (bbox_min, bbox_max) = host
+                        .world
+                        .core
+                        .catalog
+                        .types
+                        .get(item.car_type as usize)
+                        .map_or(([-1.2, -3.0, 0.0], [1.2, 3.0, 2.8]), |rec| {
+                            (rec.bbox_min, rec.bbox_max)
+                        });
+                    self.last_vehicle_boxes.push(DevVehicleBoxRecord {
+                        physics_mat: item.physics_world_mat,
+                        visual_mat: item.visual_world_mat,
+                        bbox_min,
+                        bbox_max,
+                        is_player: item.is_player,
+                        dist_m,
+                    });
+                }
+                self.last_vehicle_boxes
+                    .sort_by(|a, b| a.dist_m.total_cmp(&b.dist_m));
+                self.last_vehicle_boxes.truncate(32);
+            }
+
             // Deviation DEV-038: hoist Classic 8-light gathering & Clustered light preparation
             // before Pass 3 Prepass so single-compiled room/tree/vehicle batches carry identical
             // lighting in both Clustered Forward+ and Classic + High/Ultra SSR configurations.
@@ -2573,53 +2642,182 @@ impl LiveWorldRenderer {
                 if let Some((clustered, scene_lamps)) = hoisted_clustered {
                     let mut local_lights =
                         Vec::with_capacity(clustered.dynamic_lights.len() + scene_lamps.len());
+                    let mut local_origins: Vec<&'static str> =
+                        Vec::with_capacity(clustered.dynamic_lights.len() + scene_lamps.len());
                     local_lights.extend_from_slice(&clustered.dynamic_lights);
+                    local_origins.extend_from_slice(&clustered.dynamic_origins);
                     local_lights.extend_from_slice(&scene_lamps);
-                    prioritize_clustered_local_lights(&mut local_lights, cam_pos);
+                    local_origins.resize(local_lights.len(), "Лампа");
+
+                    let dropped_locals = prioritize_clustered_local_lights_with_origins(
+                        &mut local_lights,
+                        &mut local_origins,
+                        cam_pos,
+                    );
                     self.last_active_lights_count =
                         (clustered.directional_lights.len() + local_lights.len()) as u32;
-                    self.last_lights = clustered
-                        .directional_lights
-                        .iter()
-                        .chain(local_lights.iter())
-                        .enumerate()
-                        .take(32)
-                        .map(|(slot, l)| DevLightInspectRow {
-                            slot,
-                            kind: match l.kind {
-                                LightType::Directional => "DIR",
-                                LightType::Spot => "SPOT",
-                                LightType::Point => "PNT",
-                            },
-                            diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
-                            range: l.range,
-                            pos_or_dir: if l.kind == LightType::Directional {
-                                l.direction
-                            } else {
-                                l.position
-                            },
-                        })
-                        .collect();
+
+                    let cluster_stats_opt = if self.want_cluster_stats {
+                        let cs = openkor_render::compute_cluster_light_stats(
+                            &main_view_4x4,
+                            &main_dev_vp.proj_4x4,
+                            [1.0, 1.0, 0.0, 0.0],
+                            main_cam.near_z as f32,
+                            main_cam.far_z as f32,
+                            &local_lights,
+                        );
+                        self.last_cluster_stats = Some(DevClusterLightStats {
+                            active_clusters: cs.active_clusters,
+                            total_assignments: cs.total_assignments,
+                            peak_lights_per_cluster: cs.peak_lights_per_cluster,
+                            overflow_clusters: cs.overflow_clusters,
+                            dropped_assignments: cs.dropped_assignments,
+                        });
+                        Some(cs)
+                    } else {
+                        self.last_cluster_stats = None;
+                        None
+                    };
+
+                    if self.want_light_rows {
+                        let mut rows = Vec::with_capacity(
+                            (clustered.directional_lights.len()
+                                + local_lights.len()
+                                + dropped_locals.len())
+                            .min(64),
+                        );
+                        for (di, l) in clustered.directional_lights.iter().enumerate() {
+                            rows.push(DevLightInspectRow {
+                                slot: rows.len(),
+                                kind: "DIR",
+                                origin: if di == 0 {
+                                    "Солнце"
+                                } else {
+                                    "Молния"
+                                },
+                                fate: "Dir",
+                                dropped: false,
+                                diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                                range: l.range,
+                                dist_m: 0.0,
+                                pos_or_dir: l.direction,
+                                direction: l.direction,
+                                inner_cone_rad: 0.0,
+                                outer_cone_rad: 0.0,
+                                cluster_hits: 0,
+                            });
+                        }
+                        let active_cap = 64usize.saturating_sub(dropped_locals.len());
+                        for (li, (l, &origin)) in
+                            local_lights.iter().zip(local_origins.iter()).enumerate()
+                        {
+                            if rows.len() >= active_cap {
+                                break;
+                            }
+                            let hits = cluster_stats_opt
+                                .as_ref()
+                                .and_then(|cs| cs.light_cluster_hits.get(li).copied())
+                                .unwrap_or(0);
+                            let dist_m = (Vec3::new(l.position[0], l.position[1], l.position[2])
+                                - cam_pos)
+                                .length() as f32;
+                            rows.push(DevLightInspectRow {
+                                slot: rows.len(),
+                                kind: match l.kind {
+                                    LightType::Directional => "DIR",
+                                    LightType::Spot => "SPOT",
+                                    LightType::Point => "PNT",
+                                },
+                                origin,
+                                fate: "Кластер",
+                                dropped: false,
+                                diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                                range: l.range,
+                                dist_m,
+                                pos_or_dir: l.position,
+                                direction: l.direction,
+                                inner_cone_rad: l.theta,
+                                outer_cone_rad: l.phi,
+                                cluster_hits: hits,
+                            });
+                        }
+                        for (l, origin) in dropped_locals {
+                            if rows.len() >= 64 {
+                                break;
+                            }
+                            let dist_m = (Vec3::new(l.position[0], l.position[1], l.position[2])
+                                - cam_pos)
+                                .length() as f32;
+                            rows.push(DevLightInspectRow {
+                                slot: rows.len(),
+                                kind: match l.kind {
+                                    LightType::Directional => "DIR",
+                                    LightType::Spot => "SPOT",
+                                    LightType::Point => "PNT",
+                                },
+                                origin,
+                                fate: "Отброш.",
+                                dropped: true,
+                                diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                                range: l.range,
+                                dist_m,
+                                pos_or_dir: l.position,
+                                direction: l.direction,
+                                inner_cone_rad: l.theta,
+                                outer_cone_rad: l.phi,
+                                cluster_hits: 0,
+                            });
+                        }
+                        self.last_lights = rows;
+                    }
                     (Vec::new(), Some(clustered), scene_lamps, local_lights)
                 } else {
+                    self.last_cluster_stats = None;
                     let classic_lights = self.gather_frame_lights(host, &frame_ctx, &vehicle_items);
                     self.last_active_lights_count = classic_lights.len() as u32;
-                    self.last_lights = classic_lights
-                        .iter()
-                        .enumerate()
-                        .take(8)
-                        .map(|(slot, l)| DevLightInspectRow {
-                            slot,
-                            kind: match l.light_type {
-                                openkor_scene::SceneLightType::Directional => "DIR",
-                                openkor_scene::SceneLightType::Spot => "SPOT",
-                                openkor_scene::SceneLightType::Point => "PNT",
-                            },
-                            diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
-                            range: l.range,
-                            pos_or_dir: [l.position.x, l.position.y, l.position.z],
-                        })
-                        .collect();
+                    if self.want_light_rows {
+                        self.last_lights = classic_lights
+                            .iter()
+                            .enumerate()
+                            .take(16)
+                            .map(|(slot, l)| {
+                                let dropped = slot >= 8;
+                                let kind = match l.light_type {
+                                    openkor_scene::SceneLightType::Directional => "DIR",
+                                    openkor_scene::SceneLightType::Spot => "SPOT",
+                                    openkor_scene::SceneLightType::Point => "PNT",
+                                };
+                                let dist_m = if kind == "DIR" {
+                                    0.0
+                                } else {
+                                    (l.position - cam_pos).length() as f32
+                                };
+                                DevLightInspectRow {
+                                    slot,
+                                    kind,
+                                    origin: if kind == "DIR" {
+                                        "Солнце"
+                                    } else {
+                                        "Сцена"
+                                    },
+                                    fate: if dropped { "Отброш." } else { "Classic" },
+                                    dropped,
+                                    diffuse_rgb: [l.diffuse[0], l.diffuse[1], l.diffuse[2]],
+                                    range: l.range,
+                                    dist_m,
+                                    pos_or_dir: if kind == "DIR" {
+                                        [l.direction.x, l.direction.y, l.direction.z]
+                                    } else {
+                                        [l.position.x, l.position.y, l.position.z]
+                                    },
+                                    direction: [l.direction.x, l.direction.y, l.direction.z],
+                                    inner_cone_rad: l.theta,
+                                    outer_cone_rad: l.phi,
+                                    cluster_hits: 0,
+                                }
+                            })
+                            .collect();
+                    }
                     (classic_lights, None, Vec::new(), Vec::new())
                 };
 
@@ -3900,30 +4098,66 @@ impl LiveWorldRenderer {
 /// Maximum local point/spot lights dispatched to a single Clustered Forward+ view (DEV-034).
 pub(super) const MAX_CLUSTERED_LOCAL_LIGHTS: usize = 512;
 
-/// Deterministically ranks a view's local lights by squared distance to `cam_pos` (preserving
-/// original order on ties) and caps the list to [`MAX_CLUSTERED_LOCAL_LIGHTS`] so nearby
-/// vehicle/street lights always fill the 63-light per-cluster slots before distant town lamps.
-pub(super) fn prioritize_clustered_local_lights(lights: &mut Vec<LightDesc>, cam_pos: Vec3) {
+fn prioritize_clustered_local_lights_inner(
+    lights: &mut Vec<LightDesc>,
+    mut origins: Option<&mut Vec<&'static str>>,
+    cam_pos: Vec3,
+    collect_dropped: bool,
+) -> Vec<(LightDesc, &'static str)> {
     if lights.len() <= 1 {
-        return;
+        return Vec::new();
     }
-    let mut indexed: Vec<(f64, usize, LightDesc)> = lights
-        .drain(..)
+    let mut keys: Vec<(f64, usize)> = lights
+        .iter()
         .enumerate()
         .map(|(idx, l)| {
             let lp = Vec3::new(l.position[0], l.position[1], l.position[2]);
             let d2 = (lp - cam_pos).length_sq();
             let key = if d2.is_finite() { d2 } else { f64::INFINITY };
-            (key, idx, l)
+            (key, idx)
         })
         .collect();
-    indexed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    lights.extend(
-        indexed
-            .into_iter()
-            .take(MAX_CLUSTERED_LOCAL_LIGHTS)
-            .map(|(_, _, l)| l),
-    );
+    keys.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let orig_lights = std::mem::take(lights);
+    let orig_origins = origins.as_deref_mut().map(std::mem::take);
+    let mut slots: Vec<Option<LightDesc>> = orig_lights.into_iter().map(Some).collect();
+    let mut dropped = Vec::new();
+    for (rank, (_, idx)) in keys.into_iter().enumerate() {
+        let Some(l) = slots[idx].take() else {
+            continue;
+        };
+        let origin = orig_origins
+            .as_ref()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or("");
+        if rank < MAX_CLUSTERED_LOCAL_LIGHTS {
+            lights.push(l);
+            if let Some(o) = origins.as_deref_mut() {
+                o.push(origin);
+            }
+        } else if collect_dropped && dropped.len() < 16 {
+            dropped.push((l, origin));
+        }
+    }
+    dropped
+}
+
+/// Deterministically ranks a view's local lights by squared distance to `cam_pos` (preserving
+/// original order on ties) and caps the list to [`MAX_CLUSTERED_LOCAL_LIGHTS`] so nearby
+/// vehicle/street lights always fill the 63-light per-cluster slots before distant town lamps.
+pub(super) fn prioritize_clustered_local_lights(lights: &mut Vec<LightDesc>, cam_pos: Vec3) {
+    let _ = prioritize_clustered_local_lights_inner(lights, None, cam_pos, false);
+}
+
+/// Same deterministic ranking as [`prioritize_clustered_local_lights`], keeping parallel origin
+/// labels aligned and returning up to `16` dropped overflow lights for Tab 5 Light Inspector.
+pub(super) fn prioritize_clustered_local_lights_with_origins(
+    lights: &mut Vec<LightDesc>,
+    origins: &mut Vec<&'static str>,
+    cam_pos: Vec3,
+) -> Vec<(LightDesc, &'static str)> {
+    prioritize_clustered_local_lights_inner(lights, Some(origins), cam_pos, true)
 }
 
 pub(super) fn select_live_roots(
@@ -4531,4 +4765,71 @@ pub(super) fn project_world_to_screen_min_w(
     let sx = (ndc_x * 0.5 + 0.5) * vw;
     let sy = (0.5 - ndc_y * 0.5) * vh;
     Some((sx, sy))
+}
+
+/// Projects a 3D world-space line segment `[a, b]` into screen coordinates `(x0, y0, x1, y1)`,
+/// clipping cleanly in view space against near plane `z = 0.25` so segments crossing behind the
+/// camera never invert or explode across the viewport.
+pub(super) fn project_world_segment_clipped(
+    view_4x4: &[f32; 16],
+    proj_4x4: &[f32; 16],
+    a: [f32; 3],
+    b: [f32; 3],
+    vw: f32,
+    vh: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    const NEAR_Z: f32 = 0.25;
+    let mut va = mul_mat4_col_major_vec4(view_4x4, [a[0], a[1], a[2], 1.0]);
+    let mut vb = mul_mat4_col_major_vec4(view_4x4, [b[0], b[1], b[2], 1.0]);
+    if va[2] < NEAR_Z && vb[2] < NEAR_Z {
+        return None;
+    }
+    if va[2] < NEAR_Z {
+        let denom = vb[2] - va[2];
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let t = (NEAR_Z - va[2]) / denom;
+        va = [
+            va[0] + (vb[0] - va[0]) * t,
+            va[1] + (vb[1] - va[1]) * t,
+            NEAR_Z,
+            1.0,
+        ];
+    } else if vb[2] < NEAR_Z {
+        let denom = va[2] - vb[2];
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let t = (NEAR_Z - vb[2]) / denom;
+        vb = [
+            vb[0] + (va[0] - vb[0]) * t,
+            vb[1] + (va[1] - vb[1]) * t,
+            NEAR_Z,
+            1.0,
+        ];
+    }
+    let ca = mul_mat4_col_major_vec4(proj_4x4, va);
+    let cb = mul_mat4_col_major_vec4(proj_4x4, vb);
+    if !ca[3].is_finite() || !cb[3].is_finite() || ca[3] <= 1e-4 || cb[3] <= 1e-4 {
+        return None;
+    }
+    let ax = ca[0] / ca[3];
+    let ay = ca[1] / ca[3];
+    let bx = cb[0] / cb[3];
+    let by = cb[1] / cb[3];
+    // Reject segments completely outside a generous screen margin to avoid huge offscreen lines.
+    if (ax < -2.5 && bx < -2.5)
+        || (ax > 2.5 && bx > 2.5)
+        || (ay < -2.5 && by < -2.5)
+        || (ay > 2.5 && by > 2.5)
+    {
+        return None;
+    }
+    Some((
+        (ax * 0.5 + 0.5) * vw,
+        (0.5 - ay * 0.5) * vh,
+        (bx * 0.5 + 0.5) * vw,
+        (0.5 - by * 0.5) * vh,
+    ))
 }

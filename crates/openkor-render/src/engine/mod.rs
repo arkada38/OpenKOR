@@ -23,9 +23,9 @@ use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
 use crate::types::{
     AdapterInfo, ClearFlags, DevRenderPassBypass, LightDesc, PassStoreStats, PixelFormat,
-    ReflectionQuality, RenderConfig, RenderDebugView, RenderError, RenderResourceStats,
-    ScissorRect, ShadowQuality, SideMirrorSlot, StageState, StaticBufferId, TextureId,
-    WarmupOptions, resolve_auto_render_scale, sanitize_render_scale,
+    ReflectionQuality, RenderConfig, RenderDebugTiles, RenderDebugView, RenderError,
+    RenderResourceStats, ScissorRect, ShadowQuality, SideMirrorSlot, StageState, StaticBufferId,
+    TextureId, WarmupOptions, resolve_auto_render_scale, sanitize_render_scale,
 };
 
 mod init;
@@ -712,7 +712,7 @@ pub struct RenderEngine {
     dummy_ao_view: wgpu::TextureView,
     _dummy_bloom_tex: wgpu::Texture,
     dummy_bloom_view: wgpu::TextureView,
-    _resolve_post_ub: wgpu::Buffer,
+    resolve_post_ub: wgpu::Buffer,
     resolve_post_ub_bg: wgpu::BindGroup,
     resolve_post_ub_stride: u32,
     resolve_post_tex_bg: wgpu::BindGroup,
@@ -790,7 +790,8 @@ pub struct RenderEngine {
     curr_ssr_fog_from_wet: bool,
     last_frame_uniform: Option<(PackedFrameUniforms, u32)>,
     last_mat_uniform: Option<(PackedMaterialUniforms, u32)>,
-    render_debug_view: RenderDebugView,
+    render_debug_tiles: RenderDebugTiles,
+    magenta_clear_mode: bool,
     surface_wetness: f32,
     rain_intensity: f32,
     frame_time_secs: f32,
@@ -1204,13 +1205,13 @@ impl RenderEngine {
         );
         let dummy_bloom_view = dummy_bloom_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Static 4-slot aligned uniform buffer for Pass 9 `resolve_post.wgsl`:
-        // slot 0: (bloom=0.0, luma=false), slot 1: (bloom=0.14, luma=false),
-        // slot 2: (bloom=0.0, luma=true),  slot 3: (bloom=0.14, luma=true).
+        // 5-slot aligned uniform buffer for Pass 9 `resolve_post.wgsl`:
+        // slots 0..=3 are static pre-filled `(bloom × luma)` (zero per-frame writes on normal frames);
+        // slot 4 is updated dynamically only when `RenderDebugView::Overexposure` is active.
         let resolve_post_ub_stride = (small_uniform_stride_words * 4) as u32;
         let resolve_post_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("openkor-resolve-post-ub"),
-            size: u64::from(resolve_post_ub_stride) * 4,
+            size: u64::from(resolve_post_ub_stride) * 5,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1299,7 +1300,7 @@ impl RenderEngine {
             dummy_ao_view,
             _dummy_bloom_tex: dummy_bloom_tex,
             dummy_bloom_view,
-            _resolve_post_ub: resolve_post_ub,
+            resolve_post_ub,
             resolve_post_ub_bg,
             resolve_post_ub_stride,
             resolve_post_tex_bg,
@@ -1367,7 +1368,8 @@ impl RenderEngine {
             curr_ssr_fog_from_wet: false,
             last_frame_uniform: None,
             last_mat_uniform: None,
-            render_debug_view: RenderDebugView::Off,
+            render_debug_tiles: RenderDebugTiles::default(),
+            magenta_clear_mode: false,
             surface_wetness: 0.0,
             rain_intensity: 0.0,
             frame_time_secs: 0.0,
@@ -1635,13 +1637,28 @@ impl RenderEngine {
         self.fxaa_enabled
     }
 
-    /// Returns `true` when 3D-only FXAA executes on the current frame (`fxaa_enabled && msaa == 1 && debug == Off`).
+    /// Returns `true` when 3D-only FXAA executes on the current frame (`fxaa_enabled && msaa == 1 && debug == Off && !magenta_clear_mode`).
     #[inline]
     #[must_use]
     pub const fn fxaa_active(&self) -> bool {
         self.fxaa_enabled
             && self.targets.msaa_samples == 1
-            && matches!(self.render_debug_view, RenderDebugView::Off)
+            && self.render_debug_tiles.is_empty()
+            && !self.magenta_clear_mode
+    }
+
+    /// Enables or disables `--magenta` diagnostic clear mode (default `false`). When enabled,
+    /// main HDR/LDR color clears use `#FF00FF` (never touching `EnvProbe`, `SideMirror`, or
+    /// `CabMsaa`) and Bloom + FXAA are suppressed so undrawn pixels resolve without bleed.
+    pub fn set_magenta_clear_mode(&mut self, enabled: bool) {
+        self.magenta_clear_mode = enabled;
+    }
+
+    /// Returns `true` when `--magenta` diagnostic clear mode is active.
+    #[inline]
+    #[must_use]
+    pub const fn magenta_clear_mode(&self) -> bool {
+        self.magenta_clear_mode
     }
 
     /// Sets transient developer A/B pass-bypass switches without freeing or reallocating user
@@ -1685,11 +1702,11 @@ impl RenderEngine {
     #[must_use]
     pub const fn effective_ssr_frame_active(&self) -> bool {
         self.effective_ssr_active()
-            && (self.surface_wetness > 0.001
-                || matches!(
-                    self.render_debug_view,
-                    RenderDebugView::Normals | RenderDebugView::SSRConfidence
-                ))
+            && ((self.surface_wetness > 0.001 && self.render_debug_tiles.any_normal_ssr_tile())
+                || self.render_debug_tiles.contains(RenderDebugView::Normals)
+                || self
+                    .render_debug_tiles
+                    .contains(RenderDebugView::SSRConfidence))
     }
 
     /// Per-frame Desktop Prepass execution predicate (`effective_ssr_frame || effective_ao`).
@@ -1717,13 +1734,30 @@ impl RenderEngine {
         self.last_present_acquire_ms
     }
 
-    /// Effective HDR Bloom execution predicate honoring transient `DevRenderPassBypass`.
+    /// Effective HDR Bloom blur execution predicate honoring transient `DevRenderPassBypass`,
+    /// debug views, and `--magenta` diagnostic clear mode.
     #[inline]
     #[must_use]
     pub const fn effective_bloom_active(&self) -> bool {
         self.bloom_enabled
             && !self.dev_pass_bypass.disable_bloom
-            && matches!(self.render_debug_view, RenderDebugView::Off)
+            && self.render_debug_tiles.is_empty()
+            && !self.magenta_clear_mode
+    }
+
+    /// Pass-5 `POST_FLAG_BLOOM_ACTIVE` emissive-gain predicate: stays active when `Overexposure`
+    /// is present in `render_debug_tiles` so HDR emissives (`> 1.0`) remain visible in the
+    /// pre-tonemap overexposure heatmap even while Pass 8/9 Bloom blur is disabled.
+    #[inline]
+    #[must_use]
+    pub const fn effective_bloom_emissive_gain_active(&self) -> bool {
+        self.bloom_enabled
+            && !self.dev_pass_bypass.disable_bloom
+            && !self.magenta_clear_mode
+            && (self.render_debug_tiles.is_empty()
+                || self
+                    .render_debug_tiles
+                    .contains(RenderDebugView::Overexposure))
     }
 
     /// Effective 3D-only FXAA execution predicate honoring transient `DevRenderPassBypass`.

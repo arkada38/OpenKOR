@@ -21,7 +21,7 @@ use openkor_world::ui_hooks::{UiHitchOutcome, UiServiceOutcome, UiWarehouseInter
 use std::sync::Arc;
 
 use super::super::config::{PresentationPacing, current_utc_thumb_hdr, save_truck_ini_options};
-use super::super::cutscenes::{CutscenePlayer, find_builtin_cutscene};
+use super::super::cutscenes::find_builtin_cutscene;
 use super::super::input_ffb::{ActiveReplayPlayback, ControllerProfile, sync_ui_keybindings};
 use super::LiveGameSession;
 use super::hud_bridge::map_exchange_screen;
@@ -144,6 +144,7 @@ impl LiveGameSession {
                 | UiAction::SetOpenKorCameraSettings { .. }
                 | UiAction::SetOpenKorCollisionPatches(_)
                 | UiAction::SetRenderDebugView(_)
+                | UiAction::SetRenderDebugMask(_)
                 | UiAction::SetDevRenderOverrides(_)
                 | UiAction::SetDevProfilerFrozen(_)
                 | UiAction::DevResetProfilerStats
@@ -1717,7 +1718,8 @@ impl LiveGameSession {
                 self.last_status_note = Some(note);
             }
             UiAction::SetRenderDebugView(view) => {
-                self.ui.dev_menu.render_debug_view = view;
+                self.ui.dev_menu.set_render_debug_view(view);
+                self.pending_render_debug_mask = None;
                 self.pending_render_debug_view = Some(match view {
                     openkor_ui::RenderDebugView::Off => openkor_render::RenderDebugView::Off,
                     openkor_ui::RenderDebugView::LightClusterHeatmap => {
@@ -1747,24 +1749,41 @@ impl LiveGameSession {
                     openkor_ui::RenderDebugView::AmbientOcclusion => {
                         openkor_render::RenderDebugView::AmbientOcclusion
                     }
+                    openkor_ui::RenderDebugView::Overexposure => {
+                        openkor_render::RenderDebugView::Overexposure
+                    }
                 });
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
                 }
             }
+            UiAction::SetRenderDebugMask(mask) => {
+                self.ui.dev_menu.set_render_debug_mask(mask);
+                self.pending_render_debug_view = None;
+                self.pending_render_debug_mask = Some(self.ui.dev_menu.render_debug_mask);
+                if self.was_frozen_backdrop {
+                    self.needs_scene_grab = true;
+                }
+            }
             UiAction::SetDevRenderOverrides(overrides) => {
-                let reenabled_csm = self.renderer.dev_render_overrides.disable_shadow_csm
-                    && !overrides.disable_shadow_csm;
+                let prev = self.renderer.dev_render_overrides;
+                let reenabled_csm = (prev.disable_shadow_csm && !overrides.disable_shadow_csm)
+                    || (prev.freeze_csm && !overrides.freeze_csm);
+                let reenabled_env = prev.freeze_env_probe && !overrides.freeze_env_probe;
                 self.ui.dev_menu.render_overrides = overrides;
                 self.renderer.dev_render_overrides = overrides;
                 if reenabled_csm {
                     self.renderer.invalidate_shadow_caches();
+                }
+                if reenabled_env {
+                    self.renderer.invalidate_env_probe_cache();
                 }
                 self.pending_dev_pass_bypass = Some(openkor_render::DevRenderPassBypass {
                     disable_gtao: overrides.disable_gtao,
                     disable_ssr: overrides.disable_ssr,
                     disable_bloom: overrides.disable_bloom,
                     disable_fxaa: overrides.disable_fxaa,
+                    ssr_only: overrides.ssr_only,
                 });
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
@@ -1798,24 +1817,7 @@ impl LiveGameSession {
             }
             UiAction::DevRunScenarioFile { path } => {
                 if let Some(def) = find_builtin_cutscene(&path) {
-                    if self.photo_mode.active {
-                        self.exit_photo_mode();
-                    }
-                    self.free_cam.active = false;
-                    self.dev_scenario_runner = None;
-                    let player_pos = self.player_truck_world_pos();
-                    let cs = CutscenePlayer::start(def, player_pos);
-                    let start_pos = cs.cam.pos;
-                    self.dev_scenario_error = false;
-                    self.dev_scenario_status = cs.status_line();
-                    self.active_cutscene = Some(cs);
-                    self.touch_cam.clear();
-                    self.ui.dev_menu.open = false;
-                    self.last_stream_cam_pos = None;
-                    self.sync_streaming_around(start_pos);
-                    self.renderer.surface_wetness.snap_next();
-                    self.renderer.invalidate_env_probe_cache();
-                    self.renderer.invalidate_shadow_caches();
+                    self.start_builtin_cutscene(def);
                 } else {
                     self.stop_active_cutscene();
                     let vfs = Arc::clone(&self.host.env.vfs);

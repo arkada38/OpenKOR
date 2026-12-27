@@ -2208,6 +2208,11 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_render_debug_mask: None,
+        cli_render_debug_mask: 0,
+        cli_magenta_clear_mode: false,
+        pending_magenta_clear_mode: None,
+        benchmark_clean_overlays: false,
         pending_dev_pass_bypass: None,
         profiler: crate::live_game::FrameProfiler::new(),
         pending_reload_materials: false,
@@ -3761,6 +3766,11 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_render_debug_mask: None,
+        cli_render_debug_mask: 0,
+        cli_magenta_clear_mode: false,
+        pending_magenta_clear_mode: None,
+        benchmark_clean_overlays: false,
         pending_dev_pass_bypass: None,
         profiler: crate::live_game::FrameProfiler::new(),
         pending_reload_materials: false,
@@ -5590,6 +5600,11 @@ fn test_live_session(
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_render_debug_mask: None,
+        cli_render_debug_mask: 0,
+        cli_magenta_clear_mode: false,
+        pending_magenta_clear_mode: None,
+        benchmark_clean_overlays: false,
         pending_dev_pass_bypass: None,
         profiler: crate::live_game::FrameProfiler::new(),
         pending_reload_materials: false,
@@ -7756,6 +7771,9 @@ fn phase3_clustered_multi_view_debug_views_and_oracle_invariance() {
             }
             openkor_ui::RenderDebugView::AmbientOcclusion => {
                 openkor_render::RenderDebugView::AmbientOcclusion
+            }
+            openkor_ui::RenderDebugView::Overexposure => {
+                openkor_render::RenderDebugView::Overexposure
             }
         };
         assert_eq!(engine.render_debug_view(), expected_engine_dbg);
@@ -13191,4 +13209,237 @@ fn live_session_profiler_hud_frontend_trace_export_and_ab_render_overrides() {
         live.pending_dev_pass_bypass,
         Some(openkor_render::DevRenderPassBypass::default())
     );
+}
+
+#[test]
+fn render_debug_mask_freeze_cluster_stats_and_3d_wireframes_preserve_oracle() {
+    use openkor_math::Mat3x4;
+    use openkor_render::build_perspective_proj;
+    use openkor_scene::{PortalViewState, VisibilityCamera};
+    use openkor_ui::{DevClusterLightStats, DevLightInspectRow, DevRenderOverrides, UiAction};
+
+    use openkor_vfs::MemoryVfs;
+
+    let vfs = Arc::new(MemoryVfs::new());
+    let mut live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs) as Arc<dyn Vfs>),
+        UiController::new(false, "test"),
+        LiveGameConfig::default(),
+        true,
+    );
+    live.host.env.world_loaded = true;
+    let oracle_before = live.host.oracle_frame_snapshot(0, false);
+
+    // 1. SetRenderDebugMask wires multi-view bitmask cleanly and triggers frozen-backdrop grab.
+    live.was_frozen_backdrop = true;
+    live.needs_scene_grab = false;
+    let mask = openkor_ui::RenderDebugView::Normals.bit()
+        | openkor_ui::RenderDebugView::Overexposure.bit();
+    live.execute_ui_actions(vec![UiAction::SetRenderDebugMask(mask)]);
+    assert_eq!(live.ui.dev_menu.render_debug_mask, mask);
+    assert_eq!(live.pending_render_debug_mask, Some(mask));
+    assert!(live.needs_scene_grab);
+
+    // 2. SetDevRenderOverrides forwards `ssr_only`, `freeze_csm`, `freeze_env_probe`.
+    let ov = DevRenderOverrides {
+        ssr_only: true,
+        freeze_csm: true,
+        freeze_env_probe: true,
+        ..DevRenderOverrides::default()
+    };
+    live.execute_ui_actions(vec![UiAction::SetDevRenderOverrides(ov)]);
+    assert!(live.renderer.dev_render_overrides.ssr_only);
+    assert!(live.renderer.dev_render_overrides.freeze_csm);
+    assert!(live.renderer.dev_render_overrides.freeze_env_probe);
+    assert!(
+        live.pending_dev_pass_bypass
+            .expect("pending bypass")
+            .ssr_only
+    );
+
+    // 3. Selected light wireframe persists even when `dev_menu.open == false`, and `world_boxes`
+    //    emits physics+visual OBB wireframes + `dev_box_labels` independently of `world_traffic`.
+    let (w, h) = (1280i32, 720i32);
+    live.viewport_size = (w as u32, h as u32);
+    let proj_mat = build_perspective_proj(1.5, 1.125, false, Some(w as f32 / h as f32));
+    let cam = VisibilityCamera {
+        view_mat: Mat3x4::IDENTITY,
+        proj_mat,
+        viewport_width: w,
+        viewport_height: h,
+        near_z: 1.0,
+        far_z: 2200.0,
+        has_d3d_device: true,
+        ..VisibilityCamera::default()
+    };
+    let root_view = PortalViewState::from_camera(&cam);
+    let dev_vp = root_view.to_device_viewport(&root_view, [0, 0, w, h]);
+    let (view_4x4, _) = build_d3d_camera_matrices(
+        &root_view.cam_view_mat,
+        &root_view.proj_mat,
+        root_view.near_z,
+        None,
+    );
+    live.renderer.last_main_view_proj = Some((view_4x4, dev_vp.proj_4x4));
+    live.renderer.last_cluster_stats = Some(DevClusterLightStats {
+        active_clusters: 12,
+        total_assignments: 24,
+        peak_lights_per_cluster: 4,
+        overflow_clusters: 0,
+        dropped_assignments: 0,
+    });
+    live.renderer.last_lights = vec![DevLightInspectRow {
+        slot: 0,
+        kind: "SPOT",
+        origin: "Фара",
+        fate: "Кластер",
+        dropped: false,
+        diffuse_rgb: [1.0, 0.9, 0.8],
+        range: 40.0,
+        dist_m: 18.0,
+        pos_or_dir: [0.0, 20.0, 1.5],
+        direction: [0.0, 1.0, -0.1],
+        inner_cone_rad: 0.3,
+        outer_cone_rad: 0.7,
+        cluster_hits: 9,
+    }];
+    let mut phys_mat = Mat3x4::IDENTITY;
+    phys_mat.m[10] = 25.0;
+    let mut vis_mat = phys_mat;
+    vis_mat.m[10] = 25.25; // 0.25 m offset > 0.02 m threshold
+    live.renderer.last_vehicle_boxes = vec![super::renderer::DevVehicleBoxRecord {
+        physics_mat: phys_mat,
+        visual_mat: vis_mat,
+        bbox_min: [-1.2, -3.0, 0.0],
+        bbox_max: [1.2, 3.0, 2.6],
+        is_player: true,
+        dist_m: 25.0,
+    }];
+    live.renderer.last_csm_boxes = vec![[
+        [-5.0, 15.0, -2.0],
+        [5.0, 15.0, -2.0],
+        [5.0, 35.0, -2.0],
+        [-5.0, 35.0, -2.0],
+        [-5.0, 15.0, 8.0],
+        [5.0, 15.0, 8.0],
+        [5.0, 35.0, 8.0],
+        [-5.0, 35.0, 8.0],
+    ]];
+
+    live.ui.dev_menu.open = false;
+    live.ui.dev_menu.selected_light_slot = Some(0);
+    live.ui.dev_menu.world_traffic = false;
+    live.ui.dev_menu.world_boxes = true;
+    live.ui.dev_menu.world_shadow_frusta = true;
+
+    let snap = live.build_hud_snapshot();
+    assert!(
+        snap.dev_world_lines.len() >= 24,
+        "expected cone + phys/vis OBB + CSM cascade wireframe lines, got {}",
+        snap.dev_world_lines.len()
+    );
+    assert_eq!(snap.dev_box_labels.len(), 1);
+    assert!(snap.dev_box_labels[0].line1.contains("off 0.25"));
+
+    // 4. Benchmark clean-overlay suppression hides 3D overlays & scenario banners cleanly.
+    live.set_benchmark_clean_overlays(true);
+    let clean_snap = live.build_hud_snapshot();
+    assert!(clean_snap.dev_world_lines.is_empty());
+    assert!(clean_snap.dev_box_labels.is_empty());
+    assert!(clean_snap.dev_scenario_banner.is_none());
+
+    // 5. Reset clears transient mask & freeze flags, and Oracle state remains bit-exact throughout.
+    live.reset_transient_dev_state();
+    assert_eq!(live.pending_render_debug_mask, Some(0));
+    assert!(!live.renderer.dev_render_overrides.any_active());
+
+    // 6. Launch-level CLI `--debug-view` / `--magenta` persist across menu->world reset.
+    live.set_cli_debug_options(mask, true);
+    live.pending_render_debug_mask = None;
+    live.pending_magenta_clear_mode = None;
+    live.reset_transient_dev_state();
+    assert_eq!(live.ui.dev_menu.render_debug_mask, mask);
+    assert_eq!(live.pending_render_debug_mask, Some(mask));
+    assert_eq!(live.pending_magenta_clear_mode, Some(true));
+    assert_eq!(live.host.oracle_frame_snapshot(0, false), oracle_before);
+}
+
+#[test]
+fn prioritize_clustered_lights_with_origins_caps_at_512_and_reports_dropped_rows() {
+    use openkor_render::{LightDesc, LightType};
+
+    let cam = Vec3::ZERO;
+    let total = super::renderer::MAX_CLUSTERED_LOCAL_LIGHTS + 20;
+    let mut lights = Vec::with_capacity(total);
+    let mut origins = Vec::with_capacity(total);
+    for i in 0..total {
+        // Place later lights closer so ranking reorders both arrays together.
+        let dist = (total - i) as f32;
+        lights.push(LightDesc {
+            kind: LightType::Point,
+            position: [dist, 0.0, 0.0],
+            range: 20.0,
+            ..LightDesc::default()
+        });
+        origins.push(if i % 2 == 0 {
+            "Фонарь"
+        } else {
+            "Авто"
+        });
+    }
+    let mut lights_plain = lights.clone();
+    super::renderer::prioritize_clustered_local_lights(&mut lights_plain, cam);
+    let dropped = super::renderer::prioritize_clustered_local_lights_with_origins(
+        &mut lights,
+        &mut origins,
+        cam,
+    );
+    assert_eq!(lights.len(), super::renderer::MAX_CLUSTERED_LOCAL_LIGHTS);
+    assert_eq!(origins.len(), super::renderer::MAX_CLUSTERED_LOCAL_LIGHTS);
+    assert_eq!(lights_plain.len(), lights.len());
+    for (a, b) in lights_plain.iter().zip(lights.iter()) {
+        assert_eq!(a.position, b.position);
+    }
+    assert_eq!(
+        dropped.len(),
+        16,
+        "dropped overflow cap must preserve up to 16 lights"
+    );
+    // Nearest light is at x=1.0, first dropped is at x=513.0.
+    assert_eq!(lights[0].position[0], 1.0);
+    assert_eq!(dropped[0].0.position[0], 513.0);
+    // Active inspector row cap reserves slots for all dropped lights inside the 64-row budget.
+    let active_cap = 64usize.saturating_sub(dropped.len());
+    assert_eq!(active_cap, 48);
+    assert_eq!(active_cap + dropped.len(), 64);
+}
+
+#[test]
+fn render_debug_view_ui_and_render_bitmasks_stay_in_sync() {
+    use openkor_render::RenderDebugView as RView;
+    use openkor_ui::RenderDebugView as UView;
+
+    let map_ui_to_render = |v: UView| -> RView {
+        match v {
+            UView::Off => RView::Off,
+            UView::LightClusterHeatmap => RView::LightClusterHeatmap,
+            UView::LinearDepth => RView::LinearDepth,
+            UView::ShadowCascades => RView::ShadowCascades,
+            UView::ShadowAtlas => RView::ShadowAtlas,
+            UView::PuddleMask => RView::PuddleMask,
+            UView::Roughness => RView::Roughness,
+            UView::Normals => RView::Normals,
+            UView::SSRConfidence => RView::SSRConfidence,
+            UView::AmbientOcclusion => RView::AmbientOcclusion,
+            UView::Overexposure => RView::Overexposure,
+        }
+    };
+
+    assert_eq!(UView::Off.bit(), RView::Off.bit());
+    assert_eq!(UView::ALL_ACTIVE.len(), RView::ALL_ACTIVE.len());
+    for (&u_view, &r_view) in UView::ALL_ACTIVE.iter().zip(RView::ALL_ACTIVE.iter()) {
+        let mapped = map_ui_to_render(u_view);
+        assert_eq!(mapped, r_view, "ALL_ACTIVE ordering drifted");
+        assert_eq!(u_view.bit(), r_view.bit(), "bitmask drifted for {u_view:?}");
+    }
 }

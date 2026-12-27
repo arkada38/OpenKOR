@@ -46,6 +46,7 @@ struct FrameUniforms {
     cluster_view_rect: vec4<f32>,   // offset 576 (clamped view x, y, w, h in HDR pixels)
     cluster_z_params: vec4<f32>,    // offset 592 (z_near, z_far, z_scale, z_bias)
     cluster_meta: vec4<u32>,        // offset 608 (cluster_base_word or forward_local_count, dir_off, dir_cnt, local_off)
+    debug_tiles: vec4<u32>,         // offset 624 (tile_count, packed_views, flags (bit0=ssr_only), pad)
 };
 
 struct ObjectInstance {

@@ -734,6 +734,8 @@ pub enum UiAction {
     SetOpenKorCollisionPatches(bool),
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),
+    /// Update transient multi-view diagnostic bitmask (`<= 4` active modes, `dev_menu` Tab 5, never persisted).
+    SetRenderDebugMask(u32),
     /// Update transient developer A/B render-pass bypass flags (`dev_menu` Tab 5, never persisted).
     SetDevRenderOverrides(DevRenderOverrides),
     /// Toggle non-pausing profiler Freeze Frame capture (`dev_menu` Tab 6, never persisted).

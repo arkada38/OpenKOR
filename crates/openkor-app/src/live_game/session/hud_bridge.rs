@@ -3,7 +3,7 @@ use std::sync::Arc;
 use openkor_math::Vec3;
 use openkor_ui::{
     ActiveOrderHud, CarListRow, ContextPanelSnapshot, DevCatalogRow, DevProjectedLabel,
-    DevScenarioBanner, EconomyDialog, ExchangeDriverRow, ExchangeScreenSnapshot,
+    DevProjectedLine, DevScenarioBanner, EconomyDialog, ExchangeDriverRow, ExchangeScreenSnapshot,
     GasStationSnapshot, HudLightsData, HudSnapshot, MapMode, MapObstacle, MapPresentKind,
     MapPresentMarker, MapRoadSegment, MapServiceKind, MapServiceNode, MapTownMarker,
     MapVehicleMarker, ProfilerHudMode, PromptKeyBindings, ReplayHudSnapshot, ScoreRow,
@@ -14,7 +14,9 @@ use openkor_world::ui_hooks::{UiContextPanelData, UiExchangeScreenData};
 use super::super::config::extract_camera_yaw;
 use super::super::cutscenes::BUILTIN_CUTSCENES;
 use super::super::input_ffb::format_f1_binding_label;
-use super::super::renderer::{project_world_to_screen, retail_top_mirror_rects};
+use super::super::renderer::{
+    project_world_segment_clipped, project_world_to_screen, retail_top_mirror_rects,
+};
 use super::LiveGameSession;
 
 impl LiveGameSession {
@@ -826,10 +828,48 @@ impl LiveGameSession {
         snap.dev_trailers = Arc::clone(&self.cached_dm_trailers);
         if self.ui.dev_menu.open {
             snap.dev_light_inspector = self.renderer.last_lights.clone();
+            snap.dev_cluster_stats = self.renderer.last_cluster_stats;
         }
 
-        if let Some((view_4x4, proj_4x4)) = self.renderer.last_main_view_proj {
+        if !self.benchmark_clean_overlays
+            && let Some((view_4x4, proj_4x4)) = self.renderer.last_main_view_proj
+        {
             let (vw, vh) = (self.viewport_size.0 as f32, self.viewport_size.1 as f32);
+            let push_seg =
+                |lines: &mut Vec<DevProjectedLine>, a: [f32; 3], b: [f32; 3], color: UiColor| {
+                    if let Some((x0, y0, x1, y1)) =
+                        project_world_segment_clipped(&view_4x4, &proj_4x4, a, b, vw, vh)
+                    {
+                        lines.push(DevProjectedLine {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            color,
+                        });
+                    }
+                };
+            let push_box_corners =
+                |lines: &mut Vec<DevProjectedLine>, c: &[[f32; 3]; 8], color: UiColor| {
+                    const EDGES: [(usize, usize); 12] = [
+                        (0, 1),
+                        (1, 2),
+                        (2, 3),
+                        (3, 0),
+                        (4, 5),
+                        (5, 6),
+                        (6, 7),
+                        (7, 4),
+                        (0, 4),
+                        (1, 5),
+                        (2, 6),
+                        (3, 7),
+                    ];
+                    for &(i, j) in &EDGES {
+                        push_seg(lines, c[i], c[j], color);
+                    }
+                };
+
             if self.ui.dev_menu.world_traffic {
                 for tr in self.host.ui_active_traffic_debug() {
                     let roof_pos = [tr.pos[0], tr.pos[1], tr.pos[2] + 2.8];
@@ -880,7 +920,7 @@ impl LiveGameSession {
                         snap.dev_light_labels.push(DevProjectedLabel {
                             x: sx,
                             y: sy,
-                            line1: format!("L#{} R:{:.0}", l.slot, l.range),
+                            line1: format!("L#{} {} R:{:.0}", l.slot, l.origin, l.range),
                             line2: String::new(),
                             color: UiColor::RETAIL_YELLOW,
                             dot_only: false,
@@ -888,34 +928,266 @@ impl LiveGameSession {
                     }
                 }
             }
+
+            // Selected light 3D wireframe volume (persists even after closing `F11`).
+            if let Some(sel_slot) = self.ui.dev_menu.selected_light_slot
+                && let Some(l) = self
+                    .renderer
+                    .last_lights
+                    .iter()
+                    .find(|r| r.slot == sel_slot)
+            {
+                let push_circle = |lines: &mut Vec<DevProjectedLine>,
+                                   center: Vec3,
+                                   u: Vec3,
+                                   v: Vec3,
+                                   radius: f32,
+                                   segs: usize,
+                                   color: UiColor| {
+                    let mut prev = center + u * radius;
+                    for s in 1..=segs {
+                        let a = (s as f32 / segs as f32) * core::f32::consts::TAU;
+                        let cur = center + u * (radius * a.cos()) + v * (radius * a.sin());
+                        push_seg(
+                            lines,
+                            [prev.x, prev.y, prev.z],
+                            [cur.x, cur.y, cur.z],
+                            color,
+                        );
+                        prev = cur;
+                    }
+                };
+                let basis = |dir: Vec3| -> (Vec3, Vec3) {
+                    let helper = if dir.z.abs() < 0.9 {
+                        Vec3::new(0.0, 0.0, 1.0)
+                    } else {
+                        Vec3::new(1.0, 0.0, 0.0)
+                    };
+                    let u = dir.cross(helper).normalized();
+                    let v = dir.cross(u);
+                    (u, v)
+                };
+                let col_main = UiColor::CYAN;
+                let col_inner = UiColor::rgba(72, 160, 210, 220);
+                if l.kind == "DIR" {
+                    let cam_pos = self.player_truck_world_pos() + Vec3::new(0.0, 0.0, 5.0);
+                    let dir = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
+                    let dir_n = if dir.length_sq() > 1e-6 {
+                        dir.normalized()
+                    } else {
+                        Vec3::new(0.0, 0.0, -1.0)
+                    };
+                    let (u, _) = basis(dir_n);
+                    let from = cam_pos + Vec3::new(0.0, 0.0, 6.0);
+                    let to = from + dir_n * 8.0;
+                    push_seg(
+                        &mut snap.dev_world_lines,
+                        [from.x, from.y, from.z],
+                        [to.x, to.y, to.z],
+                        col_main,
+                    );
+                    let head_l = to - dir_n * 1.5 + u * 0.7;
+                    let head_r = to - dir_n * 1.5 - u * 0.7;
+                    push_seg(
+                        &mut snap.dev_world_lines,
+                        [to.x, to.y, to.z],
+                        [head_l.x, head_l.y, head_l.z],
+                        col_main,
+                    );
+                    push_seg(
+                        &mut snap.dev_world_lines,
+                        [to.x, to.y, to.z],
+                        [head_r.x, head_r.y, head_r.z],
+                        col_main,
+                    );
+                } else if l.kind == "SPOT" {
+                    let apex = Vec3::new(l.pos_or_dir[0], l.pos_or_dir[1], l.pos_or_dir[2]);
+                    let dir = Vec3::new(l.direction[0], l.direction[1], l.direction[2]);
+                    let dir_n = if dir.length_sq() > 1e-6 {
+                        dir.normalized()
+                    } else {
+                        Vec3::new(0.0, 1.0, 0.0)
+                    };
+                    let (u, v) = basis(dir_n);
+                    let range = l.range.clamp(1.0, 300.0);
+                    let draw_cone = |lines: &mut Vec<DevProjectedLine>,
+                                     half_angle: f32,
+                                     spokes: usize,
+                                     col: UiColor| {
+                        let a = half_angle.clamp(0.05, core::f32::consts::FRAC_PI_2 - 0.02);
+                        let base = apex + dir_n * (range * a.cos());
+                        let rad = range * a.sin();
+                        push_circle(lines, base, u, v, rad, 16, col);
+                        for k in 0..spokes {
+                            let ang = (k as f32 / spokes as f32) * core::f32::consts::TAU;
+                            let rim = base + u * (rad * ang.cos()) + v * (rad * ang.sin());
+                            push_seg(lines, [apex.x, apex.y, apex.z], [rim.x, rim.y, rim.z], col);
+                        }
+                    };
+                    draw_cone(
+                        &mut snap.dev_world_lines,
+                        l.outer_cone_rad * 0.5,
+                        8,
+                        col_main,
+                    );
+                    if l.inner_cone_rad > 0.05 {
+                        draw_cone(
+                            &mut snap.dev_world_lines,
+                            l.inner_cone_rad * 0.5,
+                            4,
+                            col_inner,
+                        );
+                    }
+                    let tip = apex + dir_n * range;
+                    push_seg(
+                        &mut snap.dev_world_lines,
+                        [apex.x, apex.y, apex.z],
+                        [tip.x, tip.y, tip.z],
+                        col_main,
+                    );
+                } else {
+                    let c = Vec3::new(l.pos_or_dir[0], l.pos_or_dir[1], l.pos_or_dir[2]);
+                    let r = l.range.clamp(0.5, 300.0);
+                    push_circle(
+                        &mut snap.dev_world_lines,
+                        c,
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 1.0, 0.0),
+                        r,
+                        20,
+                        col_main,
+                    );
+                    push_circle(
+                        &mut snap.dev_world_lines,
+                        c,
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 0.0, 1.0),
+                        r,
+                        20,
+                        col_main,
+                    );
+                    push_circle(
+                        &mut snap.dev_world_lines,
+                        c,
+                        Vec3::new(0.0, 1.0, 0.0),
+                        Vec3::new(0.0, 0.0, 1.0),
+                        r,
+                        20,
+                        col_main,
+                    );
+                }
+            }
+
+            // Vehicle physics vs visual OBB wireframes (`3D-боксы`).
+            if self.ui.dev_menu.world_boxes {
+                let xform_box =
+                    |mat: &openkor_math::Mat3x4, mn: [f32; 3], mx: [f32; 3]| -> [[f32; 3]; 8] {
+                        let pts = [
+                            [mn[0], mn[1], mn[2]],
+                            [mx[0], mn[1], mn[2]],
+                            [mx[0], mx[1], mn[2]],
+                            [mn[0], mx[1], mn[2]],
+                            [mn[0], mn[1], mx[2]],
+                            [mx[0], mn[1], mx[2]],
+                            [mx[0], mx[1], mx[2]],
+                            [mn[0], mx[1], mx[2]],
+                        ];
+                        let mut out = [[0.0_f32; 3]; 8];
+                        for (i, &[x, y, z]) in pts.iter().enumerate() {
+                            let p = openkor_math::Vec3::new(x, y, z).transform_point(mat);
+                            out[i] = [p.x, p.y, p.z];
+                        }
+                        out
+                    };
+                for vb in &self.renderer.last_vehicle_boxes {
+                    let phys_col = if vb.is_player {
+                        UiColor::GREEN
+                    } else {
+                        UiColor::CYAN
+                    };
+                    let phys_corners = xform_box(&vb.physics_mat, vb.bbox_min, vb.bbox_max);
+                    push_box_corners(&mut snap.dev_world_lines, &phys_corners, phys_col);
+
+                    let p_pos = Vec3::new(
+                        vb.physics_mat.m[9],
+                        vb.physics_mat.m[10],
+                        vb.physics_mat.m[11],
+                    );
+                    let v_pos =
+                        Vec3::new(vb.visual_mat.m[9], vb.visual_mat.m[10], vb.visual_mat.m[11]);
+                    let offset_m = (v_pos - p_pos).length() as f32;
+                    if offset_m > 0.02 {
+                        let vis_corners = xform_box(&vb.visual_mat, vb.bbox_min, vb.bbox_max);
+                        push_box_corners(&mut snap.dev_world_lines, &vis_corners, UiColor::WHITE);
+                        let top_v = Vec3::new(
+                            0.5 * (vb.bbox_min[0] + vb.bbox_max[0]),
+                            0.5 * (vb.bbox_min[1] + vb.bbox_max[1]),
+                            vb.bbox_max[2] + 0.5,
+                        )
+                        .transform_point(&vb.physics_mat);
+                        let top = [top_v.x, top_v.y, top_v.z];
+                        if let Some((sx, sy)) =
+                            project_world_to_screen(&view_4x4, &proj_4x4, top, vw, vh)
+                        {
+                            snap.dev_box_labels.push(DevProjectedLabel {
+                                x: sx,
+                                y: sy,
+                                line1: format!("off {offset_m:.2}м"),
+                                line2: String::new(),
+                                color: UiColor::WHITE,
+                                dot_only: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // CSM cascade ortho bounds wireframes (`3D-каскады`).
+            if self.ui.dev_menu.world_shadow_frusta {
+                const CSM_COLORS: [UiColor; 4] = [
+                    UiColor::rgba(45, 220, 70, 230),
+                    UiColor::rgba(245, 220, 45, 230),
+                    UiColor::rgba(250, 120, 30, 230),
+                    UiColor::rgba(220, 50, 220, 230),
+                ];
+                for (ci, corners) in self.renderer.last_csm_boxes.iter().enumerate() {
+                    push_box_corners(
+                        &mut snap.dev_world_lines,
+                        corners,
+                        CSM_COLORS[ci % CSM_COLORS.len()],
+                    );
+                }
+            }
         }
-        if let Some(cs) = &self.active_cutscene {
-            snap.dev_scenario_banner = Some(DevScenarioBanner {
-                running: !cs.finished,
-                error: false,
-                name: cs.def.title.to_owned(),
-                current_step: cs.current_segment,
-                total_steps: cs.total_segments,
-                status_line: cs.status_line(),
-            });
-        } else if let Some((name, runner)) = &self.dev_scenario_runner {
-            snap.dev_scenario_banner = Some(DevScenarioBanner {
-                running: !runner.finished,
-                error: self.dev_scenario_error,
-                name: name.clone(),
-                current_step: runner.ip,
-                total_steps: runner.script.steps.len(),
-                status_line: self.dev_scenario_status.clone(),
-            });
-        } else if !self.dev_scenario_status.is_empty() {
-            snap.dev_scenario_banner = Some(DevScenarioBanner {
-                running: false,
-                error: self.dev_scenario_error,
-                name: String::new(),
-                current_step: 0,
-                total_steps: 0,
-                status_line: self.dev_scenario_status.clone(),
-            });
+        if !self.benchmark_clean_overlays {
+            if let Some(cs) = &self.active_cutscene {
+                snap.dev_scenario_banner = Some(DevScenarioBanner {
+                    running: !cs.finished,
+                    error: false,
+                    name: cs.def.title.to_owned(),
+                    current_step: cs.current_segment,
+                    total_steps: cs.total_segments,
+                    status_line: cs.status_line(),
+                });
+            } else if let Some((name, runner)) = &self.dev_scenario_runner {
+                snap.dev_scenario_banner = Some(DevScenarioBanner {
+                    running: !runner.finished,
+                    error: self.dev_scenario_error,
+                    name: name.clone(),
+                    current_step: runner.ip,
+                    total_steps: runner.script.steps.len(),
+                    status_line: self.dev_scenario_status.clone(),
+                });
+            } else if !self.dev_scenario_status.is_empty() {
+                snap.dev_scenario_banner = Some(DevScenarioBanner {
+                    running: false,
+                    error: self.dev_scenario_error,
+                    name: String::new(),
+                    current_step: 0,
+                    total_steps: 0,
+                    status_line: self.dev_scenario_status.clone(),
+                });
+            }
         }
 
         // Retail 22-row F1 control list (`ShellControlsScreen` `game_shell.cpp:4257-4262`),

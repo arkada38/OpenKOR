@@ -210,6 +210,17 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_atmospheric_fog_update: Option<bool>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
+    /// Pending transient `F11` multi-view render debug mask (`<= 4` active modes), applied on next `render()`.
+    pub(in crate::live_game) pending_render_debug_mask: Option<u32>,
+    /// Launch-level CLI `--debug-view` mask preserved across menu-to-world `reset_transient_dev_state`.
+    pub(in crate::live_game) cli_render_debug_mask: u32,
+    /// Launch-level CLI `--magenta` clear mode preserved across world loads.
+    pub(in crate::live_game) cli_magenta_clear_mode: bool,
+    /// Pending `--magenta` diagnostic clear mode applied on next `render()`.
+    pub(in crate::live_game) pending_magenta_clear_mode: Option<bool>,
+    /// When `true` (offscreen `--benchmark` mode), suppresses live wall-clock Profiler HUD,
+    /// scenario banners, and `dev_menu.ini` 3D overlays for deterministic `img_hash` readback.
+    pub(in crate::live_game) benchmark_clean_overlays: bool,
     /// Pending transient `F11` A/B render-pass bypass switches, applied on next `render()`.
     pub(in crate::live_game) pending_dev_pass_bypass: Option<DevRenderPassBypass>,
     /// Multi-track hierarchical CPU+GPU frame profiler for `F11` Tab 6 and Profiler HUD.
@@ -584,6 +595,11 @@ impl LiveGameSession {
             pending_post_process_update: Some(init_post_process),
             pending_atmospheric_fog_update: Some(init_atmospheric_fog),
             pending_render_debug_view: None,
+            pending_render_debug_mask: None,
+            cli_render_debug_mask: 0,
+            cli_magenta_clear_mode: false,
+            pending_magenta_clear_mode: None,
+            benchmark_clean_overlays: false,
             pending_dev_pass_bypass: None,
             profiler: FrameProfiler::new(),
             pending_reload_materials: false,
@@ -643,9 +659,12 @@ impl LiveGameSession {
     }
 
     /// Resets all world-scoped transient developer flags (dev menu state, A/B render-pass
-    /// bypasses, debug view, auto-cab reload, and profiler freeze) across unload/reload paths.
+    /// bypasses, debug view/mask, freeze modes, auto-cab reload, and profiler freeze) across
+    /// unload/reload paths.
     pub(super) fn reset_transient_dev_state(&mut self) {
-        let reenabled_csm = self.renderer.dev_render_overrides.disable_shadow_csm;
+        let reenabled_csm = self.renderer.dev_render_overrides.disable_shadow_csm
+            || self.renderer.dev_render_overrides.freeze_csm;
+        let reenabled_env = self.renderer.dev_render_overrides.freeze_env_probe;
         self.ui.dev_menu.on_world_unloaded();
         self.dev_cabin_auto_reload = false;
         self.dev_cabin_auto_reload_accum_secs = 0.0;
@@ -653,9 +672,117 @@ impl LiveGameSession {
         if reenabled_csm {
             self.renderer.invalidate_shadow_caches();
         }
+        if reenabled_env {
+            self.renderer.invalidate_env_probe_cache();
+        }
         self.pending_dev_pass_bypass = Some(DevRenderPassBypass::default());
         self.profiler.set_frozen(false);
-        self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
+        self.pending_render_debug_view = None;
+        if self.cli_render_debug_mask != 0 {
+            self.ui
+                .dev_menu
+                .set_render_debug_mask(self.cli_render_debug_mask);
+        }
+        self.pending_render_debug_mask = Some(self.ui.dev_menu.render_debug_mask);
+        if self.cli_magenta_clear_mode {
+            self.pending_magenta_clear_mode = Some(true);
+        }
+    }
+
+    /// Starts a built-in showcase/benchmark cutscene immediately, synchronizing streaming and
+    /// resetting presentation wetness/probe/shadow caches cleanly.
+    pub fn start_builtin_cutscene(&mut self, def: super::cutscenes::CutsceneDef) {
+        if self.photo_mode.active {
+            self.exit_photo_mode();
+        }
+        self.free_cam.active = false;
+        self.dev_scenario_runner = None;
+        let player_pos = self.player_truck_world_pos();
+        let cs = CutscenePlayer::start(def, player_pos);
+        let start_pos = cs.cam.pos;
+        self.dev_scenario_error = false;
+        self.dev_scenario_status = cs.status_line();
+        self.active_cutscene = Some(cs);
+        self.touch_cam.clear();
+        self.ui.dev_menu.open = false;
+        self.last_stream_cam_pos = None;
+        self.sync_streaming_around(start_pos);
+        self.renderer.surface_wetness.snap_next();
+        self.renderer.invalidate_env_probe_cache();
+        self.renderer.invalidate_shadow_caches();
+    }
+
+    /// Returns `true` when an active built-in cutscene has finished playing.
+    #[must_use]
+    pub fn is_cutscene_finished(&self) -> bool {
+        self.active_cutscene.as_ref().is_none_or(|cs| cs.finished)
+    }
+
+    /// Enables clean deterministic overlay suppression for offscreen `--benchmark` runs
+    /// (hides live wall-clock Profiler HUD, scenario banners, and `dev_menu.ini` 3D overlays
+    /// while preserving on-screen debug tile legends when `--debug-view` is active).
+    pub fn set_benchmark_clean_overlays(&mut self, enabled: bool) {
+        self.benchmark_clean_overlays = enabled;
+        if enabled {
+            self.ui.dev_menu.open = false;
+            self.ui
+                .dev_menu
+                .set_profiler_hud(openkor_ui::ProfilerHudMode::Off);
+            self.ui.dev_menu.world_traffic = false;
+            self.ui.dev_menu.world_lights = false;
+            self.ui.dev_menu.world_boxes = false;
+            self.ui.dev_menu.world_shadow_frusta = false;
+            self.ui.dev_menu.selected_light_slot = None;
+        }
+    }
+
+    /// Sets the transient multi-view `RenderDebugMask` (`<= 4` active modes) for both UI tile
+    /// legends and the upcoming `RenderEngine` render pass.
+    pub fn set_render_debug_mask(&mut self, mask: u32) {
+        self.ui.dev_menu.set_render_debug_mask(mask);
+        self.pending_render_debug_view = None;
+        self.pending_render_debug_mask = Some(self.ui.dev_menu.render_debug_mask);
+    }
+
+    /// Applies launch-level CLI `--debug-view` / `--magenta` options for interactive runs,
+    /// preserving them across front-end-to-world `reset_transient_dev_state` transitions while
+    /// still allowing live toggling via `F11`.
+    pub fn set_cli_debug_options(&mut self, debug_view_mask: u32, magenta_clear_mode: bool) {
+        if debug_view_mask != 0 {
+            self.set_render_debug_mask(debug_view_mask);
+            self.cli_render_debug_mask = self.ui.dev_menu.render_debug_mask;
+        }
+        if magenta_clear_mode {
+            self.cli_magenta_clear_mode = true;
+            self.pending_magenta_clear_mode = Some(true);
+        }
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a simulation state hash for offscreen GPU harness
+    /// regression comparisons (tick, player pos/vel/yaw, camera pos, active vehicle count).
+    #[must_use]
+    pub fn deterministic_state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&self.host.env.queue_tick.to_le_bytes());
+        let ppos = self.player_truck_world_pos();
+        mix(&ppos.x.to_bits().to_le_bytes());
+        mix(&ppos.y.to_bits().to_le_bytes());
+        mix(&ppos.z.to_bits().to_le_bytes());
+        if let Some(ref cs) = self.active_cutscene {
+            mix(&cs.cam.pos.x.to_bits().to_le_bytes());
+            mix(&cs.cam.pos.y.to_bits().to_le_bytes());
+            mix(&cs.cam.pos.z.to_bits().to_le_bytes());
+            mix(&cs.elapsed_secs.to_bits().to_le_bytes());
+        }
+        let active_veh = self.host.world.core.vehicles.iter_active().count() as u32;
+        mix(&active_veh.to_le_bytes());
+        h
     }
 
     /// Returns the currently active or requested decoupled 3D internal render scale (`0.50..=1.50`).
@@ -2229,7 +2356,9 @@ impl LiveGameSession {
             if let Some(pos) = next_cam_pos {
                 self.sync_streaming_around(pos);
             }
-            if let Some(msg) = finished_summary {
+            if let Some(msg) = finished_summary
+                && !self.benchmark_clean_overlays
+            {
                 self.active_cutscene = None;
                 self.last_stream_cam_pos = None;
                 self.host.env.scene.clear_free_cam_modules();
@@ -3033,7 +3162,18 @@ impl LiveGameSession {
                 self.needs_scene_grab = true;
             }
         }
-        if let Some(dbg_view) = self.pending_render_debug_view.take() {
+        if let Some(magenta) = self.pending_magenta_clear_mode.take() {
+            engine.set_magenta_clear_mode(magenta);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        if let Some(dbg_mask) = self.pending_render_debug_mask.take() {
+            engine.set_render_debug_mask(dbg_mask);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        } else if let Some(dbg_view) = self.pending_render_debug_view.take() {
             engine.set_render_debug_view(dbg_view);
             if self.was_frozen_backdrop {
                 self.needs_scene_grab = true;
@@ -3145,6 +3285,15 @@ impl LiveGameSession {
         let mut batches = 0usize;
         if self.world_loaded && !self.ui.is_front_end() {
             self.renderer.top_hud = self.ui.options.top_hud;
+            self.renderer.want_cluster_stats = !self.benchmark_clean_overlays
+                && self.ui.dev_menu.open
+                && self.ui.dev_menu.tab == openkor_ui::DevMenuTab::Render;
+            self.renderer.want_light_rows = !self.benchmark_clean_overlays
+                && (self.ui.dev_menu.open
+                    || self.ui.dev_menu.world_lights
+                    || self.ui.dev_menu.selected_light_slot.is_some());
+            self.renderer.want_vehicle_boxes =
+                !self.benchmark_clean_overlays && self.ui.dev_menu.world_boxes;
             if !frozen || self.needs_scene_grab || !engine.has_grabbed_scene() {
                 let (override_cam, env_override) = if self.photo_mode.active {
                     (Some(&self.photo_mode.cam), self.photo_mode.env_override())

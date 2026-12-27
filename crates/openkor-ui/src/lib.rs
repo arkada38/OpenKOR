@@ -28,7 +28,10 @@ pub use achievements::{
     draw_achievement_toast,
 };
 pub use controller::UiController;
-pub use dev_menu::{DevBookmark, DevMenuState, DevMenuTab, RenderDebugView};
+pub use dev_menu::{
+    DevBookmark, DevMenuState, DevMenuTab, MAX_RENDER_DEBUG_TILES, RenderDebugView,
+    render_debug_mask_tiles,
+};
 pub use draw_list::{
     LogicalCanvas, TextAlign, TextBaseline, UiColor, UiDrawCmd, UiDrawList, UiFontId, UiImageRef,
     UiPackId, UiRect, letterbox_4x3, normalize_res_asset_name,
@@ -39,15 +42,15 @@ pub use economy::{
     icon_digital_bytes,
 };
 pub use hud::{
-    ActiveOrderHud, CarListRow, ContextPanelSnapshot, DevCatalogRow, DevLightInspectRow,
-    DevProjectedLabel, DevRenderOverrides, DevScenarioBanner, FramePhaseBreakdown,
-    FrameProfileSnapshot, GpuTimelineSpan, HudLightsData, HudSnapshot, HudState, MapMode,
-    MapObstacle, MapPresentKind, MapPresentMarker, MapRoadSegment, MapServiceKind, MapServiceNode,
-    MapTownMarker, MapVehicleMarker, NoticeCardSnapshot, PassProfileRow, PassTimingEntry,
-    PhotoModeOverlay, ProfileScopeSample, ProfileTrackId, ProfilerHudMode, ProfilerResourceStats,
-    PromptKeyBindings, RadioPagerState, ReplayHudSnapshot, ScoreRow, SideMirrorOverlay,
-    TopDashBarLayout, TopHudConfig, TownBoardRow, bind_key_hints, draw_car_list_rows, draw_hud,
-    top_dash_bar_layout_ex,
+    ActiveOrderHud, CarListRow, ContextPanelSnapshot, DevCatalogRow, DevClusterLightStats,
+    DevLightInspectRow, DevProjectedLabel, DevProjectedLine, DevRenderOverrides, DevScenarioBanner,
+    FramePhaseBreakdown, FrameProfileSnapshot, GpuTimelineSpan, HudLightsData, HudSnapshot,
+    HudState, MapMode, MapObstacle, MapPresentKind, MapPresentMarker, MapRoadSegment,
+    MapServiceKind, MapServiceNode, MapTownMarker, MapVehicleMarker, NoticeCardSnapshot,
+    PassProfileRow, PassTimingEntry, PhotoModeOverlay, ProfileScopeSample, ProfileTrackId,
+    ProfilerHudMode, ProfilerResourceStats, PromptKeyBindings, RadioPagerState, ReplayHudSnapshot,
+    ScoreRow, SideMirrorOverlay, TopDashBarLayout, TopHudConfig, TownBoardRow, bind_key_hints,
+    draw_car_list_rows, draw_hud, top_dash_bar_layout_ex,
 };
 pub use input::{
     GamepadNav, MultiplayerStartOptions, ReplayCommand, SinglePlayerStartOptions,

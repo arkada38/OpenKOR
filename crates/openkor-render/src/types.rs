@@ -125,6 +125,9 @@ pub struct PassStoreStats {
     pub instanced_draw_calls_3d: u32,
     /// Total 3D and shadow instances drawn (`sum(instance_count)` across `draw_calls_3d`).
     pub instances_drawn_3d: u32,
+    /// Main HDR/LDR color clears issued during the flush (excluding `ResolveHdrToLdr`'s
+    /// fullscreen-overwrite `LoadOp::Clear`).
+    pub color_clears: u32,
 }
 
 impl PassStoreStats {
@@ -150,6 +153,7 @@ impl PassStoreStats {
         self.instances_drawn_3d = self
             .instances_drawn_3d
             .saturating_add(other.instances_drawn_3d);
+        self.color_clears = self.color_clears.saturating_add(other.color_clears);
     }
 }
 
@@ -161,6 +165,8 @@ pub struct DevRenderPassBypass {
     pub disable_ssr: bool,
     pub disable_bloom: bool,
     pub disable_fxaa: bool,
+    /// Suppresses EnvProbe cubemap fallback on reflective surfaces so SSR misses render black.
+    pub ssr_only: bool,
 }
 
 /// Per-frame GPU resource, pass-store, and target VRAM telemetry reported by
@@ -1112,10 +1118,55 @@ pub enum RenderDebugView {
     Normals = 7,
     SSRConfidence = 8,
     AmbientOcclusion = 9,
+    Overexposure = 10,
 }
 
 impl RenderDebugView {
-    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> AmbientOcclusion -> Off`.
+    /// All active (non-`Off`) debug views in canonical ascending discriminant order.
+    pub const ALL_ACTIVE: [Self; 10] = [
+        Self::LightClusterHeatmap,
+        Self::LinearDepth,
+        Self::ShadowCascades,
+        Self::ShadowAtlas,
+        Self::PuddleMask,
+        Self::Roughness,
+        Self::Normals,
+        Self::SSRConfidence,
+        Self::AmbientOcclusion,
+        Self::Overexposure,
+    ];
+
+    /// Bitmask value (`1 << (self as u32)`) for active views, or `0` for `Off`.
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            other => 1u32 << (other as u32),
+        }
+    }
+
+    /// Converts a raw discriminant (`0..=10`) back into [`RenderDebugView`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Off),
+            1 => Some(Self::LightClusterHeatmap),
+            2 => Some(Self::LinearDepth),
+            3 => Some(Self::ShadowCascades),
+            4 => Some(Self::ShadowAtlas),
+            5 => Some(Self::PuddleMask),
+            6 => Some(Self::Roughness),
+            7 => Some(Self::Normals),
+            8 => Some(Self::SSRConfidence),
+            9 => Some(Self::AmbientOcclusion),
+            10 => Some(Self::Overexposure),
+            _ => None,
+        }
+    }
+
+    /// Cycles `Off -> LightClusterHeatmap -> LinearDepth -> ShadowCascades -> ShadowAtlas -> PuddleMask -> Roughness -> Normals -> SSRConfidence -> AmbientOcclusion -> Overexposure -> Off`.
     #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
@@ -1129,9 +1180,179 @@ impl RenderDebugView {
             Self::Roughness => Self::Normals,
             Self::Normals => Self::SSRConfidence,
             Self::SSRConfidence => Self::AmbientOcclusion,
-            Self::AmbientOcclusion => Self::Off,
+            Self::AmbientOcclusion => Self::Overexposure,
+            Self::Overexposure => Self::Off,
         }
     }
+}
+
+/// Maximum number of simultaneous render debug tiles (`1` fullscreen, `2` `2×1`, `3..=4` `2×2`).
+pub const MAX_RENDER_DEBUG_TILES: usize = 4;
+
+/// Canonical decoded multi-view render debug selection packed from a `u32` bitmask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RenderDebugTiles {
+    /// Sanitized bitmask containing at most `4` valid active [`RenderDebugView`] bits.
+    pub mask: u32,
+    /// Active tile count (`0..=4`).
+    pub count: u32,
+    /// Active views in canonical ascending discriminant order (unused slots are [`RenderDebugView::Off`]).
+    pub views: [RenderDebugView; MAX_RENDER_DEBUG_TILES],
+}
+
+impl RenderDebugTiles {
+    /// Decodes a `u32` bitmask into up to `4` tiles in deterministic ascending enum order.
+    #[must_use]
+    pub const fn from_mask(raw_mask: u32) -> Self {
+        let mut views = [RenderDebugView::Off; MAX_RENDER_DEBUG_TILES];
+        let mut count = 0usize;
+        let mut clean_mask = 0u32;
+        let mut i = 0usize;
+        while i < RenderDebugView::ALL_ACTIVE.len() {
+            let v = RenderDebugView::ALL_ACTIVE[i];
+            let bit = v.bit();
+            if (raw_mask & bit) != 0 && count < MAX_RENDER_DEBUG_TILES {
+                views[count] = v;
+                clean_mask |= bit;
+                count += 1;
+            }
+            i += 1;
+        }
+        Self {
+            mask: clean_mask,
+            count: count as u32,
+            views,
+        }
+    }
+
+    /// Constructs a `0`-tile (`Off`) or `1`-tile fullscreen selection from a single view.
+    #[inline]
+    #[must_use]
+    pub const fn from_single(view: RenderDebugView) -> Self {
+        Self::from_mask(view.bit())
+    }
+
+    /// Returns `true` when no debug view is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the first active view (or [`RenderDebugView::Off`] when empty).
+    #[inline]
+    #[must_use]
+    pub const fn primary_view(self) -> RenderDebugView {
+        if self.count == 0 {
+            RenderDebugView::Off
+        } else {
+            self.views[0]
+        }
+    }
+
+    /// Packs the 4 tile view discriminants into `v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)`.
+    #[inline]
+    #[must_use]
+    pub const fn packed_views(self) -> u32 {
+        (self.views[0] as u32)
+            | ((self.views[1] as u32) << 8)
+            | ((self.views[2] as u32) << 16)
+            | ((self.views[3] as u32) << 24)
+    }
+
+    /// Returns `true` if `view` is present in any active tile.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, view: RenderDebugView) -> bool {
+        let bit = view.bit();
+        bit != 0 && (self.mask & bit) != 0
+    }
+
+    /// Returns the `0..4` tile slot index assigned to `view`, if present.
+    #[inline]
+    #[must_use]
+    pub const fn tile_index_of(self, view: RenderDebugView) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.count as usize {
+            if self.views[i] as u32 == view as u32 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Returns `true` if at least one quadrant renders normal wet-road SSR shading
+    /// (`Off` / empty 4th tile on 3-tile grid, `ShadowAtlas`, or `Overexposure`).
+    #[inline]
+    #[must_use]
+    pub const fn any_normal_ssr_tile(self) -> bool {
+        if self.count == 0 || self.count == 3 {
+            return true;
+        }
+        self.contains(RenderDebugView::ShadowAtlas) || self.contains(RenderDebugView::Overexposure)
+    }
+
+    /// Returns pixel rectangle `(x, y, w, h)` for `tile_idx` inside a `(width, height)` target.
+    #[inline]
+    #[must_use]
+    pub const fn tile_pixel_rect(
+        self,
+        tile_idx: usize,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32, u32, u32) {
+        const fn at_least_one(v: u32) -> u32 {
+            if v == 0 { 1 } else { v }
+        }
+        let w = at_least_one(width);
+        let h = at_least_one(height);
+        if self.count <= 1 {
+            (0, 0, w, h)
+        } else if self.count == 2 {
+            let half_w = w / 2;
+            if tile_idx == 0 {
+                (0, 0, at_least_one(half_w), h)
+            } else {
+                (half_w, 0, at_least_one(w.saturating_sub(half_w)), h)
+            }
+        } else {
+            let half_w = w / 2;
+            let half_h = h / 2;
+            let col = tile_idx & 1;
+            let row = (tile_idx >> 1) & 1;
+            let x = if col == 0 { 0 } else { half_w };
+            let y = if row == 0 { 0 } else { half_h };
+            let tw = if col == 0 {
+                at_least_one(half_w)
+            } else {
+                at_least_one(w.saturating_sub(half_w))
+            };
+            let th = if row == 0 {
+                at_least_one(half_h)
+            } else {
+                at_least_one(h.saturating_sub(half_h))
+            };
+            (x, y, tw, th)
+        }
+    }
+}
+
+/// Deterministic CPU analytical telemetry mirroring `light_cull.wgsl` (`16×8×24`, `63`/cluster).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterLightStats {
+    /// Number of frustum clusters containing at least 1 local light (out of `3,072`).
+    pub active_clusters: u32,
+    /// Total written light-index entries across all clusters (capped at `63` per cluster).
+    pub total_assignments: u32,
+    /// Highest uncapped light count matching any single cluster (`> 63` indicates saturation).
+    pub peak_lights_per_cluster: u32,
+    /// Number of clusters whose matching local lights exceeded `63`.
+    pub overflow_clusters: u32,
+    /// Total light-cluster hits dropped by the `63`-light-per-cluster limit.
+    pub dropped_assignments: u32,
+    /// Number of frustum clusters intersected by each input `local_lights[i]` (uncapped).
+    pub light_cluster_hits: Vec<u32>,
 }
 
 /// Parameters for [`crate::RenderEngine::begin_clustered_view`], defining one Clustered Forward+
@@ -1539,12 +1760,42 @@ mod phase5_type_tests {
             RenderDebugView::Normals,
             RenderDebugView::SSRConfidence,
             RenderDebugView::AmbientOcclusion,
+            RenderDebugView::Overexposure,
             RenderDebugView::Off,
         ];
         for exp in expected {
             v = v.next();
             assert_eq!(v, exp);
         }
+
+        // RenderDebugTiles caps at 4 active views in ascending canonical enum order.
+        let raw_mask = RenderDebugView::Overexposure.bit()
+            | RenderDebugView::Normals.bit()
+            | RenderDebugView::LinearDepth.bit()
+            | RenderDebugView::PuddleMask.bit()
+            | RenderDebugView::AmbientOcclusion.bit();
+        let tiles = RenderDebugTiles::from_mask(raw_mask);
+        assert_eq!(tiles.count, 4);
+        assert_eq!(
+            tiles.views,
+            [
+                RenderDebugView::LinearDepth,
+                RenderDebugView::PuddleMask,
+                RenderDebugView::Normals,
+                RenderDebugView::AmbientOcclusion,
+            ]
+        );
+        assert!(!tiles.contains(RenderDebugView::Overexposure));
+        assert_eq!(tiles.tile_pixel_rect(0, 100, 80), (0, 0, 50, 40));
+        assert_eq!(tiles.tile_pixel_rect(3, 100, 80), (50, 40, 50, 40));
+
+        let two = RenderDebugTiles::from_mask(
+            RenderDebugView::Normals.bit() | RenderDebugView::Overexposure.bit(),
+        );
+        assert_eq!(two.count, 2);
+        assert_eq!(two.tile_pixel_rect(0, 100, 80), (0, 0, 50, 80));
+        assert_eq!(two.tile_pixel_rect(1, 100, 80), (50, 0, 50, 80));
+        assert!(two.any_normal_ssr_tile());
     }
 
     #[test]

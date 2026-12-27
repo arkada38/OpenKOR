@@ -9281,6 +9281,7 @@ fn dev_pass_bypass_preserves_targets_and_resource_stats_accumulate_multi_flush()
         disable_ssr: true,
         disable_bloom: true,
         disable_fxaa: true,
+        ssr_only: false,
     });
     assert!(!engine.effective_prepass_active());
     assert!(!engine.effective_ao_active());
@@ -9444,4 +9445,259 @@ fn dry_wet_ssr_frame_predicates_preserve_targets_and_reset_history_without_prepa
     engine.set_render_debug_view(RenderDebugView::Off);
     assert!(!engine.effective_ssr_frame_active());
     assert!(engine.has_ssr_targets());
+}
+
+#[test]
+fn overexposure_tiled_debug_mask_ssr_only_and_magenta_clear_mode() {
+    let cfg = RenderConfig {
+        width: 128,
+        height: 128,
+        msaa_samples: 1,
+        ..RenderConfig::default()
+    };
+    let mut engine = RenderEngine::new_offscreen(cfg).expect("offscreen RenderEngine");
+    engine.set_reflection_quality(ReflectionQuality::High);
+    engine.set_bloom_enabled(true);
+    engine.set_fxaa_enabled(true);
+
+    let id_mat = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let full_quad = |z: f32, col: [u8; 4]| -> [Vertex3D; 6] {
+        let v = |x, y| Vertex3D {
+            pos: [x, y, z],
+            normal: [0.0, 0.0, 1.0],
+            color: col,
+            ..Default::default()
+        };
+        [
+            v(-1.0, -1.0),
+            v(1.0, -1.0),
+            v(1.0, 1.0),
+            v(-1.0, -1.0),
+            v(1.0, 1.0),
+            v(-1.0, 1.0),
+        ]
+    };
+    let read_px = |eng: &mut RenderEngine, x: u32, y: u32| -> [u8; 4] {
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        eng.readback(
+            ReadbackSource::Scene,
+            None,
+            &mut rgba,
+            128,
+            128,
+            128 * 4,
+            ReadbackFormat::Rgba8,
+        )
+        .expect("readback");
+        let idx = ((y * 128 + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+
+    // 1. Overexposure (`10`) preserves Pass-5 `POST_FLAG_BLOOM_ACTIVE` emissive gain (> 1.0)
+    // and maps linear HDR peaks to distinct grayscale (<1), yellow (1..2), orange (2..4),
+    // red (4..8), and violet (>8) bands.
+    engine.set_render_debug_view(RenderDebugView::Overexposure);
+    assert!(!engine.effective_bloom_active());
+    assert!(engine.effective_bloom_emissive_gain_active());
+
+    let mut st_em = Draw3DState {
+        has_normal: true,
+        lighting_enable: false,
+        z_enable: true,
+        z_write_enable: true,
+        z_func: CompareFunc::LessEqual,
+        cull_mode: CullMode::None,
+        primitive: PrimitiveType::TriangleList,
+        world_matrix: id_mat,
+        view_matrix: id_mat,
+        proj_matrix: id_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        ..Default::default()
+    };
+    st_em.semantic_material.flags = SurfaceFlags::EMISSIVE;
+
+    // Peak = 0.5 -> grayscale (R == G == B)
+    st_em.semantic_material.emissive_gain = 1.0;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st_em, &full_quad(0.5, [140, 140, 140, 255]), None)
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let p_lo = read_px(&mut engine, 64, 64);
+    assert!(
+        (p_lo[0] as i32 - p_lo[1] as i32).abs() <= 2
+            && (p_lo[1] as i32 - p_lo[2] as i32).abs() <= 2,
+        "peak <= 1.0 should render grayscale, got {p_lo:?}"
+    );
+
+    // Peak = 6.0 (white * emissive_gain 6.0) -> red band (high R, low G, low B)
+    st_em.semantic_material.emissive_gain = 6.0;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st_em, &full_quad(0.5, [255, 255, 255, 255]), None)
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let p_red = read_px(&mut engine, 64, 64);
+    assert!(
+        p_red[0] > 200 && p_red[1] < 60 && p_red[2] < 60,
+        "peak in 4..8 should render red overexposure band, got {p_red:?}"
+    );
+
+    // 2. 2-tile RenderDebugMask (`Normals | Overexposure`): left half renders +Z normal blue
+    // (`(0.5, 0.5, 1.0)`), right half renders Overexposure red band in a single pass.
+    engine.set_render_debug_mask(
+        RenderDebugView::Normals.bit() | RenderDebugView::Overexposure.bit(),
+    );
+    assert_eq!(engine.render_debug_tiles().count, 2);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st_em, &full_quad(0.5, [255, 255, 255, 255]), None)
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let left_tile = read_px(&mut engine, 24, 64);
+    let right_tile = read_px(&mut engine, 104, 64);
+    assert!(
+        left_tile[2] > 200 && right_tile[0] > 200 && right_tile[2] < 60,
+        "2-tile split mismatch: left(Normals)={left_tile:?} right(Overexposure)={right_tile:?}"
+    );
+
+    // 3. 4-tile RenderDebugMask (`LinearDepth | PuddleMask | Normals | Overexposure`) renders
+    // without validation error and preserves distinct quadrant outputs.
+    engine.set_render_debug_mask(
+        RenderDebugView::LinearDepth.bit()
+            | RenderDebugView::PuddleMask.bit()
+            | RenderDebugView::Normals.bit()
+            | RenderDebugView::Overexposure.bit(),
+    );
+    assert_eq!(engine.render_debug_tiles().count, 4);
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st_em, &full_quad(0.5, [255, 255, 255, 255]), None)
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let br_tile = read_px(&mut engine, 104, 104);
+    assert!(
+        br_tile[0] > 200 && br_tile[2] < 60,
+        "4-tile bottom-right Overexposure mismatch: {br_tile:?}"
+    );
+
+    // 4. `ssr_only` at `render_debug_mask == 0` suppresses EnvProbe cubemap fallback on water.
+    engine.set_render_debug_mask(0);
+    // Paint a bright white EnvProbe cubemap on all 6 faces.
+    for face in 0..6u8 {
+        engine.begin_env_probe_face(face, [1.0, 1.0, 1.0, 1.0]);
+        engine.end_env_probe_face();
+    }
+    engine.flush();
+
+    let mut st_water = st_em.clone();
+    st_water.semantic_material.flags = SurfaceFlags::IS_WATER;
+    st_water.semantic_material.emissive_gain = 0.0;
+    engine.set_dev_pass_bypass(DevRenderPassBypass::default());
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st_water, &full_quad(0.5, [20, 40, 60, 255]), None)
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let water_with_env = read_px(&mut engine, 64, 64);
+
+    engine.set_dev_pass_bypass(DevRenderPassBypass {
+        ssr_only: true,
+        ..DevRenderPassBypass::default()
+    });
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine
+        .draw_3d(&st_water, &full_quad(0.5, [20, 40, 60, 255]), None)
+        .unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let water_ssr_only = read_px(&mut engine, 64, 64);
+    assert!(
+        water_ssr_only[0] + 10 < water_with_env[0],
+        "ssr_only must suppress bright EnvProbe reflection fallback: with_env={water_with_env:?} ssr_only={water_ssr_only:?}"
+    );
+    engine.set_dev_pass_bypass(DevRenderPassBypass::default());
+
+    // 5. `--magenta` clear mode: overrides main HDR clear to unbled vivid magenta (suppressing
+    // Bloom & FXAA), increments `color_clears`, and restores normal black clear when disabled.
+    engine.set_magenta_clear_mode(true);
+    assert!(!engine.effective_bloom_active());
+    assert!(!engine.effective_fxaa_active());
+    let left_half_quad = [
+        Vertex3D {
+            pos: [-1.0, -1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [40, 180, 40, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.0, -1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [40, 180, 40, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.0, 1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [40, 180, 40, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [-1.0, -1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [40, 180, 40, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.0, 1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [40, 180, 40, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [-1.0, 1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [40, 180, 40, 255],
+            ..Default::default()
+        },
+    ];
+    let mut st_plain = st_em;
+    st_plain.semantic_material.flags = SurfaceFlags::NONE;
+    st_plain.semantic_material.emissive_gain = 0.0;
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&st_plain, &left_half_quad, None).unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    assert!(engine.last_flush_stats().color_clears >= 1);
+    let covered = read_px(&mut engine, 32, 64);
+    let untouched = read_px(&mut engine, 96, 64);
+    assert!(
+        untouched[0] >= 250 && untouched[1] <= 5 && untouched[2] >= 250,
+        "untouched pixel under magenta clear mode must be unbled magenta, got {untouched:?}"
+    );
+    assert!(
+        covered[1] > 100 && covered[0] < 40 && covered[2] < 40,
+        "covered pixel must keep normal green shading without magenta bloom halo, got {covered:?}"
+    );
+
+    engine.set_magenta_clear_mode(false);
+    assert!(engine.effective_bloom_active());
+    assert!(engine.effective_fxaa_active());
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.0, 0.0, 0.0, 1.0], 1.0, None);
+    engine.draw_3d(&st_plain, &left_half_quad, None).unwrap();
+    engine.resolve_hdr_to_ldr();
+    engine.flush();
+    let restored = read_px(&mut engine, 96, 64);
+    assert!(
+        restored[0] <= 5 && restored[1] <= 5 && restored[2] <= 5,
+        "disabling magenta clear mode must restore black clear, got {restored:?}"
+    );
 }

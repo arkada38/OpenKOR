@@ -743,6 +743,8 @@ pub(super) struct ClusteredFrameLights {
     pub(super) directional_lights: Vec<LightDesc>,
     /// Dynamic world local lights (fader, FX flashes, pump fires, vehicle lights).
     pub(super) dynamic_lights: Vec<LightDesc>,
+    /// Origin label parallel to `dynamic_lights` for Tab 5 Light Inspector.
+    pub(super) dynamic_origins: Vec<&'static str>,
     /// Parallel spotlight shadow key per `dynamic_lights` entry (`Some` for forward vehicle headlights).
     pub(super) dynamic_shadow_keys: Vec<Option<SpotShadowKey>>,
     /// Merged virtual headlight shadow projector candidates (1 per vehicle with active headlights).
@@ -1402,6 +1404,7 @@ impl LiveWorldRenderer {
                 is_player,
                 is_player_trailer,
                 inst_node,
+                physics_world_mat: body.item.mat500,
                 visual_world_mat,
                 wheel_mats,
                 wheel_count,
@@ -2214,6 +2217,8 @@ impl LiveWorldRenderer {
         }
 
         let mut dynamic_lights: Vec<LightDesc> = Vec::with_capacity(vehicle_items.len() * 4 + 8);
+        let mut dynamic_origins: Vec<&'static str> =
+            Vec::with_capacity(vehicle_items.len() * 4 + 8);
         let mut dynamic_shadow_keys: Vec<Option<SpotShadowKey>> =
             Vec::with_capacity(vehicle_items.len() * 4 + 8);
         let mut spot_candidates: Vec<SpotShadowCandidate> = Vec::with_capacity(vehicle_items.len());
@@ -2237,6 +2242,7 @@ impl LiveWorldRenderer {
                 {
                     let mapped = map_scene_light(&desc);
                     dynamic_lights.push(mapped);
+                    dynamic_origins.push("Фейдер");
                     dynamic_shadow_keys.push(None);
                     cab_dynamic_lights.push(mapped);
                 }
@@ -2266,6 +2272,7 @@ impl LiveWorldRenderer {
                     shadow_strength: 0.0,
                 };
                 dynamic_lights.push(ld);
+                dynamic_origins.push("Вспышка");
                 dynamic_shadow_keys.push(None);
                 cab_dynamic_lights.push(ld);
             }
@@ -2291,6 +2298,7 @@ impl LiveWorldRenderer {
                     shadow_strength: 0.0,
                 };
                 dynamic_lights.push(ld);
+                dynamic_origins.push("Огонь");
                 dynamic_shadow_keys.push(None);
                 cab_dynamic_lights.push(ld);
             }
@@ -2375,7 +2383,20 @@ impl LiveWorldRenderer {
                     veh_headlights[veh_hl_count] = light;
                     veh_hl_count += 1;
                 }
+                let origin = match vl.role {
+                    VehicleLightRole::HeadlightLeft | VehicleLightRole::HeadlightRight => {
+                        if item.is_player {
+                            "Фара(иг)"
+                        } else {
+                            "Фара"
+                        }
+                    }
+                    VehicleLightRole::TailBrake => "Стоп",
+                    VehicleLightRole::Reverse => "З.ход",
+                    VehicleLightRole::Siren => "Маяк",
+                };
                 dynamic_lights.push(light);
+                dynamic_origins.push(origin);
                 dynamic_shadow_keys.push(is_headlight.then_some(veh_shadow_key));
                 if !item.is_player || !is_headlight {
                     cab_dynamic_lights.push(light);
@@ -2414,6 +2435,7 @@ impl LiveWorldRenderer {
             ground_ambient,
             directional_lights,
             dynamic_lights,
+            dynamic_origins,
             dynamic_shadow_keys,
             spot_candidates,
             spot_assignments: BTreeMap::new(),
@@ -4994,8 +5016,33 @@ impl LiveWorldRenderer {
         });
 
         if self.shadow_quality == ShadowQuality::Off || plan.uniforms.shadow_meta[2] == 0 {
+            self.last_csm_boxes.clear();
             engine.set_csm_shadow_uniforms(&plan.uniforms);
             return Ok(());
+        }
+
+        // Capture world-space 8-corner ortho bounds for each active cascade (`F11` 3D CSM wireframe).
+        self.last_csm_boxes.clear();
+        for task in plan.cascades.iter().take(plan.active_cascades) {
+            if let Some(inv_lvp) = openkor_render::shaders::invert_mat4_f64(&task.light_view_proj) {
+                let mut corners = [[0.0_f32; 3]; 8];
+                const NDC: [[f32; 3]; 8] = [
+                    [-1.0, -1.0, 0.0],
+                    [1.0, -1.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [-1.0, 1.0, 0.0],
+                    [-1.0, -1.0, 1.0],
+                    [1.0, -1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [-1.0, 1.0, 1.0],
+                ];
+                for (ci, &[nx, ny, nz]) in NDC.iter().enumerate() {
+                    let w = super::mul_mat4_col_major_vec4(&inv_lvp, [nx, ny, nz, 1.0]);
+                    let inv_w = if w[3].abs() > 1e-6 { 1.0 / w[3] } else { 1.0 };
+                    corners[ci] = [w[0] * inv_w, w[1] * inv_w, w[2] * inv_w];
+                }
+                self.last_csm_boxes.push(corners);
+            }
         }
 
         let map_cids: BTreeSet<ClusterId> = host

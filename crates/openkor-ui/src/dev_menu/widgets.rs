@@ -53,7 +53,7 @@ pub(crate) fn dm_toggle_pill(
     let prefix = if enabled { "+" } else { "x" };
     dl.text_clipped(
         UiFontId::Mono8x16,
-        r.x + 5.0,
+        r.x + 3.0,
         r.y + (r.h - 16.0) * 0.5,
         1.0,
         if enabled {
@@ -62,8 +62,8 @@ pub(crate) fn dm_toggle_pill(
             UiColor::rgba(255, 210, 200, 255)
         },
         TextAlign::Left,
-        (r.w - 8.0).max(8.0),
-        format!("{prefix} {label}"),
+        (r.w - 6.0).max(8.0),
+        format!("{prefix}{label}"),
     );
 }
 

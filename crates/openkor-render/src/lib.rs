@@ -61,6 +61,7 @@ pub use semantic_material::{
     MaterialOverrideRule, MaterialOverrides, SemanticMaterial, SurfaceClass, SurfaceFlags,
     is_retail_decal_name,
 };
+pub use shaders::compute_cluster_light_stats;
 pub use shadows::{
     BuiltCascade, CsmCameraBasis, CsmCascadeCache, CsmCascadeTask, CsmFramePlan, CsmPlanInput,
     CsmShadowUniforms, MAX_CSM_CASCADES, build_texel_snapped_cascade, compute_csm_strength,

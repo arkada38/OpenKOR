@@ -22,10 +22,13 @@
 //!   `F3`: toggle rear-view mirror   `F4`: next music track   `F6`: toggle music   `F7`: mute
 //!   `F8`: quicksave `.pl1`   `F9`: quickload `.pl1`   `Esc`: quit
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
+use openkor_app::live_game::{BUILTIN_CUTSCENES, find_builtin_cutscene};
 use openkor_app::{
     AppConfig, InteractiveGameApp, LiveGameConfig, LiveGameSession, WindowConfig,
     build_layered_host_vfs, run_app,
@@ -73,6 +76,14 @@ struct CliOptions {
     skip_menu: bool,
     headless_frames: Option<u64>,
     headless_ppm: Option<PathBuf>,
+    benchmark: Option<String>,
+    out_dir: Option<PathBuf>,
+    max_frames: Option<u64>,
+    shot_every: Option<u64>,
+    export_trace: bool,
+    no_readback: bool,
+    magenta: bool,
+    debug_view_mask: u32,
 }
 
 impl Default for CliOptions {
@@ -87,8 +98,60 @@ impl Default for CliOptions {
             skip_menu: false,
             headless_frames: None,
             headless_ppm: None,
+            benchmark: None,
+            out_dir: None,
+            max_frames: None,
+            shot_every: None,
+            export_trace: false,
+            no_readback: false,
+            magenta: false,
+            debug_view_mask: 0,
         }
     }
+}
+
+fn parse_debug_view_mask(raw: &str) -> Result<u32, String> {
+    let mut mask = 0u32;
+    let mut unique = 0usize;
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.is_empty() || raw.trim().is_empty() {
+        return Err("--debug-view requires 1..=4 comma-separated view names".to_owned());
+    }
+    for tok in parts {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return Err(format!("invalid empty token in --debug-view: '{raw}'"));
+        }
+        let view = match t.as_str() {
+            "clusters" => openkor_ui::RenderDebugView::LightClusterHeatmap,
+            "depth" => openkor_ui::RenderDebugView::LinearDepth,
+            "cascades" => openkor_ui::RenderDebugView::ShadowCascades,
+            "atlas" => openkor_ui::RenderDebugView::ShadowAtlas,
+            "puddles" => openkor_ui::RenderDebugView::PuddleMask,
+            "roughness" => openkor_ui::RenderDebugView::Roughness,
+            "normals" => openkor_ui::RenderDebugView::Normals,
+            "ssr" => openkor_ui::RenderDebugView::SSRConfidence,
+            "ao" => openkor_ui::RenderDebugView::AmbientOcclusion,
+            "overexposure" => openkor_ui::RenderDebugView::Overexposure,
+            _ => {
+                return Err(format!(
+                    "unknown --debug-view token '{t}' (expected one of: clusters, depth, cascades, atlas, puddles, roughness, normals, ssr, ao, overexposure)"
+                ));
+            }
+        };
+        let bit = view.bit();
+        if (mask & bit) == 0 {
+            unique += 1;
+            if unique > openkor_ui::MAX_RENDER_DEBUG_TILES {
+                return Err(format!(
+                    "--debug-view supports at most {} simultaneous views (got '{raw}')",
+                    openkor_ui::MAX_RENDER_DEBUG_TILES
+                ));
+            }
+            mask |= bit;
+        }
+    }
+    Ok(mask)
 }
 
 fn looks_like_retail_game_dir(dir: &Path) -> bool {
@@ -355,14 +418,72 @@ where
                         "--headless-render requires an output .ppm path".to_owned()
                     })?));
             }
+            "--benchmark" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--benchmark requires a cutscene id or 'list'".to_owned())?;
+                if v.trim().is_empty() {
+                    return Err("--benchmark requires a non-empty cutscene id or 'list'".to_owned());
+                }
+                opts.benchmark = Some(v);
+            }
+            "--out-dir" => {
+                opts.out_dir =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        "--out-dir requires a directory path".to_owned()
+                    })?));
+            }
+            "--max-frames" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--max-frames requires a positive integer".to_owned())?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-frames: {v}"))?;
+                if n == 0 {
+                    return Err("--max-frames must be >= 1".to_owned());
+                }
+                opts.max_frames = Some(n);
+            }
+            "--shot-every" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--shot-every requires an integer (>= 0)".to_owned())?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --shot-every: {v}"))?;
+                opts.shot_every = Some(n);
+            }
+            "--export-trace" => opts.export_trace = true,
+            "--no-readback" => opts.no_readback = true,
+            "--magenta" => opts.magenta = true,
+            "--debug-view" => {
+                let v = args.next().ok_or_else(|| {
+                    "--debug-view requires 1..=4 comma-separated view names".to_owned()
+                })?;
+                opts.debug_view_mask = parse_debug_view_mask(&v)?;
+            }
             "-h" | "--help" => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--reflections off|low|medium|high|ultra] [--bloom on|off] [--ao on|off] [--fxaa on|off] [--collision-patches on|off] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm]"
+                    "openkor --game-dir <path> [--mod-dir <path> ...] [--driver NAME] [--profile FILE.pl1 --save NAME] [--width W --height H] [--fullscreen|--windowed] [--vsync|--no-vsync] [--max-fps N] [--lockstep] [--no-interp] [--msaa 1|2|4] [--render-scale 0.50..1.50] [--no-lod|--lod] [--shadows off|low|medium|high|ultra] [--reflections off|low|medium|high|ultra] [--bloom on|off] [--ao on|off] [--fxaa on|off] [--collision-patches on|off] [--chase] [--skip-menu] [--no-mirror] [--no-music] [--no-movies] [--silent-audio] [--mp-port PORT] [--mp-send-rate HZ] [--headless-frames N --headless-render out.ppm] [--benchmark <id|list> [--out-dir DIR] [--max-frames N] [--shot-every N] [--export-trace] [--no-readback]] [--magenta] [--debug-view clusters,depth,cascades,atlas,puddles,roughness,normals,ssr,ao,overexposure]"
                 );
                 return Err(String::new());
             }
             other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if opts.benchmark.is_some() && (opts.headless_frames.is_some() || opts.headless_ppm.is_some()) {
+        return Err(
+            "--benchmark cannot be combined with --headless-frames or --headless-render".to_owned(),
+        );
+    }
+    if opts.no_readback {
+        if opts.magenta {
+            return Err("--no-readback cannot be combined with --magenta".to_owned());
+        }
+        if opts.shot_every.is_some_and(|n| n > 0) {
+            return Err("--no-readback cannot be combined with --shot-every > 0".to_owned());
         }
     }
     Ok(opts)
@@ -381,6 +502,47 @@ fn write_ppm_p6(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(),
     }
     file.write_all(&rgb)
         .map_err(|e| format!("write pixels {}: {e}", path.display()))
+}
+
+fn fnv1a_rgba_hash_and_magenta_count(rgba: &[u8]) -> (u64, u32) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut magenta_px = 0u32;
+    for px in rgba.as_chunks::<4>().0 {
+        for &b in &px[..3] {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if px[0] >= 250 && px[1] <= 5 && px[2] >= 250 {
+            magenta_px += 1;
+        }
+    }
+    (h, magenta_px)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 fn run_headless_capture(mut opts: CliOptions, game_dir: &Path) -> Result<(), String> {
@@ -402,6 +564,10 @@ fn run_headless_capture(mut opts: CliOptions, game_dir: &Path) -> Result<(), Str
     let mut engine =
         RenderEngine::new_offscreen(cfg).map_err(|e| format!("init offscreen wgpu: {e}"))?;
     session.sync_msaa_from_engine(&engine);
+    engine.set_magenta_clear_mode(opts.magenta);
+    if opts.debug_view_mask != 0 {
+        session.set_render_debug_mask(opts.debug_view_mask);
+    }
 
     for _ in 0..frames {
         session.step_one_fixed_frame();
@@ -438,6 +604,277 @@ fn run_headless_capture(mut opts: CliOptions, game_dir: &Path) -> Result<(), Str
     Ok(())
 }
 
+fn run_benchmark(mut opts: CliOptions, cutscene_spec: &str, game_dir: &Path) -> Result<(), String> {
+    let Some(def) = find_builtin_cutscene(cutscene_spec) else {
+        return Err(format!(
+            "unknown benchmark cutscene '{cutscene_spec}' (run `openkor --benchmark list` to list built-in IDs)"
+        ));
+    };
+
+    let out_dir = opts
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("target").join("gpu_harness").join(def.id));
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create output dir {}: {e}", out_dir.display()))?;
+
+    opts.live.start_in_menu = false;
+    opts.live.enable_movies = false;
+    opts.live.silent_audio = true;
+    opts.live.music_enabled = false;
+    opts.live.enable_steam_bridge = false;
+
+    let vfs = build_layered_host_vfs(game_dir, &opts.mod_dirs)?;
+    let mut session =
+        LiveGameSession::open(vfs, opts.live).map_err(|e| format!("open LiveGameSession: {e}"))?;
+
+    let cfg = RenderConfig {
+        width: opts.width,
+        height: opts.height,
+        msaa_samples: session.msaa_samples(),
+        render_scale: session.render_scale(),
+        auto_render_scale: session.auto_render_scale(),
+        ..RenderConfig::default()
+    };
+    let mut engine =
+        RenderEngine::new_offscreen(cfg).map_err(|e| format!("init offscreen wgpu: {e}"))?;
+    session.sync_msaa_from_engine(&engine);
+    session.set_benchmark_clean_overlays(true);
+    engine.set_magenta_clear_mode(opts.magenta);
+    if opts.debug_view_mask != 0 {
+        session.set_render_debug_mask(opts.debug_view_mask);
+    }
+    session.start_builtin_cutscene(def);
+
+    let readback_enabled = !opts.no_readback;
+    let shot_every = if !readback_enabled {
+        0
+    } else {
+        opts.shot_every.unwrap_or(60)
+    };
+    let max_frames = opts.max_frames.unwrap_or(18_000);
+    let adapter_name = engine.adapter_info().name.clone();
+    let active_msaa = engine.msaa_samples();
+
+    let mut csv = String::from(
+        "frame,frame_ms,cpu_ms,gpu_wall_ms,draws_3d,img_hash,state_hash,magenta_px,color_clears\n",
+    );
+    let mut frame_ms_list: Vec<f64> = Vec::new();
+    let mut gpu_ms_list: Vec<f64> = Vec::new();
+    #[derive(Default)]
+    struct PassAccum {
+        cpu_sum: f64,
+        cpu_n: u32,
+        tail_sum: f64,
+        tail_n: u32,
+        span_sum: f64,
+        span_n: u32,
+    }
+    let mut pass_accum: BTreeMap<String, PassAccum> = BTreeMap::new();
+    let mut total_magenta_frames = 0u64;
+    let mut max_magenta_px = 0u32;
+    let mut rgba_buf = if readback_enabled {
+        vec![0u8; (opts.width as usize) * (opts.height as usize) * 4]
+    } else {
+        Vec::new()
+    };
+
+    let mut frames_run = 0u64;
+    for frame in 1..=max_frames {
+        let frame_t0 = Instant::now();
+        session.step_sim(1.0 / 60.0);
+        let batches = session
+            .render(&mut engine, 1.0)
+            .map_err(|e| format!("benchmark render frame {frame}: {e}"))?;
+        let pres_t0 = Instant::now();
+        engine
+            .present()
+            .map_err(|e| format!("benchmark present frame {frame}: {e}"))?;
+        let pres_dur = pres_t0.elapsed();
+        session.commit_frame_profile(&engine, pres_t0, pres_dur, Instant::now(), Duration::ZERO);
+        let frame_ms = frame_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let finished_now = session.is_cutscene_finished() || frame == max_frames;
+        let state_hash = session.deterministic_state_hash();
+        let res_stats = engine.last_frame_resource_stats();
+        let draws_3d = res_stats.frame_pass_stats.draw_calls_3d.max(batches as u32);
+        let color_clears = res_stats.frame_pass_stats.color_clears;
+
+        let (cpu_ms, gpu_wall_ms) = if let Some(prof) = session.profiler.snapshot() {
+            for pass in &prof.passes {
+                let entry = pass_accum.entry(pass.label.clone()).or_default();
+                entry.cpu_sum += f64::from(pass.cpu_ms);
+                entry.cpu_n += 1;
+                if let Some(gt) = pass.gpu_tail_ms {
+                    entry.tail_sum += f64::from(gt);
+                    entry.tail_n += 1;
+                }
+                if let Some(gu) = pass.gpu_union_ms {
+                    entry.span_sum += f64::from(gu);
+                    entry.span_n += 1;
+                }
+            }
+            (
+                f64::from(prof.cpu_active_ms),
+                prof.gpu_wall_ms.map(f64::from),
+            )
+        } else {
+            (frame_ms, None)
+        };
+
+        let (img_hash, magenta_px) = if readback_enabled {
+            engine
+                .readback(
+                    ReadbackSource::Scene,
+                    None,
+                    &mut rgba_buf,
+                    opts.width,
+                    opts.height,
+                    (opts.width * 4) as usize,
+                    ReadbackFormat::Rgba8,
+                )
+                .map_err(|e| format!("benchmark readback frame {frame}: {e}"))?;
+            let (ih, mag) = fnv1a_rgba_hash_and_magenta_count(&rgba_buf);
+            if mag > 0 {
+                total_magenta_frames += 1;
+                max_magenta_px = max_magenta_px.max(mag);
+            }
+            let take_shot =
+                shot_every > 0 && (frame == 1 || frame % shot_every == 0 || finished_now);
+            if take_shot {
+                let png = openkor_formats::png::encode_rgb_png(opts.width, opts.height, &rgba_buf)
+                    .map_err(|e| format!("encode PNG frame {frame}: {e}"))?;
+                let shot_path = out_dir.join(format!("shot_{frame:04}.png"));
+                std::fs::write(&shot_path, png)
+                    .map_err(|e| format!("write {}: {e}", shot_path.display()))?;
+            }
+            (ih, mag)
+        } else {
+            (0, 0)
+        };
+
+        let gpu_str = match gpu_wall_ms {
+            Some(g) => {
+                gpu_ms_list.push(g);
+                format!("{g:.3}")
+            }
+            None => String::new(),
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut csv,
+            format_args!(
+                "{frame},{frame_ms:.3},{cpu_ms:.3},{gpu_str},{draws_3d},{img_hash:016x},{state_hash:016x},{magenta_px},{color_clears}\n"
+            ),
+        );
+        frame_ms_list.push(frame_ms);
+        frames_run = frame;
+
+        if finished_now {
+            break;
+        }
+    }
+
+    let csv_path = out_dir.join("frametimes.csv");
+    std::fs::write(&csv_path, &csv).map_err(|e| format!("write {}: {e}", csv_path.display()))?;
+
+    let mut sorted_ms = frame_ms_list.clone();
+    sorted_ms.sort_by(f64::total_cmp);
+    let frame_avg_ms = if frame_ms_list.is_empty() {
+        0.0
+    } else {
+        frame_ms_list.iter().sum::<f64>() / frame_ms_list.len() as f64
+    };
+    let fps_avg = if frame_avg_ms > 1e-6 {
+        1000.0 / frame_avg_ms
+    } else {
+        0.0
+    };
+    let frame_p95_ms = percentile_sorted(&sorted_ms, 0.95);
+    let p99_ms = percentile_sorted(&sorted_ms, 0.99);
+    let low_1pct_fps = if p99_ms > 1e-6 { 1000.0 / p99_ms } else { 0.0 };
+    let frame_max_ms = sorted_ms.last().copied().unwrap_or(0.0);
+    let gpu_wall_avg_ms = if gpu_ms_list.is_empty() {
+        None
+    } else {
+        Some(gpu_ms_list.iter().sum::<f64>() / gpu_ms_list.len() as f64)
+    };
+
+    let mut report = String::with_capacity(1024);
+    let _ = std::fmt::Write::write_fmt(
+        &mut report,
+        format_args!(
+            "{{\n  \"cutscene\": \"{}\",\n  \"width\": {},\n  \"height\": {},\n  \"msaa\": {},\n  \"adapter\": \"{}\",\n  \"frames\": {},\n  \"readback_enabled\": {},\n  \"magenta_mode\": {},\n  \"debug_view_mask\": {},\n  \"fps_avg\": {:.3},\n  \"frame_avg_ms\": {:.3},\n  \"frame_p95_ms\": {:.3},\n  \"low_1pct_fps\": {:.3},\n  \"frame_max_ms\": {:.3},\n  \"gpu_wall_avg_ms\": {},\n  \"total_magenta_frames\": {},\n  \"max_magenta_px\": {},\n  \"passes\": [\n",
+            json_escape(def.id),
+            opts.width,
+            opts.height,
+            active_msaa,
+            json_escape(&adapter_name),
+            frames_run,
+            readback_enabled,
+            opts.magenta,
+            opts.debug_view_mask,
+            fps_avg,
+            frame_avg_ms,
+            frame_p95_ms,
+            low_1pct_fps,
+            frame_max_ms,
+            match gpu_wall_avg_ms {
+                Some(v) => format!("{v:.3}"),
+                None => "null".to_owned(),
+            },
+            total_magenta_frames,
+            max_magenta_px,
+        ),
+    );
+    let pass_len = pass_accum.len();
+    for (idx, (label, acc)) in pass_accum.into_iter().enumerate() {
+        let cpu_avg = acc.cpu_sum / f64::from(acc.cpu_n.max(1));
+        let tail_json = if acc.tail_n > 0 {
+            format!("{:.3}", acc.tail_sum / f64::from(acc.tail_n))
+        } else {
+            "null".to_owned()
+        };
+        let span_json = if acc.span_n > 0 {
+            format!("{:.3}", acc.span_sum / f64::from(acc.span_n))
+        } else {
+            "null".to_owned()
+        };
+        let comma = if idx + 1 < pass_len { "," } else { "" };
+        let _ = std::fmt::Write::write_fmt(
+            &mut report,
+            format_args!(
+                "    {{\"label\": \"{}\", \"cpu_avg_ms\": {:.3}, \"gpu_tail_avg_ms\": {tail_json}, \"gpu_span_avg_ms\": {span_json}}}{comma}\n",
+                json_escape(&label),
+                cpu_avg,
+            ),
+        );
+    }
+    report.push_str("  ]\n}\n");
+
+    let report_path = out_dir.join("report.json");
+    std::fs::write(&report_path, &report)
+        .map_err(|e| format!("write {}: {e}", report_path.display()))?;
+
+    if opts.export_trace {
+        let trace_json = session.profiler.export_chrome_trace_json();
+        let trace_path = out_dir.join("trace.json");
+        std::fs::write(&trace_path, trace_json)
+            .map_err(|e| format!("write {}: {e}", trace_path.display()))?;
+    }
+
+    log::info!(
+        "openkor: benchmark '{}' finished {} frames ({:.1} FPS avg, P95 {:.2} ms, magenta frames={}) -> {}",
+        def.id,
+        frames_run,
+        fps_avg,
+        frame_p95_ms,
+        total_magenta_frames,
+        out_dir.display()
+    );
+    session.shutdown(Some(&mut engine));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
@@ -451,6 +888,17 @@ fn main() -> ExitCode {
         }
     };
 
+    // Short-circuit `--benchmark list` before resolving game_dir, VFS, or GPU.
+    if let Some(ref bench) = opts.benchmark
+        && bench.eq_ignore_ascii_case("list")
+    {
+        let mut stdout = std::io::stdout().lock();
+        for def in BUILTIN_CUTSCENES {
+            let _ = writeln!(stdout, "{}\t{}", def.id, def.title);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let cwd = std::env::current_dir().ok();
     let exe_dir = std::env::current_exe()
         .ok()
@@ -462,6 +910,16 @@ fn main() -> ExitCode {
         cwd.as_deref(),
         exe_dir.as_deref(),
     );
+
+    if let Some(bench_id) = opts.benchmark.clone() {
+        return match run_benchmark(opts, &bench_id, &game_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("openkor: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     if opts.headless_frames.is_some() || opts.headless_ppm.is_some() {
         opts.live.start_in_menu = false;
@@ -496,6 +954,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if opts.debug_view_mask != 0 || opts.magenta {
+        session.set_cli_debug_options(opts.debug_view_mask, opts.magenta);
+    }
 
     let initial_fullscreen = opts
         .fullscreen_override
@@ -819,5 +1280,97 @@ mod tests {
                 .collision_patches_override,
             Some(false)
         );
+    }
+
+    #[test]
+    fn parse_cli_validates_benchmark_magenta_and_debug_view_flags() {
+        let bench = parse(&[
+            "--benchmark",
+            "yuzhny_night_rain",
+            "--out-dir",
+            "/tmp/out",
+            "--max-frames",
+            "12",
+            "--shot-every",
+            "4",
+            "--export-trace",
+            "--magenta",
+            "--debug-view",
+            "normals,overexposure,puddles,ao",
+        ])
+        .expect("valid benchmark args");
+        assert_eq!(bench.benchmark.as_deref(), Some("yuzhny_night_rain"));
+        assert_eq!(bench.out_dir, Some(PathBuf::from("/tmp/out")));
+        assert_eq!(bench.max_frames, Some(12));
+        assert_eq!(bench.shot_every, Some(4));
+        assert!(bench.export_trace);
+        assert!(bench.magenta);
+        assert_eq!(
+            bench.debug_view_mask,
+            openkor_ui::RenderDebugView::Normals.bit()
+                | openkor_ui::RenderDebugView::Overexposure.bit()
+                | openkor_ui::RenderDebugView::PuddleMask.bit()
+                | openkor_ui::RenderDebugView::AmbientOcclusion.bit()
+        );
+
+        // Fail-closed conflicts and invalid tokens.
+        assert!(parse(&["--benchmark", "list", "--headless-frames", "5"]).is_err());
+        assert!(parse(&["--benchmark", "yuzhny_night_rain", "--max-frames", "0"]).is_err());
+        assert!(
+            parse(&[
+                "--benchmark",
+                "yuzhny_night_rain",
+                "--no-readback",
+                "--magenta"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--benchmark",
+                "yuzhny_night_rain",
+                "--no-readback",
+                "--shot-every",
+                "10"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--debug-view", "unknown"]).is_err());
+        assert!(parse(&["--debug-view", ""]).is_err());
+        assert!(parse(&["--debug-view", "clusters,depth,cascades,atlas,puddles"]).is_err());
+    }
+
+    #[test]
+    fn benchmark_report_helpers_hash_escape_and_percentile() {
+        // Alpha-invariant RGB hash + magenta threshold count (`r >= 250, g <= 5, b >= 250`).
+        let rgba_a = [
+            252u8, 0, 252, 255, // magenta (shoulder-resolved clear)
+            255, 5, 250, 0, // magenta boundary
+            249, 0, 255, 128, // below red threshold
+            10, 200, 30, 255, // normal pixel
+        ];
+        let rgba_b = [
+            252u8, 0, 252, 12, // different alpha, identical RGB
+            255, 5, 250, 255, 249, 0, 255, 0, 10, 200, 30, 99,
+        ];
+        let (ha, ma) = fnv1a_rgba_hash_and_magenta_count(&rgba_a);
+        let (hb, mb) = fnv1a_rgba_hash_and_magenta_count(&rgba_b);
+        assert_eq!(ha, hb);
+        assert_eq!(ma, 2);
+        assert_eq!(mb, 2);
+
+        // JSON escaping handles quotes, backslashes, whitespace, and control bytes.
+        assert_eq!(
+            json_escape("Apple \"M5\"\\Pro\n\t\r\x07"),
+            "Apple \\\"M5\\\"\\\\Pro\\n\\t\\r\\u0007"
+        );
+
+        // Percentile helper handles empty, single, and sorted multi-sample slices.
+        assert_eq!(percentile_sorted(&[], 0.95), 0.0);
+        assert_eq!(percentile_sorted(&[4.25], 0.99), 4.25);
+        let samples = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(percentile_sorted(&samples, 0.0), 1.0);
+        assert_eq!(percentile_sorted(&samples, 0.5), 3.0);
+        assert_eq!(percentile_sorted(&samples, 1.5), 5.0);
     }
 }

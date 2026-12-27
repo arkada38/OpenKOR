@@ -3,9 +3,10 @@ use openkor_vfs::{MemoryVfs, Vfs};
 use crate::controller::UiController;
 use crate::draw_list::{LogicalCanvas, UiDrawCmd, UiDrawList, UiRect};
 use crate::hud::{
-    DevCatalogRow, DevLightInspectRow, DevRenderOverrides, FramePhaseBreakdown,
-    FrameProfileSnapshot, GpuTimelineSpan, HudSnapshot, MapTownMarker, PassProfileRow,
-    PassTimingEntry, ProfileScopeSample, ProfileTrackId, ProfilerHudMode, ProfilerResourceStats,
+    DevCatalogRow, DevClusterLightStats, DevLightInspectRow, DevProjectedLabel, DevProjectedLine,
+    DevRenderOverrides, FramePhaseBreakdown, FrameProfileSnapshot, GpuTimelineSpan, HudSnapshot,
+    MapTownMarker, PassProfileRow, PassTimingEntry, ProfileScopeSample, ProfileTrackId,
+    ProfilerHudMode, ProfilerResourceStats,
 };
 use crate::input::{UiAction, UiKey, UiOptions};
 use crate::openkor_settings::OPENKOR_INI_PATH;
@@ -291,11 +292,26 @@ fn tab5_render_controls_non_overlapping_preserves_legacy_controls_and_ab_overrid
             .map(|i| DevLightInspectRow {
                 slot: i,
                 kind: "PNT",
+                origin: "Лампа",
+                fate: "Кластер",
+                dropped: false,
                 diffuse_rgb: [1.0, 0.9, 0.8],
                 range: 30.0,
+                dist_m: 10.0 + i as f32 * 2.0,
                 pos_or_dir: [i as f32 * 10.0, 0.0, 4.0],
+                direction: [0.0, 1.0, 0.0],
+                inner_cone_rad: 0.0,
+                outer_cone_rad: 0.0,
+                cluster_hits: 4,
             })
             .collect(),
+        dev_cluster_stats: Some(DevClusterLightStats {
+            active_clusters: 42,
+            total_assignments: 96,
+            peak_lights_per_cluster: 6,
+            overflow_clusters: 0,
+            dropped_assignments: 0,
+        }),
         ..HudSnapshot::default()
     };
 
@@ -316,19 +332,22 @@ fn tab5_render_controls_non_overlapping_preserves_legacy_controls_and_ab_overrid
             lay.wireframe_check,
             lay.traffic_check,
             lay.lights_check,
+            lay.boxes_check,
+            lay.cascades_check,
             lay.clear_traffic_btn,
             lay.cam_cab_btn,
             lay.msaa_btn,
             lay.reload_pbr_btn,
             lay.auto_cab_check,
-            lay.debug_view_btn,
             lay.vsync_check,
             lay.interp_check,
             lay.fps_cap_btn,
             lay.ab_reset_btn,
+            lay.dbg_reset_btn,
             lay.light_box,
         ];
         all_rects.extend_from_slice(&lay.ab_pills);
+        all_rects.extend_from_slice(&lay.dbg_pills);
 
         for (i, &ra) in all_rects.iter().enumerate() {
             assert!(
@@ -393,30 +412,48 @@ fn tab5_render_controls_non_overlapping_preserves_legacy_controls_and_ab_overrid
         vec![UiAction::SetDevCabinAutoReload(true)]
     );
 
-    // 3. RenderDebugView cycles all 10 states cleanly
-    let (dx, dy) = center(lay.debug_view_btn);
-    for expected in [
-        RenderDebugView::LightClusterHeatmap,
-        RenderDebugView::LinearDepth,
-        RenderDebugView::ShadowCascades,
-        RenderDebugView::ShadowAtlas,
-        RenderDebugView::PuddleMask,
-        RenderDebugView::Roughness,
-        RenderDebugView::Normals,
-        RenderDebugView::SSRConfidence,
-        RenderDebugView::AmbientOcclusion,
-        RenderDebugView::Off,
-    ] {
+    // 3. Multi-select RenderDebugView pills toggle up to 4 simultaneous views + Reset,
+    //    and legacy `RenderDebugView::next()` cycles all 11 states cleanly.
+    let mut cyc = RenderDebugView::Off;
+    for exp in RenderDebugView::ALL_ACTIVE
+        .into_iter()
+        .chain(std::iter::once(RenderDebugView::Off))
+    {
+        cyc = cyc.next();
+        assert_eq!(cyc, exp);
+    }
+
+    let mut expected_mask = 0u32;
+    for idx in [0usize, 4, 6, 9] {
+        let view = RenderDebugView::ALL_ACTIVE[idx];
+        expected_mask |= view.bit();
+        let (dx, dy) = center(lay.dbg_pills[idx]);
         let a = ctrl
             .dev_menu
             .handle_click(dx, dy, 1280.0, 720.0, &snap, &mut ctrl.options, &vfs);
-        assert_eq!(a, vec![UiAction::SetRenderDebugView(expected)]);
+        assert_eq!(a, vec![UiAction::SetRenderDebugMask(expected_mask)]);
     }
+    // 5th pill click is capped at 4 active tiles (no action emitted).
+    let (d5x, d5y) = center(lay.dbg_pills[1]);
+    let a5 = ctrl
+        .dev_menu
+        .handle_click(d5x, d5y, 1280.0, 720.0, &snap, &mut ctrl.options, &vfs);
+    assert!(a5.is_empty());
+    assert_eq!(ctrl.dev_menu.render_debug_mask, expected_mask);
 
-    // 4. A/B pass-bypass toggles (CSM=0, GTAO=5, SSR=6, Cab3D=9) emit DevRenderOverrides
-    //    without touching openkor.ini or dev_menu.ini.
+    // Clicking reset clears mask back to 0.
+    let (drx, dry) = center(lay.dbg_reset_btn);
+    assert_eq!(
+        ctrl.dev_menu
+            .handle_click(drx, dry, 1280.0, 720.0, &snap, &mut ctrl.options, &vfs),
+        vec![UiAction::SetRenderDebugMask(0)]
+    );
+    assert_eq!(ctrl.dev_menu.render_debug_mask, 0);
+
+    // 4. A/B pass-bypass + freeze + SSR-only toggles (CSM=0, GTAO=5, SSR=6, Cab3D=9,
+    //    SSRonly=10, FrzCSM=11, FrzEnv=12) emit DevRenderOverrides without touching INIs.
     let vfs_clean = MemoryVfs::new();
-    for idx in [0usize, 5, 6, 9] {
+    for idx in [0usize, 5, 6, 9, 10, 11, 12] {
         let (px, py) = center(lay.ab_pills[idx]);
         let acts =
             ctrl.dev_menu
@@ -428,13 +465,121 @@ fn tab5_render_controls_non_overlapping_preserves_legacy_controls_and_ab_overrid
             )]
         );
     }
-    assert_eq!(ctrl.dev_menu.render_overrides.active_count(), 4);
+    assert_eq!(ctrl.dev_menu.render_overrides.active_count(), 7);
     assert!(ctrl.dev_menu.render_overrides.disable_shadow_csm);
     assert!(ctrl.dev_menu.render_overrides.disable_gtao);
     assert!(ctrl.dev_menu.render_overrides.disable_ssr);
     assert!(ctrl.dev_menu.render_overrides.disable_cab_3d);
+    assert!(ctrl.dev_menu.render_overrides.ssr_only);
+    assert!(ctrl.dev_menu.render_overrides.freeze_csm);
+    assert!(ctrl.dev_menu.render_overrides.freeze_env_probe);
     assert!(vfs_clean.stat(OPENKOR_INI_PATH).is_err());
     assert!(vfs_clean.stat("dev_menu.ini").is_err());
+
+    // 5. `world_boxes` persists to `dev_menu.ini` `[DEBUG]`; `world_shadow_frusta` stays transient.
+    let (box_x, box_y) = center(lay.boxes_check);
+    ctrl.dev_menu.handle_click(
+        box_x,
+        box_y,
+        1280.0,
+        720.0,
+        &snap,
+        &mut ctrl.options,
+        &vfs_clean,
+    );
+    assert!(ctrl.dev_menu.world_boxes);
+    let ini_txt = String::from_utf8(vfs_clean.read("dev_menu.ini").expect("dev_menu.ini")).unwrap();
+    assert!(ini_txt.contains("world_boxes=1"));
+    let mut reloaded = DevMenuState::default();
+    reloaded.load_ini(&vfs_clean, &mut ctrl.options.clone());
+    assert!(reloaded.world_boxes);
+
+    let (cas_x, cas_y) = center(lay.cascades_check);
+    ctrl.dev_menu.handle_click(
+        cas_x,
+        cas_y,
+        1280.0,
+        720.0,
+        &snap,
+        &mut ctrl.options,
+        &vfs_clean,
+    );
+    assert!(ctrl.dev_menu.world_shadow_frusta);
+
+    // 6. Clickable Light Inspector row toggles `selected_light_slot`.
+    let row0_x = lay.light_box.x + 20.0;
+    let row0_y = lay.light_box.y + 10.0;
+    ctrl.dev_menu.handle_click(
+        row0_x,
+        row0_y,
+        1280.0,
+        720.0,
+        &snap,
+        &mut ctrl.options,
+        &vfs_clean,
+    );
+    assert_eq!(ctrl.dev_menu.selected_light_slot, Some(0));
+    ctrl.dev_menu.handle_click(
+        row0_x,
+        row0_y,
+        1280.0,
+        720.0,
+        &snap,
+        &mut ctrl.options,
+        &vfs_clean,
+    );
+    assert_eq!(ctrl.dev_menu.selected_light_slot, None);
+
+    // 7. Persistent overlays emit tile dividers/legends, `dev_box_labels`, and `dev_world_lines`
+    //    even while `dev_menu.open == false` and `world_traffic == false`.
+    let mut snap_ov = snap.clone();
+    snap_ov.world_loaded = true;
+    snap_ov.dev_world_lines.push(DevProjectedLine {
+        x0: 10.0,
+        y0: 20.0,
+        x1: 110.0,
+        y1: 120.0,
+        color: crate::UiColor::GREEN,
+    });
+    snap_ov.dev_box_labels.push(DevProjectedLabel {
+        x: 200.0,
+        y: 150.0,
+        line1: "off 0.12m".to_owned(),
+        line2: String::new(),
+        color: crate::UiColor::WHITE,
+        dot_only: false,
+    });
+    ctrl.dev_menu.open = false;
+    ctrl.dev_menu.world_traffic = false;
+    ctrl.dev_menu.world_boxes = true;
+    ctrl.dev_menu.set_render_debug_mask(
+        RenderDebugView::Normals.bit() | RenderDebugView::Overexposure.bit(),
+    );
+    let mut dl = UiDrawList::new(LogicalCanvas::full_viewport(1280, 720), false);
+    ctrl.dev_menu.draw(&mut dl, &snap_ov, &ctrl.options);
+    let line_count = dl
+        .commands
+        .iter()
+        .filter(|c| matches!(c, UiDrawCmd::Line { .. }))
+        .count();
+    assert!(
+        line_count >= 2,
+        "expected >= 2 lines (wireframe + 2-tile divider), got {line_count}"
+    );
+    let has_overexposure_lbl = dl
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiDrawCmd::Text { text, .. } if text.contains("Пересвет")));
+    let has_box_lbl = dl
+        .commands
+        .iter()
+        .any(|c| matches!(c, UiDrawCmd::Text { text, .. } if text.contains("off 0.12m")));
+    assert!(has_overexposure_lbl, "expected Пересвет tile badge");
+    assert!(
+        has_box_lbl,
+        "expected dev_box_labels rendered without world_traffic"
+    );
+    ctrl.dev_menu.open = true;
 
     // Reset button restores all flags to enabled.
     let (rsx, rsy) = center(lay.ab_reset_btn);
@@ -455,12 +600,20 @@ fn tab5_render_controls_non_overlapping_preserves_legacy_controls_and_ab_overrid
     );
     assert!(!ctrl.dev_menu.render_overrides.any_active());
 
-    // World unload clears transient overrides & auto_cab.
+    // World unload clears transient overrides, mask, frusta, selection & auto_cab.
     ctrl.dev_menu.render_overrides.disable_ssr = true;
+    ctrl.dev_menu.render_overrides.freeze_csm = true;
     ctrl.dev_menu.cabin_auto_reload = true;
+    ctrl.dev_menu.world_shadow_frusta = true;
+    ctrl.dev_menu.selected_light_slot = Some(2);
+    ctrl.dev_menu
+        .set_render_debug_mask(RenderDebugView::Normals.bit());
     ctrl.dev_menu.on_world_unloaded();
     assert!(!ctrl.dev_menu.render_overrides.any_active());
     assert!(!ctrl.dev_menu.cabin_auto_reload);
+    assert!(!ctrl.dev_menu.world_shadow_frusta);
+    assert_eq!(ctrl.dev_menu.selected_light_slot, None);
+    assert_eq!(ctrl.dev_menu.render_debug_mask, 0);
 
     // Light Inspector scrolls via wheel.
     ctrl.dev_menu.pointer_pos = center(lay.light_box);

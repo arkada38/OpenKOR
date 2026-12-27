@@ -199,7 +199,7 @@ impl ProfilerHudMode {
     }
 }
 
-/// Transient developer A/B render-pass bypass switches toggled on `dev_menu` Tab 5 (`5. Рендер`).
+/// Transient developer A/B render-pass bypass & freeze switches toggled on `dev_menu` Tab 5 (`5. Рендер`).
 /// Never persisted to `openkor.ini`, `dev_menu.ini`, or `TRUCK.INI`; reset on world unload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DevRenderOverrides {
@@ -213,6 +213,12 @@ pub struct DevRenderOverrides {
     pub disable_bloom: bool,
     pub disable_fxaa: bool,
     pub disable_cab_3d: bool,
+    /// Suppresses EnvProbe cubemap fallback on reflective surfaces so SSR misses render black.
+    pub ssr_only: bool,
+    /// Holds last GPU CSM shadow cascades and uniforms static across `Free Cam` movement.
+    pub freeze_csm: bool,
+    /// Holds last GPU EnvProbe cubemap static across movement and weather snaps.
+    pub freeze_env_probe: bool,
 }
 
 impl DevRenderOverrides {
@@ -229,6 +235,9 @@ impl DevRenderOverrides {
             || self.disable_bloom
             || self.disable_fxaa
             || self.disable_cab_3d
+            || self.ssr_only
+            || self.freeze_csm
+            || self.freeze_env_probe
     }
 
     #[inline]
@@ -244,10 +253,23 @@ impl DevRenderOverrides {
             + self.disable_bloom as usize
             + self.disable_fxaa as usize
             + self.disable_cab_3d as usize
+            + self.ssr_only as usize
+            + self.freeze_csm as usize
+            + self.freeze_env_probe as usize
     }
 
     #[inline]
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Clustered Forward+ analytical light-culling overflow summary displayed on Tab 5 (`5. Рендер`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DevClusterLightStats {
+    pub active_clusters: u32,
+    pub total_assignments: u32,
+    pub peak_lights_per_cluster: u32,
+    pub overflow_clusters: u32,
+    pub dropped_assignments: u32,
 }

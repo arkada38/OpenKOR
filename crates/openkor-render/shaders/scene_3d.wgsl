@@ -727,6 +727,9 @@ fn heatmap_color(cnt: u32) -> vec3<f32> {
     if (cnt == 0u) {
         return vec3<f32>(0.03, 0.06, 0.16);
     }
+    if (cnt >= CLUSTER_MAX_LIGHTS) {
+        return vec3<f32>(0.95, 0.15, 0.95);
+    }
     if (cnt <= 2u) {
         return vec3<f32>(0.04, 0.42, 0.24);
     }
@@ -1059,7 +1062,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         ao = clamp(textureSampleLevel(t_ao, s_env_linear, ao_uv, 0.0).r, 0.28, 1.0);
     }
-    let debug_view_id = select(0u, (frame.frame_flags.w >> 8u) & 0xFFu, DEBUG_VIEW_ON);
+    let debug_uv = clamp(
+        in.clip_pos.xy * vec2<f32>(frame.hud_xform_x.w, frame.hud_xform_y.w),
+        vec2<f32>(0.0),
+        vec2<f32>(0.999999),
+    );
+    let debug_view_id = select(
+        0u,
+        resolve_debug_tile_view(frame.debug_tiles, (frame.frame_flags.w >> 8u) & 0xFFu, debug_uv),
+        DEBUG_VIEW_ON,
+    );
     let force_puddle_eval = DEBUG_VIEW_ON && (debug_view_id == 5u || debug_view_id == 6u || debug_view_id == 7u);
 
     var wet_eval = WetSurfaceEval(base_world_norm, base_roughness, 0.0, 1.0, 0.0);
@@ -1180,7 +1192,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 // Z-up world direction -> WebGPU Y-up cube lookup vector.
                 let refl_cube = vec3<f32>(refl_ws.x, refl_ws.z, refl_ws.y);
                 let env_lod = clamp(wet_eval.eff_roughness * env_mip_max, 0.0, env_mip_max);
-                let env_col = textureSampleLevel(t_env_cubemap, s_env_linear, refl_cube, env_lod).rgb * ao;
+                let ssr_only = (frame.debug_tiles.z & 1u) != 0u;
+                let env_col = select(
+                    textureSampleLevel(t_env_cubemap, s_env_linear, refl_cube, env_lod).rgb * ao,
+                    vec3<f32>(0.0),
+                    ssr_only,
+                );
 
                 if (is_water) {
                     let fresnel = 0.02 + 0.98 * fresnel_pow;
@@ -1217,7 +1234,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let fresnel = 0.04 + 0.96 * fresnel_pow;
                     let rough_atten = (1.0 - wet_eval.eff_roughness) * (1.0 - wet_eval.eff_roughness);
                     var paint_ibl = env_col * (fresnel * rough_atten * 0.35);
-                    if (clearcoat > 0.001) {
+                    if (clearcoat > 0.001 && !ssr_only) {
                         let cc_env = textureSampleLevel(
                             t_env_cubemap,
                             s_env_linear,
@@ -1311,9 +1328,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Transient F11 render debug overlays (0 = Off, 1 = LightClusterHeatmap, 2 = LinearDepth, 3 = ShadowCascades).
+    // Transient F11 render debug overlays (0 = Off, 1 = LightClusterHeatmap, 2 = LinearDepth, 3 = ShadowCascades, ...).
     if (DEBUG_VIEW_ON) {
-        let debug_view = (frame.frame_flags.w >> 8u) & 0xFFu;
+        let debug_view = debug_view_id;
         if (debug_view == 1u) {
             if (eff_mode == 1u) {
                 let cc = frag_cluster_coords(in.clip_pos.xy, view_z);

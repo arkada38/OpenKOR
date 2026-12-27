@@ -22,8 +22,9 @@ pub mod profiler;
 mod tests;
 
 pub use profiler::{
-    DevRenderOverrides, FramePhaseBreakdown, FrameProfileSnapshot, GpuTimelineSpan, PassProfileRow,
-    ProfileScopeSample, ProfileTrackId, ProfilerHudMode, ProfilerResourceStats,
+    DevClusterLightStats, DevRenderOverrides, FramePhaseBreakdown, FrameProfileSnapshot,
+    GpuTimelineSpan, PassProfileRow, ProfileScopeSample, ProfileTrackId, ProfilerHudMode,
+    ProfilerResourceStats,
 };
 
 pub(crate) use map_touch_vtr::draw_modal_touch_quick_buttons;
@@ -252,14 +253,38 @@ pub struct DevProjectedLabel {
     pub dot_only: bool,
 }
 
-/// Active scene light entry for `dev_menu` Tab 5 Light Inspector table.
+/// Projected 2D screen-space wireframe segment emitted by 3D debug overlays (light volumes,
+/// vehicle physics-vs-visual OBBs, CSM cascade bounds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DevProjectedLine {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub color: UiColor,
+}
+
+/// Active scene light entry for `dev_menu` Tab 5 Light Inspector table & 3D volume wireframe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DevLightInspectRow {
     pub slot: usize,
     pub kind: &'static str,
+    pub origin: &'static str,
+    pub fate: &'static str,
+    pub dropped: bool,
     pub diffuse_rgb: [f32; 3],
     pub range: f32,
+    pub dist_m: f32,
+    /// World position for `PNT`/`SPOT`, or normalized direction for `DIR`.
     pub pos_or_dir: [f32; 3],
+    /// Normalized world-space cone direction for `SPOT` (or directional light direction).
+    pub direction: [f32; 3],
+    /// Full inner cone angle in radians (`SPOT` only).
+    pub inner_cone_rad: f32,
+    /// Full outer cone angle in radians (`SPOT` only).
+    pub outer_cone_rad: f32,
+    /// Number of frustum clusters intersected by this light (`0` for `DIR` or Classic).
+    pub cluster_hits: u32,
 }
 
 /// Live Scenario Runner status banner (`dev_menu` Tab 6 & persistent top-right overlay).
@@ -623,7 +648,10 @@ pub struct HudSnapshot {
     pub dev_trailers: Arc<[DevCatalogRow]>,
     pub dev_traffic_labels: Vec<DevProjectedLabel>,
     pub dev_light_labels: Vec<DevProjectedLabel>,
+    pub dev_box_labels: Vec<DevProjectedLabel>,
+    pub dev_world_lines: Vec<DevProjectedLine>,
     pub dev_light_inspector: Vec<DevLightInspectRow>,
+    pub dev_cluster_stats: Option<DevClusterLightStats>,
     pub dev_scenario_banner: Option<DevScenarioBanner>,
     /// Bounded per-pass CPU/GPU timings forwarded from `PassProfiler` (compat mirror).
     pub pass_timings: Vec<PassTimingEntry>,
