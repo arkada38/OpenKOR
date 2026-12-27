@@ -10032,24 +10032,54 @@ fn phase7_3_stacked_mod_pbr_overlays_mode_aware_warmup_and_oracle_invariance() {
         0,
         "enqueue_warmup_pipelines must queue 0 tasks once preset PSOs are cached"
     );
-    let _ = engine.set_msaa_samples(2);
-    let queued = engine.enqueue_warmup_pipelines(WarmupOptions {
-        classic_mode: false,
-        warm_pbr_maps: false,
-    });
-    assert!(queued > 0, "fresh MSAA preset must queue uncached PSOs");
-    let mut rem = queued;
-    while rem > 0 {
-        rem = engine.step_warmup_pipelines(4);
-    }
-    assert_eq!(
-        engine.enqueue_warmup_pipelines(WarmupOptions {
+    // Request 4x MSAA (standard WebGPU/Vulkan count; resolves to 2x if only 2x is supported).
+    // Some software Vulkan adapters (e.g. Mesa lavapipe) support 1x and 4x without 2x.
+    let next_msaa = engine.set_msaa_samples(4);
+    if next_msaa > 1 {
+        let queued = engine.enqueue_warmup_pipelines(WarmupOptions {
             classic_mode: false,
             warm_pbr_maps: false,
-        }),
-        0,
-        "drained warmup queue must leave zero uncached tasks"
-    );
+        });
+        assert!(queued > 0, "fresh MSAA preset must queue uncached PSOs");
+        let mut rem = queued;
+        while rem > 0 {
+            rem = engine.step_warmup_pipelines(4);
+        }
+        assert_eq!(
+            engine.enqueue_warmup_pipelines(WarmupOptions {
+                classic_mode: false,
+                warm_pbr_maps: false,
+            }),
+            0,
+            "drained warmup queue must leave zero uncached tasks"
+        );
+    } else if let Ok(mut fresh_engine) = RenderEngine::new_offscreen(RenderConfig {
+        width: 160,
+        height: 120,
+        force_fallback_adapter: false,
+        vsync: false,
+        msaa_samples: 1,
+        render_scale: 1.0,
+        auto_render_scale: false,
+    }) {
+        let queued = fresh_engine.enqueue_warmup_pipelines(WarmupOptions {
+            classic_mode: false,
+            warm_pbr_maps: false,
+        });
+        assert!(queued > 0, "fresh engine must queue uncached PSOs");
+        let mut rem = queued;
+        while rem > 0 {
+            rem = fresh_engine.step_warmup_pipelines(4);
+        }
+        assert_eq!(
+            fresh_engine.enqueue_warmup_pipelines(WarmupOptions {
+                classic_mode: false,
+                warm_pbr_maps: false,
+            }),
+            0,
+            "drained warmup queue must leave zero uncached tasks"
+        );
+    }
 
     // 3. Retail bit-exact Oracle v2 invariance when retail game data is present alongside a mod dir.
     let Some(game_dir) = std::env::var_os("OPENKOR_GAME_DIR").map(std::path::PathBuf::from) else {
