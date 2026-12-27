@@ -89,11 +89,19 @@ def build_icns(source_png: Path, dest_icns: Path) -> None:
     dest_icns.write_bytes(b"icns" + struct.pack(">I", 8 + len(chunks)) + bytes(chunks))
 
 
-def package_app(binary: Path, icon_png: Path, out_dir: Path, version: str) -> Path:
+def package_app(
+    binary: Path,
+    icon_png: Path,
+    out_dir: Path,
+    version: str,
+    steam_bridge: Path | None = None,
+) -> Path:
     if sys.platform != "darwin":
         raise RuntimeError("tools/package_macos_app.py must be run on macOS (darwin)")
     if not binary.is_file():
         raise FileNotFoundError(f"openkor binary not found: {binary}")
+    if steam_bridge is not None and not steam_bridge.is_file():
+        raise FileNotFoundError(f"openkor-steam-bridge binary not found: {steam_bridge}")
 
     norm_ver = normalize_version(version)
     bundle_dir = out_dir / "OpenKOR.app"
@@ -109,6 +117,12 @@ def package_app(binary: Path, icon_png: Path, out_dir: Path, version: str) -> Pa
     exe_dest = macos_dir / "openkor"
     shutil.copy2(binary, exe_dest)
     os.chmod(exe_dest, 0o755)
+
+    bridge_dest: Path | None = None
+    if steam_bridge is not None:
+        bridge_dest = macos_dir / "openkor-steam-bridge"
+        shutil.copy2(steam_bridge, bridge_dest)
+        os.chmod(bridge_dest, 0o755)
 
     build_icns(icon_png, resources_dir / "AppIcon.icns")
 
@@ -131,6 +145,11 @@ def package_app(binary: Path, icon_png: Path, out_dir: Path, version: str) -> Pa
     with (contents_dir / "Info.plist").open("wb") as fp:
         plistlib.dump(info_plist, fp, sort_keys=True)
 
+    if bridge_dest is not None:
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", str(bridge_dest)],
+            check=True,
+        )
     subprocess.run(
         ["codesign", "--force", "--deep", "--sign", "-", str(bundle_dir)],
         check=True,
@@ -167,9 +186,24 @@ def main() -> int:
         default="0.2.0",
         help="Bundle version string (default: 0.2.0).",
     )
+    parser.add_argument(
+        "--steam-bridge",
+        type=Path,
+        default=None,
+        help="Path to compiled `openkor-steam-bridge` helper to bundle inside Contents/MacOS/.",
+    )
+    parser.add_argument(
+        "--no-steam-bridge",
+        action="store_true",
+        help="Skip building or bundling `openkor-steam-bridge`.",
+    )
     args = parser.parse_args()
 
+    if args.steam_bridge is not None and args.no_steam_bridge:
+        parser.error("--steam-bridge and --no-steam-bridge are mutually exclusive")
+
     binary = args.binary
+    steam_bridge = args.steam_bridge
     if binary is None:
         subprocess.run(
             [
@@ -186,8 +220,36 @@ def main() -> int:
             check=True,
         )
         binary = REPO_ROOT / "target" / "release" / "openkor"
+        if steam_bridge is None and not args.no_steam_bridge:
+            bridge_manifest = REPO_ROOT / "tools" / "steam-bridge" / "Cargo.toml"
+            if bridge_manifest.is_file():
+                subprocess.run(
+                    [
+                        "cargo",
+                        "build",
+                        "--release",
+                        "--locked",
+                        "--manifest-path",
+                        str(bridge_manifest),
+                    ],
+                    check=True,
+                )
+                steam_bridge = (
+                    REPO_ROOT
+                    / "tools"
+                    / "steam-bridge"
+                    / "target"
+                    / "release"
+                    / "openkor-steam-bridge"
+                )
+    elif steam_bridge is None and not args.no_steam_bridge:
+        # Cross-target safety: never fall back to host `tools/steam-bridge/target/release/`;
+        # only auto-pick a same-target sibling placed next to `--binary`.
+        sibling = binary.parent / "openkor-steam-bridge"
+        if sibling.is_file():
+            steam_bridge = sibling
 
-    bundle = package_app(binary, args.icon, args.out_dir, args.version)
+    bundle = package_app(binary, args.icon, args.out_dir, args.version, steam_bridge=steam_bridge)
     print(f"[OK] Packaged signed macOS bundle: {bundle}")
     return 0
 

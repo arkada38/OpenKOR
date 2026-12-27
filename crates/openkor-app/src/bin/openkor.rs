@@ -477,6 +477,10 @@ fn main() -> ExitCode {
 
     opts.live.start_in_menu =
         !opts.skip_menu && opts.live.profile_path.is_none() && opts.live.save_name.is_none();
+    // Deviation DEV-056: enable the out-of-process Steamworks bridge strictly for interactive
+    // desktop runs (never for `--headless-frames`/`--headless-render` or `openkor-headless`).
+    opts.live.enable_steam_bridge = true;
+    opts.live.steam_game_dir = Some(game_dir.clone());
 
     let vfs = match build_layered_host_vfs(&game_dir, &opts.mod_dirs) {
         Ok(v) => v,

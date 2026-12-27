@@ -79,6 +79,10 @@ pub struct LiveGameConfig {
     pub collision_patches_override: Option<bool>,
     /// Enables retail `.avi` / `.bne` movie playback (intro, demo, in-game, end-game).
     pub enable_movies: bool,
+    /// Enables spawning the out-of-process `openkor-steam-bridge` helper (`DEV-056`, desktop interactive only).
+    pub enable_steam_bridge: bool,
+    /// Optional retail game directory passed to `openkor-steam-bridge` (`--game-dir`) for library lookup.
+    pub steam_game_dir: Option<std::path::PathBuf>,
     /// UDP game port for King Enhanced-compatible multiplayer (`--mp-port`, default `27877`).
     pub mp_port: u16,
     /// Network world-state send cadence in Hz (`--mp-send-rate`, default `30`, `0` = every sim tick).
@@ -115,6 +119,8 @@ impl Default for LiveGameConfig {
             fxaa_override: None,
             collision_patches_override: None,
             enable_movies: true,
+            enable_steam_bridge: false,
+            steam_game_dir: None,
             mp_port: DEFAULT_PORT,
             mp_send_rate_hz: DEFAULT_SEND_RATE_HZ,
         }

@@ -85,7 +85,28 @@ impl AchievementStatId {
             Self::PeakCash => "stat_peak_cash",
         }
     }
+
+    /// Parses a statistic from its canonical `stat_*` key (case-insensitive).
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        let trimmed = key.trim();
+        Self::ALL
+            .into_iter()
+            .find(|stat| stat.key().eq_ignore_ascii_case(trimmed))
+    }
 }
+
+/// Outbound synchronization delta emitted when unsuppressed gameplay unlocks an achievement
+/// or mutates a cumulative statistic (`DEV-056`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AchievementSyncEvent {
+    Unlock(AchievementId),
+    AddStat { stat: AchievementStatId, delta: i32 },
+    RaiseStat { stat: AchievementStatId, value: i32 },
+}
+
+/// Maximum number of buffered outbound synchronization events before saturation.
+const MAX_SYNC_QUEUE: usize = 256;
 
 /// All 31 achievements matching Steamworks App ID `4487840`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -527,6 +548,7 @@ pub struct AchievementTracker {
     read_only_persistence: bool,
     dirty: bool,
     toast_queue: VecDeque<AchievementToast>,
+    sync_queue: VecDeque<AchievementSyncEvent>,
 }
 
 impl AchievementTracker {
@@ -573,6 +595,7 @@ impl AchievementTracker {
             read_only_persistence: false,
             dirty: false,
             toast_queue: VecDeque::new(),
+            sync_queue: VecDeque::new(),
         }
     }
 
@@ -619,6 +642,65 @@ impl AchievementTracker {
         self.cheat_tainted = true;
     }
 
+    /// Drains all outbound synchronization deltas accumulated since the last drain (`DEV-056`).
+    pub fn drain_sync_events(&mut self) -> Vec<AchievementSyncEvent> {
+        self.sync_queue.drain(..).collect()
+    }
+
+    /// Silently merges externally unlocked achievements and non-negative statistic floors (e.g.
+    /// from Steamworks on startup) into the local store without pushing HUD toasts or emitting
+    /// outbound `AchievementSyncEvent`s (`DEV-056`).
+    ///
+    /// Returns `true` if any local unlock or stat value changed.
+    pub fn merge_external_snapshot(
+        &mut self,
+        unlocked: &[AchievementId],
+        stats: &[(AchievementStatId, i32)],
+    ) -> bool {
+        let mut changed = false;
+        for &id in unlocked {
+            if self.store.unlocked.insert(id) {
+                changed = true;
+            }
+        }
+        if self.store.unlocked.contains(&AchievementId::Speed88Mph) {
+            self.speed_awarded = true;
+        }
+        if self.store.unlocked.contains(&AchievementId::DiamondRun) {
+            self.diamond_run.awarded = true;
+        }
+        for &(stat, ext_val) in stats {
+            if ext_val <= 0 {
+                continue;
+            }
+            let (slot, thresholds) = match stat {
+                AchievementStatId::Pickups => (&mut self.store.pickups, PICKUP_THRESHOLDS),
+                AchievementStatId::Deliveries => (&mut self.store.deliveries, DELIVERY_THRESHOLDS),
+                AchievementStatId::TotalEarned => (&mut self.store.total_earned, EARNED_THRESHOLDS),
+                AchievementStatId::PeakCash => (&mut self.store.peak_cash, &[][..]),
+            };
+            if ext_val > *slot {
+                *slot = ext_val;
+                changed = true;
+                for &(threshold, ach) in thresholds {
+                    if *slot >= threshold && self.store.unlocked.insert(ach) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    fn push_sync_event(&mut self, event: AchievementSyncEvent) {
+        if self.sync_queue.len() < MAX_SYNC_QUEUE {
+            self.sync_queue.push_back(event);
+        }
+    }
+
     /// Returns `true` when unlocks and stat increments are currently suppressed.
     #[inline]
     #[must_use]
@@ -650,6 +732,7 @@ impl AchievementTracker {
                 id,
                 elapsed_secs: 0.0,
             });
+            self.push_sync_event(AchievementSyncEvent::Unlock(id));
             out.push(id);
         }
     }
@@ -683,6 +766,7 @@ impl AchievementTracker {
             }
         };
         self.dirty = true;
+        self.push_sync_event(AchievementSyncEvent::AddStat { stat, delta });
         for &(threshold, ach) in thresholds {
             if val >= threshold {
                 self.unlock(ach, out);
@@ -696,6 +780,10 @@ impl AchievementTracker {
         }
         self.store.peak_cash = value;
         self.dirty = true;
+        self.push_sync_event(AchievementSyncEvent::RaiseStat {
+            stat: AchievementStatId::PeakCash,
+            value,
+        });
     }
 
     /// Hook 1: Cargo loaded at warehouse or from roadside present (`OnCargoLoaded`).
@@ -1511,5 +1599,90 @@ mod tests {
             !vfs.wrote.load(Ordering::SeqCst),
             "read-only tracker must never overwrite an unreadable achievements.ini"
         );
+    }
+
+    #[test]
+    fn sync_events_emit_gameplay_deltas_while_external_snapshot_merges_silently() {
+        let mut tracker = AchievementTracker::default();
+
+        // Gameplay delivery emits exact AddStat + Unlock deltas.
+        let unlocked = tracker.record_delivery(12_000.0, 100);
+        assert!(unlocked.contains(&AchievementId::DeliverFirst));
+        assert!(unlocked.contains(&AchievementId::BigProfit5k));
+        let events = tracker.drain_sync_events();
+        assert_eq!(
+            events,
+            vec![
+                AchievementSyncEvent::AddStat {
+                    stat: AchievementStatId::Deliveries,
+                    delta: 1,
+                },
+                AchievementSyncEvent::Unlock(AchievementId::DeliverFirst),
+                AchievementSyncEvent::AddStat {
+                    stat: AchievementStatId::TotalEarned,
+                    delta: 12_000,
+                },
+                AchievementSyncEvent::Unlock(AchievementId::BigProfit5k),
+            ]
+        );
+        assert!(tracker.drain_sync_events().is_empty());
+
+        // Raise peak cash emits RaiseStat + Unlock(MaxCash).
+        let _ = tracker.record_load_state_changed(125_000.0);
+        assert_eq!(
+            tracker.drain_sync_events(),
+            vec![
+                AchievementSyncEvent::RaiseStat {
+                    stat: AchievementStatId::PeakCash,
+                    value: 125_000,
+                },
+                AchievementSyncEvent::Unlock(AchievementId::MaxCash),
+            ]
+        );
+
+        // Drain existing HUD toasts before merging an external snapshot.
+        while tracker.active_toast_view(true).is_some() {
+            tracker.tick_toasts(TOAST_TOTAL_SECS);
+        }
+        let mut fresh = AchievementTracker::default();
+        assert!(fresh.merge_external_snapshot(
+            &[AchievementId::Speed88Mph, AchievementId::DiamondRun],
+            &[
+                (AchievementStatId::Deliveries, 47),
+                (AchievementStatId::Pickups, -5),
+            ],
+        ));
+        assert!(fresh.is_dirty());
+        assert_eq!(fresh.store().stat(AchievementStatId::Deliveries), 47);
+        assert_eq!(fresh.store().stat(AchievementStatId::Pickups), 0);
+        assert!(fresh.store().unlocked.contains(&AchievementId::Speed88Mph));
+        assert!(fresh.store().unlocked.contains(&AchievementId::DiamondRun));
+        assert!(
+            fresh.store().unlocked.contains(&AchievementId::Deliver10),
+            "raising stat_deliveries to 47 must also mark DeliverFirst/Deliver10 unlocked locally"
+        );
+        assert!(
+            fresh.active_toast_view(true).is_none(),
+            "external merge must never enqueue HUD toasts"
+        );
+        assert!(
+            fresh.drain_sync_events().is_empty(),
+            "external merge must never echo outbound sync events"
+        );
+        // speed_awarded and diamond_run.awarded stay latched so repeat triggers stay silent.
+        assert!(fresh.record_speed_mps(50.0).is_empty());
+        assert!(fresh.record_node_passed(1141, 500.0, 0).is_empty());
+        assert!(fresh.record_node_passed(0, 0.0, 0).is_empty());
+
+        // Merging identical or lower values reports unchanged.
+        assert!(!fresh.merge_external_snapshot(
+            &[AchievementId::Speed88Mph],
+            &[(AchievementStatId::Deliveries, 40)],
+        ));
+        assert_eq!(
+            AchievementStatId::from_key("STAT_DELIVERIES"),
+            Some(AchievementStatId::Deliveries)
+        );
+        assert_eq!(AchievementStatId::from_key("unknown"), None);
     }
 }

@@ -1,5 +1,6 @@
 # Rust build outputs
 /target/
+/tools/steam-bridge/target/
 **/*.rs.bk
 *.pdb
 

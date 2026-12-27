@@ -460,6 +460,11 @@ pub struct OpenKorSettings {
     // [PHYSICS] (Deviation DEV-052: opt-out surgical collision physics patches)
     /// Enables DEV-052 surgical collision physics patches (`true` = patched, `false` = exact retail `v8.0`).
     pub collision_patches: bool,
+    // [STEAM] (Deviation DEV-056: out-of-process Steamworks achievements bridge)
+    /// Enables spawning the optional `openkor-steam-bridge` helper on desktop (`default = true`).
+    pub steam_enabled: bool,
+    /// Allows `openkor-steam-bridge` to auto-discover `libsteam_api.*` in macOS/Linux Steam libraries (`default = true`).
+    pub steam_auto_discover: bool,
     // [TOUCH]
     pub touch_hud: TouchHudConfig,
 }
@@ -495,6 +500,8 @@ impl Default for OpenKorSettings {
             look_to_apex: false,
             cab_inertia_pct: CAB_INERTIA_PCT_DEFAULT,
             collision_patches: true,
+            steam_enabled: true,
+            steam_auto_discover: true,
             touch_hud: TouchHudConfig {
                 steer_mode: TouchSteerMode::Buttons,
                 safe_inset_px: if cfg!(target_os = "android") { 36 } else { 0 },
@@ -769,6 +776,13 @@ impl OpenKorSettings {
             s.collision_patches = v;
         }
 
+        if let Some(v) = parse_bool_field(&doc, "STEAM", "enabled") {
+            s.steam_enabled = v;
+        }
+        if let Some(v) = parse_bool_field(&doc, "STEAM", "auto_discover") {
+            s.steam_auto_discover = v;
+        }
+
         if let Some(v) = doc.get_utf8("TOUCH", "steer_mode") {
             let trimmed = v.trim();
             if trimmed.eq_ignore_ascii_case("slider") {
@@ -926,6 +940,12 @@ impl OpenKorSettings {
         out.push_str(&format!(
             "collision_patches={}\r\n",
             i32::from(self.collision_patches)
+        ));
+        out.push_str("\r\n[STEAM]\r\n");
+        out.push_str(&format!("enabled={}\r\n", i32::from(self.steam_enabled)));
+        out.push_str(&format!(
+            "auto_discover={}\r\n",
+            i32::from(self.steam_auto_discover)
         ));
         out.push_str("\r\n[TOUCH]\r\n");
         out.push_str(&format!("steer_mode={steer_str}\r\n"));
@@ -1515,5 +1535,28 @@ mod tests {
         );
         shadow.collision_patches = None;
         assert!(!shadow.settings_for_disk(&active).collision_patches);
+    }
+
+    #[test]
+    fn steam_settings_default_and_roundtrip() {
+        let mut s = OpenKorSettings::default();
+        assert!(s.steam_enabled);
+        assert!(s.steam_auto_discover);
+
+        let absent = OpenKorSettings::parse_openkor_ini(b"[GRAPHICS]\r\npreset=classic\r\n");
+        assert!(absent.steam_enabled);
+        assert!(absent.steam_auto_discover);
+
+        s.steam_enabled = false;
+        s.steam_auto_discover = false;
+        let ini = s.encode_ini();
+        assert!(ini.contains("[STEAM]\r\nenabled=0\r\nauto_discover=0\r\n"));
+        assert_eq!(OpenKorSettings::parse_openkor_ini(ini.as_bytes()), s);
+
+        let textual = OpenKorSettings::parse_openkor_ini(
+            b"[STEAM]\r\nenabled=false\r\nauto_discover=true\r\n",
+        );
+        assert!(!textual.steam_enabled);
+        assert!(textual.steam_auto_discover);
     }
 }

@@ -2100,6 +2100,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         free_cam: FreeCamState::default(),
         photo_mode: PhotoModeState::default(),
         achievements: openkor_ui::AchievementTracker::default(),
+        steam_bridge: SteamBridgeClient::disabled(),
         active_cutscene: None,
         last_stream_cam_pos: None,
         config: cfg,
@@ -3645,6 +3646,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         free_cam: FreeCamState::default(),
         photo_mode: PhotoModeState::default(),
         achievements: openkor_ui::AchievementTracker::default(),
+        steam_bridge: SteamBridgeClient::disabled(),
         active_cutscene: None,
         last_stream_cam_pos: None,
         config: LiveGameConfig {
@@ -5476,6 +5478,7 @@ fn test_live_session(
         free_cam: FreeCamState::default(),
         photo_mode: PhotoModeState::default(),
         achievements: openkor_ui::AchievementTracker::default(),
+        steam_bridge: SteamBridgeClient::disabled(),
         active_cutscene: None,
         last_stream_cam_pos: None,
         config,

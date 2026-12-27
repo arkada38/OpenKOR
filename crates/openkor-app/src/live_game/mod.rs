@@ -25,6 +25,7 @@ mod interp;
 mod photo_mode;
 mod renderer;
 mod session;
+mod steam_bridge;
 mod windscreen;
 
 #[cfg(test)]
@@ -43,4 +44,5 @@ pub use input_ffb::ControllerProfile;
 pub use photo_mode::{PhotoCapturePhase, PhotoModeState, PresentationEnvOverride};
 pub use renderer::{LiveWorldRenderer, build_live_weather_params, retail_top_mirror_rects};
 pub use session::LiveGameSession;
+pub use steam_bridge::SteamBridgeClient;
 pub use windscreen::WindscreenRainState;

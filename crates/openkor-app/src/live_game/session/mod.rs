@@ -46,6 +46,7 @@ use super::input_ffb::{
 };
 use super::photo_mode::{PhotoCapturePhase, PhotoModeState};
 use super::renderer::LiveWorldRenderer;
+use super::steam_bridge::SteamBridgeClient;
 use super::windscreen::WindscreenRainState;
 use hud_bridge::{map_context_panel, map_exchange_screen};
 use loading::{PendingWorldLoad, PendingWorldLoadKind};
@@ -70,6 +71,8 @@ pub struct LiveGameSession {
     pub photo_mode: PhotoModeState,
     /// Pure-Rust local achievements tracker & HUD toast queue (Deviation DEV-054).
     pub achievements: openkor_ui::AchievementTracker,
+    /// Optional out-of-process Steamworks achievements bridge (Deviation DEV-056).
+    pub(in crate::live_game) steam_bridge: SteamBridgeClient,
     /// Active built-in showcase cutscene / benchmark tour (`F11` Tab 6, Deviation DEV-045).
     pub active_cutscene: Option<CutscenePlayer>,
     /// Last camera position passed to `sync_streaming_around`, skipping idle road-node scans.
@@ -447,6 +450,14 @@ impl LiveGameSession {
                 "failed to read achievements.ini ({err}); disabling persistence for this session to avoid overwriting saved progress"
             );
         }
+        let steam_bridge = if config.enable_steam_bridge && ui.options.openkor.steam_enabled {
+            SteamBridgeClient::spawn(
+                config.steam_game_dir.as_deref(),
+                ui.options.openkor.steam_auto_discover,
+            )
+        } else {
+            SteamBridgeClient::disabled()
+        };
 
         let mut session = Self {
             host,
@@ -458,6 +469,7 @@ impl LiveGameSession {
             free_cam: FreeCamState::default(),
             photo_mode: PhotoModeState::default(),
             achievements,
+            steam_bridge,
             active_cutscene: None,
             last_stream_cam_pos: None,
             config,
@@ -2042,6 +2054,9 @@ impl LiveGameSession {
     /// Advances simulation using a fixed-timestep accumulator (`FIXED_SIM_DT_SECS`) clamped
     /// against spiral-of-death, returning `(substeps_executed, render_alpha)`.
     pub fn step_sim(&mut self, dt_secs: f64) -> (u32, f32) {
+        // Deviation DEV-056: poll non-blocking Steam bridge handshake at the top of `step_sim`
+        // before movie, loading, or front-end early returns so startup sync finishes immediately.
+        self.poll_steam_bridge();
         let clamped_dt = if dt_secs.is_finite() && dt_secs >= 0.0 {
             dt_secs.min(self.config.max_frame_dt_secs)
         } else {
@@ -2772,7 +2787,20 @@ impl LiveGameSession {
         }
     }
 
+    pub(in crate::live_game) fn poll_steam_bridge(&mut self) {
+        if self.steam_bridge.poll_and_sync(&mut self.achievements) {
+            let vfs = Arc::clone(&self.host.env.vfs);
+            if let Err(err) = self.achievements.flush_if_dirty(vfs.as_ref()) {
+                log::warn!("failed to save achievements.ini after steam sync: {err}");
+            }
+        }
+    }
+
     pub(in crate::live_game) fn flush_achievements_if_dirty(&mut self) {
+        let sync_events = self.achievements.drain_sync_events();
+        if !sync_events.is_empty() {
+            self.steam_bridge.send_events(&sync_events);
+        }
         let vfs = Arc::clone(&self.host.env.vfs);
         if let Err(err) = self.achievements.flush_if_dirty(vfs.as_ref()) {
             log::warn!("failed to save achievements.ini: {err}");
@@ -3212,6 +3240,8 @@ impl LiveGameSession {
     pub fn shutdown(&mut self, engine: Option<&mut RenderEngine>) {
         let _ = self.close_active_movie_raw();
         self.deferred_new_game = None;
+        self.flush_achievements_if_dirty();
+        self.steam_bridge.shutdown();
         self.flush_cab_fov_if_dirty();
         self.finalize_replay_recording();
         self.ffb_state

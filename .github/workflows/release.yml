@@ -23,26 +23,32 @@ jobs:
           - label: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            bridge_target: x86_64-unknown-linux-gnu
             archive: tar.gz
           - label: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            bridge_target: aarch64-unknown-linux-gnu
             archive: tar.gz
           - label: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            bridge_target: i686-pc-windows-msvc
             archive: zip
           - label: windows-arm64
             os: windows-latest
             target: aarch64-pc-windows-msvc
+            bridge_target: i686-pc-windows-msvc
             archive: zip
           - label: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
+            bridge_target: aarch64-apple-darwin
             archive: zip
           - label: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
+            bridge_target: x86_64-apple-darwin
             archive: zip
     steps:
       - uses: actions/checkout@v6
@@ -65,7 +71,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: |
+            ${{ matrix.target }}
+            ${{ matrix.bridge_target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -73,6 +81,9 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p openkor-app --bin openkor
+
+      - name: Build Steam bridge helper
+        run: cargo build --release --locked --manifest-path tools/steam-bridge/Cargo.toml --target ${{ matrix.bridge_target }}
 
       - name: Package Linux archive (.tar.gz)
         if: runner.os == 'Linux'
@@ -83,6 +94,7 @@ jobs:
           PKG_DIR="OpenKOR-${VERSION}-${{ matrix.label }}"
           mkdir -p "dist/${PKG_DIR}"
           cp "target/${{ matrix.target }}/release/openkor" "dist/${PKG_DIR}/"
+          cp "tools/steam-bridge/target/${{ matrix.bridge_target }}/release/openkor-steam-bridge" "dist/${PKG_DIR}/"
           cp README.md README.ru.md LICENSE docs/DEVIATIONS.md "dist/${PKG_DIR}/"
           tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
 
@@ -96,6 +108,7 @@ jobs:
           mkdir -p "dist/${PKG_DIR}"
           python3 tools/package_macos_app.py \
             --binary "target/${{ matrix.target }}/release/openkor" \
+            --steam-bridge "tools/steam-bridge/target/${{ matrix.bridge_target }}/release/openkor-steam-bridge" \
             --version "${VERSION}" \
             --out-dir "dist/${PKG_DIR}"
           cp README.md README.ru.md LICENSE docs/DEVIATIONS.md "dist/${PKG_DIR}/"
@@ -110,6 +123,7 @@ jobs:
           $pkgDir = "OpenKOR-$version-${{ matrix.label }}"
           New-Item -ItemType Directory -Force -Path "dist/$pkgDir" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/openkor.exe" "dist/$pkgDir/"
+          Copy-Item "tools/steam-bridge/target/${{ matrix.bridge_target }}/release/openkor-steam-bridge.exe" "dist/$pkgDir/"
           Copy-Item README.md, README.ru.md, LICENSE, docs/DEVIATIONS.md "dist/$pkgDir/"
           Compress-Archive -Path "dist/$pkgDir" -DestinationPath "dist/$pkgDir.zip" -Force
 
