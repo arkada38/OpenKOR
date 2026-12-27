@@ -10,7 +10,9 @@ Architectural invariants, coding rules, and verification gates for AI agents wor
 - **18 crates under `crates/openkor-*`** (strict acyclic DAG; centralize all internal and third-party dependencies in root `[workspace.dependencies]`):
   - Headless domain crates: `openkor-math` → `openkor-vfs`, `openkor-formats`, `openkor-net`, `openkor-oracle` → `openkor-terrain`, `openkor-marine`, `openkor-road`, `openkor-script`, `openkor-scene` → `openkor-physics`, `openkor-ai`, `openkor-world`, `openkor-ui`.
   - Platform / GPU / Audio crates: `openkor-render` (`wgpu 31` + WGSL), `openkor-audio` (`cpal` + `symphonia`), `openkor-app` (`winit` + `gilrs`; binaries `openkor` and `openkor-headless`), `openkor-android` (thin `cdylib` `android_main` entry shell for `GameActivity`).
-- When bumping `rust-version` (MSRV) in `Cargo.toml`, update MSRV references in `README.md`, `README.ru.md`, `CONTRIBUTING.md`, `AGENTS.md`, and `openspec/config.yaml`.
+- **Standalone helper workspace**: `tools/steam-bridge` (`openkor-steam-bridge`) lives in its own Cargo workspace outside `crates/` so optional Steamworks dynamic loading / C flat-API FFI stays isolated out-of-process from the `#![forbid(unsafe_code)]` workspace.
+- When bumping `rust-version` (MSRV) in `Cargo.toml`, update MSRV references in `README.md`, `README.ru.md`, `CONTRIBUTING.md`, `AGENTS.md`, `openspec/config.yaml`, and `tools/steam-bridge/Cargo.toml`.
+- When bumping the release version, update all 18 `crates/openkor-*/Cargo.toml` + `Cargo.lock`, `tools/steam-bridge/Cargo.{toml,lock}`, `android/app/build.gradle.kts` (`versionCode` and `versionName`), and `tools/package_macos_app.py`.
 
 ---
 
@@ -35,8 +37,9 @@ Architectural invariants, coding rules, and verification gates for AI agents wor
    - Trust boundaries (corrupt files, malformed `.pl1`/`.b3d`/`.ini`, user input) MUST validate and return typed `Result<T, E>` errors. Never silently mask internal engine invariant bugs with `.unwrap_or_default()`.
 8. **Domain Quirks, Config Separation & Graphics Direction**:
    - Helicopters (`CopterManager` in `openkor-world`) are strictly police vehicles; the `911` service is road recovery/tow and does not involve a helicopter.
-   - Preserve binary compatibility of retail formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`). Never write OpenKOR-only keys to `TRUCK.INI`, and do not add `serde`/`toml` for config parsing (use `openkor-formats::ini` over `Vfs`). OpenKOR user preferences live in `openkor.ini` (`[GRAPHICS]`, `[DISPLAY]`, `[CAMERA]`, `[HUD]`, `[PHYSICS]`, `[STEAM]`, `[TOUCH]`), while `dev_menu.ini` is reserved strictly for `F11` debug tools (`[DEBUG]`) and teleport bookmarks (`[BOOKMARKS]`).
+   - Preserve binary compatibility of retail formats (`.pl1`, `.tr`, CFBF, `.b3d`, `.res`, `.txr`, `TRUCK.INI`). Never write OpenKOR-only keys to `TRUCK.INI`, and do not add `serde`/`toml` for config parsing (use `openkor-formats::ini` over `Vfs`). OpenKOR user preferences live in `openkor.ini` (`[GRAPHICS]`, `[DISPLAY]`, `[CAMERA]`, `[HUD]`, `[PHYSICS]`, `[STEAM]`, `[TOUCH]`), local achievement state lives in `achievements.ini`, `dev_menu.ini` is reserved strictly for `F11` debug tools (`[DEBUG]`) and teleport bookmarks (`[BOOKMARKS]`), and the optional CFBF `OKOR_VEH` stream is written to `.pl1` only when a save references mod vehicles.
    - Rendering modernization follows [`docs/ROADMAP.md`](docs/ROADMAP.md) (Vulkan / Metal / DX12 only, no `gles`; Phases 0–7 build a single unified Clustered Forward+ `FramePipeline` with `Classic` as a feature-flag preset, preserving the grounded, non-glossy 2001 atmosphere with satin/matte default truck paint and no mirror clearcoat by default). Respect Vulkan 1.1 mobile limits (`<= 2` SSBOs per shader stage — fragment `@group(0)` already binds `lights` and `cluster_data` — and compute workgroups `<= 128` invocations), and keep all render views (main, mirrors, shadows, probes) strictly read-only over `&SceneGraph` + `SceneOverrides` / `PreparedRenderFrame` without mutating simulation or physics collider state.
+   - In GPU/offscreen tests, never assume `2×` MSAA is supported (Linux CI uses Mesa `lavapipe`, which exposes `1×`/`4×` without `MULTISAMPLE_X2`) — check the effective count returned by `set_msaa_samples(4)` / `resolve_msaa_samples(...)` and handle `1×`-only fallback cleanly. In `tools/steam-bridge`, keep platform-gated helpers warning-free under `-D warnings` on both Unix and Windows (`x64`/`i686`).
    - Check [`docs/DEVIATIONS.md`](docs/DEVIATIONS.md) before changing an intentional departure from retail `v8.0`, and record any new deliberate departure there with an ID (`DEV-XXX`) and matching `// Deviation DEV-XXX:` comment.
    - Never commit retail game files, `.pl1` fixtures, `TRUCK.INI`, or copyrighted assets.
 
@@ -47,11 +50,15 @@ Architectural invariants, coding rules, and verification gates for AI agents wor
 Run all workspace gates on every change:
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
+cargo fmt --manifest-path tools/steam-bridge/Cargo.toml -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path tools/steam-bridge/Cargo.toml --all-targets -- -D warnings
 cargo test --workspace
+cargo test --manifest-path tools/steam-bridge/Cargo.toml
 python3 tools/rust_audit.py
 python3 tools/rust_audit.py --self-test
+python3 tools/gpu_harness.py --self-test
 cargo build --release -p openkor-app --bin openkor --bin openkor-headless
 ```
 
@@ -62,7 +69,7 @@ OPENKOR_GAME_DIR=/path/to/game cargo test --workspace
 python3 tools/run_scenarios.py --game-dir /path/to/game --save-roundtrip local_check
 ```
 
-For manual GUI verification, follow [`docs/SMOKE_TEST.md`](docs/SMOKE_TEST.md).
+For offscreen GPU regression / undrawn-pixel checks, use `openkor --benchmark <cutscene_id|list>` and `tools/gpu_harness.py` (`run`, `compare`, `magenta`). For manual GUI verification, follow [`docs/SMOKE_TEST.md`](docs/SMOKE_TEST.md).
 
 ---
 
