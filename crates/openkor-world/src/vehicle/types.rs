@@ -644,9 +644,11 @@ impl CarEffectState {
 
     /// Retail `CarEffect_Start` (`vehicle.cpp`): ignores re-entry when already active,
     /// records `burn_scale_28 = t + 0.2`, sets `state_10176 = 1`, and stamps `timer_4 = Game_Time()`.
-    pub fn start(&mut self, t: f32, now: f32) {
+    ///
+    /// Returns `true` strictly on the initial `0 -> 1` ignition transition (`DEV-054`).
+    pub fn start(&mut self, t: f32, now: f32) -> bool {
         if self.state_10176 != 0 {
-            return;
+            return false;
         }
         self.active_0 = 1;
         self.flash_stage_0 = 0;
@@ -654,6 +656,7 @@ impl CarEffectState {
         self.state_10176 = 1;
         self.timer_4 = now;
         self.elapsed_8 = 0.0;
+        true
     }
 
     /// Retail `Flasher_StepLight` (`vehicle.cpp`): updates elapsed time (`pb20+8`),

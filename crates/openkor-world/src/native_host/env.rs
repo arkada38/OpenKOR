@@ -2332,8 +2332,22 @@ impl NativeHostEnv {
                 DeferredAiAction::OnNetSend { msg_id, payload } => {
                     self.mp_on_ai_net_send(msg_id, &payload);
                 }
+                DeferredAiAction::OnAchievementSignal(signal) => {
+                    self.push_ai_achievement_signal(signal);
+                }
             }
         }
+    }
+
+    /// Buffers a presentation-only AI achievement signal, gating `RaceWon` on singleplayer (`DEV-054`).
+    pub(crate) fn push_ai_achievement_signal(&mut self, signal: openkor_ai::AiAchievementSignal) {
+        if matches!(signal, openkor_ai::AiAchievementSignal::RaceWon)
+            && self.input.net_game_mode != 0
+        {
+            return;
+        }
+        self.ui_events
+            .push_achievement_signal(super::events::WorldAchievementSignal::Ai(signal));
     }
 
     pub(crate) fn record_player_finish_event(

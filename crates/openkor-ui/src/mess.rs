@@ -24,6 +24,7 @@ pub struct MessEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessTable {
     entries: Vec<MessEntry>,
+    is_russian: bool,
 }
 
 impl MessTable {
@@ -37,7 +38,10 @@ impl MessTable {
                 utf8: decode_cp1251(FALLBACK_INTERNAL_ERR),
             });
         }
-        Self { entries }
+        Self {
+            entries,
+            is_russian: false,
+        }
     }
 
     /// Loads and parses `mess.txt` from `vfs` (returns defaults if absent/unreadable).
@@ -104,7 +108,15 @@ impl MessTable {
             next_idx += 1;
         }
 
-        Self { entries }
+        let is_russian = entries.iter().any(|e| {
+            e.utf8
+                .chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+        });
+        Self {
+            entries,
+            is_russian,
+        }
     }
 
     /// Number of loaded entries (310 on retail `mess.txt`).
@@ -132,6 +144,13 @@ impl MessTable {
     #[must_use]
     pub fn get_cp1251(&self, id: usize) -> &[u8] {
         self.entries.get(id).map_or(&[], |e| e.cp1251.as_slice())
+    }
+
+    /// Returns `true` when loaded `mess.txt` entries contain Cyrillic characters (Russian retail locale).
+    #[inline]
+    #[must_use]
+    pub const fn is_russian(&self) -> bool {
+        self.is_russian
     }
 
     /// Formats a CP1251 `%c` template with a byte slice (used for single-char and 2-digit gears).

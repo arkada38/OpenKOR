@@ -168,6 +168,9 @@ pub trait TruckHost {
     fn fader_set_light_alpha(&mut self, _handle: i32, _alpha: f32) {}
     /// Detaches and destroys a fader light (`Fader_Release`).
     fn fader_destroy_light(&mut self, _handle: i32) {}
+
+    /// Presentation-only achievement signal forwarded from [`AiWorld`] (`DEV-054`).
+    fn on_achievement_signal(&mut self, _signal: openkor_ai::AiAchievementSignal) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -490,4 +493,8 @@ pub trait SceneHost {
         _slot: i32,
     ) {
     }
+
+    /// Presentation-only notification emitted on initial ignition (`state: 0 -> 1`) of a
+    /// fuel-tanker vehicle (`fuel_flag == 3`, `kTrailerTypeTank`, `DEV-054`).
+    fn on_tanker_ignited(&mut self, _car_id: crate::ids::TruckCarId) {}
 }

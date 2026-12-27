@@ -633,6 +633,8 @@ pub struct HudSnapshot {
     pub cutscene_active: bool,
     /// Active Photo Mode overlay (`None` when hidden or during the 1-frame native capture).
     pub photo_mode: Option<PhotoModeOverlay>,
+    /// Active localized achievement unlock toast (`DEV-054`, rendered on `FullViewport` except in Photo Mode).
+    pub active_achievement_toast: Option<crate::achievements::AchievementToastView>,
 }
 
 /// Persistent in-game HUD toggles (`F1`–`F3`, map mode `M`) plus the retail non-pausing

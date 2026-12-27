@@ -199,6 +199,9 @@ impl LiveGameSession {
             self.host.env.input.clear_touch_driving();
             self.release_touch_analog_steer();
         }
+        // Deviation DEV-054: drain world signals emitted by modal UI actions (e.g., Mafia bribe,
+        // cargo load/unload, forfeit) immediately even while `freezes_world_with_backdrop()` pauses sim.
+        self.drain_and_process_achievement_signals();
     }
 
     fn exec_session_profile_action(&mut self, act: UiAction) {
@@ -871,6 +874,12 @@ impl LiveGameSession {
                     self.trailer_detached_at_secs = -10.0;
                     self.audio.trigger_event(WorldAudioEvent::OrderLoaded);
                     self.last_status_note = Some("Purchased parked vehicle".to_owned());
+                    // Deviation DEV-054: parked vehicle purchase achievement check (`Peterbilt`/`Gazelle1C`).
+                    self.sync_achievement_suppression();
+                    if let Some(car_node) = self.attached_player_car_type_name() {
+                        let _ = self.achievements.record_vehicle_purchased(&car_node);
+                        self.flush_achievements_if_dirty();
+                    }
                 }
             }
             UiAction::HireNearbyDriver { target_pid } => {
@@ -930,6 +939,10 @@ impl LiveGameSession {
                                 if !m119.is_empty() {
                                     self.push_pager_message(m119.to_owned());
                                 }
+                                // Deviation DEV-054: STO used-car service achievement (`ACH_USED_CAR_SERVICED`).
+                                self.sync_achievement_suppression();
+                                let _ = self.achievements.record_used_car_serviced();
+                                self.flush_achievements_if_dirty();
                             }
                             let tpl = self.ui.mess.get_utf8(10);
                             let msg = if tpl.is_empty() {
@@ -1252,6 +1265,53 @@ impl LiveGameSession {
     }
 
     fn exec_dev_action(&mut self, act: UiAction) {
+        // Deviation DEV-054: mark the active session as cheat-tainted on any gameplay-mutating
+        // `dev_menu` action (non-gameplay diagnostics/graphics/camera tuning stay untainted).
+        let taints_achievements = match &act {
+            UiAction::ServiceRepair { free } | UiAction::ServiceRefuel { free } => *free,
+            UiAction::HireDriver
+            | UiAction::TeleportTown { .. }
+            | UiAction::SetTimeOfDay { .. }
+            | UiAction::GrantMoneyCheat { .. }
+            | UiAction::ClearPoliceLaw
+            | UiAction::DevSpawnVehicle { .. }
+            | UiAction::DevAttachTrailer { .. }
+            | UiAction::DevDetachTrailer
+            | UiAction::DevInstallAllUpgrades
+            | UiAction::DevPlaceOnRoad
+            | UiAction::DevGrantLicenses { .. }
+            | UiAction::DevSetMoney { .. }
+            | UiAction::DevSpawnHazard { .. }
+            | UiAction::DevSetTimeSpeed { .. }
+            | UiAction::DevSetWeatherIntensity { .. }
+            | UiAction::DevSetWeatherZone { .. }
+            | UiAction::DevTeleportToFreeCam
+            | UiAction::DevTeleportXyz { .. }
+            | UiAction::DevClearNearbyTraffic => true,
+            UiAction::ToggleFreeCam => !self.free_cam.active,
+            UiAction::DevSetBackgroundFlags {
+                god_mode,
+                inf_fuel,
+                ignore_police,
+                reveal_map,
+                freeze_time,
+                freeze_weather,
+                ..
+            } => {
+                *god_mode
+                    || *inf_fuel
+                    || *ignore_police
+                    || *reveal_map
+                    || *freeze_time
+                    || *freeze_weather
+            }
+            UiAction::DevRunScenarioFile { path } => find_builtin_cutscene(path).is_none(),
+            _ => false,
+        };
+        if taints_achievements {
+            self.achievements.mark_cheat_tainted();
+        }
+
         match act {
             UiAction::ServiceRepair { free } => {
                 if self.is_world_ready() {
@@ -1954,6 +2014,8 @@ impl LiveGameSession {
             }
             _ => return,
         };
+        // Deviation DEV-054: retail typed cheats taint the active run against achievement unlocks.
+        self.achievements.mark_cheat_tainted();
         self.active_screen_notice = Some((note.to_owned(), 3000.0));
         self.last_status_note = Some(note.to_owned());
     }

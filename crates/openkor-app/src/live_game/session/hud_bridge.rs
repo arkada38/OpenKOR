@@ -259,6 +259,9 @@ impl LiveGameSession {
             photo_mode_active: self.photo_mode.active,
             cutscene_active: self.active_cutscene.is_some(),
             photo_mode: self.photo_mode.build_overlay(),
+            active_achievement_toast: self
+                .achievements
+                .active_toast_view(self.ui.mess.is_russian()),
             ..HudSnapshot::default()
         };
 

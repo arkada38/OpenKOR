@@ -816,6 +816,8 @@ impl AiWorld {
             host.on_apply_cargo(self);
             self.add_to_banner(lost);
             self.flush_event_banner(8, "", host);
+            // Deviation DEV-054: trip aborted (order expired) achievement signal.
+            host.on_achievement_signal(crate::host::AiAchievementSignal::TripAborted);
         }
         self.player_check_bankrupt(h_id);
     }

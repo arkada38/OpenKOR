@@ -68,6 +68,8 @@ pub struct LiveGameSession {
     pub free_cam: FreeCamState,
     /// Interactive `F7` Photo Mode state (Deviation DEV-044).
     pub photo_mode: PhotoModeState,
+    /// Pure-Rust local achievements tracker & HUD toast queue (Deviation DEV-054).
+    pub achievements: openkor_ui::AchievementTracker,
     /// Active built-in showcase cutscene / benchmark tour (`F11` Tab 6, Deviation DEV-045).
     pub active_cutscene: Option<CutscenePlayer>,
     /// Last camera position passed to `sync_streaming_around`, skipping idle road-node scans.
@@ -438,6 +440,13 @@ impl LiveGameSession {
         }
 
         let windscreen = WindscreenRainState::new();
+        let (achievements, ach_err) =
+            openkor_ui::AchievementTracker::load_from_vfs_checked(host.env.vfs.as_ref());
+        if let Some(err) = ach_err {
+            log::warn!(
+                "failed to read achievements.ini ({err}); disabling persistence for this session to avoid overwriting saved progress"
+            );
+        }
 
         let mut session = Self {
             host,
@@ -448,6 +457,7 @@ impl LiveGameSession {
             gamepads,
             free_cam: FreeCamState::default(),
             photo_mode: PhotoModeState::default(),
+            achievements,
             active_cutscene: None,
             last_stream_cam_pos: None,
             config,
@@ -2047,6 +2057,12 @@ impl LiveGameSession {
         // unconditionally before front-end or pause early returns.
         let dt_ms = clamped_dt * 1000.0;
         self.mp.lobby_now_ms += dt_ms;
+        // Deviation DEV-054: tick HUD achievement toast animation strictly after fullscreen movie
+        // early return (`trw.bne`/`trw1.bne`) and before pause/modal early return (`BackWin`/ESC),
+        // pausing timers cleanly during Photo Mode.
+        if !self.photo_mode.active && self.world_loaded && !self.ui.is_front_end() {
+            self.achievements.tick_toasts(clamped_dt.min(0.1) as f32);
+        }
         // Transient `F11` Tab 5 `[x] АвтоКаб` 0.5 s wall-clock polling (works even while sim-paused).
         if self.dev_cabin_auto_reload && self.world_loaded && !self.renderer.classic_mode {
             self.dev_cabin_auto_reload_accum_secs += clamped_dt;
@@ -2634,10 +2650,17 @@ impl LiveGameSession {
                     Some(("trirr.bne", MovieMode::Wrecked)),
                 ),
                 UiEndGameKind::AiWin => (EndGameMode::AiWin, None),
-                UiEndGameKind::PlayerWin => (
-                    EndGameMode::PlayerWin,
-                    Some(("trw1.bne", MovieMode::CareerWon)),
-                ),
+                UiEndGameKind::PlayerWin => {
+                    // Deviation DEV-054: check career victory on ZIL (`ACH_MONOPOLY_ON_ZIL`).
+                    self.sync_achievement_suppression();
+                    let car_node = self.attached_player_car_type_name();
+                    let _ = self.achievements.record_career_won(car_node.as_deref());
+                    self.flush_achievements_if_dirty();
+                    (
+                        EndGameMode::PlayerWin,
+                        Some(("trw1.bne", MovieMode::CareerWon)),
+                    )
+                }
                 UiEndGameKind::Bankrupt => (
                     EndGameMode::Bankrupt,
                     Some(("trbn.bne", MovieMode::Bankrupt)),
@@ -2686,6 +2709,175 @@ impl LiveGameSession {
             self.cached_context_panel = ctx.map(map_context_panel);
         } else {
             self.cached_context_panel = None;
+        }
+
+        // Deviation DEV-054: drain presentation-only world achievement signals and poll speedometer.
+        self.drain_and_process_achievement_signals();
+        self.poll_speedometer_achievement();
+    }
+
+    pub(in crate::live_game) fn has_continuous_dev_cheats(&self) -> bool {
+        self.dev_god_mode
+            || self.dev_inf_fuel
+            || self.dev_ignore_police
+            || self.dev_freeze_time
+            || self.dev_freeze_weather
+            || self.ui.dev_menu.reveal_map
+            || self.free_cam.active
+    }
+
+    pub(in crate::live_game) fn attached_player_car_type_name(&self) -> Option<String> {
+        let pcar = self
+            .host
+            .world
+            .core
+            .player_view
+            .validated_player_car(&self.host.world.core.vehicles)?;
+        let car_type = self.host.world.core.vehicles.get(pcar)?.car_type;
+        let idx = usize::try_from(car_type).ok()?;
+        self.host
+            .world
+            .core
+            .catalog
+            .types
+            .records
+            .get(idx)
+            .map(|r| r.type_name.clone())
+    }
+
+    pub(in crate::live_game) fn reset_achievements_for_run(&mut self) {
+        let _ = self.host.drain_achievement_signals();
+        self.achievements
+            .reset_run_state(self.has_continuous_dev_cheats());
+        self.sync_achievement_suppression();
+    }
+
+    pub(in crate::live_game) fn sync_achievement_suppression(&mut self) {
+        self.achievements
+            .set_suppression(self.is_replay_playing(), self.active_cutscene.is_some());
+        if self.has_continuous_dev_cheats() {
+            self.achievements.mark_cheat_tainted();
+        }
+    }
+
+    pub(in crate::live_game) fn flush_achievements_if_dirty(&mut self) {
+        let vfs = Arc::clone(&self.host.env.vfs);
+        if let Err(err) = self.achievements.flush_if_dirty(vfs.as_ref()) {
+            log::warn!("failed to save achievements.ini: {err}");
+        }
+    }
+
+    pub(in crate::live_game) fn drain_and_process_achievement_signals(&mut self) {
+        use openkor_ai::AiAchievementSignal;
+        use openkor_world::native_host::WorldAchievementSignal;
+        use openkor_world::vehicle::VehicleKind;
+
+        self.sync_achievement_suppression();
+        let signals = self.host.drain_achievement_signals();
+        if signals.is_empty() || !self.world_loaded {
+            return;
+        }
+        // Keep feeding trip-fault signals (`CompetitorArrived`, `EventBanner`, `TripAborted`,
+        // `OrderLost`, `Delivery`) into `AchievementTracker` even during temporary cutscene
+        // suppression; `AchievementTracker` blocks all unlocks and stat mutations while suppressed.
+        for sig in signals {
+            match sig {
+                WorldAchievementSignal::Ai(ai_sig) => match ai_sig {
+                    AiAchievementSignal::CargoLoaded {
+                        at_start_money,
+                        active_orders,
+                    } => {
+                        let _ = self
+                            .achievements
+                            .record_cargo_loaded(at_start_money, active_orders);
+                    }
+                    AiAchievementSignal::CargoDamaged => {
+                        self.achievements.record_cargo_damaged();
+                    }
+                    AiAchievementSignal::OrderLost { is_pentium_iii } => {
+                        let _ = self.achievements.record_order_lost(is_pentium_iii);
+                    }
+                    AiAchievementSignal::CompetitorArrived => {
+                        self.achievements.record_competitor_arrived();
+                    }
+                    AiAchievementSignal::Delivery {
+                        earnings,
+                        integrity_percent,
+                    } => {
+                        let _ = self
+                            .achievements
+                            .record_delivery(earnings, integrity_percent);
+                    }
+                    AiAchievementSignal::EventBanner { banner_id } => {
+                        self.achievements.record_event_banner(banner_id);
+                    }
+                    AiAchievementSignal::TripAborted => {
+                        self.achievements.record_trip_aborted();
+                    }
+                    AiAchievementSignal::LoadStateChanged { money } => {
+                        let _ = self.achievements.record_load_state_changed(money);
+                    }
+                    AiAchievementSignal::NodePassed {
+                        node,
+                        dist_to_almazny,
+                        active_orders,
+                    } => {
+                        let _ = self.achievements.record_node_passed(
+                            node,
+                            dist_to_almazny,
+                            active_orders,
+                        );
+                    }
+                    AiAchievementSignal::RaceWon => {
+                        let _ = self.achievements.record_race_won();
+                    }
+                    AiAchievementSignal::MafiaProtectionPaid => {
+                        let _ = self.achievements.record_mafia_bribe();
+                    }
+                },
+                WorldAchievementSignal::TankerIgnited { car_id } => {
+                    let truck = self
+                        .host
+                        .world
+                        .core
+                        .player_view
+                        .validated_player_car(&self.host.world.core.vehicles);
+                    let hitched = truck
+                        .and_then(|t| self.host.world.core.vehicles.get(t))
+                        .filter(|v| v.kind == VehicleKind::Tractor)
+                        .and_then(|v| v.hitch_partner);
+                    let is_player_rig = Some(car_id) == truck || Some(car_id) == hitched;
+                    let debug_ctrl_i = self.host.env.input.keys_down[0x11]
+                        && self.host.env.input.keys_down[b'I' as usize];
+                    if is_player_rig && !debug_ctrl_i {
+                        let _ = self.achievements.record_tanker_explosion();
+                    }
+                }
+            }
+        }
+        self.flush_achievements_if_dirty();
+    }
+
+    fn poll_speedometer_achievement(&mut self) {
+        if !self.world_loaded || self.achievements.is_suppressed() {
+            return;
+        }
+        if let Some(pcar) = self
+            .host
+            .world
+            .core
+            .player_view
+            .validated_player_car(&self.host.world.core.vehicles)
+        {
+            let dash = self.host.world.core.vehicles.dash_snapshot(
+                pcar,
+                &self.host.world.core.fleet,
+                &self.host.world.core.cabs,
+            );
+            let speed_mps = Vec3::new(dash.vel[0], dash.vel[1], dash.vel[2]).length();
+            if !self.achievements.record_speed_mps(speed_mps).is_empty() {
+                self.flush_achievements_if_dirty();
+            }
         }
     }
 

@@ -75,6 +75,43 @@ impl Default for FinishEventInfo {
     }
 }
 
+/// Presentation-only achievement notification emitted by [`AiWorld`] (`DEV-054`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AiAchievementSignal {
+    /// Local human player loaded cargo (from town warehouse or roadside present).
+    CargoLoaded {
+        at_start_money: bool,
+        active_orders: usize,
+    },
+    /// Local human player's carried cargo took collision damage.
+    CargoDamaged,
+    /// Local human player lost one or more carried orders to damage.
+    OrderLost { is_pentium_iii: bool },
+    /// A racing/competing AI driver arrived at the destination before the human.
+    CompetitorArrived,
+    /// Local human player delivered one or more orders at a town.
+    Delivery {
+        earnings: f64,
+        integrity_percent: i32,
+    },
+    /// An event banner (including traffic-violation fines) was flushed.
+    EventBanner { banner_id: i32 },
+    /// Local human player's active trip was aborted (expired, forfeited, or seized).
+    TripAborted,
+    /// Local human player's load state / cash changed.
+    LoadStateChanged { money: f64 },
+    /// Local human player passed a road network node.
+    NodePassed {
+        node: i32,
+        dist_to_almazny: f64,
+        active_orders: usize,
+    },
+    /// Local human player won a career ring-race (`scenario == 0`).
+    RaceWon,
+    /// Local human player paid a Mafia protection bribe (`role == 6`, `flags & 8 != 0`).
+    MafiaProtectionPaid,
+}
+
 /// Thin host seam between `crates/openkor-ai` and external truck/engine/UI subsystems.
 pub trait AiHost {
     /// Current game clock in seconds (`AI_Time()`).
@@ -204,6 +241,9 @@ pub trait AiHost {
 
     /// Logs a retail system-log `(label, value)` entry (`Sys_Log` in `Load_Town`).
     fn on_sys_log(&mut self, _label: &str, _value: i32) {}
+
+    /// Receives a presentation-only achievement signal (`DEV-054`).
+    fn on_achievement_signal(&mut self, _signal: AiAchievementSignal) {}
 }
 
 /// Headless no-op [`AiHost`] recording outgoing calls and diagnostics for tests.
@@ -243,6 +283,7 @@ pub struct NullAiHost {
     pub net_sends: Vec<(u32, Vec<u8>)>,
     pub sys_logs: Vec<(String, i32)>,
     pub diagnostics: Vec<AiDiagnostic>,
+    pub achievement_signals: Vec<AiAchievementSignal>,
 }
 
 impl NullAiHost {
@@ -411,6 +452,10 @@ impl AiHost for NullAiHost {
 
     fn on_sys_log(&mut self, label: &str, value: i32) {
         self.sys_logs.push((label.to_owned(), value));
+    }
+
+    fn on_achievement_signal(&mut self, signal: AiAchievementSignal) {
+        self.achievement_signals.push(signal);
     }
 }
 

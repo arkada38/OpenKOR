@@ -9,6 +9,7 @@
 //!
 //! Strictly headless: zero GPU, audio, windowing, or FFI dependencies.
 
+pub mod achievements;
 pub mod controller;
 pub mod dev_menu;
 pub mod draw_list;
@@ -20,6 +21,11 @@ pub mod mess;
 pub mod openkor_settings;
 pub mod widgets;
 
+pub use achievements::{
+    ACHIEVEMENTS_INI_PATH, AchievementId, AchievementStatId, AchievementStore, AchievementToast,
+    AchievementToastView, AchievementTracker, TOAST_FADE_OUT_SECS, TOAST_HOLD_SECS,
+    TOAST_SLIDE_IN_SECS, TOAST_TOTAL_SECS, draw_achievement_toast,
+};
 pub use controller::UiController;
 pub use dev_menu::{DevBookmark, DevMenuState, DevMenuTab, RenderDebugView};
 pub use draw_list::{

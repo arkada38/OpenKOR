@@ -2099,6 +2099,7 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         gamepads: GamepadManager::new(true),
         free_cam: FreeCamState::default(),
         photo_mode: PhotoModeState::default(),
+        achievements: openkor_ui::AchievementTracker::default(),
         active_cutscene: None,
         last_stream_cam_pos: None,
         config: cfg,
@@ -3643,6 +3644,7 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         gamepads: GamepadManager::new(true),
         free_cam: FreeCamState::default(),
         photo_mode: PhotoModeState::default(),
+        achievements: openkor_ui::AchievementTracker::default(),
         active_cutscene: None,
         last_stream_cam_pos: None,
         config: LiveGameConfig {
@@ -5200,6 +5202,7 @@ fn test_live_session(
         gamepads: GamepadManager::new(true),
         free_cam: FreeCamState::default(),
         photo_mode: PhotoModeState::default(),
+        achievements: openkor_ui::AchievementTracker::default(),
         active_cutscene: None,
         last_stream_cam_pos: None,
         config,
@@ -12590,4 +12593,176 @@ fn cubemap_retail_cabin_painter_order_360_hot_reload_and_oracle_invariance() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_mod_dir);
+}
+
+#[test]
+fn local_achievements_live_session_hooks_toasts_persistence_and_cheat_suppression() {
+    use openkor_ai::AiAchievementSignal;
+    use openkor_ui::{ACHIEVEMENTS_INI_PATH, AchievementId, AchievementStore};
+    use openkor_world::native_host::WorldAchievementSignal;
+
+    let vfs: Arc<dyn Vfs> = Arc::new(openkor_vfs::MemoryVfs::new());
+    let host = NativeWorldHost::new(Arc::clone(&vfs));
+    let mut ui = UiController::new(false, "Driver.pl1");
+    ui.screen = openkor_ui::UiScreen::InGame;
+    let mut live = test_live_session(
+        host,
+        ui,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            enable_movies: false,
+            ..LiveGameConfig::default()
+        },
+        true,
+    );
+
+    // 1. World AI signals drained via execute_ui_actions (e.g. modal Mafia bribe) unlock & persist immediately.
+    assert!(vfs.read(ACHIEVEMENTS_INI_PATH).is_err());
+    live.host
+        .env
+        .ui_events
+        .push_achievement_signal(WorldAchievementSignal::Ai(
+            AiAchievementSignal::MafiaProtectionPaid,
+        ));
+    live.execute_ui_actions(Vec::new());
+    assert!(
+        live.achievements
+            .store()
+            .unlocked
+            .contains(&AchievementId::MafiaPaidOff)
+    );
+    assert!(!live.achievements.is_dirty());
+    let saved = AchievementStore::load_from_vfs(vfs.as_ref());
+    assert!(saved.unlocked.contains(&AchievementId::MafiaPaidOff));
+
+    // 2. Toast is exposed in HudSnapshot and ticks even while paused (e.g., ESC menu / BackWin),
+    //    but pauses during Photo Mode.
+    let snap0 = live.build_hud_snapshot();
+    assert_eq!(
+        snap0.active_achievement_toast.as_ref().map(|t| t.id),
+        Some(AchievementId::MafiaPaidOff)
+    );
+    let alpha0 = snap0.active_achievement_toast.as_ref().unwrap().alpha;
+
+    // Photo Mode pauses toast timer.
+    live.photo_mode.active = true;
+    live.step_sim(0.10);
+    let alpha_pm = live
+        .build_hud_snapshot()
+        .active_achievement_toast
+        .as_ref()
+        .unwrap()
+        .alpha;
+    assert!((alpha_pm - alpha0).abs() < 1e-6);
+
+    // Paused gameplay still advances toast smoothly.
+    live.photo_mode.active = false;
+    live.paused = true;
+    live.step_sim(0.10);
+    let alpha_paused = live
+        .build_hud_snapshot()
+        .active_achievement_toast
+        .as_ref()
+        .unwrap()
+        .alpha;
+    assert!(alpha_paused > alpha0);
+
+    // 3. Dev cheat taints session: queued world signals are drained & discarded without unlocking.
+    live.execute_ui_actions(vec![UiAction::GrantMoneyCheat { amount: 5000 }]);
+    assert!(live.achievements.is_suppressed());
+    live.host
+        .env
+        .ui_events
+        .push_achievement_signal(WorldAchievementSignal::Ai(AiAchievementSignal::RaceWon));
+    live.drain_and_process_achievement_signals();
+    assert!(
+        !live
+            .achievements
+            .store()
+            .unlocked
+            .contains(&AchievementId::RaceWon)
+    );
+    assert!(
+        live.host.drain_achievement_signals().is_empty(),
+        "suppressed session must still drain and discard queued signals"
+    );
+
+    // 4. Clean run reset clears cheat taint when continuous dev cheats are off.
+    live.reset_achievements_for_run();
+    assert!(!live.achievements.is_suppressed());
+    live.host
+        .env
+        .ui_events
+        .push_achievement_signal(WorldAchievementSignal::Ai(AiAchievementSignal::RaceWon));
+    live.drain_and_process_achievement_signals();
+    assert!(
+        live.achievements
+            .store()
+            .unlocked
+            .contains(&AchievementId::RaceWon)
+    );
+
+    // 5. Retail typed cheat (`SLREPAIR`) also taints the session.
+    live.apply_retail_cheat(1);
+    assert!(live.achievements.is_suppressed());
+
+    // 6. Cutscene suppression syncs even with zero queued AI signals AND still records trip faults.
+    live.reset_achievements_for_run();
+    assert!(!live.achievements.is_suppressed());
+    live.host
+        .env
+        .ui_events
+        .push_achievement_signal(WorldAchievementSignal::Ai(
+            AiAchievementSignal::CargoLoaded {
+                at_start_money: false,
+                active_orders: 1,
+            },
+        ));
+    live.drain_and_process_achievement_signals();
+
+    // Start built-in cutscene with zero queued signals -> suppression flips true immediately.
+    let def = super::cutscenes::BUILTIN_CUTSCENES[0];
+    live.active_cutscene = Some(super::cutscenes::CutscenePlayer::start(def, Vec3::ZERO));
+    live.drain_and_process_achievement_signals();
+    assert!(live.achievements.is_suppressed());
+    // Speedometer cannot unlock Speed88Mph while cutscene is active.
+    assert!(live.achievements.record_speed_mps(45.0).is_empty());
+
+    // Traffic fine arriving during cutscene still taints current trip so LawAbiding does not unlock afterward.
+    live.host
+        .env
+        .ui_events
+        .push_achievement_signal(WorldAchievementSignal::Ai(
+            AiAchievementSignal::EventBanner { banner_id: 10 },
+        ));
+    live.drain_and_process_achievement_signals();
+
+    // Exit cutscene with zero queued signals -> suppression clears immediately.
+    live.active_cutscene = None;
+    live.drain_and_process_achievement_signals();
+    assert!(!live.achievements.is_suppressed());
+    // Delivering now unlocks DeliverFirst/PerfectTrip/DeliverAsLeader, NOT LawAbiding.
+    live.host
+        .env
+        .ui_events
+        .push_achievement_signal(WorldAchievementSignal::Ai(AiAchievementSignal::Delivery {
+            earnings: 500.0,
+            integrity_percent: 100,
+        }));
+    live.drain_and_process_achievement_signals();
+    assert!(
+        !live
+            .achievements
+            .store()
+            .unlocked
+            .contains(&AchievementId::LawAbiding),
+        "traffic fine during cutscene must still taint the active trip"
+    );
+    assert!(
+        live.achievements
+            .record_speed_mps(45.0)
+            .contains(&AchievementId::Speed88Mph),
+        "clearing cutscene suppression with zero AI signals must re-enable Speed88Mph"
+    );
 }

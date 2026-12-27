@@ -741,6 +741,7 @@ impl NativeWorldHost {
         self.env.ui_events.pending_notices.clear();
         self.env.ui_events.pending_radio_cmds.clear();
         self.env.ui_events.pending_movies.clear();
+        self.env.ui_events.pending_achievement_signals.clear();
         self.env.ui_events.clear_transient_fx();
         self.env.ui_events.pending_end_game = None;
         self.env.ui_events.map_roads_dirty = false;
@@ -766,6 +767,15 @@ impl NativeWorldHost {
         self.world.core.player_view.flags_1404 = 254;
         self.world.core.player_view.start_lights = crate::player_view::StartLightsState::default();
         self.world.core.weather.state.flags &= !0x0001_0000;
+    }
+
+    /// Drains all buffered presentation-only achievement signals (`DEV-054`).
+    pub fn drain_achievement_signals(&mut self) -> Vec<super::WorldAchievementSignal> {
+        self.env
+            .ui_events
+            .pending_achievement_signals
+            .drain(..)
+            .collect()
     }
 
     /// Enables or disables analog gamepad/wheel steering & pedal physics on the player cab

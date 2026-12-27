@@ -1,7 +1,7 @@
 use crate::ids::TruckCarId;
 use crate::resource_table::ModuleResState;
 use crate::truck_world::TruckCore;
-use openkor_ai::host::{AiDiagnostic, AiHost, FinishEventInfo};
+use openkor_ai::host::{AiAchievementSignal, AiDiagnostic, AiHost, FinishEventInfo};
 use openkor_ai::ids::{PlayerId, VehicleId};
 use openkor_ai::world::AiWorld;
 use std::collections::BTreeMap;
@@ -55,6 +55,7 @@ pub(crate) enum DeferredAiAction {
         msg_id: u32,
         payload: Vec<u8>,
     },
+    OnAchievementSignal(AiAchievementSignal),
 }
 
 /// Cached immutable catalog lookup tables shared by [`SplitNativeAiHost`] snapshots
@@ -303,6 +304,10 @@ impl AiHost for BorrowedNativeAiHost<'_> {
     fn net_poll_peers(&mut self) -> (u32, Vec<u32>) {
         self.env.mp_poll_peers()
     }
+    fn on_achievement_signal(&mut self, signal: AiAchievementSignal) {
+        self.deferred
+            .push(DeferredAiAction::OnAchievementSignal(signal));
+    }
 }
 
 /// Value-snapshotted [`AiHost`] used when `&mut TruckCore` and `&mut NativeHostEnv`
@@ -547,5 +552,9 @@ impl AiHost for SplitNativeAiHost {
     }
     fn net_poll_peers(&mut self) -> (u32, Vec<u32>) {
         (0, Vec::new())
+    }
+    fn on_achievement_signal(&mut self, signal: AiAchievementSignal) {
+        self.deferred
+            .push(DeferredAiAction::OnAchievementSignal(signal));
     }
 }

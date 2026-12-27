@@ -1059,6 +1059,17 @@ impl UiController {
                 tip_s,
             );
             self.dev_menu.draw(&mut dl, snap, &self.options);
+            if !snap.photo_mode_active
+                && self.options.openkor.achievement_toasts
+                && let Some(ref toast) = snap.active_achievement_toast
+            {
+                crate::achievements::draw_achievement_toast(
+                    &mut dl,
+                    viewport_w as f32,
+                    viewport_h as f32,
+                    toast,
+                );
+            }
             return dl;
         }
 
@@ -1197,6 +1208,16 @@ impl UiController {
         // even when closed, except during `F7` Photo Mode where only the Photo Mode overlay is shown.
         if !snap.photo_mode_active {
             self.dev_menu.draw(&mut dl, snap, &self.options);
+            if self.options.openkor.achievement_toasts
+                && let Some(ref toast) = snap.active_achievement_toast
+            {
+                crate::achievements::draw_achievement_toast(
+                    &mut dl,
+                    viewport_w as f32,
+                    viewport_h as f32,
+                    toast,
+                );
+            }
         }
         dl
     }

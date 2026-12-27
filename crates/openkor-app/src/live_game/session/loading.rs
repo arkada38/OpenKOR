@@ -561,6 +561,7 @@ impl LiveGameSession {
         self.last_render_alpha = 1.0;
         self.radar_state.reset();
         self.windscreen.reset();
+        self.reset_achievements_for_run();
         self.clear_radio_pager();
         sync_ui_keybindings(
             &self.host.env.input.bindings,

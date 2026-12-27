@@ -1104,6 +1104,10 @@ impl<H: TruckHost> AiHost for ReadOnlyTruckAiHost<'_, H> {
     fn on_sys_log(&mut self, label: &str, value: i32) {
         self.host.sys_log(label, value);
     }
+
+    fn on_achievement_signal(&mut self, signal: openkor_ai::AiAchievementSignal) {
+        self.host.on_achievement_signal(signal);
+    }
 }
 
 impl TruckCore {
@@ -1687,6 +1691,10 @@ impl<H: TruckHost> AiHost for TruckAiHost<'_, H> {
 
     fn on_sys_log(&mut self, label: &str, value: i32) {
         self.host.sys_log(label, value);
+    }
+
+    fn on_achievement_signal(&mut self, signal: openkor_ai::AiAchievementSignal) {
+        self.host.on_achievement_signal(signal);
     }
 }
 

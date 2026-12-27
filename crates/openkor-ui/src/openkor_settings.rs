@@ -444,6 +444,8 @@ pub struct OpenKorSettings {
     pub map_line_width_pct: u32,
     /// Full-map and minimap icon/label scale (`75..=175`, default `100`).
     pub map_icon_scale_pct: u32,
+    /// Show animated HUD achievement unlock toasts (`DEV-054`, default `true`).
+    pub achievement_toasts: bool,
     // [CAMERA] (Deviation DEV-043: strictly presentation-only driving feel & camera controls)
     /// Full lock-to-lock 3D cabin steering wheel rotation in degrees (`180` Classic .. `900`, default `900`).
     pub steering_wheel_deg: u32,
@@ -486,6 +488,7 @@ impl Default for OpenKorSettings {
             top_hud: TopHudConfig::default(),
             map_line_width_pct: 100,
             map_icon_scale_pct: 100,
+            achievement_toasts: true,
             steering_wheel_deg: STEERING_WHEEL_DEG_DEFAULT,
             mouse_look: true,
             mouse_look_sensitivity_pct: 100,
@@ -741,6 +744,9 @@ impl OpenKorSettings {
         if let Some(v) = parse_u32_field(&doc, "HUD", "map_icon_scale_pct") {
             s.map_icon_scale_pct = v.clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX);
         }
+        if let Some(v) = parse_bool_field(&doc, "HUD", "achievement_toasts") {
+            s.achievement_toasts = v;
+        }
 
         if let Some(v) = parse_u32_field(&doc, "CAMERA", "steering_wheel_deg") {
             s.steering_wheel_deg = normalize_steering_wheel_deg(v);
@@ -892,6 +898,10 @@ impl OpenKorSettings {
             "map_icon_scale_pct={}\r\n",
             self.map_icon_scale_pct
                 .clamp(MAP_ICON_SCALE_PCT_MIN, MAP_ICON_SCALE_PCT_MAX)
+        ));
+        out.push_str(&format!(
+            "achievement_toasts={}\r\n",
+            i32::from(self.achievement_toasts)
         ));
         out.push_str("\r\n[CAMERA]\r\n");
         out.push_str(&format!(

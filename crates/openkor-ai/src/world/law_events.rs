@@ -266,6 +266,23 @@ impl AiWorld {
                 pl.dw716 = 1;
             }
         }
+        if let Some(pl) = self.players.get(&player_id)
+            && pl.is_local_human()
+            && (node as usize) < self.road_net.nodes.len()
+            && !self.road_net.nodes.is_empty()
+        {
+            // Deviation DEV-054: presentation-only Almazny route signal (`safe_sqrt`).
+            let a = self.road_net.nodes[0].pos;
+            let b = self.road_net.nodes[node as usize].pos;
+            let d = b - a;
+            let dist_to_almazny = openkor_math::safe_sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            let active_orders = pl.active_orders().map_or(0, |o| o.len());
+            host.on_achievement_signal(crate::host::AiAchievementSignal::NodePassed {
+                node,
+                dist_to_almazny,
+                active_orders,
+            });
+        }
     }
 
     /// Advances `pos` along `player_id`'s route, invoking [`Self::on_node_pass`] when `send_message`
@@ -579,6 +596,13 @@ impl AiWorld {
                     && let Some(target) = self.last_of_sorted()
                 {
                     self.call_mafia(target, host);
+                }
+                if (flags & 8) != 0 && self.players.get(&giver).is_some_and(|p| p.is_local_human())
+                {
+                    // Deviation DEV-054: Mafia protection bribe achievement signal.
+                    host.on_achievement_signal(
+                        crate::host::AiAchievementSignal::MafiaProtectionPaid,
+                    );
                 }
                 0
             }
@@ -1943,6 +1967,17 @@ impl AiWorld {
                 self.order_set_price(Some(player_id), &mut ord, true, has_trailer, host);
                 if let Some(orders) = self.player_orders_mut_checked(player_id, host) {
                     orders[merged_idx] = ord;
+                }
+                if let Some(pl) = self.players.get(&player_id)
+                    && pl.is_local_human()
+                {
+                    // Deviation DEV-054: cargo loaded from present achievement signal.
+                    let at_start_money = (pl.money - self.globals.start_money).abs() < 0.01;
+                    let active_orders = pl.active_orders().map_or(0, |o| o.len());
+                    host.on_achievement_signal(crate::host::AiAchievementSignal::CargoLoaded {
+                        at_start_money,
+                        active_orders,
+                    });
                 }
             }
         }
@@ -3787,6 +3822,181 @@ mod tests {
         assert_eq!(
             world.world_rng, rng_before,
             "removing foreign player must not mutate world RNG via go_idle"
+        );
+    }
+
+    fn make_test_order(
+        cargo_id: i32,
+        dest_town: i32,
+        quantity: f64,
+        remaining_fraction: f64,
+        slot_a: i32,
+    ) -> crate::world::types::PlayerOrder {
+        crate::world::types::PlayerOrder {
+            cargo_id,
+            dest_town,
+            src_town: 0,
+            pos: PositionId::default(),
+            quantity,
+            price: 500.0,
+            remaining_fraction,
+            deadline: 1000.0,
+            created: 0.0,
+            route_duration: 900.0,
+            order_kind: 1,
+            route_cost: 100.0,
+            player_refs: Vec::new(),
+            ref_count: 0,
+            slot_a,
+            slot_b: -1,
+            seen_flag: -1,
+        }
+    }
+
+    #[test]
+    fn achievement_signals_cover_cargo_damage_pentium_loss_node_pass_and_bribe() {
+        use crate::host::AiAchievementSignal;
+        use crate::world::types::{DriverVehicle, Merchandise};
+
+        let (mut world, mut host) = make_law_world();
+        let pid = world.add_player("Human".to_owned());
+        world.players.get_mut(&pid).unwrap().kind = 1;
+        world.players.get_mut(&pid).unwrap().money = world.globals.start_money;
+        let pentium_idx = world.merchandise.len() as i32;
+        world.merchandise.push(Merchandise {
+            id: "pentium_iii".to_owned(),
+            max_price: 100.0,
+            fragility: 0.0,
+            ..Merchandise::default()
+        });
+        world.players.get_mut(&pid).unwrap().primary_vehicle = Some(DriverVehicle {
+            vehicle_descr_idx: 0,
+            orders: vec![make_test_order(pentium_idx, 0, 10.0, 1.0, -1)],
+            ..DriverVehicle::default()
+        });
+
+        // 1. Node pass emits distance to Almazny (node 0 -> node 1 = 300.0 m) and active order count.
+        world.on_node_pass(pid, 1, DVec3::new(1.0, 0.0, 0.0), &mut host);
+        assert!(host.achievement_signals.iter().any(|s| matches!(
+            s,
+            AiAchievementSignal::NodePassed {
+                node: 1,
+                dist_to_almazny,
+                active_orders: 1,
+            } if (*dist_to_almazny - 300.0).abs() < 1e-6
+        )));
+        host.achievement_signals.clear();
+
+        // 2. Massive impact destroys sole PENTIUM_III order -> emits CargoDamaged, OrderLost(true), LoadStateChanged, EventBanner(7).
+        world.hit_player(pid, 1000.0, &mut host);
+        assert!(
+            host.achievement_signals
+                .contains(&AiAchievementSignal::CargoDamaged)
+        );
+        assert!(
+            host.achievement_signals
+                .contains(&AiAchievementSignal::OrderLost {
+                    is_pentium_iii: true
+                })
+        );
+        assert!(
+            host.achievement_signals
+                .contains(&AiAchievementSignal::EventBanner { banner_id: 7 })
+        );
+        assert!(
+            host.achievement_signals
+                .iter()
+                .any(|s| matches!(s, AiAchievementSignal::LoadStateChanged { .. }))
+        );
+        host.achievement_signals.clear();
+
+        // 3. Mafia protection bribe (taker kind 6, flags & 8) emits MafiaProtectionPaid when accepted.
+        let mafia = world.add_player("Mafia".to_owned());
+        world.players.get_mut(&mafia).unwrap().kind = 6;
+        let mut accepted = false;
+        for _ in 0..32 {
+            host.achievement_signals.clear();
+            if world.offer_bribe(pid, mafia, 8, &mut host) == 0 {
+                accepted = true;
+                break;
+            }
+        }
+        assert!(accepted, "mafia bribe should succeed within 32 attempts");
+        assert_eq!(
+            host.achievement_signals,
+            vec![AiAchievementSignal::MafiaProtectionPaid]
+        );
+    }
+
+    #[test]
+    fn achievement_signals_delivery_uses_minimum_order_integrity_and_race_win() {
+        use crate::host::AiAchievementSignal;
+        use crate::world::types::{DriverVehicle, Merchandise, Town, TownEntry};
+
+        let (mut world, mut host) = make_law_world();
+        let town_idx = world.towns.len() as i32;
+        world.towns.push(Town {
+            sort_key: 999,
+            entries: vec![TownEntry {
+                flags: 1, // unload
+                ..TownEntry::default()
+            }],
+            ..Town::default()
+        });
+        let tools_idx = world.merchandise.len() as i32;
+        world.merchandise.push(Merchandise {
+            id: "TOOLS".to_owned(),
+            max_price: 200.0,
+            ..Merchandise::default()
+        });
+        let pid = world.add_player("Human".to_owned());
+        world.players.get_mut(&pid).unwrap().kind = 1;
+        world.players.get_mut(&pid).unwrap().primary_vehicle = Some(DriverVehicle {
+            vehicle_descr_idx: 0,
+            orders: vec![
+                make_test_order(tools_idx, town_idx, 5.0, 0.72, -1),
+                make_test_order(tools_idx, town_idx, 5.0, 1.0, -1),
+            ],
+            ..DriverVehicle::default()
+        });
+        let mut qty = -1.0;
+        let mut ord_id = -1;
+        assert_eq!(
+            world.load_order(pid, 999, 0, &mut qty, &mut ord_id, &mut host),
+            0
+        );
+        assert!(host.achievement_signals.iter().any(|s| matches!(
+            s,
+            AiAchievementSignal::Delivery {
+                integrity_percent: 72,
+                ..
+            }
+        )));
+
+        // Career ring-race win (`scenario == 0`, flags & 1) emits RaceWon.
+        host.achievement_signals.clear();
+        let rival = world.add_player("Rival".to_owned());
+        world.listed_players.push(rival);
+        world.globals.scenario = 0;
+        world.globals.i164 = 0;
+        world.players.get_mut(&pid).unwrap().state = 5;
+        assert_eq!(world.finish_player(pid, &mut host), 0);
+        assert!(
+            host.achievement_signals
+                .contains(&AiAchievementSignal::RaceWon)
+        );
+
+        // Trip aborts: cancel_illegal_orders emits TripAborted.
+        host.achievement_signals.clear();
+        world.players.get_mut(&pid).unwrap().primary_vehicle = Some(DriverVehicle {
+            vehicle_descr_idx: 0,
+            orders: vec![make_test_order(0, 0, 5.0, 1.0, 1)],
+            ..DriverVehicle::default()
+        });
+        world.cancel_illegal_orders(pid, &mut host);
+        assert!(
+            host.achievement_signals
+                .contains(&AiAchievementSignal::TripAborted)
         );
     }
 }

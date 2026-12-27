@@ -269,6 +269,10 @@ impl TruckHost for NativeHostEnv {
         self.record_player_finish_event(ai, player, info);
     }
 
+    fn on_achievement_signal(&mut self, signal: openkor_ai::AiAchievementSignal) {
+        self.push_ai_achievement_signal(signal);
+    }
+
     fn fader_spawn_light(&mut self, desc: FaderSpawnDesc) -> Option<i32> {
         let handle = self.next_fader_handle;
         self.next_fader_handle = self.next_fader_handle.saturating_add(1);
@@ -675,6 +679,11 @@ impl SceneHost for NativeHostEnv {
         slot: i32,
     ) {
         self.scene.set_mover_hit_switch(mover, switch_node, slot);
+    }
+    fn on_tanker_ignited(&mut self, car_id: TruckCarId) {
+        self.ui_events.push_achievement_signal(
+            super::events::WorldAchievementSignal::TankerIgnited { car_id },
+        );
     }
 }
 

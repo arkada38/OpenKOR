@@ -2923,3 +2923,203 @@ fn save_game_aborts_without_overwriting_profile_on_non_not_found_stat_error() {
         "save_game must never write over LOCKED.pl1 when stat fails with PermissionDenied"
     );
 }
+
+#[test]
+fn achievement_signal_bridges_overflow_race_gating_and_reset() {
+    use super::ai_bridge::{BorrowedNativeAiHost, SplitNativeAiHost};
+    use super::events::WorldAchievementSignal;
+    use crate::truck_world::TruckAiHost;
+    use openkor_ai::host::{AiAchievementSignal, AiHost};
+    use openkor_vfs::MemoryVfs;
+
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    let mut host = NativeWorldHost::new(vfs);
+
+    // 1. TruckAiHost forwards directly via TruckHost::on_achievement_signal.
+    {
+        let mut adapter = TruckAiHost {
+            core: &mut host.world.core,
+            host: &mut host.env,
+        };
+        adapter.on_achievement_signal(AiAchievementSignal::CargoDamaged);
+    }
+
+    // 2. BorrowedNativeAiHost buffers DeferredAiAction::OnAchievementSignal.
+    {
+        let deferred = {
+            let mut adapter = BorrowedNativeAiHost::new(&host.world.core, &host.env);
+            adapter.on_achievement_signal(AiAchievementSignal::CompetitorArrived);
+            adapter.deferred
+        };
+        host.env
+            .flush_deferred_ai(&mut host.world.core, &mut host.world.ai, deferred);
+    }
+
+    // 3. SplitNativeAiHost buffers DeferredAiAction::OnAchievementSignal.
+    {
+        let mut adapter = SplitNativeAiHost::snapshot(&host.world.core, &host.env);
+        adapter.on_achievement_signal(AiAchievementSignal::MafiaProtectionPaid);
+        let deferred = std::mem::take(&mut adapter.deferred);
+        host.env
+            .flush_deferred_ai(&mut host.world.core, &mut host.world.ai, deferred);
+    }
+
+    // 4. RaceWon gated on singleplayer (`net_game_mode == 0`).
+    host.env.input.net_game_mode = 1;
+    host.env
+        .push_ai_achievement_signal(AiAchievementSignal::RaceWon);
+    host.env.input.net_game_mode = 0;
+    host.env
+        .push_ai_achievement_signal(AiAchievementSignal::RaceWon);
+
+    let drained = host.drain_achievement_signals();
+    assert_eq!(
+        drained,
+        vec![
+            WorldAchievementSignal::Ai(AiAchievementSignal::CargoDamaged),
+            WorldAchievementSignal::Ai(AiAchievementSignal::CompetitorArrived),
+            WorldAchievementSignal::Ai(AiAchievementSignal::MafiaProtectionPaid),
+            WorldAchievementSignal::Ai(AiAchievementSignal::RaceWon),
+        ]
+    );
+    assert!(host.drain_achievement_signals().is_empty());
+
+    // 5. Bounded overflow evicts oldest entries (max 256).
+    for i in 0..300 {
+        host.env
+            .push_ai_achievement_signal(AiAchievementSignal::EventBanner { banner_id: i });
+    }
+    let capped = host.drain_achievement_signals();
+    assert_eq!(capped.len(), 256);
+    assert_eq!(
+        capped.first(),
+        Some(&WorldAchievementSignal::Ai(
+            AiAchievementSignal::EventBanner { banner_id: 44 }
+        ))
+    );
+    assert_eq!(
+        capped.last(),
+        Some(&WorldAchievementSignal::Ai(
+            AiAchievementSignal::EventBanner { banner_id: 299 }
+        ))
+    );
+
+    // 6. World unload clears pending signals.
+    host.env
+        .push_ai_achievement_signal(AiAchievementSignal::TripAborted);
+    host.unload_world();
+    assert!(host.drain_achievement_signals().is_empty());
+}
+
+#[test]
+fn tanker_ignition_emits_only_for_fuel_flag_3_on_initial_transition() {
+    use super::events::WorldAchievementSignal;
+    use crate::catalog::CarTypeRecord;
+    use crate::fleet::SpawnMoverParams;
+    use crate::player_view::CarSceneEvent;
+    use crate::vehicle::{CabDispatchKind, CarEffectState, SpawnVehicleParams, VehicleKind};
+    use openkor_math::{Mat3x4, Vec3};
+    use openkor_vfs::MemoryVfs;
+
+    // Unit check CarEffectState::start transition semantics.
+    let mut eff = CarEffectState::default();
+    assert!(eff.start(0.0, 1.0));
+    assert!(!eff.start(0.0, 2.0));
+
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    let mut host = NativeWorldHost::new(vfs);
+
+    // Register two semitrailer types: type 0 = dry semitrailer (category=3, fuel_flag=0),
+    // type 1 = fuel tanker (category=3, fuel_flag=3).
+    let dry = CarTypeRecord {
+        category: 3,
+        fuel_flag: 0,
+        ..CarTypeRecord::default()
+    };
+    let tanker = CarTypeRecord {
+        category: 3,
+        fuel_flag: 3,
+        ..CarTypeRecord::default()
+    };
+    host.world.core.catalog.types.records = vec![dry, tanker];
+
+    let body_dry = host.world.core.fleet.spawn_body(
+        &SpawnMoverParams::default(),
+        &mut host.world.core.id_pool,
+        &mut host.env,
+    );
+    let body_tank = host.world.core.fleet.spawn_body(
+        &SpawnMoverParams::default(),
+        &mut host.world.core.id_pool,
+        &mut host.env,
+    );
+    if let Some(b) = host.world.core.fleet.get_mut(body_dry) {
+        b.item.mat500 = Mat3x4::translation(Vec3::new(-9.0, 1.0, 1.0));
+    }
+    if let Some(b) = host.world.core.fleet.get_mut(body_tank) {
+        b.item.mat500 = Mat3x4::translation(Vec3::new(-9.0, 1.0, 1.0));
+    }
+    let dry_id = host.world.core.vehicles.spawn_vehicle(SpawnVehicleParams {
+        kind: VehicleKind::Trailer,
+        cab_dispatch: CabDispatchKind::PhysicsOnly,
+        body: body_dry,
+        cab: None,
+        car_type: 0,
+        resource_id: 0,
+    });
+    let tank_id = host.world.core.vehicles.spawn_vehicle(SpawnVehicleParams {
+        kind: VehicleKind::Trailer,
+        cab_dispatch: CabDispatchKind::PhysicsOnly,
+        body: body_tank,
+        cab: None,
+        car_type: 1,
+        resource_id: 0,
+    });
+    if let Some(v) = host.world.core.vehicles.get_mut(dry_id) {
+        v.give_way.fire_zone_exposure_secs = 2.0;
+        v.give_way.fire_zone_last_time = 10.0;
+    }
+    if let Some(v) = host.world.core.vehicles.get_mut(tank_id) {
+        v.give_way.fire_zone_exposure_secs = 2.0;
+        v.give_way.fire_zone_last_time = 10.0;
+    }
+    host.env.clock.game_time = 10.1;
+
+    let fire_ev = CarSceneEvent::FireZone {
+        mask: 1,
+        station_mat: Mat3x4::IDENTITY,
+    };
+    host.world.core.vehicles.car_handle_event(
+        dry_id,
+        fire_ev,
+        &host.world.core.fleet,
+        &mut host.world.core.cabs,
+        &host.world.core.catalog,
+        &mut host.env,
+    );
+    host.world.core.vehicles.car_handle_event(
+        tank_id,
+        fire_ev,
+        &host.world.core.fleet,
+        &mut host.world.core.cabs,
+        &host.world.core.catalog,
+        &mut host.env,
+    );
+    // Second FireZone hit on already burning tanker must not re-emit.
+    if let Some(v) = host.world.core.vehicles.get_mut(tank_id) {
+        v.give_way.fire_zone_exposure_secs = 2.0;
+    }
+    host.world.core.vehicles.car_handle_event(
+        tank_id,
+        fire_ev,
+        &host.world.core.fleet,
+        &mut host.world.core.cabs,
+        &host.world.core.catalog,
+        &mut host.env,
+    );
+
+    assert_eq!(
+        host.drain_achievement_signals(),
+        vec![WorldAchievementSignal::TankerIgnited { car_id: tank_id }]
+    );
+}

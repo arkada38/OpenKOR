@@ -142,8 +142,16 @@ impl VehicleFleet {
                         if f64::from(v.give_way.fire_zone_exposure_secs)
                             >= FIRE_ZONE_IGNITE_DELAY_SECS
                         {
-                            v.effect_21568.start(0.0, now as f32);
+                            let ignited = v.effect_21568.start(0.0, now as f32);
+                            let car_type = v.car_type;
                             v.give_way.fire_zone_exposure_secs = 0.0;
+                            if ignited
+                                && car_type_record(catalog, car_type)
+                                    .is_some_and(|r| r.fuel_flag == 3)
+                            {
+                                // Deviation DEV-054: initial fuel-tanker ignition signal.
+                                host.on_tanker_ignited(id);
+                            }
                         }
                     }
                 }
@@ -762,7 +770,12 @@ impl VehicleFleet {
         if plan.start_fire_effect
             && let Some(v) = self.get_mut(id)
         {
-            v.effect_21568.start(plan.l_val, now);
+            let ignited = v.effect_21568.start(plan.l_val, now);
+            let car_type = v.car_type;
+            if ignited && car_type_record(catalog, car_type).is_some_and(|r| r.fuel_flag == 3) {
+                // Deviation DEV-054: initial fuel-tanker ignition signal.
+                host.on_tanker_ignited(id);
+            }
         }
 
         if let Some(cab_id) = cab_opt {
@@ -1279,7 +1292,15 @@ impl VehicleFleet {
                 if let Some(v) = self.get_mut(id) {
                     if near_burning {
                         if now_gt - f64::from(v.give_way.fire_contact_timer_20524) > 5.0 {
-                            v.effect_21568.start(0.0, now_gt as f32);
+                            let ignited = v.effect_21568.start(0.0, now_gt as f32);
+                            let car_type = v.car_type;
+                            if ignited
+                                && car_type_record(catalog, car_type)
+                                    .is_some_and(|r| r.fuel_flag == 3)
+                            {
+                                // Deviation DEV-054: initial fuel-tanker ignition signal.
+                                host.on_tanker_ignited(id);
+                            }
                         }
                     } else {
                         v.give_way.fire_contact_timer_20524 = now_gt as f32;

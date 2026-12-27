@@ -41,7 +41,7 @@ pub use drivers::{
     waypoints_remove_id_in_place, waypoints_remove_node_in_place,
     waypoints_sort_and_compact_retail,
 };
-pub use host::{AiDiagnostic, AiHost, FinishEventInfo, NullAiHost};
+pub use host::{AiAchievementSignal, AiDiagnostic, AiHost, FinishEventInfo, NullAiHost};
 pub use ids::{CargoId, OrderId, PlayerId, RoomId, TownId, VehicleId};
 pub use net::{
     NET_MSG_MAX, NET_MSG_MIN, NET_MSG_NEW_PLAYER, NET_MSG_PLAYER_STATE, NET_MSG_SET_HOST,

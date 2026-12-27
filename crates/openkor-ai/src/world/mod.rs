@@ -1130,6 +1130,10 @@ impl AiWorld {
         let value = self.banner_value;
         self.banner_value = 0.0;
         host.show_event_banner(event_id, value, message);
+        // Deviation DEV-054: event banner achievement signal.
+        host.on_achievement_signal(crate::host::AiAchievementSignal::EventBanner {
+            banner_id: event_id,
+        });
     }
 
     /// Clears flags `0x440` (`!0x440 = 0xFFFF_FBBF`) on players without flag `4`

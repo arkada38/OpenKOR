@@ -30,7 +30,7 @@ pub use events::{
     FallingTreeVisual, GasPumpExplosionVisualEvent, GasPumpFireColumnVisualEvent,
     MineExplosionVisualEvent, SkidFxVisualEvent, TrailFollowVisualEvent, TreeSwingVisualEvent,
     UiActiveTrigger, UiEndGameKind, UiMovieKind, UiNoticeCardEvent, UiTriggerKind, UiWorldEvents,
-    WheelSprayVisualEvent,
+    WheelSprayVisualEvent, WorldAchievementSignal,
 };
 pub use load_session::{WorldLoadPhase, WorldLoadRequest, WorldLoadSession, WorldLoadStepOutcome};
 pub use types::{

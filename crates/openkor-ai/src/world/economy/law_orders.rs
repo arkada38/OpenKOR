@@ -471,6 +471,12 @@ impl AiWorld {
             .is_some_and(|p| p.is_local_human())
         {
             host.on_apply_cargo(self);
+            if let Some(money) = self.players.get(&player_id).map(|p| p.money) {
+                // Deviation DEV-054: load-state / cash achievement signal.
+                host.on_achievement_signal(crate::host::AiAchievementSignal::LoadStateChanged {
+                    money,
+                });
+            }
         }
         if let Some(ord) = self.player_first_goods(player_id).cloned() {
             let vf = self
@@ -555,6 +561,8 @@ impl AiWorld {
             host.on_hud_message(&text);
             self.add_to_banner(sum);
             self.flush_event_banner(6, "", host);
+            // Deviation DEV-054: trip aborted (forfeit) achievement signal.
+            host.on_achievement_signal(crate::host::AiAchievementSignal::TripAborted);
         }
         if let Some(pl) = self.players.get_mut(&player_id) {
             pl.money -= sum;
@@ -659,8 +667,19 @@ impl AiWorld {
             let tmpl = self.message_text("X_DAMAGED", host).to_owned();
             for pct in damaged_pcts {
                 host.show_screen_message(&format_c_f64(&tmpl, f64::from(pct)));
+                // Deviation DEV-054: cargo damaged achievement signal.
+                host.on_achievement_signal(crate::host::AiAchievementSignal::CargoDamaged);
             }
         }
+        let sole_cargo = if is_human {
+            self.players
+                .get(&player_id)
+                .and_then(|p| p.active_orders())
+                .filter(|orders| orders.len() == 1)
+                .map_or(-1, |orders| orders[0].cargo_id)
+        } else {
+            -1
+        };
         let (any_lost, lost) = self.orders_remove_empty(player_id, host);
         if any_lost {
             if let Some(pl) = self.players.get_mut(&player_id) {
@@ -670,6 +689,14 @@ impl AiWorld {
             if is_human {
                 let order_lost = self.message_text("ORDER_LOST", host).to_owned();
                 host.on_hud_message(&order_lost);
+                let is_pentium_iii = usize::try_from(sole_cargo)
+                    .ok()
+                    .and_then(|idx| self.merchandise.get(idx))
+                    .is_some_and(|m| m.id.eq_ignore_ascii_case("PENTIUM_III"));
+                // Deviation DEV-054: order lost achievement signal (captured pre-removal).
+                host.on_achievement_signal(crate::host::AiAchievementSignal::OrderLost {
+                    is_pentium_iii,
+                });
                 self.account_for_change_in_load_state(player_id, host);
                 let forfeit_tmpl = self.message_text("FORFEIT", host).to_owned();
                 host.on_hud_message(&format_c_f64(&forfeit_tmpl, lost));
@@ -779,6 +806,8 @@ impl AiWorld {
                 let msg = self.message_text("LOAD_SEIZED", host).to_owned();
                 host.on_hud_message(&msg);
             }
+            // Deviation DEV-054: trip aborted (illegal cargo seized) achievement signal.
+            host.on_achievement_signal(crate::host::AiAchievementSignal::TripAborted);
         }
         if let Some(pl) = self.players.get_mut(&player_id) {
             pl.law.tail.b0 = 0;

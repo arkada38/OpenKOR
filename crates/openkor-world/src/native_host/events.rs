@@ -205,6 +205,15 @@ pub enum UiMovieKind {
     RaceWin,
 }
 
+/// Presentation-only achievement signal buffered by [`super::NativeHostEnv`] for `openkor-app` (`DEV-054`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WorldAchievementSignal {
+    /// Forwarded from `AiWorld` via `AiHost::on_achievement_signal` (with `RaceWon` gated on SP).
+    Ai(openkor_ai::AiAchievementSignal),
+    /// Initial ignition (`state_10176: 0 -> 1`) of a fuel-tanker vehicle (`fuel_flag == 3`).
+    TankerIgnited { car_id: crate::ids::TruckCarId },
+}
+
 /// Presentation-only UI world event queues on [`super::NativeHostEnv`] (strictly read-only to simulation).
 #[derive(Debug, Clone, Default)]
 pub struct UiWorldEvents {
@@ -224,6 +233,7 @@ pub struct UiWorldEvents {
     pub pending_crash_bursts: VecDeque<CrashBurstVisualEvent>,
     pub pending_ai_horns: VecDeque<AiBumpHornEvent>,
     pub pending_tree_swings: VecDeque<TreeSwingVisualEvent>,
+    pub pending_achievement_signals: VecDeque<WorldAchievementSignal>,
     pub map_reveal: bool,
     pub map_roads_dirty: bool,
 }
@@ -236,6 +246,15 @@ impl UiWorldEvents {
             self.pending_movies.pop_front();
         }
         self.pending_movies.push_back(kind);
+    }
+
+    /// Bounds `pending_achievement_signals` so headless runs (which never drain it) stay O(1) RAM.
+    pub fn push_achievement_signal(&mut self, signal: WorldAchievementSignal) {
+        const MAX_PENDING_ACHIEVEMENT_SIGNALS: usize = 256;
+        if self.pending_achievement_signals.len() >= MAX_PENDING_ACHIEVEMENT_SIGNALS {
+            self.pending_achievement_signals.pop_front();
+        }
+        self.pending_achievement_signals.push_back(signal);
     }
 
     /// Bounds `pending_bullets` so headless runs (which never drain visual queues) stay O(1) RAM.

@@ -1700,6 +1700,10 @@ impl AiWorld {
                 host.on_hud_message(&msg);
             }
             self.ai_player_finish_event(player_id, Some(&info), host);
+            if is_human && (info.flags & 1) != 0 {
+                // Deviation DEV-054: career ring-race win achievement signal (`scenario == 0`).
+                host.on_achievement_signal(crate::host::AiAchievementSignal::RaceWon);
+            }
         }
         if self.globals.scenario == 1 || self.globals.scenario == 2 {
             self.ai_player_finish_event(player_id, Some(&info), host);
@@ -1741,6 +1745,8 @@ impl AiWorld {
                 self.player_leave(player_id, 0);
                 let msg = self.message_text("COMPETITOR_ARRIVED", host).to_owned();
                 host.show_screen_message(&msg);
+                // Deviation DEV-054: competitor arrival achievement signal.
+                host.on_achievement_signal(crate::host::AiAchievementSignal::CompetitorArrived);
             }
             if let Some(pl) = self.players.get_mut(&player_id) {
                 pl.dirty_sync = true;
@@ -1948,6 +1954,7 @@ impl AiWorld {
             let mut sum = 0.0;
             let mut price = 0.0;
             let mut value = 0.0;
+            let mut integrity_percent = 100_i32;
             let mut info = FinishEventInfo::default();
             loop {
                 let found_idx = self
@@ -1959,9 +1966,10 @@ impl AiWorld {
                 };
                 let ord = self.player_orders_checked(player_id, host)[idx].clone();
                 if is_human {
+                    let pct = (ord.remaining_fraction * 100.0) as i32;
+                    integrity_percent = integrity_percent.min(pct);
                     let fmt = self.message_text("X_INTEGRITY", host).to_owned();
-                    let msg =
-                        format_c_f64(&fmt, f64::from((ord.remaining_fraction * 100.0) as i32));
+                    let msg = format_c_f64(&fmt, f64::from(pct));
                     host.on_hud_message(&msg);
                 }
                 if !bonus {
@@ -2016,6 +2024,8 @@ impl AiWorld {
                 self.globals.i164 += 1;
                 let msg = self.message_text("COMPETITOR_ARRIVED", host).to_owned();
                 host.show_screen_message(&msg);
+                // Deviation DEV-054: competitor arrival achievement signal.
+                host.on_achievement_signal(crate::host::AiAchievementSignal::CompetitorArrived);
             } else if self.players[&player_id].kind == 1 {
                 if self.globals.i164 == 0 && delivered && bonus && !self.listed_players.is_empty() {
                     let n = if let Some(pl) = self.players.get_mut(&player_id) {
@@ -2042,6 +2052,13 @@ impl AiWorld {
             }
             if delivered {
                 self.ai_player_finish_event(player_id, Some(&info), host);
+                if is_human {
+                    // Deviation DEV-054: cargo delivery achievement signal.
+                    host.on_achievement_signal(crate::host::AiAchievementSignal::Delivery {
+                        earnings: sum,
+                        integrity_percent,
+                    });
+                }
             }
             *player_order_id = -1;
         } else {
@@ -2142,6 +2159,15 @@ impl AiWorld {
                     && let Some(slot) = orders.get_mut(merged_idx)
                 {
                     *slot = ord;
+                }
+                if is_human && let Some(pl) = self.players.get(&player_id) {
+                    // Deviation DEV-054: cargo loaded at warehouse achievement signal.
+                    let at_start_money = (pl.money - self.globals.start_money).abs() < 0.01;
+                    let active_orders = pl.active_orders().map_or(0, <[PlayerOrder]>::len);
+                    host.on_achievement_signal(crate::host::AiAchievementSignal::CargoLoaded {
+                        at_start_money,
+                        active_orders,
+                    });
                 }
             }
         }
@@ -2245,6 +2271,8 @@ impl AiWorld {
         self.player_leave(pid, 0);
         let msg = self.message_text("COMPETITOR_ARRIVED", host).to_owned();
         host.show_screen_message(&msg);
+        // Deviation DEV-054: competitor arrival achievement signal.
+        host.on_achievement_signal(crate::host::AiAchievementSignal::CompetitorArrived);
     }
 
     fn arrival_send_to(&mut self, pid: PlayerId, host: &mut dyn AiHost) {
