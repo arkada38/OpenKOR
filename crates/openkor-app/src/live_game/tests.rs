@@ -4776,11 +4776,19 @@ fn movie_playback_intro_demo_ingame_endgame_and_skip_rules() {
         repeat,
     };
 
-    // Bare modifiers and key auto-repeat must NOT skip the movie.
+    // Bare modifiers, driving keys, right-click, and key auto-repeat must NOT skip the movie.
     live.handle_event(&mk_key(KeyCode::LShift, 0x10, true, false));
     live.handle_event(&mk_key(KeyCode::LCtrl, 0x11, true, false));
     live.handle_event(&mk_key(KeyCode::LAlt, 0x12, true, false));
     live.handle_event(&mk_key(KeyCode::LSuper, 0x5B, true, false));
+    live.handle_event(&mk_key(KeyCode::ArrowUp, 0x26, true, false));
+    live.handle_event(&mk_key(KeyCode::W, b'W' as u32, true, false));
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Right,
+        pressed: true,
+        x: 50.0,
+        y: 50.0,
+    });
     live.handle_event(&mk_key(KeyCode::Space, 0x20, true, true));
     assert!(live.is_movie_playing());
 
@@ -4851,12 +4859,59 @@ fn movie_playback_intro_demo_ingame_endgame_and_skip_rules() {
     assert_eq!(paused_steps, 0);
     assert_eq!(live.sim_frame_count, sim_before + 1);
 
-    // Skip trp.bne -> next sim step picks up Wrecked and starts trirr.bne.
+    // During in-game grace period (DEV-055), even Escape and mouse clicks must NOT skip trp.bne.
+    live.handle_event(&mk_key(KeyCode::Escape, 0x1B, true, false));
     live.handle_event(&AppEvent::MouseButton {
         button: MouseButton::Left,
         pressed: true,
         x: 50.0,
         y: 50.0,
+    });
+    assert!(
+        live.is_movie_playing(),
+        "in-game grace period must block early skips"
+    );
+
+    // Advance past IN_GAME_SKIP_GRACE_SECS (0.75 s).
+    for _ in 0..8 {
+        let (st, _) = live.step_sim(0.1);
+        assert_eq!(st, 0);
+    }
+    assert!(live.is_movie_playing());
+
+    // After grace period, driving keys, Space, mouse clicks, and single touch tap still must NOT skip.
+    live.handle_event(&mk_key(KeyCode::ArrowUp, 0x26, true, false));
+    live.handle_event(&mk_key(KeyCode::Space, 0x20, true, false));
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 50.0,
+        y: 50.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Started,
+        x: 10.0,
+        y: 10.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Ended,
+        x: 10.0,
+        y: 10.0,
+    });
+    assert!(
+        live.is_movie_playing(),
+        "driving keys, Space, mouse click, and single tap must not skip in-game clip"
+    );
+
+    // Second touch tap near the first within the double-tap window skips trp.bne -> next sim step starts trirr.bne.
+    let _ = live.step_sim(0.1);
+    live.handle_touch(TouchEvent {
+        id: 3,
+        phase: AppTouchPhase::Started,
+        x: 14.0,
+        y: 12.0,
     });
     assert!(!live.is_movie_playing());
     assert!(live.ui.economy.is_none());
@@ -4874,8 +4929,16 @@ fn movie_playback_intro_demo_ingame_endgame_and_skip_rules() {
     assert!(live.should_quit);
     live.should_quit = false;
 
-    // Skipping trirr.bne opens EndGameMode::Wrecked.
+    // Advance trirr.bne past grace period; Space must not skip, Escape opens EndGameMode::Wrecked.
+    for _ in 0..8 {
+        let _ = live.step_sim(0.1);
+    }
     live.handle_event(&mk_key(KeyCode::Space, 0x20, true, false));
+    assert!(
+        live.is_movie_playing(),
+        "Space must not skip end-game movie"
+    );
+    live.handle_event(&mk_key(KeyCode::Escape, 0x1B, true, false));
     assert!(!live.is_movie_playing());
     assert!(matches!(
         live.ui.economy,
@@ -5034,6 +5097,216 @@ fn start_new_game_defers_world_load_while_kotr_newgame_avi_plays_and_freezes_ui_
         live.pending_load.as_ref().map(|p| &p.kind),
         Some(PendingWorldLoadKind::NewGame { driver_name, .. }) if driver_name == "NewGameDriver"
     ));
+}
+
+#[test]
+fn live_session_ingame_movie_skip_routing_enforces_grace_keys_touch_and_gamepad() {
+    let vfs = Arc::new(openkor_vfs::MemoryVfs::new());
+    vfs.write(
+        "trp.bne",
+        &crate::movie_player::tests::build_synthetic_cinepak_avi(48, 0),
+    )
+    .expect("write trp.bne");
+    let host = NativeWorldHost::new(Arc::clone(&vfs) as Arc<dyn Vfs>);
+    let ui = UiController::new(false, "Driver.pl1");
+    let mut live = test_live_session(
+        host,
+        ui,
+        LiveGameConfig {
+            silent_audio: true,
+            music_enabled: false,
+            start_in_menu: false,
+            enable_movies: true,
+            ..LiveGameConfig::default()
+        },
+        true,
+    );
+    let pad_idx = live
+        .gamepads
+        .attach_virtual(crate::gamepad::VirtualGamepad::standard_gamepad("TestPad"));
+
+    let mk_key = |code: KeyCode, vk: u32| AppEvent::Key {
+        code,
+        vk,
+        cp1251_char: 0,
+        modifiers: crate::event::Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    };
+
+    // Start an in-game clip (4 seconds @ 12 fps).
+    live.active_movie = Some(
+        crate::movie_player::MoviePlayer::open(
+            vfs.as_ref(),
+            "trp.bne",
+            crate::movie_player::MovieMode::InGameClip,
+            &live.audio,
+            false,
+        )
+        .expect("open synthetic trp.bne"),
+    );
+
+    // During grace period, Escape, Start, and double-tap must not skip.
+    live.handle_event(&mk_key(KeyCode::Escape, 0x1B));
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Started,
+        x: 20.0,
+        y: 20.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 1,
+        phase: AppTouchPhase::Ended,
+        x: 20.0,
+        y: 20.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Started,
+        x: 20.0,
+        y: 20.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 2,
+        phase: AppTouchPhase::Ended,
+        x: 20.0,
+        y: 20.0,
+    });
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[7] = true; // Start during grace
+    let _ = live.step_sim(0.1);
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[7] = false;
+    assert!(
+        live.is_movie_playing(),
+        "grace period must block Escape, touch, and Start"
+    );
+
+    // Advance past IN_GAME_SKIP_GRACE_SECS.
+    for _ in 0..7 {
+        let _ = live.step_sim(0.1);
+    }
+    assert!(live.is_movie_playing());
+
+    // Driving keys, Space, LMB, face gamepad button A, simultaneous two-finger touches,
+    // and a single tap must not skip.
+    live.handle_event(&mk_key(KeyCode::ArrowUp, 0x26));
+    live.handle_event(&mk_key(KeyCode::W, b'W' as u32));
+    live.handle_event(&mk_key(KeyCode::Space, 0x20));
+    live.handle_event(&AppEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 40.0,
+        y: 40.0,
+    });
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[0] = true; // A (boost)
+    let _ = live.step_sim(0.1);
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[0] = false;
+    live.handle_touch(TouchEvent {
+        id: 3,
+        phase: AppTouchPhase::Started,
+        x: 30.0,
+        y: 30.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 4,
+        phase: AppTouchPhase::Started,
+        x: 32.0,
+        y: 32.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 3,
+        phase: AppTouchPhase::Ended,
+        x: 30.0,
+        y: 30.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 4,
+        phase: AppTouchPhase::Ended,
+        x: 32.0,
+        y: 32.0,
+    });
+    assert!(
+        live.is_movie_playing(),
+        "two-finger touch must cancel double-tap rather than skip"
+    );
+
+    // Single-finger double tap near the same spot within window skips.
+    live.handle_touch(TouchEvent {
+        id: 5,
+        phase: AppTouchPhase::Started,
+        x: 30.0,
+        y: 30.0,
+    });
+    live.handle_touch(TouchEvent {
+        id: 5,
+        phase: AppTouchPhase::Ended,
+        x: 30.0,
+        y: 30.0,
+    });
+    assert!(live.is_movie_playing());
+    let _ = live.step_sim(0.1);
+    live.handle_touch(TouchEvent {
+        id: 6,
+        phase: AppTouchPhase::Started,
+        x: 35.0,
+        y: 34.0,
+    });
+    assert!(!live.is_movie_playing());
+
+    // Verify Start skip does not leak ignition (`Space` / action 41) into `poll_gamepad_driving`
+    // on the same frame when gameplay resumes (`world_loaded == true`).
+    live.active_movie = Some(
+        crate::movie_player::MoviePlayer::open(
+            vfs.as_ref(),
+            "trp.bne",
+            crate::movie_player::MovieMode::InGameClip,
+            &live.audio,
+            false,
+        )
+        .expect("reopen synthetic trp.bne"),
+    );
+    for _ in 0..8 {
+        let _ = live.step_sim(0.1);
+    }
+    assert!(live.is_movie_playing());
+    live.pending_one_frame_vks.clear();
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[7] = true; // Start (default action 41 = Ignition)
+    let _ = live.step_sim(0.05);
+    assert!(
+        !live.is_movie_playing(),
+        "gamepad Start must skip in-game clip after grace period"
+    );
+    assert!(
+        live.pending_one_frame_vks.is_empty(),
+        "skipping with Start must not leak ignition action into poll_gamepad_driving"
+    );
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[7] = false;
+    let _ = live.step_sim(0.05);
+
+    // Verify Select skip does not leak map cycle (action 35) into `poll_gamepad_driving`.
+    let map_before = live.ui.hud.map_mode;
+    live.active_movie = Some(
+        crate::movie_player::MoviePlayer::open(
+            vfs.as_ref(),
+            "trp.bne",
+            crate::movie_player::MovieMode::InGameClip,
+            &live.audio,
+            false,
+        )
+        .expect("reopen synthetic trp.bne for Select"),
+    );
+    for _ in 0..8 {
+        let _ = live.step_sim(0.1);
+    }
+    live.gamepads.virtual_mut(pad_idx).unwrap().buttons[6] = true; // Select (default action 35 = Map)
+    let _ = live.step_sim(0.05);
+    assert!(
+        !live.is_movie_playing(),
+        "gamepad Select must skip in-game clip after grace period"
+    );
+    assert_eq!(
+        live.ui.hud.map_mode, map_before,
+        "skipping with Select must not leak map cycle into poll_gamepad_driving"
+    );
 }
 
 #[test]

@@ -5,6 +5,8 @@
 //! monotonic-clock fallback (for silent audio, missing audio streams, or audio-shorter-than-video
 //! tail frames), and presents centered aspect-preserving letterboxed frames via `openkor-render`.
 
+use std::collections::BTreeSet;
+
 use openkor_audio::{AudioEngine, AviAudioFormat, WorldAudioPresenter};
 use openkor_formats::video::avi::AviDemuxer;
 use openkor_formats::video::{VideoDecoder, VideoError, create_decoder};
@@ -14,11 +16,26 @@ use openkor_render::{
 };
 use openkor_vfs::{Vfs, VfsReadSeek};
 
+use crate::event::{AppTouchPhase, KeyCode, MouseButton, TouchEvent};
 use crate::viewport::letterbox_rect;
 
 const AUDIO_LEAD_SECS: f64 = 1.5;
 const AUDIO_WRITE_MAX_BYTES: usize = 65_536;
 const MAX_DECODE_CATCHUP_FRAMES: usize = 4;
+
+/// Grace period (seconds) before in-game movies (`MovieMode::is_over_game`) accept skip input,
+/// preventing accidental dismissal while the player is pressing driving controls or touch pedals.
+pub const IN_GAME_SKIP_GRACE_SECS: f64 = 0.75;
+
+/// Maximum interval (seconds) between two touch taps to skip an in-game movie.
+pub const TOUCH_DOUBLE_TAP_WINDOW_SECS: f64 = 0.45;
+
+/// Maximum `720p`-normalized distance (pixels) between two taps to qualify as an in-game double tap
+/// (matches `TouchCameraState::on_touch`).
+pub const TOUCH_DOUBLE_TAP_MAX_DIST_PX: f32 = 48.0;
+
+/// Gamepad button bitmask permitted to skip movies (`Select` = bit 6, `Start` = bit 7).
+pub const GAMEPAD_SKIP_BUTTON_MASK: u32 = (1 << 6) | (1 << 7);
 
 /// Retail movie playback context determining post-playback transition and skip rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +127,9 @@ pub struct MoviePlayer {
     audio_stall_secs: f64,
     audio_eof: bool,
     elapsed_secs: f64,
+    playback_wall_secs: f64,
+    active_touches: BTreeSet<u64>,
+    last_touch_tap: Option<(f64, f32, f32)>,
     suspended: bool,
     was_music_playing: bool,
     texture_id: TextureId,
@@ -201,6 +221,9 @@ impl MoviePlayer {
             audio_stall_secs: 0.0,
             audio_eof,
             elapsed_secs: 0.0,
+            playback_wall_secs: 0.0,
+            active_touches: BTreeSet::new(),
+            last_touch_tap: None,
             suspended: false,
             was_music_playing,
             texture_id: TextureId::INVALID,
@@ -236,9 +259,115 @@ impl MoviePlayer {
         self.audio_active
     }
 
+    /// Returns `true` when skip inputs are currently accepted for this movie.
+    ///
+    /// Front-end movies (`Intro`, `Demo`, `NewGame`) can be skipped immediately; in-game movies
+    /// enforce [`IN_GAME_SKIP_GRACE_SECS`] so inputs held or tapped right as a clip starts are ignored.
+    #[must_use]
+    pub fn can_skip(&self) -> bool {
+        // Deviation DEV-055: grace period protects in-game cutscenes from accidental skip right on trigger.
+        !self.mode.is_over_game() || self.playback_wall_secs >= IN_GAME_SKIP_GRACE_SECS
+    }
+
+    /// Returns `true` if a non-repeat key press should skip the active movie.
+    #[must_use]
+    pub fn should_skip_on_key(&self, code: KeyCode) -> bool {
+        // Deviation DEV-055: restrict movie skip to dedicated keys so driving keys (gas, steering,
+        // brake, and in-game `Space` ignition/handbrake) cannot accidentally dismiss cutscenes.
+        if !self.can_skip() {
+            return false;
+        }
+        if self.mode.is_over_game() {
+            matches!(
+                code,
+                KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter
+            )
+        } else {
+            match code {
+                KeyCode::Escape | KeyCode::Space => true,
+                KeyCode::Enter | KeyCode::NumpadEnter => self.mode != MovieMode::Demo,
+                _ => false,
+            }
+        }
+    }
+
+    /// Returns `true` if a mouse button press should skip the active movie.
+    #[must_use]
+    pub fn should_skip_on_mouse_button(&self, button: MouseButton) -> bool {
+        // Deviation DEV-055: only left-click on front-end movies skips; in-game clips ignore mouse
+        // clicks so cab mouse-look or window focus clicks never dismiss a cutscene.
+        !self.mode.is_over_game() && button == MouseButton::Left
+    }
+
+    /// Returns `true` if a gamepad button rising-edge bitmask should skip the active movie.
+    #[must_use]
+    pub fn should_skip_on_gamepad_rising(&self, rising_mask: u32) -> bool {
+        // Deviation DEV-055: restrict gamepad skip to `Start`/`Select` (+ in-game grace period).
+        self.can_skip() && (rising_mask & GAMEPAD_SKIP_BUTTON_MASK) != 0
+    }
+
+    /// Processes a touchscreen [`TouchEvent`] and returns `true` if it should skip the movie.
+    ///
+    /// Front-end movies skip on a single tap; in-game movies require a single-finger double tap
+    /// within [`TOUCH_DOUBLE_TAP_WINDOW_SECS`] and [`TOUCH_DOUBLE_TAP_MAX_DIST_PX`] (normalized to
+    /// `720p`) after [`IN_GAME_SKIP_GRACE_SECS`] so two-thumb virtual pedal touches cannot skip.
+    pub fn should_skip_on_touch(&mut self, touch: TouchEvent, viewport_h: f32) -> bool {
+        // Deviation DEV-055: single tap for front-end movies; localized single-finger double tap
+        // after grace period in-game (multi-touch cancels armed tap).
+        match touch.phase {
+            AppTouchPhase::Ended => {
+                self.active_touches.remove(&touch.id);
+                return false;
+            }
+            AppTouchPhase::Cancelled => {
+                if self.active_touches.remove(&touch.id) {
+                    self.last_touch_tap = None;
+                }
+                return false;
+            }
+            AppTouchPhase::Moved => return false,
+            AppTouchPhase::Started => {}
+        }
+
+        if !touch.x.is_finite() || !touch.y.is_finite() {
+            return false;
+        }
+        self.active_touches.insert(touch.id);
+        if self.active_touches.len() >= 2 {
+            self.last_touch_tap = None;
+            return false;
+        }
+        if !self.can_skip() {
+            return false;
+        }
+        if !self.mode.is_over_game() {
+            return true;
+        }
+        let scale = if viewport_h.is_finite() && viewport_h > 0.0 {
+            (viewport_h / 720.0).clamp(0.75, 3.0)
+        } else {
+            1.0
+        };
+        let nx = touch.x / scale;
+        let ny = touch.y / scale;
+        let now = self.playback_wall_secs;
+        if let Some((prev_t, px, py)) = self.last_touch_tap
+            && (now - prev_t) >= 0.0
+            && (now - prev_t) <= TOUCH_DOUBLE_TAP_WINDOW_SECS
+            && (nx - px).hypot(ny - py) <= TOUCH_DOUBLE_TAP_MAX_DIST_PX
+        {
+            self.last_touch_tap = None;
+            return true;
+        }
+        self.last_touch_tap = Some((now, nx, ny));
+        false
+    }
+
     pub fn on_suspend(&mut self) {
         self.suspended = true;
         self.audio_stall_secs = 0.0;
+        self.active_touches.clear();
+        self.last_touch_tap = None;
     }
 
     pub fn on_resume(&mut self) {
@@ -307,6 +436,7 @@ impl MoviePlayer {
         } else {
             0.0
         };
+        self.playback_wall_secs += safe_dt;
 
         if self.audio_active && !self.audio_started {
             if audio.engine().avi_start() {
@@ -449,7 +579,7 @@ impl MoviePlayer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use openkor_audio::DEFAULT_SAMPLE_RATE;
     use openkor_vfs::MemoryVfs;
 
@@ -505,7 +635,7 @@ mod tests {
         pkt
     }
 
-    fn build_synthetic_cinepak_avi(num_frames: usize, pcm_bytes: usize) -> Vec<u8> {
+    pub(crate) fn build_synthetic_cinepak_avi(num_frames: usize, pcm_bytes: usize) -> Vec<u8> {
         let mut avih = vec![0u8; 56];
         avih[0..4].copy_from_slice(&83_333u32.to_le_bytes());
         avih[16..20].copy_from_slice(&(num_frames as u32).to_le_bytes());
@@ -721,6 +851,150 @@ mod tests {
         assert!(
             finished,
             "stalled audio clock must fall back to monotonic dt and finish cleanly"
+        );
+    }
+
+    #[test]
+    fn skip_policy_separates_frontend_from_ingame_with_grace_period_and_double_tap() {
+        let vfs = MemoryVfs::new();
+        let avi = build_synthetic_cinepak_avi(48, 0);
+        vfs.write("Clip.avi", &avi).unwrap();
+        let audio = WorldAudioPresenter::init_with_silent_fallback(DEFAULT_SAMPLE_RATE, true);
+        let mk_touch =
+            |id: u64, phase: AppTouchPhase, x: f32, y: f32| TouchEvent { id, phase, x, y };
+
+        // Front-end Intro: immediate skip on dedicated keys, LMB, Start/Select, single tap;
+        // driving keys, RMB, and gamepad driving buttons must not skip.
+        let mut intro =
+            MoviePlayer::open(&vfs, "Clip.avi", MovieMode::Intro, &audio, false).unwrap();
+        assert!(intro.can_skip());
+        assert!(!intro.should_skip_on_key(KeyCode::ArrowUp));
+        assert!(!intro.should_skip_on_key(KeyCode::W));
+        assert!(!intro.should_skip_on_key(KeyCode::LShift));
+        assert!(intro.should_skip_on_key(KeyCode::Escape));
+        assert!(intro.should_skip_on_key(KeyCode::Space));
+        assert!(intro.should_skip_on_key(KeyCode::Enter));
+        assert!(intro.should_skip_on_key(KeyCode::NumpadEnter));
+        assert!(intro.should_skip_on_mouse_button(MouseButton::Left));
+        assert!(!intro.should_skip_on_mouse_button(MouseButton::Right));
+        assert!(!intro.should_skip_on_gamepad_rising(1 << 0)); // A (boost)
+        assert!(!intro.should_skip_on_gamepad_rising(1 << 1)); // B (horn)
+        assert!(intro.should_skip_on_gamepad_rising(1 << 6)); // Select
+        assert!(intro.should_skip_on_gamepad_rising(1 << 7)); // Start
+        assert!(
+            intro.should_skip_on_touch(mk_touch(1, AppTouchPhase::Started, 100.0, 100.0), 720.0)
+        );
+
+        // Demo preserves retail Enter/NumpadEnter block while still allowing Escape/Space/LMB/tap.
+        let mut demo = MoviePlayer::open(&vfs, "Clip.avi", MovieMode::Demo, &audio, false).unwrap();
+        assert!(!demo.should_skip_on_key(KeyCode::Enter));
+        assert!(!demo.should_skip_on_key(KeyCode::NumpadEnter));
+        assert!(demo.should_skip_on_key(KeyCode::Escape));
+        assert!(demo.should_skip_on_key(KeyCode::Space));
+        assert!(
+            demo.should_skip_on_touch(mk_touch(1, AppTouchPhase::Started, 100.0, 100.0), 720.0)
+        );
+
+        // In-game clip: grace period blocks all skips (including Escape, Start, repeated taps),
+        // and suspended playback must not advance the grace timer.
+        let mut ingame =
+            MoviePlayer::open(&vfs, "Clip.avi", MovieMode::InGameClip, &audio, false).unwrap();
+        assert!(!ingame.can_skip());
+        assert!(!ingame.should_skip_on_key(KeyCode::Escape));
+        assert!(!ingame.should_skip_on_key(KeyCode::Enter));
+        assert!(!ingame.should_skip_on_mouse_button(MouseButton::Left));
+        assert!(!ingame.should_skip_on_gamepad_rising(GAMEPAD_SKIP_BUTTON_MASK));
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(1, AppTouchPhase::Started, 100.0, 100.0), 720.0)
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(1, AppTouchPhase::Ended, 100.0, 100.0), 720.0)
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(2, AppTouchPhase::Started, 100.0, 100.0), 720.0)
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(2, AppTouchPhase::Ended, 100.0, 100.0), 720.0)
+        );
+
+        ingame.on_suspend();
+        assert_eq!(ingame.step(1.0, &audio), MovieStepOutcome::Playing);
+        assert!(
+            !ingame.can_skip(),
+            "suspended step must not bypass grace period"
+        );
+        ingame.on_resume();
+
+        // A finger held across the grace boundary stays tracked so a second thumb cancels multi-touch.
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(10, AppTouchPhase::Started, 60.0, 650.0), 720.0)
+        );
+        assert_eq!(
+            ingame.step(IN_GAME_SKIP_GRACE_SECS + 0.05, &audio),
+            MovieStepOutcome::Playing
+        );
+        assert!(ingame.can_skip());
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(11, AppTouchPhase::Started, 65.0, 650.0), 720.0),
+            "second finger while first is still held must not arm or skip"
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(10, AppTouchPhase::Ended, 60.0, 650.0), 720.0)
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(11, AppTouchPhase::Ended, 65.0, 650.0), 720.0)
+        );
+
+        // Driving keys, Space (ignition), mouse clicks, and face gamepad buttons remain blocked.
+        assert!(!ingame.should_skip_on_key(KeyCode::ArrowUp));
+        assert!(!ingame.should_skip_on_key(KeyCode::W));
+        assert!(!ingame.should_skip_on_key(KeyCode::Space));
+        assert!(!ingame.should_skip_on_mouse_button(MouseButton::Left));
+        assert!(!ingame.should_skip_on_mouse_button(MouseButton::Right));
+        assert!(!ingame.should_skip_on_gamepad_rising(0x3F)); // A/B/X/Y/LB/RB
+
+        // Dedicated Escape/Enter and Start/Select skip after grace period.
+        assert!(ingame.should_skip_on_key(KeyCode::Escape));
+        assert!(ingame.should_skip_on_key(KeyCode::Enter));
+        assert!(ingame.should_skip_on_key(KeyCode::NumpadEnter));
+        assert!(ingame.should_skip_on_gamepad_rising(1 << 6));
+        assert!(ingame.should_skip_on_gamepad_rising(1 << 7));
+
+        // Simultaneous two-finger pedal touches and taps on opposite sides of the screen must not skip.
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(20, AppTouchPhase::Started, 60.0, 650.0), 720.0)
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(20, AppTouchPhase::Ended, 60.0, 650.0), 720.0)
+        );
+        assert!(
+            !ingame
+                .should_skip_on_touch(mk_touch(21, AppTouchPhase::Started, 1200.0, 650.0), 720.0),
+            "second tap far from first tap must re-arm rather than skip"
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(21, AppTouchPhase::Ended, 1200.0, 650.0), 720.0)
+        );
+
+        // Expired window re-arms; timely nearby single-finger second tap skips.
+        assert_eq!(
+            ingame.step(TOUCH_DOUBLE_TAP_WINDOW_SECS + 0.10, &audio),
+            MovieStepOutcome::Playing
+        );
+        assert!(
+            !ingame
+                .should_skip_on_touch(mk_touch(22, AppTouchPhase::Started, 1200.0, 650.0), 720.0),
+            "tap after window expiry must re-arm rather than skip"
+        );
+        assert!(
+            !ingame.should_skip_on_touch(mk_touch(22, AppTouchPhase::Ended, 1200.0, 650.0), 720.0)
+        );
+        // Untracked pre-movie Ended event must not disturb the armed tap.
+        assert!(!ingame.should_skip_on_touch(mk_touch(999, AppTouchPhase::Ended, 0.0, 0.0), 720.0));
+        assert_eq!(ingame.step(0.15, &audio), MovieStepOutcome::Playing);
+        assert!(
+            ingame.should_skip_on_touch(mk_touch(23, AppTouchPhase::Started, 1210.0, 655.0), 720.0),
+            "nearby single-finger second tap inside window must skip in-game clip"
         );
     }
 }

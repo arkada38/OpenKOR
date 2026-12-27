@@ -1272,14 +1272,14 @@ impl LiveGameSession {
     /// `openkor-ui`, and open-viewport multi-touch camera controls (1-finger look/orbit,
     /// 2-finger pinch-to-zoom & pan, double-tap recenter; Deviations DEV-043 / DEV-044).
     pub fn handle_touch(&mut self, touch: TouchEvent) {
-        if self.active_movie.is_some() {
-            if touch.phase == AppTouchPhase::Started {
+        let vh = self.viewport_size.1 as f32;
+        if let Some(movie) = self.active_movie.as_mut() {
+            if movie.should_skip_on_touch(touch, vh) {
                 self.finish_active_movie();
             }
             return;
         }
         let now_ms = self.mp.lobby_now_ms;
-        let vh = self.viewport_size.1 as f32;
 
         // `F7` Photo Mode owns the full touch viewport (no virtual driving controls).
         if self.photo_mode.active {
@@ -1401,7 +1401,7 @@ impl LiveGameSession {
             }
         }
 
-        if let Some(mode) = self.active_movie.as_ref().map(MoviePlayer::mode) {
+        if self.active_movie.is_some() {
             match *event {
                 AppEvent::QuitRequested => {
                     self.should_quit = true;
@@ -1423,14 +1423,26 @@ impl LiveGameSession {
                     repeat: false,
                     ..
                 } => {
-                    let enter_blocked_in_demo = mode == MovieMode::Demo
-                        && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter);
-                    if !is_bare_modifier_key(code) && !enter_blocked_in_demo {
+                    if self
+                        .active_movie
+                        .as_ref()
+                        .is_some_and(|m| m.should_skip_on_key(code))
+                    {
                         self.finish_active_movie();
                     }
                 }
-                AppEvent::MouseButton { pressed: true, .. } => {
-                    self.finish_active_movie();
+                AppEvent::MouseButton {
+                    button,
+                    pressed: true,
+                    ..
+                } => {
+                    if self
+                        .active_movie
+                        .as_ref()
+                        .is_some_and(|m| m.should_skip_on_mouse_button(button))
+                    {
+                        self.finish_active_movie();
+                    }
                 }
                 AppEvent::FocusChanged(false) => {
                     self.clear_held_driving_inputs();
@@ -3234,9 +3246,13 @@ impl LiveGameSession {
         let rising = mask & !self.prev_pad_buttons;
         self.prev_pad_buttons = mask;
 
-        if self.active_movie.is_some() {
+        if let Some(movie) = self.active_movie.as_ref() {
             self.prev_pad_pov = state.pov[0] as i32;
-            if rising != 0 {
+            // Keep driving edge trackers synced so skipping with `Start`/`Select` or holding
+            // buttons/D-pad across movie exit never leaks a rising edge into `poll_gamepad_driving`.
+            self.prev_drive_pad_buttons = mask;
+            self.prev_drive_pad_pov = state.pov[0];
+            if movie.should_skip_on_gamepad_rising(rising) {
                 self.finish_active_movie();
             }
             return;
@@ -3924,20 +3940,6 @@ impl LiveGameSession {
             );
         }
     }
-}
-
-const fn is_bare_modifier_key(code: KeyCode) -> bool {
-    matches!(
-        code,
-        KeyCode::LShift
-            | KeyCode::RShift
-            | KeyCode::LCtrl
-            | KeyCode::RCtrl
-            | KeyCode::LAlt
-            | KeyCode::RAlt
-            | KeyCode::LSuper
-            | KeyCode::RSuper
-    )
 }
 
 pub(super) fn translate_app_event_to_ui(event: &AppEvent) -> Option<UiInputEvent> {
