@@ -661,3 +661,24 @@ When `ExecuteSsr { run_composite: true }` or `CabMsaaPass { closed: true }` is i
 #### Scenario: Magenta clear mode exposes undrawn pixels and counts color clears cleanly
 - **WHEN** an offscreen `RenderEngine` with Bloom and FXAA enabled turns on `set_magenta_clear_mode(true)` and draws a partial quad leaving half the viewport untouched, then turns it off on the next frame
 - **THEN** untouched pixels read back as unbled vivid magenta (`R >= 250, G <= 5, B >= 250`), covered pixels match normal shading without magenta bloom halo, `last_flush_stats().color_clears >= 1`, and disabling the mode restores normal clearing, Bloom, and FXAA immediately.
+
+### Requirement: GPU-Resident Modular Exterior 3D Vehicle Bank (`Vehicle3dBank`)
+`crates/openkor-render` SHALL provide `Vehicle3dBank` (`#![forbid(unsafe_code)]`) loading `vehicles/<id>/exterior.glb` into per-vehicle GPU `StaticBufferId` slabs with shared glTF PBR swizzling and `COLOR_0 * baseColorFactor` baking, hub-normalized `Wheel0..5` animation (preserving retail override hub deltas), optional `Cab` suspension rock (`rock_x`/`rock_y`), `CabPaint` tinting, emissive `Light_Head`/`Tail`/`Brake`/`Reverse`, optional `Damage*` toggles, and leak-free unload/hot reload.
+
+#### Scenario: Exterior 3D vehicle animates wheels, cab rock, lights, paint, and hot-reloads cleanly
+- **WHEN** `Vehicle3dBank` loads `exterior.glb` for an added vehicle and a retail override, evaluates live `wheel_mats`, `rock_x`/`rock_y`, `paint_rgb`, light flags, and damage slots, and executes `reload_all` and `unload_all`
+- **THEN** each `Wheel0..5` spins/steers around its hub center without double-translation or wobble, `Cab` rocks cleanly while wheels stay grounded, failed reloads retain prior GPU slabs, and `unload_all` destroys all owned buffers and textures
+
+### Requirement: Transparent Exterior Glass (`Glass_Ext`) Ordered Across Prepass, Main Opaque, and `PostSsr1x`
+`Vehicle3dBank` SHALL submit opaque exterior hull and wheel meshes to CSM/Spot Shadows, draw opaque hull plus `ExteriorInterior` (`LOD1`) in Pass 3 `Prepass` and Pass 5 `MainOpaque` (`LessEqual`, suppressing `ExteriorInterior` for 1st-person player cab), draw translucent `Glass_Ext` afterward in Pass 7 `PostSsr1x` (or post-opaque, Mirrors, `EnvProbe`), key `Cabin3dBank` by `(vehicle_id, fallback_prefix)`, and support `UiRenderer` `VfsPng` caching/eviction.
+
+#### Scenario: Transparent exterior glass reveals interior cleanly under Desktop SSR, Shadows, and Mirrors
+- **WHEN** a modular vehicle with `ExteriorInterior` and translucent `Glass_Ext` renders under Desktop Prepass + SSR, Shadows, and Mirrors
+- **THEN** Pass 3 `Prepass` writes opaque hull and `ExteriorInterior` depth, CSM/Spot Shadows cast from the opaque hull, Pass 7 `PostSsr1x` blends `Glass_Ext` cleanly over `ExteriorInterior`, mirror culling flips accurately on `mirror_parity`, and `Cabin3dBank` switches between a mod truck and its retail `inherit` without cache collisions
+
+### Requirement: Pure-Rust `CubeMapCabinBank` for Retail Interior Cabins (`COMMON/cabs/<Prefix>/`)
+`crates/openkor-render` SHALL provide a `#![forbid(unsafe_code)]` `CubeMapCabinBank` loading 1–6 standard 90°×90° CubeMap faces (`front`..`bottom`) plus optional PBR sidecars and `cabin_cube.ini` via `Vfs`, supporting heterogeneous face sizes, alpha-weighted mipmaps, half-texel-inset `Clamp` quads under `ForwardHemi`/`CabMsaa`, dynamic backlight gating, and leak-free hot reload.
+
+#### Scenario: Heterogeneous 4-face and 6-face CubeMap cabins render seamlessly under ForwardHemi/CabMsaa with backlight gating and leak-free reload
+- **WHEN** `CubeMapCabinBank` loads `COMMON/cabs/Zil/` containing `front.png` (cutout RGBA + `_normal.png` + `_emissive.png`), `left.png`, `right.png`, `top.png`, and `cabin_cube.ini`, renders across daytime (`backlight = 0.0`) and nighttime (`backlight = 1.0`) under `ForwardHemi` and `CabMsaa`, updates `front.png` with a newer `(size, mtime_nanos)` and invokes `has_changed_on_disk` / `reload_active` (including a mid-write corrupt PNG attempt), and later calls `unload_all`
+- **THEN** only present faces allocate GPU textures (absent `bottom`/`back` allocate zero textures, and oversized faces clamp to `adapter_info().max_texture_dimension_2d`), cutout faces render via Porter-Duff Over alpha blending with alpha-weighted mipmaps and half-texel-inset `TexAddress::Clamp` UVs (`0.5/W..1-0.5/W`) using zero new WGSL shaders or SSBOs, daytime clears `PBR_MAP_EMISSIVE` cleanly while nighttime illuminates `front_emissive.png`, `has_changed_on_disk` detects edits/additions/deletions (safe no-op when `mtime_nanos == 0`), `reload_active` swaps updated textures atomically without leaking prior GPU handles (retaining previous textures on corrupt mid-write PNG), unsupported `schema_version` warns and fails cleanly, `enqueue_warmup_tasks` warms opaque PBR `z_write=false` CubeMap PSOs, and `unload_all` destroys all GPU textures with zero leaks

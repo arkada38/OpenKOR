@@ -561,3 +561,42 @@ When a native CubeMap cabin (`CubeMapCabinBank`) is active in non-`Classic` pres
 #### Scenario: CLI benchmark and Python harness produce verifiable deterministic reports and pixel diffs
 - **WHEN** `openkor` runs with `--benchmark list` or `--benchmark yuzhny_night_rain --max-frames 8 --shot-every 4 --out-dir <dir> --export-trace --magenta`, and `tools/gpu_harness.py compare` and `magenta` inspect two output directories
 - **THEN** `--benchmark list` prints IDs without opening VFS/GPU, `--benchmark` suppresses live-wallclock HUD/scenario banners for deterministic `img_hash`, writes valid `report.json`, `frametimes.csv`, `trace.json`, and `shot_*.png`, `compare` decodes filtered PNGs and emits `A | B | diff`, and `magenta` writes `_hl.png`.
+
+### Requirement: Live World Integration of `Vehicle3dBank`, Paired `cabin.glb`, Lights, and `Classic` Policy
+`LiveWorldRenderer` and `LiveGameSession` SHALL render mod vehicles via `Vehicle3dBank` across Prepass, Main Opaque, `PostSsr1x` (`Glass_Ext` after `ExteriorInterior`), Shadows, Mirrors, and `EnvProbe` (preserving light cones, glares, smoke, and `ShadowQuality::Off` shadows), pass `Lamp_ReverseL/R` and `Lamp_BrakeL/R` directly, pair `vehicles/<id>/cabin.glb`, reload all banks and VFS PNGs on `Ctrl+F5`, and revert retail overrides in `Classic` while keeping added mods rendered.
+
+#### Scenario: Added mod vehicle drives, casts shadows, emits lights, pairs its cabin, and hot-reloads
+- **WHEN** a player spawns an added mod vehicle (`vehicles/test_truck/` with `exterior.glb`, `cabin.glb`, `Lamp_HeadL/R`, and `Lamp_ReverseL/R`) via `F11` or CB Radio, switches between 1st- and 3rd-person, toggles headlights/reverse, triggers `Ctrl+F5`, and switches to `Classic`
+- **THEN** Pass 3 `Prepass` + Pass 5 + Pass 7 `PostSsr1x` render hull, `ExteriorInterior`, and transparent `Glass_Ext` cleanly, headlights and reverse lamps emit from `exterior.glb` coordinates, `vehicles/test_truck/cabin.glb` loads without colliding with `inherit`, `Ctrl+F5` reloads exterior/cabin/thumbnails atomically, `Classic` keeps the added vehicle visible while reverting retail overrides to B3D, and vanilla Oracle v2 trajectories stay bit-exact
+
+### Requirement: Donor Vehicle Blender Adapter Tooling and Authoring Guide
+The workspace SHALL provide `tools/adapt_vehicle_to_openkor.py` (Blender CLI donor adapter for ETS2, BeamNG `.dae`, and Sketchfab `.glb`/`.fbx` that auto-converts embedded JPEG textures to PNG, validates 4/6-wheel symmetry and glTF size/vertex limits, and emits `vehicles/<id>/`) and `docs/VEHICLE_3D_AUTHORING.md` documenting the `vehicle.ini` schema, `exterior.glb` node/material conventions, and hot-reload workflow, without committing any retail or third-party 3D assets.
+
+#### Scenario: Adapter script validates CLI options and authoring guide covers full vehicle package schema
+- **WHEN** `tools/adapt_vehicle_to_openkor.py --help` runs via `uv run python` and `docs/VEHICLE_3D_AUTHORING.md` is inspected
+- **THEN** the script documents ETS2/BeamNG/Sketchfab mapping presets, JPEG-to-PNG conversion, and 4/6-wheel symmetry/budget checks, and the guide documents every supported node role, manifest key, and budget limit
+
+### Requirement: Live Retail CubeMap Cabin Precedence, Painter's-Order Split, Optional 360° Look, Hot Reload, and Oracle Parity
+In non-`Classic` modes, `LiveWorldRenderer` and `LiveGameSession` SHALL mount `COMMON/cabs/<CabPrefix>/` via `CubeMapCabinBank` between `Cabin3dBank` and retail cylinder tiles, replacing only `cylinder_mesh_nodes` in exact back-to-front painter's order, honoring `allow_360` only when `back.png` is present, supporting `Ctrl+F5`/`F11`/`0.5 s` hot reload, bypassing in `Classic`, and keeping `openkor-oracle` bit-exact.
+
+#### Scenario: Live CubeMap cabin preserves retail hood, wipers, glass, needles, wheel, hot reload, Classic bypass, and Oracle invariance
+- **WHEN** `LiveGameSession` mounts a `COMMON/cabs/Zil/` CubeMap overlay over retail `COMMON/CABINES.B3D` in Modern and `Custom` (`clustered_lighting = false`) modes across dry daytime, rainy windshield, nighttime headlights, `allow_360 = false` vs `allow_360 = true` with `back.png` (including rearward `180°` look where retail cylinder meshes are frustum-culled), `Ctrl+F5` (`DevReloadMaterials`), `F11` `[x] АвтоКаб` `0.5 s` auto-reload, `.glb` precedence override, and `Modern → Classic` teardown alongside an unrendered headless session
+- **THEN** retail hood, 3 wipers, and curved `32×8` rain glass draw behind the CubeMap shell while `RadarDetector`, 3 animated needles, and 900° `ZilRule` draw in front of it (even when `first_cyl` is frustum-culled at `180°`), `allow_360 = false` keeps Hor+ widescreen wall clamping while `allow_360 = true` with `back.png` unlocks wrapped `±180°` yaw across both `step_cab_look_yaw` and `LiveWorldRenderer` with presence-aware pitch limits, `Ctrl+F5` and `АвтоКаб` reload modified faces cleanly while bare `F5` remains retail CB Radio, switching to an active `.glb` cabin or `Classic` immediately unloads all `CubeMapCabinBank` GPU resources and restores fallback rendering, and every `OracleFrameSnapshot` matches headless bit-for-bit
+
+### Requirement: Offline Flat-Perspective CubeMap Extraction, Vector ZIL Gauges, and Seamless Packing Tool (`tools/cubemap_cab.py`)
+The repository SHALL provide a pure-Python tool (`tools/cubemap_cab.py`) with `extract` (projecting any of the 28 retail cabins into overlapping flat pinhole views + B3D CAD guides), `pack` (blending into pixel-edge-aligned 90°×90° faces, SDF smooth alpha, vector `ZilCab` gauges on B3D centers, OpenGL `+Y` PBR sidecars, and a `±45°` seam audit sheet), and `--self-test`.
+
+#### Scenario: Offline CubeMap tool extracts, renders vector ZIL dials, packs seamless 90° faces, and passes self-test
+- **WHEN** `uv run --offline tools/cubemap_cab.py --self-test` runs and `extract` + `pack` execute for `ZilCab` against retail `--game-dir` into a temporary mod directory
+- **THEN** `--self-test` verifies ray-cylinder pinhole projection round-trip accuracy, exact `±45°` edge-pixel matching across adjacent faces of different resolutions (`2048` vs `1024`), OpenGL `+Y` normal polarity, and vector ZIL dial alignment on exact B3D `SpeedSpace`/`TachoSpace`/`FuelArrowSpace` centers (using cross-platform Cyrillic font discovery with `ImageFont.load_default` fallback), and standalone `pack` emits valid `COMMON/cabs/Zil/{front,left,right,top,bottom}.png` + PBR sidecars + `cabin_cube.ini` + `±45°` seam audit PNG that loads cleanly in OpenKOR with zero warnings
+
+### Requirement: Live Session Achievement Wiring, Cheat/Replay Gating, and HUD Toast Integration
+`crates/openkor-app` SHALL wire `AchievementTracker` into interactive `LiveGameSession` (omitted in `openkor-headless`), draining world signals after fixed ticks and UI actions, hooking speedometer/tanker/STO/purchase/career events, suppressing unlocks during `.tr` replays, cutscenes, or cheats, flushing dirty `achievements.ini` via `Vfs`, ticking toasts cleanly across Pause/`EndGame` (paused during movies/Photo Mode), and recording `DEV-054`.
+
+#### Scenario: Live session hooks fire on interactive gameplay and persist only on dirty state
+- **WHEN** `LiveGameSession` runs interactive gameplay triggering world signals (including modal actions like `CbSendBribe`), high speed (`>= 142 km/h`), STO used-car checkout (`used_car_warn == true`), parked `Peterbilt`/`Gazelle1C` purchase, or `Zil` career victory
+- **THEN** matching achievements unlock, queue localized HUD toasts forwarded via `HudSnapshot::active_achievement_toast` (pausing toast timers during `active_movie` `trw.bne`/`trw1.bne` and animating smoothly over gameplay, Pause, and `BackWin`), write `achievements.ini` via `Vfs` only when state changed, and leave `openkor-headless` and Oracle v2 simulation bit-exact unchanged.
+
+#### Scenario: Cheats, `.scn` dev scripts, replays, cutscenes, and Photo Mode are strictly respected
+- **WHEN** a player activates a `dev_menu` gameplay cheat, `dev_scenario_runner` `.scn` script, or retail typed cheat, plays back a `.tr` replay or showcase cutscene, or enters Photo Mode (`F7`)
+- **THEN** queued world signals are still drained and discarded while suppressed so stale events never leak afterward, cheat taint resets only on a clean New Game / Load Save / Restart with continuous cheats off, and Photo Mode pauses and hides any active achievement toast cleanly.
