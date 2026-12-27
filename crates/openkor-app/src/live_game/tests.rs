@@ -2208,6 +2208,8 @@ fn driver_switch_to_controls_reloads_bindings_and_failed_esc_save_keeps_world() 
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_dev_pass_bypass: None,
+        profiler: crate::live_game::FrameProfiler::new(),
         pending_reload_materials: false,
         dev_cabin_auto_reload: false,
         dev_cabin_auto_reload_accum_secs: 0.0,
@@ -3759,6 +3761,8 @@ fn review_regressions_stage4d3_shadow_mesh_gamepad_reconnect_and_cache_clear() {
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_dev_pass_bypass: None,
+        profiler: crate::live_game::FrameProfiler::new(),
         pending_reload_materials: false,
         dev_cabin_auto_reload: false,
         dev_cabin_auto_reload_accum_secs: 0.0,
@@ -5586,6 +5590,8 @@ fn test_live_session(
         pending_post_process_update: None,
         pending_atmospheric_fog_update: None,
         pending_render_debug_view: None,
+        pending_dev_pass_bypass: None,
+        profiler: crate::live_game::FrameProfiler::new(),
         pending_reload_materials: false,
         dev_cabin_auto_reload: false,
         dev_cabin_auto_reload_accum_secs: 0.0,
@@ -13040,5 +13046,99 @@ fn local_achievements_live_session_hooks_toasts_persistence_and_cheat_suppressio
             .record_speed_mps(45.0)
             .contains(&AchievementId::Speed88Mph),
         "clearing cutscene suppression with zero AI signals must re-enable Speed88Mph"
+    );
+}
+
+#[test]
+fn live_session_profiler_hud_frontend_trace_export_and_ab_render_overrides() {
+    use openkor_ui::{DevRenderOverrides, ProfilerHudMode, UiAction};
+    use openkor_vfs::MemoryVfs;
+    use std::time::{Duration, Instant};
+
+    let vfs = Arc::new(MemoryVfs::new());
+    let mut live = test_live_session(
+        NativeWorldHost::new(Arc::clone(&vfs) as Arc<dyn Vfs>),
+        UiController::new(true, "test"),
+        LiveGameConfig::default(),
+        false,
+    );
+
+    // Commit one synthetic completed frame into `live.profiler`.
+    let now = Instant::now();
+    live.profiler.record_sim(now, Duration::from_micros(500));
+    live.profiler.commit_frame_raw(
+        now,
+        Duration::from_micros(300),
+        now,
+        Duration::ZERO,
+        false,
+        &[],
+        None,
+        openkor_ui::ProfilerResourceStats::default(),
+    );
+
+    // 1. When dev_menu is closed and profiler_hud == Off, frame_profile is omitted lazily.
+    live.ui.dev_menu.open = false;
+    live.ui.dev_menu.set_profiler_hud(ProfilerHudMode::Off);
+    assert!(live.build_hud_snapshot().frame_profile.is_none());
+
+    // 2. When profiler_hud != Off even on front-end (!world_loaded), frame_profile populates.
+    live.ui.dev_menu.set_profiler_hud(ProfilerHudMode::Graph);
+    let snap_fe = live.build_hud_snapshot();
+    assert!(snap_fe.frame_profile.is_some());
+    assert_eq!(snap_fe.frame_profile.as_ref().unwrap().frame_index, 1);
+
+    // 3. SetDevRenderOverrides wires renderer + pending_dev_pass_bypass + frozen-backdrop grab
+    //    without touching openkor.ini or TRUCK.INI.
+    live.was_frozen_backdrop = true;
+    live.needs_scene_grab = false;
+    let ov = DevRenderOverrides {
+        disable_shadow_csm: true,
+        disable_ssr: true,
+        disable_gtao: true,
+        disable_cab_3d: true,
+        ..DevRenderOverrides::default()
+    };
+    live.execute_ui_actions(vec![UiAction::SetDevRenderOverrides(ov)]);
+    assert_eq!(live.renderer.dev_render_overrides, ov);
+    assert!(live.needs_scene_grab);
+    let pending = live.pending_dev_pass_bypass.expect("pending bypass armed");
+    assert!(pending.disable_ssr && pending.disable_gtao);
+    assert!(!pending.disable_bloom && !pending.disable_fxaa);
+    assert!(vfs.stat(openkor_ui::OPENKOR_INI_PATH).is_err());
+
+    // 4. Freeze, Export Trace (via Vfs), and Reset actions work cleanly.
+    live.execute_ui_actions(vec![
+        UiAction::SetDevProfilerFrozen(true),
+        UiAction::DevExportProfileTrace,
+    ]);
+    assert!(live.profiler.is_frozen());
+    let trace_bytes = vfs
+        .read("openkor_trace_0000.json")
+        .expect("trace exported to Vfs");
+    let trace_str = String::from_utf8(trace_bytes).unwrap();
+    assert!(trace_str.contains("\"traceEvents\""));
+    assert!(trace_str.contains("\"name\":\"Sim\""));
+
+    live.execute_ui_actions(vec![UiAction::DevResetProfilerStats]);
+    assert!(!live.profiler.is_frozen());
+    assert!(live.profiler.snapshot().is_none());
+
+    // 5. World unload/reload (`reset_transient_dev_state`) clears renderer overrides, pending
+    //    pass bypass, and profiler freeze cleanly so UI and renderer never desync.
+    live.execute_ui_actions(vec![
+        UiAction::SetDevRenderOverrides(ov),
+        UiAction::SetDevProfilerFrozen(true),
+    ]);
+    assert!(live.renderer.dev_render_overrides.any_active());
+    assert!(live.profiler.is_frozen());
+    live.reset_transient_dev_state();
+    assert!(!live.renderer.dev_render_overrides.any_active());
+    assert!(!live.ui.dev_menu.render_overrides.any_active());
+    assert!(!live.profiler.is_frozen());
+    assert!(!live.ui.dev_menu.profiler_frozen);
+    assert_eq!(
+        live.pending_dev_pass_bypass,
+        Some(openkor_render::DevRenderPassBypass::default())
     );
 }

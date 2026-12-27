@@ -574,7 +574,7 @@ impl RenderEngine {
     /// Returns `false` on Android or when neither Desktop SSR nor Desktop GTAO is enabled,
     /// leaving callers on the single-pass TBDR path with zero Prepass/AO/SSR allocations.
     pub fn begin_prepass(&mut self) -> bool {
-        if !self.desktop_prepass_active() {
+        if !self.effective_prepass_active() {
             return false;
         }
         self.end_active_shadow_pass();
@@ -625,7 +625,7 @@ impl RenderEngine {
         if self.targets.msaa_samples > 1 {
             self.pending_ops.push(PendingOp::DepthResolve);
         }
-        if self.desktop_ao_active() {
+        if self.effective_ao_active() {
             if self
                 .pending_ops
                 .iter()
@@ -657,7 +657,7 @@ impl RenderEngine {
     pub fn execute_ssr_pass(&mut self) {
         self.prepass_ready_this_frame = false;
         self.ao_ready_this_frame = false;
-        if !self.desktop_ssr_active() {
+        if !self.effective_ssr_active() {
             return;
         }
         self.end_active_shadow_pass();
@@ -1808,7 +1808,7 @@ impl RenderEngine {
             let mut refl_flags = self.reflection_quality.shader_flags();
             let ssr_active_for_draw = !in_post_ssr_1x
                 && !in_cab_msaa
-                && self.desktop_ssr_active()
+                && self.effective_ssr_active()
                 && self.prepass_ready_this_frame
                 && lighting_pack.lighting_mode != 2
                 && !is_sky
@@ -1839,7 +1839,7 @@ impl RenderEngine {
             if ao_active_for_draw {
                 lighting_pack.post_flags |= POST_FLAG_AO_ACTIVE;
             }
-            if self.bloom_enabled && self.render_debug_view == RenderDebugView::Off {
+            if self.effective_bloom_active() {
                 lighting_pack.post_flags |= POST_FLAG_BLOOM_ACTIVE;
             }
         }
@@ -2883,6 +2883,9 @@ impl RenderEngine {
             let byte_len = self.staging.scene_verts.len() * core::mem::size_of::<u32>();
             self.total_staged_vertex_bytes = self
                 .total_staged_vertex_bytes
+                .saturating_add(byte_len as u64);
+            self.frame_staged_vertex_bytes = self
+                .frame_staged_vertex_bytes
                 .saturating_add(byte_len as u64);
             self.ensure_scene_vb(byte_len);
             if let Some((buf, _)) = &self.buffers.scene_vb {
@@ -4105,14 +4108,13 @@ impl RenderEngine {
                         if self.bloom_enabled && self.render_debug_view == RenderDebugView::Off {
                             self.sync_bloom_targets();
                         }
-                        let run_bloom = self.bloom_enabled
-                            && self.render_debug_view == RenderDebugView::Off
-                            && self.targets.bloom.is_some();
+                        let run_bloom =
+                            self.effective_bloom_active() && self.targets.bloom.is_some();
                         if run_bloom {
                             self.pipeline.ensure_bloom_pipelines(&self.device);
                             self.encode_bloom_passes(&mut encoder);
                         }
-                        if self.fxaa_active() {
+                        if self.effective_fxaa_active() {
                             self.ensure_fxaa_target();
                             self.pipeline.ensure_fxaa_pipeline(&self.device);
                             let res_ts = self.profiler.reserve_pass_timestamps("Resolve");
@@ -4177,6 +4179,8 @@ impl RenderEngine {
         self.clustered_view_slots = 0;
         self.submit_epoch = self.submit_epoch.wrapping_add(1).max(1);
         self.last_flush_stats = stats;
+        self.frame_accum_stats.accumulate(stats);
+        self.frame_flush_count = self.frame_flush_count.saturating_add(1);
 
         // Mid-frame flush recovery: mark any open Clustered/ForwardHemi view or shadow cascade
         // unstaged so the next draw resumes cleanly (shadow cascades resume with LoadOp::Load).
@@ -4257,6 +4261,12 @@ impl RenderEngine {
         self.auto_resolve_hdr_if_dirty(true);
         self.flush_internal(true);
         self.profiler.mark_frame_complete();
+        self.last_frame_stats = self.frame_accum_stats;
+        self.last_frame_flush_count = self.frame_flush_count;
+        self.last_frame_staged_vertex_bytes = self.frame_staged_vertex_bytes;
+        self.frame_accum_stats = PassStoreStats::default();
+        self.frame_flush_count = 0;
+        self.frame_staged_vertex_bytes = 0;
         self.prev_view_proj = self.curr_view_proj;
         self.prev_cam_world_pos = self.curr_cam_world_pos;
         self.prev_cam_fwd = self.curr_cam_fwd;

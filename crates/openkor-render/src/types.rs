@@ -127,6 +127,72 @@ pub struct PassStoreStats {
     pub instances_drawn_3d: u32,
 }
 
+impl PassStoreStats {
+    /// Accumulates another flush's counters into this per-frame total.
+    #[inline]
+    pub fn accumulate(&mut self, other: Self) {
+        self.scene_passes = self.scene_passes.saturating_add(other.scene_passes);
+        self.msaa_color_discards = self
+            .msaa_color_discards
+            .saturating_add(other.msaa_color_discards);
+        self.depth_discards = self.depth_discards.saturating_add(other.depth_discards);
+        self.promoted_depth_clears = self
+            .promoted_depth_clears
+            .saturating_add(other.promoted_depth_clears);
+        self.msaa_seed_blits = self.msaa_seed_blits.saturating_add(other.msaa_seed_blits);
+        self.fused_composite_passes = self
+            .fused_composite_passes
+            .saturating_add(other.fused_composite_passes);
+        self.draw_calls_3d = self.draw_calls_3d.saturating_add(other.draw_calls_3d);
+        self.instanced_draw_calls_3d = self
+            .instanced_draw_calls_3d
+            .saturating_add(other.instanced_draw_calls_3d);
+        self.instances_drawn_3d = self
+            .instances_drawn_3d
+            .saturating_add(other.instances_drawn_3d);
+    }
+}
+
+/// Transient developer A/B pass-bypass switches applied inside `RenderEngine` without
+/// freeing or reallocating user render targets or modifying persisted configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DevRenderPassBypass {
+    pub disable_gtao: bool,
+    pub disable_ssr: bool,
+    pub disable_bloom: bool,
+    pub disable_fxaa: bool,
+}
+
+/// Per-frame GPU resource, pass-store, and target VRAM telemetry reported by
+/// [`crate::RenderEngine::last_frame_resource_stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderResourceStats {
+    /// Accumulated TBDR pass-store and draw/instance counts across all flushes of the last frame.
+    pub frame_pass_stats: PassStoreStats,
+    /// Number of non-empty GPU flushes executed in the last completed frame.
+    pub flush_count: u32,
+    /// Live GPU-resident textures currently allocated in `RenderEngine`.
+    pub active_textures: u32,
+    /// Live GPU-resident static mesh slab buffers currently allocated in `RenderEngine`.
+    pub active_static_buffers: u32,
+    /// Cached 3D scene `RenderPipeline` variants.
+    pub cached_scene_pipelines: u32,
+    /// Dynamic scene vertex bytes uploaded via staging during the last completed frame.
+    pub staged_vertex_bytes_frame: u64,
+    /// Estimated total VRAM consumed by active render targets (bytes).
+    pub estimated_target_vram_bytes: u64,
+    /// Active GPU adapter name.
+    pub adapter_name: String,
+    /// Active `wgpu` backend name (e.g. `"Metal"`, `"Vulkan"`, `"Dx12"`).
+    pub backend_name: String,
+    /// Current 3D HDR render resolution `(width, height)`.
+    pub hdr_dims: (u32, u32),
+    /// Current native 2D scene resolution `(width, height)`.
+    pub scene_dims: (u32, u32),
+    /// Effective MSAA sample count (`1`, `2`, or `4`).
+    pub msaa_samples: u32,
+}
+
 /// Per-instance world transform and sRGB RGBA tint for hardware GPU instancing
 /// (`draw_3d_static_instanced` / `draw_3d_instanced`).
 #[derive(Debug, Clone, Copy, PartialEq)]

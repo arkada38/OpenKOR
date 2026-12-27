@@ -17,8 +17,14 @@ use crate::mess::MessTable;
 
 mod map_touch_vtr;
 mod panels;
+pub mod profiler;
 #[cfg(test)]
 mod tests;
+
+pub use profiler::{
+    DevRenderOverrides, FramePhaseBreakdown, FrameProfileSnapshot, GpuTimelineSpan, PassProfileRow,
+    ProfileScopeSample, ProfileTrackId, ProfilerHudMode, ProfilerResourceStats,
+};
 
 pub(crate) use map_touch_vtr::draw_modal_touch_quick_buttons;
 pub use map_touch_vtr::{draw_replay_vtr_hud, vtr_hit_test, vtr_panel_layout};
@@ -619,8 +625,10 @@ pub struct HudSnapshot {
     pub dev_light_labels: Vec<DevProjectedLabel>,
     pub dev_light_inspector: Vec<DevLightInspectRow>,
     pub dev_scenario_banner: Option<DevScenarioBanner>,
-    /// Bounded per-pass CPU/GPU timings forwarded from `PassProfiler` for `dev_menu` Tab 5.
+    /// Bounded per-pass CPU/GPU timings forwarded from `PassProfiler` (compat mirror).
     pub pass_timings: Vec<PassTimingEntry>,
+    /// Rich completed-frame CPU/GPU profiler snapshot for `dev_menu` Tab 6 and Profiler HUD.
+    pub frame_profile: Option<FrameProfileSnapshot>,
     /// Live `.tr` replay playback HUD state (`MenuRecordHud`).
     pub replay: ReplayHudSnapshot,
     /// Full-map and minimap road line thickness percentage (`75..=200`; `0` treated as `100` for `Default`).

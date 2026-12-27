@@ -6,8 +6,8 @@ use openkor_ui::{
     DevScenarioBanner, EconomyDialog, ExchangeDriverRow, ExchangeScreenSnapshot,
     GasStationSnapshot, HudLightsData, HudSnapshot, MapMode, MapObstacle, MapPresentKind,
     MapPresentMarker, MapRoadSegment, MapServiceKind, MapServiceNode, MapTownMarker,
-    MapVehicleMarker, PromptKeyBindings, ReplayHudSnapshot, ScoreRow, ServiceScreenSnapshot,
-    TownBoardRow, UiColor, bind_key_hints,
+    MapVehicleMarker, ProfilerHudMode, PromptKeyBindings, ReplayHudSnapshot, ScoreRow,
+    ServiceScreenSnapshot, TownBoardRow, UiColor, bind_key_hints,
 };
 use openkor_world::ui_hooks::{UiContextPanelData, UiExchangeScreenData};
 
@@ -264,6 +264,15 @@ impl LiveGameSession {
                 .active_toast_view(self.ui.mess.is_russian()),
             ..HudSnapshot::default()
         };
+
+        if self.ui.dev_menu.open
+            || self.ui.dev_menu.effective_profiler_hud() != ProfilerHudMode::Off
+        {
+            snap.frame_profile = self.profiler.snapshot();
+        }
+        if self.ui.dev_menu.open {
+            snap.pass_timings = self.renderer.last_pass_timings.clone();
+        }
 
         if !self.is_world_ready() {
             return snap;
@@ -817,7 +826,6 @@ impl LiveGameSession {
         snap.dev_trailers = Arc::clone(&self.cached_dm_trailers);
         if self.ui.dev_menu.open {
             snap.dev_light_inspector = self.renderer.last_lights.clone();
-            snap.pass_timings = self.renderer.last_pass_timings.clone();
         }
 
         if let Some((view_4x4, proj_4x4)) = self.renderer.last_main_view_proj {

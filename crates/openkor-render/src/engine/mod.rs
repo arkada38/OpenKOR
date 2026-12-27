@@ -21,10 +21,10 @@ use crate::shaders::{
 use crate::shadows::CsmShadowUniforms;
 use crate::spot_shadows::{SpotAtlasLayout, SpotShadowUniforms, compute_spot_atlas_layout};
 use crate::types::{
-    AdapterInfo, ClearFlags, LightDesc, PassStoreStats, PixelFormat, ReflectionQuality,
-    RenderConfig, RenderDebugView, RenderError, ScissorRect, ShadowQuality, SideMirrorSlot,
-    StageState, StaticBufferId, TextureId, WarmupOptions, resolve_auto_render_scale,
-    sanitize_render_scale,
+    AdapterInfo, ClearFlags, DevRenderPassBypass, LightDesc, PassStoreStats, PixelFormat,
+    ReflectionQuality, RenderConfig, RenderDebugView, RenderError, RenderResourceStats,
+    ScissorRect, ShadowQuality, SideMirrorSlot, StageState, StaticBufferId, TextureId,
+    WarmupOptions, resolve_auto_render_scale, sanitize_render_scale,
 };
 
 mod init;
@@ -34,7 +34,10 @@ mod resources;
 mod submit;
 mod targets;
 
-pub use profiler::{MAX_PROFILED_PASSES, PassTimingSample};
+pub use profiler::{
+    GpuFrameTelemetry, GpuPassSpan, GpuPassTiming, MAX_GPU_TIMELINE_SPANS, MAX_PROFILED_PASSES,
+    PassTimingSample,
+};
 
 use init::{
     acquire_surface_frame, align_up_u64, create_instance, create_r8_atlas,
@@ -715,6 +718,7 @@ pub struct RenderEngine {
     bloom_enabled: bool,
     ao_enabled: bool,
     fxaa_enabled: bool,
+    dev_pass_bypass: DevRenderPassBypass,
     atmospheric_fog_enabled: bool,
     active_shadow_pass: Option<ActiveShadowPass>,
     active_env_probe_face: Option<ActiveEnvProbeFace>,
@@ -735,6 +739,12 @@ pub struct RenderEngine {
     depth_valid: bool,
     depth_1x_valid: bool,
     last_flush_stats: PassStoreStats,
+    frame_accum_stats: PassStoreStats,
+    frame_flush_count: u32,
+    frame_staged_vertex_bytes: u64,
+    last_frame_stats: PassStoreStats,
+    last_frame_flush_count: u32,
+    last_frame_staged_vertex_bytes: u64,
     next_view_gen: u64,
 
     readback_target: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
@@ -1277,6 +1287,7 @@ impl RenderEngine {
             bloom_enabled: false,
             ao_enabled: false,
             fxaa_enabled: false,
+            dev_pass_bypass: DevRenderPassBypass::default(),
             atmospheric_fog_enabled: false,
             active_shadow_pass: None,
             active_env_probe_face: None,
@@ -1296,6 +1307,12 @@ impl RenderEngine {
             depth_valid: true,
             depth_1x_valid: false,
             last_flush_stats: PassStoreStats::default(),
+            frame_accum_stats: PassStoreStats::default(),
+            frame_flush_count: 0,
+            frame_staged_vertex_bytes: 0,
+            last_frame_stats: PassStoreStats::default(),
+            last_frame_flush_count: 0,
+            last_frame_staged_vertex_bytes: 0,
             next_view_gen: 1,
             readback_target: None,
             white_view,
@@ -1601,6 +1618,56 @@ impl RenderEngine {
         self.fxaa_enabled
             && self.targets.msaa_samples == 1
             && matches!(self.render_debug_view, RenderDebugView::Off)
+    }
+
+    /// Sets transient developer A/B pass-bypass switches without freeing or reallocating user
+    /// render targets.
+    pub fn set_dev_pass_bypass(&mut self, bypass: DevRenderPassBypass) {
+        self.dev_pass_bypass = bypass;
+    }
+
+    /// Returns the active transient developer A/B pass-bypass switches.
+    #[inline]
+    #[must_use]
+    pub const fn dev_pass_bypass(&self) -> DevRenderPassBypass {
+        self.dev_pass_bypass
+    }
+
+    /// Effective Desktop SSR execution predicate honoring transient `DevRenderPassBypass`.
+    #[inline]
+    #[must_use]
+    pub const fn effective_ssr_active(&self) -> bool {
+        self.desktop_ssr_active() && !self.dev_pass_bypass.disable_ssr
+    }
+
+    /// Effective Desktop GTAO execution predicate honoring transient `DevRenderPassBypass`.
+    #[inline]
+    #[must_use]
+    pub const fn effective_ao_active(&self) -> bool {
+        self.desktop_ao_active() && !self.dev_pass_bypass.disable_gtao
+    }
+
+    /// Effective Desktop Prepass execution predicate (`effective_ssr || effective_ao`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_prepass_active(&self) -> bool {
+        self.effective_ssr_active() || self.effective_ao_active()
+    }
+
+    /// Effective HDR Bloom execution predicate honoring transient `DevRenderPassBypass`.
+    #[inline]
+    #[must_use]
+    pub const fn effective_bloom_active(&self) -> bool {
+        self.bloom_enabled
+            && !self.dev_pass_bypass.disable_bloom
+            && matches!(self.render_debug_view, RenderDebugView::Off)
+    }
+
+    /// Effective 3D-only FXAA execution predicate honoring transient `DevRenderPassBypass`.
+    #[inline]
+    #[must_use]
+    pub const fn effective_fxaa_active(&self) -> bool {
+        self.fxaa_active() && !self.dev_pass_bypass.disable_fxaa
     }
 
     /// Returns `true` when lazy Desktop Prepass targets are currently allocated.
@@ -2228,10 +2295,60 @@ impl RenderEngine {
         self.profiler.last_timings()
     }
 
+    /// Returns double-buffered completed-frame pass timings published on `present()`.
+    #[must_use]
+    pub fn completed_frame_timings(&self) -> &[PassTimingSample] {
+        self.profiler.completed_frame_timings()
+    }
+
+    /// Returns the latest resolved overlap-safe GPU frame telemetry (`None` when unsupported or pending).
+    #[must_use]
+    pub fn completed_gpu_frame(&self) -> Option<&GpuFrameTelemetry> {
+        self.profiler.completed_gpu_frame()
+    }
+
     /// Returns `true` when opportunistic `wgpu::Features::TIMESTAMP_QUERY` GPU timing is active.
     #[must_use]
     pub const fn gpu_timestamps_enabled(&self) -> bool {
         self.profiler.gpu_timestamps_enabled()
+    }
+
+    /// Returns accumulated GPU resource, pass-store, and target VRAM telemetry for the last frame.
+    #[must_use]
+    pub fn last_frame_resource_stats(&self) -> RenderResourceStats {
+        let active_textures = self.textures.iter().filter(|s| s.entry.is_some()).count() as u32;
+        let active_static_buffers = self.active_static_buffer_count() as u32;
+        let (frame_pass_stats, flush_count, staged_vertex_bytes_frame) =
+            if self.last_frame_flush_count > 0 {
+                (
+                    self.last_frame_stats,
+                    self.last_frame_flush_count,
+                    self.last_frame_staged_vertex_bytes,
+                )
+            } else {
+                (
+                    self.last_flush_stats,
+                    u32::from(
+                        self.last_flush_stats.scene_passes > 0
+                            || self.last_flush_stats.draw_calls_3d > 0,
+                    ),
+                    self.frame_staged_vertex_bytes,
+                )
+            };
+        RenderResourceStats {
+            frame_pass_stats,
+            flush_count,
+            active_textures,
+            active_static_buffers,
+            cached_scene_pipelines: self.pipeline.scene_pipelines.len() as u32,
+            staged_vertex_bytes_frame,
+            estimated_target_vram_bytes: self.estimated_target_vram_bytes(),
+            adapter_name: self.adapter_info.name.clone(),
+            backend_name: self.adapter_info.backend.clone(),
+            hdr_dims: (self.targets.hdr_width, self.targets.hdr_height),
+            scene_dims: (self.targets.scene_width, self.targets.scene_height),
+            msaa_samples: self.targets.msaa_samples,
+        }
     }
 
     /// Returns the number of currently live GPU-resident static slab buffers.

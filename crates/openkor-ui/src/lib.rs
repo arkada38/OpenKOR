@@ -40,9 +40,11 @@ pub use economy::{
 };
 pub use hud::{
     ActiveOrderHud, CarListRow, ContextPanelSnapshot, DevCatalogRow, DevLightInspectRow,
-    DevProjectedLabel, DevScenarioBanner, HudLightsData, HudSnapshot, HudState, MapMode,
+    DevProjectedLabel, DevRenderOverrides, DevScenarioBanner, FramePhaseBreakdown,
+    FrameProfileSnapshot, GpuTimelineSpan, HudLightsData, HudSnapshot, HudState, MapMode,
     MapObstacle, MapPresentKind, MapPresentMarker, MapRoadSegment, MapServiceKind, MapServiceNode,
-    MapTownMarker, MapVehicleMarker, NoticeCardSnapshot, PassTimingEntry, PhotoModeOverlay,
+    MapTownMarker, MapVehicleMarker, NoticeCardSnapshot, PassProfileRow, PassTimingEntry,
+    PhotoModeOverlay, ProfileScopeSample, ProfileTrackId, ProfilerHudMode, ProfilerResourceStats,
     PromptKeyBindings, RadioPagerState, ReplayHudSnapshot, ScoreRow, SideMirrorOverlay,
     TopDashBarLayout, TopHudConfig, TownBoardRow, bind_key_hints, draw_car_list_rows, draw_hud,
     top_dash_bar_layout_ex,

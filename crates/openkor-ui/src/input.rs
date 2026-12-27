@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use crate::dev_menu::RenderDebugView;
 use crate::draw_list::UiRect;
 use crate::hud::{
-    ContextPanelSnapshot, HudSnapshot, MapMode, TopHudConfig, top_dash_bar_layout_ex,
+    ContextPanelSnapshot, DevRenderOverrides, HudSnapshot, MapMode, TopHudConfig,
+    top_dash_bar_layout_ex,
 };
 use crate::openkor_settings::{
     GraphicsPreset, OPENKOR_INI_PATH, OpenKorCliShadow, OpenKorSettings, ReflectionQuality,
@@ -733,6 +734,14 @@ pub enum UiAction {
     SetOpenKorCollisionPatches(bool),
     /// Update transient in-shader diagnostic visualization mode (`dev_menu` Tab 5, never persisted).
     SetRenderDebugView(RenderDebugView),
+    /// Update transient developer A/B render-pass bypass flags (`dev_menu` Tab 5, never persisted).
+    SetDevRenderOverrides(DevRenderOverrides),
+    /// Toggle non-pausing profiler Freeze Frame capture (`dev_menu` Tab 6, never persisted).
+    SetDevProfilerFrozen(bool),
+    /// Clear rolling profiler history and min/max/percentile accumulators (`dev_menu` Tab 6).
+    DevResetProfilerStats,
+    /// Export captured profiler trace frames as Chrome Trace JSON via `Vfs` (`dev_menu` Tab 6).
+    DevExportProfileTrace,
     /// Hot-reload `materials.ini` layers, PBR sidecar maps, and active 3D `.glb` cabin via `Vfs` without restarting (`Ctrl+F5` / `dev_menu` Tab 5, Deviation DEV-045 / DEV-047).
     DevReloadMaterials,
     /// Toggle transient 0.5 s wall-clock auto-reload polling for the active 3D `.glb` cabin (`dev_menu` Tab 5, never persisted).

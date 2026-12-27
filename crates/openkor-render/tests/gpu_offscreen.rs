@@ -4,12 +4,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use openkor_render::pixels::unpack_d3d_argb;
 use openkor_render::{
-    BlendFactor, ClearFlags, ClusteredViewDesc, CompareFunc, CullMode, Draw2DBatchDesc,
-    Draw3DState, FillMode, FilterMode, ForwardHemiViewDesc, HudTransform, LightDesc, LightType,
-    LogicalViewport, MaterialDesc, OverlayVertex, PixelFormat, PixelViewport, PrimitiveType,
-    Quad2DSource, ReadbackFormat, ReadbackSource, ReflectionQuality, RenderConfig, RenderDebugView,
-    RenderEngine, ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress, TextureColorSpace,
-    TextureId, TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
+    BlendFactor, ClearFlags, ClusteredViewDesc, CompareFunc, CullMode, DevRenderPassBypass,
+    Draw2DBatchDesc, Draw3DState, FillMode, FilterMode, ForwardHemiViewDesc, HudTransform,
+    LightDesc, LightType, LogicalViewport, MaterialDesc, OverlayVertex, PixelFormat, PixelViewport,
+    PrimitiveType, Quad2DSource, ReadbackFormat, ReadbackSource, ReflectionQuality, RenderConfig,
+    RenderDebugView, RenderEngine, ScissorRect, SemanticMaterial, SurfaceFlags, TexAddress,
+    TextureColorSpace, TextureId, TextureMipLevel, TextureUploadDesc, Vertex2D, Vertex3D,
 };
 
 // Serialize offscreen GPU tests in-process: Mesa Lavapipe's LLVM JIT is not thread-safe
@@ -9182,4 +9182,140 @@ fn side_mirror_rtt_forward_hemi_preserves_main_pass_and_releases_vram() {
     assert!(engine.texture_info(left_tex).is_none());
     assert!(engine.texture_info(right_tex).is_none());
     assert_eq!(engine.estimated_target_vram_bytes(), baseline_vram);
+}
+
+#[test]
+fn dev_pass_bypass_preserves_targets_and_resource_stats_accumulate_multi_flush() {
+    let mut engine = new_test_engine(128, 128);
+    engine.set_reflection_quality(ReflectionQuality::High);
+    engine.set_ao_enabled(true);
+    engine.set_bloom_enabled(true);
+    engine.set_fxaa_enabled(true);
+    engine.set_surface_wetness(1.0, 1.0, 0.0);
+
+    let id_mat = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let tri = [
+        Vertex3D {
+            pos: [-0.8, -0.8, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [220, 220, 220, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.8, -0.8, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [220, 220, 220, 255],
+            ..Default::default()
+        },
+        Vertex3D {
+            pos: [0.0, 0.8, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            color: [220, 220, 220, 255],
+            ..Default::default()
+        },
+    ];
+    let st = Draw3DState {
+        has_normal: true,
+        lighting_enable: false,
+        z_enable: true,
+        z_write_enable: true,
+        z_func: CompareFunc::LessEqual,
+        cull_mode: CullMode::None,
+        primitive: PrimitiveType::TriangleList,
+        world_matrix: id_mat,
+        view_matrix: id_mat,
+        proj_matrix: id_mat,
+        pixel_viewport: PixelViewport::full(128, 128),
+        logical_viewport: LogicalViewport::new(0.0, 0.0, 128.0, 128.0),
+        ..Default::default()
+    };
+
+    // Frame 1 (normal, multi-flush): allocates AO/SSR/Bloom targets and records passes.
+    assert!(engine.begin_prepass());
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.end_prepass();
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.1, 0.2, 1.0], 1.0, None);
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.flush(); // mid-frame flush #1
+    engine.execute_ssr_pass();
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.present().unwrap(); // final flush #2
+
+    assert!(engine.has_prepass_targets());
+    assert!(engine.has_ao_targets());
+    assert!(engine.has_ssr_targets());
+    let stats_normal = engine.last_frame_resource_stats();
+    assert!(stats_normal.flush_count >= 2);
+    assert!(stats_normal.frame_pass_stats.draw_calls_3d >= 3);
+    assert!(stats_normal.staged_vertex_bytes_frame > 0);
+    assert!(stats_normal.estimated_target_vram_bytes > 0);
+    assert_eq!(stats_normal.scene_dims, (128, 128));
+    let normal_labels: Vec<String> = engine
+        .completed_frame_timings()
+        .iter()
+        .map(|p| p.label.clone())
+        .collect();
+    assert!(
+        normal_labels.iter().any(|l| l == "GTAO"),
+        "{normal_labels:?}"
+    );
+    assert!(
+        normal_labels.iter().any(|l| l == "SSR"),
+        "{normal_labels:?}"
+    );
+    assert!(
+        normal_labels.iter().any(|l| l == "Bloom"),
+        "{normal_labels:?}"
+    );
+    assert!(
+        normal_labels.iter().any(|l| l == "FXAA"),
+        "{normal_labels:?}"
+    );
+
+    // Frame 2 (all 4 bypassed): targets stay allocated, bypassed passes do not run.
+    let vram_before = engine.estimated_target_vram_bytes();
+    engine.set_dev_pass_bypass(DevRenderPassBypass {
+        disable_gtao: true,
+        disable_ssr: true,
+        disable_bloom: true,
+        disable_fxaa: true,
+    });
+    assert!(!engine.effective_prepass_active());
+    assert!(!engine.effective_ao_active());
+    assert!(!engine.effective_ssr_active());
+    assert!(!engine.effective_bloom_active());
+    assert!(!engine.effective_fxaa_active());
+    assert!(!engine.begin_prepass());
+    engine.clear(ClearFlags::COLOR_AND_DEPTH, [0.1, 0.1, 0.2, 1.0], 1.0, None);
+    engine.draw_3d(&st, &tri, None).unwrap();
+    engine.execute_ssr_pass();
+    engine.present().unwrap();
+
+    assert!(engine.has_prepass_targets());
+    assert!(engine.has_ao_targets());
+    assert!(engine.has_ssr_targets());
+    assert_eq!(engine.estimated_target_vram_bytes(), vram_before);
+    let bypass_labels: Vec<String> = engine
+        .completed_frame_timings()
+        .iter()
+        .map(|p| p.label.clone())
+        .collect();
+    assert!(
+        !bypass_labels.iter().any(|l| l == "GTAO"),
+        "{bypass_labels:?}"
+    );
+    assert!(
+        !bypass_labels.iter().any(|l| l == "SSR"),
+        "{bypass_labels:?}"
+    );
+    assert!(
+        !bypass_labels.iter().any(|l| l == "Bloom"),
+        "{bypass_labels:?}"
+    );
+    assert!(
+        !bypass_labels.iter().any(|l| l == "FXAA"),
+        "{bypass_labels:?}"
+    );
 }

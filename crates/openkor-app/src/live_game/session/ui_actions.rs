@@ -144,6 +144,10 @@ impl LiveGameSession {
                 | UiAction::SetOpenKorCameraSettings { .. }
                 | UiAction::SetOpenKorCollisionPatches(_)
                 | UiAction::SetRenderDebugView(_)
+                | UiAction::SetDevRenderOverrides(_)
+                | UiAction::SetDevProfilerFrozen(_)
+                | UiAction::DevResetProfilerStats
+                | UiAction::DevExportProfileTrace
                 | UiAction::DevReloadMaterials
                 | UiAction::SetDevCabinAutoReload(_)
                 | UiAction::CycleCabinCamera
@@ -618,10 +622,7 @@ impl LiveGameSession {
                     selected_ring: 4,
                     notice: None,
                 };
-                self.ui.dev_menu.on_world_unloaded();
-                self.dev_cabin_auto_reload = false;
-                self.dev_cabin_auto_reload_accum_secs = 0.0;
-                self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
+                self.reset_transient_dev_state();
                 self.needs_scene_grab = false;
                 self.was_frozen_backdrop = false;
                 self.cached_esc_thumbnail = None;
@@ -1749,6 +1750,50 @@ impl LiveGameSession {
                 });
                 if self.was_frozen_backdrop {
                     self.needs_scene_grab = true;
+                }
+            }
+            UiAction::SetDevRenderOverrides(overrides) => {
+                let reenabled_csm = self.renderer.dev_render_overrides.disable_shadow_csm
+                    && !overrides.disable_shadow_csm;
+                self.ui.dev_menu.render_overrides = overrides;
+                self.renderer.dev_render_overrides = overrides;
+                if reenabled_csm {
+                    self.renderer.invalidate_shadow_caches();
+                }
+                self.pending_dev_pass_bypass = Some(openkor_render::DevRenderPassBypass {
+                    disable_gtao: overrides.disable_gtao,
+                    disable_ssr: overrides.disable_ssr,
+                    disable_bloom: overrides.disable_bloom,
+                    disable_fxaa: overrides.disable_fxaa,
+                });
+                if self.was_frozen_backdrop {
+                    self.needs_scene_grab = true;
+                }
+            }
+            UiAction::SetDevProfilerFrozen(frozen) => {
+                self.profiler.set_frozen(frozen);
+                self.ui.dev_menu.profiler_frozen = frozen;
+            }
+            UiAction::DevResetProfilerStats => {
+                self.profiler.reset();
+                self.ui.dev_menu.profiler_frozen = false;
+            }
+            UiAction::DevExportProfileTrace => {
+                match self
+                    .profiler
+                    .export_chrome_trace_to_vfs(self.host.env.vfs.as_ref())
+                {
+                    Ok(path) => {
+                        let msg = format!("Trace сохранён в папку игры: {path} (ui.perfetto.dev)");
+                        self.ui.dev_menu.set_status(msg.clone());
+                        self.active_screen_notice = Some((msg.clone(), 5000.0));
+                        self.last_status_note = Some(msg);
+                    }
+                    Err(err) => {
+                        self.ui.dev_menu.set_status(err.clone());
+                        self.active_screen_notice = Some((err.clone(), 4500.0));
+                        self.last_status_note = Some(err);
+                    }
                 }
             }
             UiAction::DevRunScenarioFile { path } => {

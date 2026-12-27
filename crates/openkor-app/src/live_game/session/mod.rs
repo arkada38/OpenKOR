@@ -11,7 +11,8 @@ use openkor_net::records::{END_GAME_PHASE_EXIT_TO_MENU, END_GAME_PHASE_HOST_LEFT
 use openkor_net::session::{HostSettingsPoll, NetSession, SessionRole};
 use openkor_net::transport::{NetTransport, SessionTransport};
 use openkor_render::{
-    ReadbackFormat, ReadbackSource, RenderEngine, RenderError, TextureId, UiRenderer,
+    DevRenderPassBypass, ReadbackFormat, ReadbackSource, RenderEngine, RenderError, TextureId,
+    UiRenderer,
 };
 use openkor_ui::{
     CbTargetSnapshot, CbVehicleOrderSnapshot, ContextPanelSnapshot, DevCatalogRow, EconomyDialog,
@@ -31,6 +32,7 @@ use openkor_world::scenario_runner::{HeadlessMenuShell, ScenarioRunner};
 use openkor_world::tr_replay::{MAX_REPLAY_FRAMES, TrReplay, TrReplayFrame, sanitize_replay_name};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::MAX_SUBSTEPS_PER_FRAME;
 use super::config::{
@@ -45,6 +47,7 @@ use super::input_ffb::{
     ActiveReplayPlayback, ControllerProfile, RetailFfbState, sync_ui_keybindings,
 };
 use super::photo_mode::{PhotoCapturePhase, PhotoModeState};
+use super::profiler::{FrameProfiler, RenderCpuPhase};
 use super::renderer::LiveWorldRenderer;
 use super::steam_bridge::SteamBridgeClient;
 use super::windscreen::WindscreenRainState;
@@ -207,6 +210,10 @@ pub struct LiveGameSession {
     pub(in crate::live_game) pending_atmospheric_fog_update: Option<bool>,
     /// Pending transient `F11` render debug view change, applied on next `render()`.
     pub(in crate::live_game) pending_render_debug_view: Option<openkor_render::RenderDebugView>,
+    /// Pending transient `F11` A/B render-pass bypass switches, applied on next `render()`.
+    pub(in crate::live_game) pending_dev_pass_bypass: Option<DevRenderPassBypass>,
+    /// Multi-track hierarchical CPU+GPU frame profiler for `F11` Tab 6 and Profiler HUD.
+    pub profiler: FrameProfiler,
     /// Pending `F11` Tab 5 `materials.ini` & PBR sidecar / 3D cabin hot reload, applied on next `render()`.
     pub(in crate::live_game) pending_reload_materials: bool,
     /// Transient `F11` Tab 5 `[x] АвтоКаб` 0.5 s polling toggle (never persisted, reset on world unload).
@@ -577,6 +584,8 @@ impl LiveGameSession {
             pending_post_process_update: Some(init_post_process),
             pending_atmospheric_fog_update: Some(init_atmospheric_fog),
             pending_render_debug_view: None,
+            pending_dev_pass_bypass: None,
+            profiler: FrameProfiler::new(),
             pending_reload_materials: false,
             dev_cabin_auto_reload: false,
             dev_cabin_auto_reload_accum_secs: 0.0,
@@ -612,6 +621,41 @@ impl LiveGameSession {
     #[must_use]
     pub fn msaa_samples(&self) -> u32 {
         self.ui.options.openkor.msaa_samples
+    }
+
+    /// Commits a completed frame into [`Self::profiler`] after `RenderEngine::present()` and
+    /// `FramePacer` sleep so CPU phases, GPU overlap-free intervals, and resource stats align.
+    pub fn commit_frame_profile(
+        &mut self,
+        engine: &RenderEngine,
+        present_start: Instant,
+        present_dur: Duration,
+        pacer_start: Instant,
+        pacer_dur: Duration,
+    ) {
+        self.profiler.commit_frame(
+            Some(engine),
+            present_start,
+            present_dur,
+            pacer_start,
+            pacer_dur,
+        );
+    }
+
+    /// Resets all world-scoped transient developer flags (dev menu state, A/B render-pass
+    /// bypasses, debug view, auto-cab reload, and profiler freeze) across unload/reload paths.
+    pub(super) fn reset_transient_dev_state(&mut self) {
+        let reenabled_csm = self.renderer.dev_render_overrides.disable_shadow_csm;
+        self.ui.dev_menu.on_world_unloaded();
+        self.dev_cabin_auto_reload = false;
+        self.dev_cabin_auto_reload_accum_secs = 0.0;
+        self.renderer.dev_render_overrides.reset();
+        if reenabled_csm {
+            self.renderer.invalidate_shadow_caches();
+        }
+        self.pending_dev_pass_bypass = Some(DevRenderPassBypass::default());
+        self.profiler.set_frozen(false);
+        self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
     }
 
     /// Returns the currently active or requested decoupled 3D internal render scale (`0.50..=1.50`).
@@ -2054,6 +2098,13 @@ impl LiveGameSession {
     /// Advances simulation using a fixed-timestep accumulator (`FIXED_SIM_DT_SECS`) clamped
     /// against spiral-of-death, returning `(substeps_executed, render_alpha)`.
     pub fn step_sim(&mut self, dt_secs: f64) -> (u32, f32) {
+        let sim_start = Instant::now();
+        let res = self.step_sim_inner(dt_secs);
+        self.profiler.record_sim(sim_start, sim_start.elapsed());
+        res
+    }
+
+    fn step_sim_inner(&mut self, dt_secs: f64) -> (u32, f32) {
         // Deviation DEV-056: poll non-blocking Steam bridge handshake at the top of `step_sim`
         // before movie, loading, or front-end early returns so startup sync finishes immediately.
         self.poll_steam_bridge();
@@ -2988,6 +3039,13 @@ impl LiveGameSession {
                 self.needs_scene_grab = true;
             }
         }
+        if let Some(bypass) = self.pending_dev_pass_bypass.take() {
+            engine.set_dev_pass_bypass(bypass);
+            if self.was_frozen_backdrop {
+                self.needs_scene_grab = true;
+            }
+        }
+        let render_wall_start = Instant::now();
         for stale_tid in self.stale_movie_textures.drain(..) {
             engine.destroy_texture(stale_tid);
         }
@@ -3106,6 +3164,9 @@ impl LiveGameSession {
                     Some(&mut self.windscreen),
                     self.ui_renderer.as_mut(),
                 )?;
+                for (phase, start, dur) in self.renderer.last_cpu_phase_spans.drain(..) {
+                    self.profiler.record_render_phase(phase, start, dur);
+                }
                 self.renderer.last_draw_calls = batches as u32;
                 engine.resolve_hdr_to_ldr();
                 if frozen {
@@ -3136,11 +3197,16 @@ impl LiveGameSession {
         }
 
         self.renderer.sync_pass_timings(engine);
+        let ui_start = Instant::now();
         let snap = self.build_hud_snapshot();
         let dl = self.ui.build_draw_list(vw, vh, &snap);
         if let Some(ur) = self.ui_renderer.as_mut() {
             ur.submit(engine, &dl);
         }
+        self.profiler
+            .record_render_phase(RenderCpuPhase::Ui, ui_start, ui_start.elapsed());
+        self.profiler
+            .record_render_total_if_empty(render_wall_start, render_wall_start.elapsed());
         if self.ui.screen.is_loading() {
             self.loading_frame_presented = true;
         }

@@ -1,7 +1,7 @@
 //! Shared interactive [`AppDelegate`] ([`InteractiveGameApp`]) used by desktop `openkor`
 //! and Android `openkor-android`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openkor_render::{RenderConfig, RenderEngine};
 
@@ -352,16 +352,27 @@ impl AppDelegate for InteractiveGameApp {
             return;
         }
         let should_pace = std::mem::take(&mut self.paced_this_tick);
-        let Some(eng) = self.engine.as_deref_mut() else {
-            return;
-        };
-        match self.session.render(eng, self.last_alpha) {
-            Ok(batches) => {
-                self.last_batches = batches;
-                let pre_swap_ns = self.clock.ticks_ns();
-                if let Err(err) = eng.present() {
-                    log::warn!("openkor: present warning: {err}");
+        let render_res = {
+            let Some(eng) = self.engine.as_deref_mut() else {
+                return;
+            };
+            match self.session.render(eng, self.last_alpha) {
+                Ok(batches) => {
+                    self.last_batches = batches;
+                    let pre_swap_ns = self.clock.ticks_ns();
+                    let present_start = Instant::now();
+                    if let Err(err) = eng.present() {
+                        log::warn!("openkor: present warning: {err}");
+                    }
+                    let present_dur = present_start.elapsed();
+                    Ok((pre_swap_ns, present_start, present_dur))
                 }
+                Err(err) => Err(err),
+            }
+        };
+        match render_res {
+            Ok((pre_swap_ns, present_start, present_dur)) => {
+                let pacer_start = Instant::now();
                 if should_pace {
                     let post_swap_ns = self.clock.ticks_ns();
                     let unlimited = self.pacer.max_fps() == 0;
@@ -372,6 +383,16 @@ impl AppDelegate for InteractiveGameApp {
                         self.wait_until_deadline(post_swap_ns, sleep_ns);
                         self.pacer.commit_after_sleep(self.clock.ticks_ns());
                     }
+                }
+                let pacer_dur = pacer_start.elapsed();
+                if let Some(eng) = self.engine.as_deref() {
+                    self.session.commit_frame_profile(
+                        eng,
+                        present_start,
+                        present_dur,
+                        pacer_start,
+                        pacer_dur,
+                    );
                 }
             }
             Err(err) => {

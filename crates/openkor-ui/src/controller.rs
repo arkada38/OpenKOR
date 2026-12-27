@@ -506,7 +506,8 @@ impl UiController {
             UiInputEvent::Wheel { delta_y } => {
                 self.tooltip.note_activity();
                 if self.dev_menu.open {
-                    self.dev_menu.handle_wheel(*delta_y, snap);
+                    let (cw, ch) = canvas.size();
+                    self.dev_menu.handle_wheel(*delta_y, snap, cw, ch);
                     return (true, Vec::new());
                 }
                 if let Some(dlg) = self.economy.as_mut() {
@@ -1016,7 +1017,9 @@ impl UiController {
                 &self.menu_ptr,
                 &self.tooltip,
             );
-            if self.dev_menu.open {
+            if self.dev_menu.open
+                || self.dev_menu.effective_profiler_hud() != crate::hud::ProfilerHudMode::Off
+            {
                 self.dev_menu.draw(&mut dl, snap, &self.options);
             }
             return dl;

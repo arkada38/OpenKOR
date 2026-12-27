@@ -23,6 +23,7 @@ mod cutscenes;
 mod input_ffb;
 mod interp;
 mod photo_mode;
+mod profiler;
 mod renderer;
 mod session;
 mod steam_bridge;
@@ -42,6 +43,9 @@ pub use cutscenes::{
 };
 pub use input_ffb::ControllerProfile;
 pub use photo_mode::{PhotoCapturePhase, PhotoModeState, PresentationEnvOverride};
+pub use profiler::{
+    FrameProfiler, PROFILER_HISTORY_CAP, RenderCpuPhase, map_resource_stats, next_trace_export_path,
+};
 pub use renderer::{LiveWorldRenderer, build_live_weather_params, retail_top_mirror_rects};
 pub use session::LiveGameSession;
 pub use steam_bridge::SteamBridgeClient;

@@ -36,7 +36,10 @@ pub use cubemap_cabin::{
     CubeMapCabinManifest, CubeMapFace, CubeMapMirrorOverride, build_cabin_floor_skirt_mesh,
     render_cabin_floor_skirt,
 };
-pub use engine::{MAX_PROFILED_PASSES, PassTimingSample, RenderEngine};
+pub use engine::{
+    GpuFrameTelemetry, GpuPassSpan, GpuPassTiming, MAX_GPU_TIMELINE_SPANS, MAX_PROFILED_PASSES,
+    PassTimingSample, RenderEngine,
+};
 pub use env_probe::{
     ENV_PROBE_FACE_COUNT, ENV_PROBE_FAR_Z, ENV_PROBE_MAX_ROOM_DIST_M, ENV_PROBE_MIN_CLUTTER_DIST_M,
     ENV_PROBE_NEAR_Z, ENV_PROBE_STILLNESS_JUMP, ENV_PROBE_TELEPORT_DIST_M, EnvProbeCache,

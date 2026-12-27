@@ -244,10 +244,7 @@ impl LiveGameSession {
     fn sync_world_loaded_flag(&mut self) {
         let now = self.host.env.world_loaded;
         if self.world_loaded && !now {
-            self.ui.dev_menu.on_world_unloaded();
-            self.dev_cabin_auto_reload = false;
-            self.dev_cabin_auto_reload_accum_secs = 0.0;
-            self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
+            self.reset_transient_dev_state();
         }
         self.world_loaded = now;
     }
@@ -522,10 +519,7 @@ impl LiveGameSession {
         self.active_screen_notice = None;
         self.cached_context_panel = None;
         self.ui.economy = None;
-        self.ui.dev_menu.on_world_unloaded();
-        self.dev_cabin_auto_reload = false;
-        self.dev_cabin_auto_reload_accum_secs = 0.0;
-        self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
+        self.reset_transient_dev_state();
         self.free_cam.active = false;
         let _ = self.photo_mode.exit();
         self.active_cutscene = None;
@@ -789,10 +783,7 @@ impl LiveGameSession {
         self.sync_effective_collision_patches();
         if self.world_loaded && !self.host.env.world_loaded {
             self.world_loaded = false;
-            self.ui.dev_menu.on_world_unloaded();
-            self.dev_cabin_auto_reload = false;
-            self.dev_cabin_auto_reload_accum_secs = 0.0;
-            self.pending_render_debug_view = Some(openkor_render::RenderDebugView::Off);
+            self.reset_transient_dev_state();
         }
         match kind {
             PendingWorldLoadKind::NewGame { .. } => {

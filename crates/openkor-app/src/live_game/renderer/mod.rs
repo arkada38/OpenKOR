@@ -1,17 +1,18 @@
 use openkor_math::{Mat3x4, Vec3};
 use openkor_render::{
     CabDashboardParts, Cabin3dBank, ChasePanelParts, ClearFlags, ClusteredViewDesc,
-    CsmCascadeCache, CubeMapCabinBank, CubeMapFace, EffectsQualityTable, EnvProbeCache,
-    ForwardHemiViewDesc, FrameRenderParams, LightDesc, LightType, MAX_PROFILED_PASSES,
-    MarineRenderer, PixelViewport, PrecipitationLiveInput, PrecipitationVisuals, ReflectionQuality,
-    RenderEngine, RenderError, SceneAssetBank, SceneSubmitStats, SceneSubmitter, ScissorRect,
-    ShadowQuality, SpotShadowAtlasCache, SpotShadowKey, SpotShadowUniforms, SubmitPassMask,
-    TERRAIN_GRID_BOUNDS, TerrainRenderer, UiRenderer, Vehicle3dBank, VehicleCarParts,
-    VehicleLampGeometry, VehicleVisuals, Vertex3D, WeatherFrameOutput as RenderWeatherFrameOutput,
-    WeatherLiveParams, WeatherPreset, WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera,
-    WorldVehicleRenderDesc, build_mirror_camera, build_perspective_proj,
-    build_storm_lightning_directional_light, compute_csm_strength_for_light,
-    compute_hemisphere_ambient, map_scene_light, resolve_chase_panel_parts, room_geometry_bounds,
+    CsmCascadeCache, CsmShadowUniforms, CubeMapCabinBank, CubeMapFace, EffectsQualityTable,
+    EnvProbeCache, ForwardHemiViewDesc, FrameRenderParams, LightDesc, LightType,
+    MAX_PROFILED_PASSES, MarineRenderer, PixelViewport, PrecipitationLiveInput,
+    PrecipitationVisuals, ReflectionQuality, RenderEngine, RenderError, SceneAssetBank,
+    SceneSubmitStats, SceneSubmitter, ScissorRect, ShadowQuality, SpotShadowAtlasCache,
+    SpotShadowKey, SpotShadowUniforms, SubmitPassMask, TERRAIN_GRID_BOUNDS, TerrainRenderer,
+    UiRenderer, Vehicle3dBank, VehicleCarParts, VehicleLampGeometry, VehicleVisuals, Vertex3D,
+    WeatherFrameOutput as RenderWeatherFrameOutput, WeatherLiveParams, WeatherPreset,
+    WeatherVisuals, WindParticlesVisuals, WorldEmitterCamera, WorldVehicleRenderDesc,
+    build_mirror_camera, build_perspective_proj, build_storm_lightning_directional_light,
+    compute_csm_strength_for_light, compute_hemisphere_ambient, map_scene_light,
+    resolve_chase_panel_parts, room_geometry_bounds,
 };
 use openkor_scene::{
     BoundingSphere, ClusterId, CompiledSceneFrame, DrawCompileOptions, FrustumClipFlags,
@@ -21,7 +22,9 @@ use openkor_scene::{
     compile_fog_ambient, compile_procedural_tree_batch, compile_scene_draws_with_overrides,
     compute_backdrop_strips, compute_conservative_room_caster_sphere, view_sphere_clip,
 };
-use openkor_ui::{DevLightInspectRow, PassTimingEntry, SideMirrorOverlay, UiRect};
+use openkor_ui::{
+    DevLightInspectRow, DevRenderOverrides, PassTimingEntry, SideMirrorOverlay, UiRect,
+};
 use openkor_world::decals::{DecalVertex, SurfaceRecord, build_object_decal};
 use openkor_world::ids::TruckCarId;
 use openkor_world::native_host::{NativeWorldHost, SkidFxVisualEvent};
@@ -32,6 +35,9 @@ use openkor_world::weather::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::profiler::RenderCpuPhase;
 
 use super::config::{
     CabLookLimits, CameraFeelState, FreeCamState, active_sea_cluster, cab_safe_look_bounds,
@@ -312,6 +318,8 @@ pub struct LiveWorldRenderer {
     pub(in crate::live_game) last_active_lights_count: u32,
     pub(in crate::live_game) last_lights: Vec<DevLightInspectRow>,
     pub(in crate::live_game) last_pass_timings: Vec<PassTimingEntry>,
+    pub(in crate::live_game) dev_render_overrides: DevRenderOverrides,
+    pub(in crate::live_game) last_cpu_phase_spans: Vec<(RenderCpuPhase, Instant, Duration)>,
     pub(in crate::live_game) last_scene_submit_stats: SceneSubmitStats,
     material_overrides_loaded: bool,
     /// Single-frame retail antiradar signal captured in `sync_audio_after_step` before clearing
@@ -462,6 +470,8 @@ impl LiveWorldRenderer {
             last_active_lights_count: 0,
             last_lights: Vec::new(),
             last_pass_timings: Vec::new(),
+            dev_render_overrides: DevRenderOverrides::default(),
+            last_cpu_phase_spans: Vec::with_capacity(12),
             last_scene_submit_stats: SceneSubmitStats::default(),
             material_overrides_loaded: false,
             last_radar_signal: 0.0,
@@ -1730,6 +1740,8 @@ impl LiveWorldRenderer {
             } => (free_cam, env_override, alpha, false),
             RenderPassMode::Warmup => (None, None, 1.0, true),
         };
+        self.last_cpu_phase_spans.clear();
+        let render_cull_start = Instant::now();
         self.assets
             .set_allow_loose_albedo(engine, !self.classic_mode, Some(host.env.vfs.as_ref()));
         if self.classic_mode {
@@ -1987,7 +1999,9 @@ impl LiveWorldRenderer {
         live_weather.dynamic_reflections_active = self.reflection_quality.is_enabled();
         // Deviation DEV-035: compute effective Sun/Moon CSM strength right after live weather params
         // so live/parked `effect_Shadow` decals and Pass 5.1c tree blobs attenuate smoothly (`blobShadows=auto`).
-        let csm_strength = if self.shadow_quality != ShadowQuality::Off {
+        let csm_strength = if self.shadow_quality != ShadowQuality::Off
+            && !self.dev_render_overrides.disable_shadow_csm
+        {
             compute_csm_strength_for_light(
                 live_weather.sun_dir,
                 live_weather.is_night,
@@ -2442,54 +2456,75 @@ impl LiveWorldRenderer {
                     None
                 };
 
-            self.render_csm_shadow_passes(
-                engine,
-                host,
-                &frame_ctx,
-                &main_dev_vp.proj_4x4,
-                &main_mvp,
-                &main_visible_trees,
-                terrain_active_cluster,
-                &vehicle_items,
-            )?;
+            self.last_cpu_phase_spans.push((
+                RenderCpuPhase::CullCompile,
+                render_cull_start,
+                render_cull_start.elapsed(),
+            ));
 
-            if let Some((ref mut clustered, ref mut scene_lamps)) = hoisted_clustered {
-                let assignments = self.render_spot_shadow_atlas_passes(
+            let shadows_start = Instant::now();
+            if self.dev_render_overrides.disable_shadow_csm {
+                engine.set_csm_shadow_uniforms(&CsmShadowUniforms::default());
+            } else {
+                self.render_csm_shadow_passes(
                     engine,
                     host,
                     &frame_ctx,
+                    &main_dev_vp.proj_4x4,
                     &main_mvp,
                     &main_visible_trees,
                     terrain_active_cluster,
                     &vehicle_items,
-                    clustered,
-                    scene_lamps,
                 )?;
-                for (l, key_opt) in clustered
-                    .dynamic_lights
-                    .iter_mut()
-                    .zip(clustered.dynamic_shadow_keys.iter())
-                {
-                    if let Some(key) = key_opt
-                        && let Some(&(slot, strength)) = assignments.get(key)
+            }
+
+            if let Some((ref mut clustered, ref mut scene_lamps)) = hoisted_clustered {
+                if self.dev_render_overrides.disable_shadow_spot {
+                    engine.set_spot_shadow_uniforms(&SpotShadowUniforms::default());
+                    clustered.spot_assignments.clear();
+                } else {
+                    let assignments = self.render_spot_shadow_atlas_passes(
+                        engine,
+                        host,
+                        &frame_ctx,
+                        &main_mvp,
+                        &main_visible_trees,
+                        terrain_active_cluster,
+                        &vehicle_items,
+                        clustered,
+                        scene_lamps,
+                    )?;
+                    for (l, key_opt) in clustered
+                        .dynamic_lights
+                        .iter_mut()
+                        .zip(clustered.dynamic_shadow_keys.iter())
                     {
-                        l.shadow_slot = slot;
-                        l.shadow_strength = strength;
-                    }
-                }
-                for l in scene_lamps.iter_mut() {
-                    if l.kind == LightType::Spot {
-                        let key = SpotShadowKey::static_spot(l.position, l.direction);
-                        if let Some(&(slot, strength)) = assignments.get(&key) {
+                        if let Some(key) = key_opt
+                            && let Some(&(slot, strength)) = assignments.get(key)
+                        {
                             l.shadow_slot = slot;
                             l.shadow_strength = strength;
                         }
                     }
+                    for l in scene_lamps.iter_mut() {
+                        if l.kind == LightType::Spot {
+                            let key = SpotShadowKey::static_spot(l.position, l.direction);
+                            if let Some(&(slot, strength)) = assignments.get(&key) {
+                                l.shadow_slot = slot;
+                                l.shadow_strength = strength;
+                            }
+                        }
+                    }
+                    clustered.spot_assignments = assignments;
                 }
-                clustered.spot_assignments = assignments;
             } else {
                 engine.set_spot_shadow_uniforms(&SpotShadowUniforms::default());
             }
+            self.last_cpu_phase_spans.push((
+                RenderCpuPhase::Shadows,
+                shadows_start,
+                shadows_start.elapsed(),
+            ));
 
             // Deviation DEV-037: advance presentation-only surface wetness inertia from
             // `render_frame_time` (pause-safe) and update the dynamic `EnvProbe` cubemap strictly
@@ -2513,15 +2548,23 @@ impl LiveWorldRenderer {
                 rain_intensity,
                 frame_time.rem_euclid(3600.0) as f32,
             );
-            self.render_env_probe_passes(
-                engine,
-                host,
-                &frame_ctx,
-                active_roots.first().copied(),
-                hoisted_clustered.as_ref(),
-                terrain_active_cluster,
-                &vehicle_items,
-            )?;
+            if !self.dev_render_overrides.disable_env_probe {
+                let env_start = Instant::now();
+                self.render_env_probe_passes(
+                    engine,
+                    host,
+                    &frame_ctx,
+                    active_roots.first().copied(),
+                    hoisted_clustered.as_ref(),
+                    terrain_active_cluster,
+                    &vehicle_items,
+                )?;
+                self.last_cpu_phase_spans.push((
+                    RenderCpuPhase::EnvProbe,
+                    env_start,
+                    env_start.elapsed(),
+                ));
+            }
 
             // Deviation DEV-038: hoist Classic 8-light gathering & Clustered light preparation
             // before Pass 3 Prepass so single-compiled room/tree/vehicle batches carry identical
@@ -2580,8 +2623,8 @@ impl LiveWorldRenderer {
                     (classic_lights, None, Vec::new(), Vec::new())
                 };
 
-            let prepass_active = engine.desktop_prepass_active();
-            let ssr_active = engine.desktop_ssr_active();
+            let prepass_active = engine.effective_prepass_active();
+            let ssr_active = engine.effective_ssr_active();
             let emit_ctx = WorldEmitterCamera {
                 camera: &main_cam,
                 camera_world_pos: cam_pos,
@@ -2606,10 +2649,12 @@ impl LiveWorldRenderer {
             // main MSAA/HDR pass stays completely unbroken and `MirrorGlassL`/`MirrorGlassR` +
             // fixed-meter 3D retail mirror quads sample live perspective-correct reflections.
             let side_mirror_rendered = if !self.classic_mode
+                && !self.dev_render_overrides.disable_side_mirrors
                 && let Some(&mirror_root) = active_roots.first()
                 && let Some(ref cab) = cab_render_info
                 && let Some(ref pm) = player_mirror_geom
             {
+                let mir_start = Instant::now();
                 let rtt_mirror_ctx = MirrorPassCtx {
                     mirror_root,
                     extra_lights: &extra_lights,
@@ -2627,6 +2672,11 @@ impl LiveWorldRenderer {
                     cab,
                 )?;
                 total_batches += rtt_batches;
+                self.last_cpu_phase_spans.push((
+                    RenderCpuPhase::Mirrors,
+                    mir_start,
+                    mir_start.elapsed(),
+                ));
                 rendered_flags
             } else {
                 [false, false]
@@ -2634,6 +2684,7 @@ impl LiveWorldRenderer {
             let looking_forward_for_rain = wrap_angle_pi(self.effective_cab_look_yaw()).abs()
                 <= 0.75
                 && self.cam_feel.cab_mouse_pitch.abs() <= 0.45;
+            let main_phase_start = Instant::now();
 
             if prepass_active {
                 // Deviation DEV-038 / DEV-039: Optional Desktop Depth + Compact Normal/Roughness
@@ -3032,9 +3083,16 @@ impl LiveWorldRenderer {
                         vehicle_items: &vehicle_items,
                         player_mirror: player_mirror_geom.as_ref(),
                     });
-                    if let Some(ref mirror_ctx) = mirror_ctx
+                    self.last_cpu_phase_spans.push((
+                        RenderCpuPhase::MainPrepass,
+                        main_phase_start,
+                        main_phase_start.elapsed(),
+                    ));
+                    if !self.dev_render_overrides.disable_side_mirrors
+                        && let Some(ref mirror_ctx) = mirror_ctx
                         && let Some(ref cab) = cab_render_info
                     {
+                        let mir_start = Instant::now();
                         total_batches += self.render_cab_side_mirrors_pass(
                             engine,
                             host,
@@ -3044,6 +3102,11 @@ impl LiveWorldRenderer {
                             side_mirror_rendered,
                             &mut ui_renderer,
                         )?;
+                        self.last_cpu_phase_spans.push((
+                            RenderCpuPhase::Mirrors,
+                            mir_start,
+                            mir_start.elapsed(),
+                        ));
                     }
 
                     Ok(frame_precip_in)
@@ -3083,7 +3146,10 @@ impl LiveWorldRenderer {
                 } else {
                     false
                 };
-                if cab_render_info.is_some() || will_draw_chase_panel {
+                let will_draw_cab =
+                    cab_render_info.is_some() && !self.dev_render_overrides.disable_cab_3d;
+                if will_draw_cab || will_draw_chase_panel {
+                    let cab_start = Instant::now();
                     let in_cab_msaa = if ssr_active {
                         engine.begin_cab_msaa_pass()
                     } else {
@@ -3093,7 +3159,7 @@ impl LiveWorldRenderer {
                         engine.begin_post_ssr_scene_pass();
                     }
                     let cab_res = (|| -> Result<(), RenderError> {
-                        if let Some(ref cab) = cab_render_info {
+                        if will_draw_cab && let Some(ref cab) = cab_render_info {
                             total_batches += self.render_cab_interior_pass(
                                 engine,
                                 host,
@@ -3123,18 +3189,25 @@ impl LiveWorldRenderer {
                         engine.end_post_ssr_scene_pass();
                     }
                     cab_res?;
+                    self.last_cpu_phase_spans.push((
+                        RenderCpuPhase::Cab,
+                        cab_start,
+                        cab_start.elapsed(),
+                    ));
                 }
 
                 // Trailing Pass 6: Top center rear-view mirror over the 3D cab roof
                 // (`PostSsr1x` with fused CabComposite when `ssr_active`, or unbroken MSAA
                 // `ScenePass` during standalone Desktop GTAO).
-                let want_top_mirror = !active_roots.is_empty()
+                let want_top_mirror = !self.dev_render_overrides.disable_top_mirror
+                    && !active_roots.is_empty()
                     && self.should_show_top_mirror(
                         !in_free_cam && host.world.core.player_view.camera_mode_1400 == 0,
                     )
                     && native_w >= 160
                     && native_h >= 120;
                 if want_top_mirror && let Some(&mirror_root) = active_roots.first() {
+                    let mir_start = Instant::now();
                     let mirror_ctx = MirrorPassCtx {
                         mirror_root,
                         extra_lights: &extra_lights,
@@ -3153,6 +3226,11 @@ impl LiveWorldRenderer {
                         engine.end_post_ssr_scene_pass();
                     }
                     total_batches += top_res?;
+                    self.last_cpu_phase_spans.push((
+                        RenderCpuPhase::Mirrors,
+                        mir_start,
+                        mir_start.elapsed(),
+                    ));
                 }
             } else {
                 // Single-pass TBDR path (Android, Off/Low/Medium, and Classic preset).
@@ -3354,6 +3432,11 @@ impl LiveWorldRenderer {
                     engine.end_clustered_view();
                 }
                 let frame_precip_in = main_world_res?;
+                self.last_cpu_phase_spans.push((
+                    RenderCpuPhase::MainPrepass,
+                    main_phase_start,
+                    main_phase_start.elapsed(),
+                ));
 
                 total_batches +=
                     self.render_foreground_lens_flare_pass(engine, host, &frame_ctx)?;
@@ -3368,9 +3451,11 @@ impl LiveWorldRenderer {
                     player_mirror: player_mirror_geom.as_ref(),
                 });
 
-                if let Some(ref mirror_ctx) = mirror_ctx
+                if !self.dev_render_overrides.disable_side_mirrors
+                    && let Some(ref mirror_ctx) = mirror_ctx
                     && let Some(ref cab) = cab_render_info
                 {
+                    let mir_start = Instant::now();
                     total_batches += self.render_cab_side_mirrors_pass(
                         engine,
                         host,
@@ -3380,9 +3465,17 @@ impl LiveWorldRenderer {
                         side_mirror_rendered,
                         &mut ui_renderer,
                     )?;
+                    self.last_cpu_phase_spans.push((
+                        RenderCpuPhase::Mirrors,
+                        mir_start,
+                        mir_start.elapsed(),
+                    ));
                 }
 
-                if let Some(ref cab) = cab_render_info {
+                if !self.dev_render_overrides.disable_cab_3d
+                    && let Some(ref cab) = cab_render_info
+                {
+                    let cab_start = Instant::now();
                     if let Some(ws) = windscreen.as_deref_mut()
                         && let Some(cab_node) = host.env.scene.graph.node(cab.cab_root)
                     {
@@ -3404,6 +3497,11 @@ impl LiveWorldRenderer {
                             .map(|cl| (cl, main_scene_lamps.as_slice())),
                         side_mirror_rendered,
                     )?;
+                    self.last_cpu_phase_spans.push((
+                        RenderCpuPhase::Cab,
+                        cab_start,
+                        cab_start.elapsed(),
+                    ));
                 }
 
                 total_batches += self.render_chase_panel_pass(
@@ -3414,9 +3512,17 @@ impl LiveWorldRenderer {
                     interp_player_gauges,
                 )?;
 
-                if let Some(ref mirror_ctx) = mirror_ctx {
+                if !self.dev_render_overrides.disable_top_mirror
+                    && let Some(ref mirror_ctx) = mirror_ctx
+                {
+                    let mir_start = Instant::now();
                     total_batches +=
                         self.render_top_mirror_pass(engine, host, &frame_ctx, mirror_ctx)?;
+                    self.last_cpu_phase_spans.push((
+                        RenderCpuPhase::Mirrors,
+                        mir_start,
+                        mir_start.elapsed(),
+                    ));
                 }
             }
 
