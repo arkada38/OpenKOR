@@ -17,7 +17,9 @@ pub const STEAM_LIB_FILENAME: &str = "steam_api.dll";
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub const STEAM_LIB_FILENAME: &str = "steam_api64.dll";
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const MAX_SCAN_DEPTH: usize = 6;
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const MAX_VISITED_DIRS: usize = 4096;
 
 /// Mach-O CPU type constants.
@@ -47,6 +49,7 @@ pub struct DiscoveryConfig {
     pub env_lib: Option<PathBuf>,
     pub exe_dir: Option<PathBuf>,
     pub game_dir: Option<PathBuf>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub auto_discover: bool,
 }
 
@@ -126,6 +129,7 @@ fn macos_app_contents_dir(exe_dir: &Path) -> Option<&Path> {
 }
 
 /// Parses `"path" "..."` entries from a Steam `libraryfolders.vdf` file.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[must_use]
 pub fn parse_libraryfolders_vdf(text: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -165,6 +169,7 @@ pub fn parse_libraryfolders_vdf(text: &str) -> Vec<PathBuf> {
 
 /// Returns `true` if `path` falls under a macOS TCC-protected root (`/Volumes`, `~/Desktop`,
 /// `~/Documents`, or `~/Downloads`), matched case-insensitively on path components.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[must_use]
 pub fn is_macos_tcc_protected_path(path: &Path, home: &Path) -> bool {
     let lower_path = normalize_ascii_lower(path);
@@ -185,6 +190,7 @@ pub fn is_macos_tcc_protected_path(path: &Path, home: &Path) -> bool {
     false
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn normalize_ascii_lower(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -253,6 +259,7 @@ fn discover_steam_libraries_unix(home: &Path, is_macos: bool) -> Vec<PathBuf> {
 
 /// Bounded deterministic breadth-first scan of `common_dir` for `target_filename`, skipping symlinks
 /// and (when `macos_home` is `Some`) any TCC-protected directory.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn scan_common_dir(
     common_dir: &Path,
     target_filename: &str,
